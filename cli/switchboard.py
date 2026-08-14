@@ -1252,7 +1252,7 @@ WantedBy=default.target
             print(f"  {self.COLOR_FAILED}✗ Both modes down{self.COLOR_RESET}")
         print()
 
-    def test_llm(self, prompt="Explain quantum entanglement in one sentence."):
+    def test_llm(self, prompt="Say hi in 5 words."):
         """Test local + cloud LLM latency and basic output."""
         import time as _time
         print(f"\n{'='*80}")
@@ -1314,9 +1314,9 @@ WantedBy=default.target
                     ["curl", "-sf", "-X", "POST", "http://127.0.0.1:20128/v1/chat/completions",
                      "-H", "Content-Type: application/json",
                      "-H", "Accept: application/json",
-                     "-d", json.dumps({"model": "alive", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 100, "temperature": 0.3}),
-                     "--max-time", "25"],
-                    capture_output=True, text=True, timeout=30
+                     "-d", json.dumps({"model": "alive", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 30, "temperature": 0.3}),
+                     "--max-time", "30"],
+                    capture_output=True, text=True, timeout=35
                 )
                 if r.returncode == 0 and r.stdout:
                     try:
