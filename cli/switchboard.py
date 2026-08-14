@@ -66,6 +66,16 @@ SERVICES = {
         "critical": False,
     },
 
+    # ─── ASR WebSocket Server ───
+    "starlight-asr": {
+        "description": "Nemotron 3.5 ASR WebSocket Server (:8765, CPU)",
+        "type": "service",
+        "enabled": True,
+        "deps": ["moonlight-tts"],
+        "critical": True,
+        "health_cmd": "ss -tlnp 2>/dev/null | grep ':8765'",
+    },
+
     # ─── Moonlight Soul ───
     "starlight-moonlight-soul": {
         "description": "Moonlight Soul heartbeat (pi agent)",
@@ -324,7 +334,7 @@ class Switchboard:
         if out:
             try:
                 data = json.loads(out)
-                voices = data.get("voices", [])
+                voices = data.get("voices_loaded", data.get("voices", []))
                 print(f"  TTS Engine (:9880):     {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
                 print(f"    Voices loaded: {', '.join(voices) if voices else 'none'}")
                 print(f"    VRAM usage: {data.get('vram_mb', '?')}MB")
@@ -335,15 +345,15 @@ class Switchboard:
             print(f"  TTS Engine (:9880):     {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
             print(f"    Fix: switchboard start moonlight-tts")
 
-        # Check voice pipeline (wake word, ASR, LLM)
-        out2, _, _ = self._run("curl -sf http://127.0.0.1:8765/health 2>/dev/null", timeout=3)
-        if out2:
+        # Check ASR WebSocket (it's a ws-only server — 426 on HTTP, so check port)
+        out2, _, _ = self._run("ss -tlnp 2>/dev/null | grep ':8765' | head -1", timeout=3)
+        if out2 and "127.0.0.1:8765" in out2:
             print(f"  ASR WebSocket (:8765):  {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
         else:
             print(f"  ASR WebSocket (:8765):  {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
 
         # Check OmniRouter
-        out3, _, _ = self._run("curl -sf http://127.0.0.1:20128/health 2>/dev/null", timeout=3)
+        out3, _, _ = self._run("curl -sf http://127.0.0.1:20128/v1/models 2>/dev/null", timeout=3)
         if out3:
             print(f"  OmniRouter (:20128):   {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
         else:
@@ -370,7 +380,8 @@ class Switchboard:
         """Start a service or all services."""
         if name == "all":
             # Start in dependency order
-            order = ["moonlight-tts", "starlight-voice-loop", "starlight-tg-companion",
+            order = ["starlight-asr", "moonlight-tts", "starlight-voice-loop",
+                     "starlight-tg-companion",
                      "starlight-dashboard", "starlight-ui", "pi-telegram"]
             for svc in order:
                 self._start_service(svc)
@@ -665,19 +676,19 @@ def main():
     elif cmd == "health":
         sb.health()
     elif cmd == "start":
-        svc = sys.argv[3] if len(sys.argv) > 3 else "all"
+        svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         sb.start(svc)
     elif cmd == "stop":
-        svc = sys.argv[3] if len(sys.argv) > 3 else "all"
+        svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         sb.stop(svc)
     elif cmd == "restart":
-        svc = sys.argv[3] if len(sys.argv) > 3 else "all"
+        svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         sb.restart(svc)
     elif cmd == "logs":
-        svc = sys.argv[3] if len(sys.argv) > 3 else "all"
+        svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         lines = 50
         follow = False
-        for arg in sys.argv[4:]:
+        for arg in sys.argv[3:]:
             if arg.isdigit():
                 lines = int(arg)
             elif arg == "-f":
