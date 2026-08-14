@@ -76,6 +76,16 @@ SERVICES = {
         "health_cmd": "ss -tlnp 2>/dev/null | grep ':8765'",
     },
 
+    # ─── LLM Server (MiniCPM5-1B) ───
+    "starlight-llm": {
+        "description": "MiniCPM5-1B LLM Server (llama.cpp :8081, 20 layers GPU)",
+        "type": "service",
+        "enabled": True,
+        "deps": [],
+        "critical": True,
+        "health_url": "http://127.0.0.1:8081/health",
+    },
+
     # ─── Moonlight Soul ───
     "starlight-moonlight-soul": {
         "description": "Moonlight Soul heartbeat (pi agent)",
@@ -359,6 +369,14 @@ class Switchboard:
         else:
             print(f"  OmniRouter (:20128):   {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
 
+        # Check Local LLM (MiniCPM5-1B on llama.cpp :8081)
+        out3b, _, _ = self._run("curl -sf http://127.0.0.1:8081/health 2>/dev/null", timeout=3)
+        if out3b:
+            print(f"  Local LLM (:8081):     {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
+        else:
+            print(f"  Local LLM (:8081):     {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
+            print(f"    Fix: switchboard start starlight-llm")
+
         # Check Telegram
         out4, _, _ = self._run("systemctl --user is-active starlight-tg-companion 2>/dev/null")
         if out4 == "active":
@@ -380,7 +398,7 @@ class Switchboard:
         """Start a service or all services."""
         if name == "all":
             # Start in dependency order
-            order = ["starlight-asr", "moonlight-tts", "starlight-voice-loop",
+            order = ["starlight-llm", "starlight-asr", "moonlight-tts", "starlight-voice-loop",
                      "starlight-tg-companion",
                      "starlight-dashboard", "starlight-ui", "pi-telegram"]
             for svc in order:
@@ -593,6 +611,130 @@ WantedBy=default.target
         print(f"  Run 'switchboard status' to verify.")
         print()
 
+    def tts_say(self, voice, text):
+        """Speak text via TTS engine on :9880."""
+        text_escaped = text.replace('"', '\\"')
+        cmd = f'''curl -sf -X POST http://127.0.0.1:9880/say \
+            -H 'Content-Type: application/json' \
+            -d '{{"text": "{text_escaped}", "voice": "{voice}", "play": true}}' \
+            --max-time 30'''
+        out, err, rc = self._run(cmd, timeout=40)
+        if rc == 0:
+            print(f"  {self.COLOR_HEALTHY}✓ '{voice}' speaking: {text}{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ TTS failed (rc={rc}): {err or out or 'unknown error'}{self.COLOR_RESET}")
+            if "Connection refused" in (err + out):
+                print(f"    Fix: switchboard start moonlight-tts")
+
+    def llm_chat(self, message):
+        """Chat with local LLM (MiniCPM5-1B on :8081)."""
+        import time as _time
+        t0 = _time.monotonic()
+        cmd = f'''curl -sf http://127.0.0.1:8081/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{{"model":"MiniCPM5-1B","messages":[{{"role":"user","content":"{message}"}}],"max_tokens":128,"temperature":0.3}}' \
+            --max-time 30'''
+        out, err, rc = self._run(cmd, timeout=40)
+        elapsed = _time.monotonic() - t0
+        if rc == 0 and out:
+            try:
+                data = json.loads(out)
+                reply = data["choices"][0]["message"]["content"]
+                usage = data.get("usage", {})
+                tt = usage.get("total_tokens", "?")
+                print(f"  {self.COLOR_HEALTHY}⭐ MiniCPM5-1B{self.COLOR_RESET} ({elapsed:.1f}s, {tt} tokens)")
+                print(f"  {reply}")
+            except:
+                print(f"  {self.COLOR_HEALTHY}⭐ Reply ({elapsed:.1f}s):{self.COLOR_RESET}")
+                print(f"  {out[:300]}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ LLM failed (rc={rc}): {err or 'check if starlight-llm is running'}{self.COLOR_RESET}")
+            print(f"    Fix: switchboard start starlight-llm")
+
+    def metrics(self):
+        """Show service uptime, restart counts, and resource usage."""
+        import datetime
+        print(f"\n{'='*80}")
+        print("  📊 STARLIGHT METRICS — Runtime Telemetry")
+        print(f"{'='*80}\n")
+
+        for name, info in self.services.items():
+            st = self._service_status(name)
+            if st["active"] not in ("active", "activating"):
+                continue
+
+            # Get uptime
+            out_t, _, _ = self._run(f"systemctl --user show {name} -p ActiveEnterTimestamp --value 2>/dev/null")
+            out_r, _, _ = self._run(f"systemctl --user show {name} -p NRestarts --value 2>/dev/null")
+
+            restarts = out_r if out_r.isdigit() else "0"
+            active_since = out_t or ""
+
+            # Get memory/CPU
+            out_m, _, _ = self._run(f"systemctl --user show {name} -p MemoryCurrent --value 2>/dev/null")
+            mem_str = "—"
+            if out_m and out_m.isdigit():
+                mem_mb = int(out_m) / (1024 * 1024)
+                mem_str = f"{mem_mb:.0f}MB"
+
+            print(f"  {name}")
+            print(f"    State: {st['active']} | Restarts: {restarts} | Memory: {mem_str}")
+            if active_since:
+                print(f"    Active since: {active_since}")
+            print()
+
+    def enable(self, name):
+        """Enable a service/timer to start on boot."""
+        st = self._service_status(name)
+        if st["exists"] != "YES":
+            print(f"  {self.COLOR_FAILED}✗ Cannot enable: unit file missing for {name}{self.COLOR_RESET}")
+            return
+        out, err, rc = self._run(f"systemctl --user enable {name} 2>&1")
+        if rc == 0:
+            print(f"  {self.COLOR_HEALTHY}✓ {name} enabled — will auto-start on boot{self.COLOR_RESET}")
+        elif "already" in out.lower():
+            print(f"  {self.COLOR_RUNNING}ℹ {name} is already enabled{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Failed to enable {name}: {err or out}{self.COLOR_RESET}")
+
+    def disable(self, name):
+        """Disable a service/timer from auto-starting."""
+        out, err, rc = self._run(f"systemctl --user disable {name} 2>&1")
+        if rc == 0 or "already" in out.lower() or "not" in out.lower():
+            print(f"  {self.COLOR_HEALTHY}✓ {name} disabled{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Failed to disable {name}: {err or out}{self.COLOR_RESET}")
+
+    def restart_failed(self):
+        """Reset failed state for all services that have failed."""
+        print(f"\n{'='*80}")
+        print("  🔄 STARLIGHT RESTART-FAILED — Clearing failed states")
+        print(f"{'='*80}\n")
+
+        fixed = 0
+        for name in self.services:
+            st = self._service_status(name)
+            if st["active"] == "failed":
+                self._run(f"systemctl --user reset-failed {name} 2>/dev/null")
+                self._run(f"systemctl --user start {name} 2>/dev/null")
+                time.sleep(1)
+                new_st = self._service_status(name)
+                if new_st["active"] not in ("failed", "unknown"):
+                    print(f"  {self.COLOR_HEALTHY}✓ {name}: reset + restarted → {new_st['active']}{self.COLOR_RESET}")
+                    fixed += 1
+                else:
+                    print(f"  {self.COLOR_FAILED}✗ {name}: still failing after reset{self.COLOR_RESET}")
+            elif st["active"] == "activating":
+                self._run(f"systemctl --user reset-failed {name} 2>/dev/null")
+                print(f"  {self.COLOR_RUNNING}ℹ {name}: was stuck activating → reset{self.COLOR_RESET}")
+                fixed += 1
+
+        if fixed == 0:
+            print(f"  {self.COLOR_HEALTHY}✓ No failed services found{self.COLOR_RESET}")
+        else:
+            print(f"\n  {self.COLOR_HEALTHY}✓ Reset {fixed} stuck/failed service(s){self.COLOR_RESET}")
+        print()
+
     def watch(self):
         """Continuous monitoring of all services."""
         print(f"\n  🕒 STARLIGHT SWITCHBOARD — Live Watch Mode")
@@ -618,9 +760,15 @@ def show_usage():
   Commands:
     status              Show all services + state
     health              Run health checks on TTS/ASR/LLM/pipeline
+    tts-say <voice> <text>  Speak text via Qiqi or Mi (e.g. tts-say qiqi "hi there")
+    llm-chat <msg>      Chat with local MiniCPM5-1B LLM on :8081
+    metrics             Show service uptime, restart counts, resource usage
     start [svc|all]     Start a specific service or all
     stop  [svc|all]     Stop a specific service or all
     restart [svc|all]   Restart a specific service or all
+    enable  <svc>       Enable a service/timer to start on boot
+    disable <svc>       Disable a service/timer
+    restart-failed      Reset failed state for all failed services
     logs  [svc|all] [N] Show N lines of logs for service (default 50)
     logs  <svc> -f      Follow logs in real-time (colorized)
     fix                 Auto-fix known failing services
@@ -644,6 +792,9 @@ def show_usage():
     python main.py switchboard logs moonlight-tts -f
     python main.py switchboard fix
     python main.py switchboard restart all
+    python main.py switchboard tts-say mi "hello starlight"
+    python main.py switchboard metrics
+    python main.py switchboard restart-failed
 
 {'='*80}
 """)
@@ -675,6 +826,34 @@ def main():
         sb.status()
     elif cmd == "health":
         sb.health()
+    elif cmd == "tts-say":
+        if len(sys.argv) < 4:
+            print(f"  Usage: switchboard tts-say <voice> <text>")
+            print(f"  Voices: qiqi, zero_two (mi)")
+            sys.exit(1)
+        voice = sys.argv[2]
+        text = " ".join(sys.argv[3:])
+        sb.tts_say(voice, text)
+    elif cmd == "llm-chat":
+        if len(sys.argv) < 3:
+            print(f"  Usage: switchboard llm-chat <message>")
+            sys.exit(1)
+        msg = " ".join(sys.argv[2:])
+        sb.llm_chat(msg)
+    elif cmd == "metrics":
+        sb.metrics()
+    elif cmd == "enable":
+        if len(sys.argv) < 3:
+            print(f"  Usage: switchboard enable <service>")
+            sys.exit(1)
+        sb.enable(sys.argv[2])
+    elif cmd == "disable":
+        if len(sys.argv) < 3:
+            print(f"  Usage: switchboard disable <service>")
+            sys.exit(1)
+        sb.disable(sys.argv[2])
+    elif cmd == "restart-failed":
+        sb.restart_failed()
     elif cmd == "start":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         sb.start(svc)
