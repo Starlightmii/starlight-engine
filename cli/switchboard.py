@@ -73,7 +73,47 @@ SERVICES = {
         "enabled": True,
         "deps": ["moonlight-tts"],
         "critical": True,
-        "health_cmd": "ss -tlnp 2>/dev/null | grep ':8765'",
+        "health_url": "http://127.0.0.1:8766/health",
+        "health_cmd": "ss -tlnp 2>/dev/null | grep ':8765' && curl -sf http://127.0.0.1:8766/health",
+    },
+
+    # ─── Starlight Engine Core ───
+    "starlight-engine": {
+        "description": "Starlight Engine Core Orchestrator (:8771, REST/WS/SSE)",
+        "type": "service",
+        "enabled": True,
+        "deps": ["moonlight-tts", "starlight-asr", "starlight-llm"],
+        "critical": True,
+        "health_url": "http://127.0.0.1:8771/health",
+    },
+
+    # ─── Kokoro Fast TTS ───
+    "kokoro-tts": {
+        "description": "Kokoro Fast TTS wrapper (:9881, CPU fast path)",
+        "type": "service",
+        "enabled": True,
+        "deps": ["moonlight-tts"],
+        "critical": False,
+        "health_url": "http://127.0.0.1:9881/health",
+    },
+
+    # ─── Discovery Beacon ───
+    "starlight-discovery-beacon": {
+        "description": "UDP Discovery Beacon (:8773 broadcast)",
+        "type": "service",
+        "enabled": True,
+        "deps": [],
+        "critical": False,
+        "health_cmd": "ss -ulnp 2>/dev/null | grep ':8773'",
+    },
+
+    # ─── Mic Gain Fix ───
+    "starlight-fix-mic-gain": {
+        "description": "Set mic capture gain to 56% (one-shot)",
+        "type": "service",
+        "enabled": True,
+        "deps": [],
+        "critical": False,
     },
 
     # ─── LLM Server (MiniCPM5-1B) ───
