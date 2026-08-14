@@ -1,1 +1,498 @@
-/home/starlight/.hermes/moonlight-voice/main.py
+"""Pipeline main: wire all pre-ASR modules + HTTP debug server.
+
+Event flow:
+  MIC → AEC → VAD → Wake → CommandBuffer → SpeakerVerify → ASR
+
+Run:
+  python main.py                # full pipeline
+  python main.py --test-mic     # just test mic capture
+  python main.py --test-vad     # mic + VAD only
+"""
+
+import sys
+import os
+import time
+import json
+import logging
+import threading
+import numpy as np
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse
+
+# Add this dir to path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from mic_capture import AudioCapture
+from aec_filter import EchoCanceller
+from vad_engine import VADEngine
+from wakeword import WakeWordDetector
+from command_buffer import CommandBuffer
+from semantic_vad import SemanticVAD
+from verifier import SpeakerVerifier
+from barge_in import BargeInController
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("moonlight.pipeline")
+
+# ── Config ──────────────────────────────────────────────
+CONFIG = {
+    "audio": {
+        "target_rate": 16000,
+        "chunk_ms": 80,
+    },
+    "aec": {"enabled": True},
+    "vad": {
+        "silence_threshold": 0.7,
+        "speech_confidence": 0.5,
+    },
+    "wake": {
+        "threshold": {"moonlight": 0.4, "zero_two": 0.5},  # per-word ONNX thresholds
+        "consecutive_frames": 1,  # single hit enough (ONNX discrimination is strong)
+        "cooldown": 3.0,  # 3s cooldown between triggers
+        "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
+    },
+    "verify": {
+        "threshold": 0.40,            # Lowered from 0.55 (diagnostic: enrolled min 0.467, noise max -0.03)
+        "cache_seconds": 30.0,
+        "embedding_path": os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/starlight_embedding.pt"),
+    },
+    "barge_in": {
+        "rms_threshold": 0.05,
+        "rms_duration": 0.3,
+    },
+    "command_buffer": {
+        "max_duration": 30.0,
+    },
+}
+
+# ── Event log (ring buffer) ────────────────────────────
+EVENT_LOG = []
+EVENT_LOCK = threading.Lock()
+
+
+def log_event(name: str, data: dict):
+    entry = {"event": name, "timestamp": time.time(), "data": data}
+    with EVENT_LOCK:
+        EVENT_LOG.append(entry)
+        if len(EVENT_LOG) > 100:
+            EVENT_LOG.pop(0)
+    logger.info(f"EVENT: {name} {json.dumps(data, default=str)[:120]}")
+
+
+# ── Pipeline ────────────────────────────────────────────
+class VoicePipeline:
+    def __init__(self):
+        self.capture = AudioCapture(
+            target_rate=CONFIG["audio"]["target_rate"],
+            chunk_ms=CONFIG["audio"]["chunk_ms"],
+        )
+        self.aec = EchoCanceller(
+            sample_rate=CONFIG["audio"]["target_rate"],
+            enabled=CONFIG["aec"]["enabled"],
+        )
+        self.vad = VADEngine(
+            silence_threshold=CONFIG["vad"]["silence_threshold"],
+            speech_confidence=CONFIG["vad"]["speech_confidence"],
+        )
+        self.wake = WakeWordDetector(
+            threshold=CONFIG["wake"]["threshold"],
+            cooldown=CONFIG["wake"]["cooldown"],
+            consecutive_frames=CONFIG["wake"].get("consecutive_frames", 1),
+            models_dir=CONFIG["wake"]["models_dir"],
+        )
+        self.cmd_buf = CommandBuffer(
+            max_duration=CONFIG["command_buffer"]["max_duration"],
+        )
+        self.semantic_vad = SemanticVAD()
+        self.verifier = SpeakerVerifier(
+            threshold=CONFIG["verify"]["threshold"],
+            cache_seconds=CONFIG["verify"]["cache_seconds"],
+            embedding_path=CONFIG["verify"]["embedding_path"],
+        )
+        self.barge_in = BargeInController(
+            rms_threshold=CONFIG["barge_in"]["rms_threshold"],
+            rms_duration=CONFIG["barge_in"]["rms_duration"],
+        )
+
+        self.running = False
+        self._thread = None
+        self.post_wake = False
+        self.last_wake_persona = None
+
+        # Wire callbacks
+        self.vad.semantic_vad = self.semantic_vad
+        self.vad.on_speech_detected = lambda d: log_event("SpeechDetected", d)
+        self.vad.on_silence_detected = self._on_silence
+
+        self.cmd_buf.on_command_ready = self._on_command_ready
+
+        self.wake.on_wake_detected = self._on_wake
+
+        self.barge_in.on_barge_in = self._on_barge_in
+
+    def start(self):
+        """Start the pipeline."""
+        logger.info("=== Moonlight Voice Pipeline Starting ===")
+
+        # Init modules
+        self.aec.init()
+        self.vad.load()
+        self.wake.load_models()
+        self.verifier.load()
+
+        # Start mic capture
+        self.capture.start()
+
+        self.running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        logger.info("=== Pipeline running ===")
+
+    def _loop(self):
+        """Main audio processing loop."""
+        while self.running:
+            try:
+                # 1. Capture chunk
+                chunk, rms = self.capture.read_chunk()
+
+                # 2. AEC: cancel TTS echo
+                clean_chunk = self.aec.process(chunk)
+                clean_rms = float(np.sqrt(np.mean((clean_chunk.astype(np.float32) / 32768.0) ** 2)))
+
+                # 2b. Barge-in check during TTS playback
+                if self.barge_in.is_playing:
+                    if self.barge_in.check_barge_in(clean_rms):
+                        self.barge_in.handle_barge_in()
+                    # Also check wake word for instant interrupt
+                    if self.wake.mode in ("onnx", "verifier"):
+                        persona = self.wake.check_wake(clean_chunk)
+                        if persona:
+                            self.barge_in.handle_barge_in()
+                            self._on_wake({"persona": persona, "confidence": 0.9})
+
+                # 3. VAD: detect speech/silence
+                vad_result = self.vad.process_chunk(clean_chunk)
+                vad_state = vad_result["is_speech"] if isinstance(vad_result, dict) else bool(vad_result)
+
+                # 4. Wake word detection (ONNX runs continuously, verifier VAD-gated)
+                if not self.post_wake and self.wake.mode in ("onnx", "verifier"):
+                    if self.wake.mode == "onnx" or vad_state:
+                        persona = self.wake.check_wake(clean_chunk)
+                        if persona:
+                            self._on_wake({"persona": persona, "confidence": 0.5})
+
+                # 5. Command buffer: add chunks while recording
+                if self.cmd_buf.is_recording:
+                    self.cmd_buf.add_chunk(clean_chunk)
+
+            except Exception as e:
+                logger.error(f"Pipeline error: {e}", exc_info=True)
+                time.sleep(0.01)
+
+    def _on_wake(self, data: dict):
+        """Handle wake word detection."""
+        persona = data.get("persona", "unknown")
+        confidence = data.get("confidence", 0.0)
+        self.post_wake = True
+        self.last_wake_persona = persona
+        log_event("WakeDetected", {"persona": persona, "confidence": confidence})
+
+        # Start command buffer
+        self.cmd_buf.start()
+        self.semantic_vad.reset()
+        self.vad.reset()
+
+        # Play ack backchannel
+        self._play_ack(persona)
+
+    def _on_silence(self, data: dict):
+        """Handle silence detected (VAD + Semantic VAD)."""
+        log_event("SilenceDetected", data)
+        if self.cmd_buf.is_recording:
+            self.cmd_buf.stop()
+        self.post_wake = False
+
+    def _on_command_ready(self, data: dict):
+        """Handle command buffer complete → verify → ASR → LLM → TTS."""
+        audio = data["audio"]
+        duration = data["duration"]
+        log_event("CommandReady", {"duration": duration, "samples": len(audio)})
+
+        # Speaker verification gate
+        result = self.verifier.verify(audio, wake_confidence=0.5)
+
+        if result["verified"]:
+            log_event("SpeakerVerified", {"score": result["score"], "cached": result.get("cached", False)})
+            log_event("VoiceLoopStart", {"persona": self.last_wake_persona, "audio_duration": duration})
+            
+            # Run the full voice loop in a background thread (non-blocking)
+            import threading
+            def _run_loop():
+                try:
+                    from voice_loop import VoiceLoop
+                    loop = VoiceLoop()
+                    result = loop.process_command(
+                        audio, self.last_wake_persona or "moonlight",
+                        pipeline=self,
+                    )
+                    log_event("VoiceLoopComplete", {
+                        "transcript": result.get("transcript", "")[:80],
+                        "response": result.get("response", "")[:80],
+                        "latency": result.get("total_latency", 0),
+                    })
+                except Exception as e:
+                    logger.error(f"Voice loop failed: {e}", exc_info=True)
+                    log_event("VoiceLoopError", {"error": str(e)})
+            
+            t = threading.Thread(target=_run_loop, daemon=True)
+            t.start()
+        else:
+            log_event("SpeakerRejected", {"score": result["score"]})
+            # Play not-verified sound
+            self._play_not_verified()
+
+    def _on_barge_in(self, event: dict):
+        """Handle user interruption during TTS."""
+        log_event("UserInterrupted", event)
+        # TODO: call TTS server POST /stop to halt playback
+        try:
+            import requests
+            requests.post("http://127.0.0.1:9880/stop", timeout=2)
+            logger.info("[PIPELINE] Sent /stop to TTS server")
+        except Exception:
+            pass
+
+    def _play_ack(self, persona: str):
+        """Play a random backchannel ack."""
+        import random
+        import glob
+        ack_dir = os.path.expanduser("~/.hermes/moonlight-tts/backchannels")
+        wavs = glob.glob(os.path.join(ack_dir, "*.wav"))
+        if wavs:
+            ack = random.choice(wavs)
+            try:
+                import soundfile as sf
+                import sounddevice as sd
+                audio, sr = sf.read(ack)
+                sd.play(audio, sr, blocking=False)
+                logger.info(f"[PIPELINE] Playing ack: {os.path.basename(ack)}")
+            except Exception as e:
+                logger.warning(f"[PIPELINE] Ack play failed: {e}")
+
+    def _play_not_verified(self):
+        """Play a short rejection sound when speaker verification fails."""
+        try:
+            import sounddevice as sd
+            # Short low beep: 220Hz, 200ms
+            sr = 22050
+            t = np.arange(int(sr * 0.2)) / sr
+            beep = (np.sin(2 * np.pi * 220 * t) * 0.3 * 32768).astype(np.int16)
+            sd.play(beep, sr, blocking=True)
+            logger.info("[PIPELINE] Played not-verified beep")
+        except Exception as e:
+            logger.warning(f"[PIPELINE] Not-verified beep failed: {e}")
+
+    def set_tts_playing(self, playing: bool):
+        """Tell pipeline TTS is playing (for barge-in + AEC reference)."""
+        self.barge_in.set_playing(playing)
+
+    def feed_tts_reference(self, tts_chunk: np.ndarray):
+        """Feed TTS audio to AEC as echo reference."""
+        self.aec.set_reference(tts_chunk)
+
+    def update_transcript(self, partial: str):
+        """Feed ASR partial transcript to Semantic VAD."""
+        self.semantic_vad.update_transcript(partial)
+
+    def stop(self):
+        """Stop the pipeline."""
+        self.running = False
+        self.capture.stop()
+        if self._thread:
+            self._thread.join(timeout=3)
+        logger.info("=== Pipeline stopped ===")
+
+    def stats(self) -> dict:
+        return {
+            "capture": self.capture.stats(),
+            "aec": self.aec.stats(),
+            "vad": self.vad.stats(),
+            "wake": self.wake.stats(),
+            "command_buffer": self.cmd_buf.stats(),
+            "semantic_vad": self.semantic_vad.stats(),
+            "verifier": self.verifier.stats(),
+            "barge_in": self.barge_in.stats(),
+            "post_wake": self.post_wake,
+            "last_wake_persona": self.last_wake_persona,
+        }
+
+
+# ── HTTP Debug Server ──────────────────────────────────
+PIPELINE: VoicePipeline = None
+
+
+class DebugHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, data: dict):
+        body = json.dumps(data, indent=2, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        print(f"[DEBUG] {self.address_string()} {fmt % args}", flush=True)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+
+        if path == "/health":
+            self._send_json(200, {"status": "ok", "running": PIPELINE.running})
+
+        elif path == "/stats":
+            self._send_json(200, PIPELINE.stats())
+
+        elif path == "/events":
+            with EVENT_LOCK:
+                events = list(EVENT_LOG[-50:])
+            self._send_json(200, {"events": events, "count": len(events)})
+
+        elif path == "/timeline":
+            # Return the full event log as a timeline
+            with EVENT_LOCK:
+                events = list(EVENT_LOG)
+            self._send_json(200, {"timeline": events, "count": len(events)})
+
+        elif path == "/debug/wake":
+            self._send_json(200, {
+                "wake": PIPELINE.wake.stats(),
+                "capture": PIPELINE.capture.stats(),
+                "vad": PIPELINE.vad.stats(),
+                "post_wake": PIPELINE.post_wake,
+            })
+
+        elif path == "/tts/playing":
+            self._send_json(200, {"tts_playing": PIPELINE.barge_in.is_playing})
+
+        else:
+            self._send_json(404, {"error": f"unknown path: {path}"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", 0))
+        body = {}
+        if length:
+            try:
+                body = json.loads(self.rfile.read(length))
+            except Exception:
+                pass
+
+        if path == "/tts/playing":
+            playing = body.get("playing", False)
+            PIPELINE.set_tts_playing(playing)
+            self._send_json(200, {"status": "ok", "playing": playing})
+
+        elif path == "/transcript":
+            partial = body.get("text", "")
+            PIPELINE.update_transcript(partial)
+            self._send_json(200, {"status": "ok", "semantic_complete": PIPELINE.semantic_vad.is_complete()})
+
+        elif path == "/wake/test":
+            persona = body.get("persona", "moonlight")
+            PIPELINE._on_wake({"persona": persona, "confidence": 1.0})
+            self._send_json(200, {"status": "ok", "persona": persona})
+
+        else:
+            self._send_json(404, {"error": f"unknown path: {path}"})
+
+
+def main():
+    global PIPELINE
+    PIPELINE = VoicePipeline()
+
+    # CLI modes
+    if "--test-mic" in sys.argv:
+        # Just test mic capture — read chunks in a loop
+        duration = 10
+        for i, arg in enumerate(sys.argv):
+            if arg == "--seconds" and i + 1 < len(sys.argv):
+                duration = int(sys.argv[i + 1])
+        logger.info(f"=== MIC TEST MODE ({duration}s) ===")
+        PIPELINE.capture.start()
+        logger.info(f"Capturing for {duration} seconds... speak now!")
+        start = time.time()
+        chunk_count = 0
+        while time.time() - start < duration:
+            try:
+                chunk, rms = PIPELINE.capture.read_chunk()
+                chunk_count += 1
+                elapsed = time.time() - start
+                if chunk_count % 50 == 0 or rms > 0.05:
+                    logger.info(
+                        f"  [{elapsed:5.1f}s] chunk#{chunk_count} "
+                        f"rms={rms:.4f} peak={PIPELINE.capture.peak_meter:.4f}"
+                    )
+            except Exception as e:
+                logger.error(f"  read_chunk error: {e}")
+                time.sleep(0.01)
+        stats = PIPELINE.capture.stats()
+        logger.info(f"Chunks read: {chunk_count}")
+        logger.info(f"Stats: {json.dumps(stats, indent=2)}")
+        PIPELINE.capture.stop()
+        return
+
+    if "--test-vad" in sys.argv:
+        # Mic + VAD only — read chunks and run VAD in loop
+        duration = 15
+        for i, arg in enumerate(sys.argv):
+            if arg == "--seconds" and i + 1 < len(sys.argv):
+                duration = int(sys.argv[i + 1])
+        logger.info(f"=== VAD TEST MODE ({duration}s) ===")
+        PIPELINE.vad.load()
+        PIPELINE.capture.start()
+        logger.info(f"Listening for {duration} seconds... speak and pause...")
+        start = time.time()
+        chunk_count = 0
+        while time.time() - start < duration:
+            try:
+                chunk, rms = PIPELINE.capture.read_chunk()
+                chunk_count += 1
+                vad_state = PIPELINE.vad.process_chunk(chunk)
+                if vad_state or chunk_count % 50 == 0:
+                    elapsed = time.time() - start
+                    logger.info(
+                        f"  [{elapsed:5.1f}s] chunk#{chunk_count} "
+                        f"rms={rms:.4f} vad={'SPEECH' if vad_state else 'silence'}"
+                    )
+            except Exception as e:
+                logger.error(f"  VAD loop error: {e}")
+                time.sleep(0.01)
+        logger.info(f"VAD stats: {json.dumps(PIPELINE.vad.stats(), indent=2)}")
+        PIPELINE.capture.stop()
+        return
+
+    # Full pipeline
+    PIPELINE.start()
+
+    # Start HTTP debug server
+    port = 8760
+    server = HTTPServer(("0.0.0.0", port), DebugHandler)
+    logger.info(f"Debug server on http://0.0.0.0:{port}")
+    logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing")
+    logger.info("POST: /tts/playing /transcript /wake/test")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")
+        PIPELINE.stop()
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

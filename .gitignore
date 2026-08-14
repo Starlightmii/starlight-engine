@@ -1,5 +1,28 @@
-# .venv/
-# __pycache__/
-# *.pyc
-# .git/
-# .envtrace.log
+# Python
+__pycache__/
+*.py[cod]
+*.so
+
+# Logs / temp
+*.log
+trace.log
+*.tmp
+
+# Build / dist
+build/
+dist/
+
+# Models > 100MB (kept locally, not in git)
+engines/tts/qiqi_tts/weights/*.pth
+engines/tts/qiqi_tts/weights/*.ckpt
+engines/tts/mi_tts/weights/*.pth
+engines/tts/mi_tts/weights/*.ckpt
+
+# Large BERT/HuBERT models (re-downloadable)
+engines/tts/*/weights/chinese-hubert-base/
+engines/tts/*/weights/chinese-roberta-wwm-ext-large/
+engines/tts/*/weights/sv/
+engines/tts/*/weights/__pycache__/
+engines/tts/*/logs/
+engines/tts/*/output/
+engines/tts/*/GPT_SoVITS/

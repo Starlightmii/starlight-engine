@@ -1,1 +1,89 @@
-/home/starlight/.hermes/moonlight-voice/command_buffer.py
+"""Module 5: Command Buffer — capture audio chunks after wake until silence.
+
+On WakeDetected → start buffering.
+On SilenceDetected → fire CommandReady with the audio buffer.
+"""
+
+import numpy as np
+import time
+import logging
+from typing import Optional, Callable
+
+logger = logging.getLogger("moonlight.cmd_buf")
+
+
+class CommandBuffer:
+    """Buffer audio chunks until silence is detected."""
+
+    def __init__(self, max_duration: float = 30.0, sample_rate: int = 16000):
+        self.buffer: list[np.ndarray] = []
+        self.is_recording = False
+        self.max_duration = max_duration
+        self.sample_rate = sample_rate
+        self.start_time = 0
+        self.total_samples = 0
+
+        # Callback
+        self.on_command_ready: Optional[Callable] = None
+
+    def start(self):
+        """Start recording command audio."""
+        self.buffer = []
+        self.is_recording = True
+        self.start_time = time.time()
+        self.total_samples = 0
+        logger.info("[CMD_BUF] Recording started")
+
+    def add_chunk(self, chunk: np.ndarray):
+        """Add one audio chunk to the buffer."""
+        if not self.is_recording:
+            return
+
+        self.buffer.append(chunk.copy())
+        self.total_samples += len(chunk)
+
+        elapsed = time.time() - self.start_time
+        if elapsed > self.max_duration:
+            logger.warning(
+                f"[CMD_BUF] Max duration ({self.max_duration}s) reached, auto-stop"
+            )
+            self.stop()
+
+    def stop(self):
+        """Stop recording, fire on_command_ready callback."""
+        if not self.is_recording:
+            return
+
+        self.is_recording = False
+
+        if not self.buffer:
+            logger.warning("[CMD_BUF] Empty buffer on stop")
+            return
+
+        audio = np.concatenate(self.buffer)
+        duration = len(audio) / self.sample_rate
+        logger.info(f"[CMD_BUF] Command ready: {duration:.1f}s ({len(self.buffer)} chunks)")
+
+        if self.on_command_ready:
+            self.on_command_ready({
+                "audio": audio,
+                "duration": duration,
+                "chunks": len(self.buffer),
+            })
+
+        self.buffer = []
+
+    def cancel(self):
+        """Cancel current recording without firing callback."""
+        self.is_recording = False
+        self.buffer = []
+        logger.info("[CMD_BUF] Cancelled")
+
+    def stats(self) -> dict:
+        elapsed = time.time() - self.start_time if self.is_recording else 0
+        return {
+            "recording": self.is_recording,
+            "elapsed": round(elapsed, 2),
+            "max_duration": self.max_duration,
+            "buffer_samples": self.total_samples,
+        }
