@@ -1612,6 +1612,16 @@ def show_usage():
     test latency        Round-trip latency for all 8 services
     diagnose            Run all tests in sequence (interactive)
 
+  ── VOICE CONTROL (Jarvis Mode) ─────────────────────────────────
+    voice start         Start background voice loop (always listening)
+    voice stop          Stop voice loop
+    voice status        Show full pipeline state + GPU/CPU services
+    voice mode both     Cloud OmniRouter (primary) + Local (fallback)
+    voice mode local    Local MiniCPM5-1B only (200 tok/s, zero cloud)
+    voice mode omni     Cloud OmniRouter only (smart, zero VRAM)
+    voice gpu on        Load all GPU models (ASR+TTS+LLM)
+    voice gpu off       Unload all GPU models (free ~5GB VRAM)
+
   ── INTERACTIVE ─────────────────────────────────────────────────
     tts-say <voice> <text>  Speak text via Qiqi or Mi
     llm-chat <msg>      Chat with local MiniCPM5-1B LLM (GPU, :8081)
@@ -1738,6 +1748,12 @@ def main():
         sb.test(target, *args)
     elif cmd == "diagnose":
         sb.diagnose()
+    elif cmd == "voice":
+        # Voice loop control: start/stop/status/mode/gpu
+        from engines.voice.realtime_voice import handle_cli as voice_cli
+        action = sys.argv[2] if len(sys.argv) > 2 else "status"
+        args = sys.argv[3:]
+        voice_cli(action, *args)
     else:
         print(f"  Unknown command: {cmd}")
         show_usage()

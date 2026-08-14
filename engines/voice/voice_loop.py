@@ -409,51 +409,17 @@ class VoiceLoop:
         history = self.conversation_history.get(persona, [])
         
         try:
-            # Stream LLM response using requests (handles SSE properly)
-            system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
-            messages = [{"role": "system", "content": system_prompt}]
-            if history:
-                messages.extend(history[-6:])
-            messages.append({"role": "user", "content": transcript})
+            # Use mode-aware LLM (local/omni/both) from realtime_voice
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from realtime_voice import llm_complete as _llm_complete, get_mode
+            mode = get_mode()
+            logger.info(f"[LLM] mode={mode}, persona={persona}")
             
-            payload = {
-                "model": LLM_MODEL,
-                "messages": messages,
-                "max_tokens": 400,
-                "temperature": 0.7,
-                "stream": True,
-            }
-            
-            resp = requests.post(
-                f"{LLM_BASE}/chat/completions",
-                json=payload, stream=True, timeout=60,
-            )
-            
-            buffer = ""
-            sentences = []
-            sentence_end = re.compile(r'[.!?。！？\n]')
-            
-            for line in resp.iter_lines(decode_unicode=True):
-                if not line or line == "data: [DONE]":
-                    continue
-                if line.startswith("data: "):
-                    try:
-                        chunk = json.loads(line[6:])
-                        delta = chunk["choices"][0].get("delta", {})
-                        content = delta.get("content", "")
-                        if content:
-                            buffer += content
-                            while sentence_end.search(buffer):
-                                match = sentence_end.search(buffer)
-                                sentence = buffer[:match.end()].strip()
-                                buffer = buffer[match.end():]
-                                if sentence:
-                                    sentences.append(sentence)
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        pass
-            
-            if buffer.strip():
-                sentences.append(buffer.strip())
+            response = _llm_complete(transcript, persona, max_tokens=400)
+            if not response:
+                response = "I'm sorry, I couldn't generate a response right now."
+            sentences = re.split(r'(?<=[.!?。！？\n])\s+', response)
+            sentences = [s.strip() for s in sentences if s.strip()]
             
             response = " ".join(sentences)
         except Exception as e:

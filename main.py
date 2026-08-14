@@ -86,6 +86,7 @@ if __name__ == "__main__":
         "enable", "disable",
         "logs", "fix", "watch",
         "test", "diagnose",
+        "voice",
         "--help", "-h", "help",
     )
     if len(sys.argv) > 1 and (sys.argv[1] in CLI_COMMANDS or sys.argv[1] == "switchboard"):

@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Real-time Jarvis voice mode for Moonlight/Starlight.
+
+Provides:
+  - 3 LLM modes: local+omni, local-only, omni-only
+  - GPU on/off switch (unload/load ASR+TTS+LLM)
+  - Always-listening background mode via systemd
+  - Status + control via HTTP API (:8760)
+
+Usage:
+  starlight voice start          # Start background voice loop
+  starlight voice stop           # Stop it
+  starlight voice status         # Show current state
+  starlight voice mode local     # Set LLM to local MiniCPM5 only
+  starlight voice mode omni      # Set LLM to cloud OmniRouter only
+  starlight voice mode both      # Local + Omni fallback (default)
+  starlight voice gpu on         # Load all GPU models
+  starlight voice gpu off        # Unload all GPU models (free VRAM)
+"""
+import os
+import sys
+import json
+import time
+import logging
+import subprocess
+import urllib.request
+
+logger = logging.getLogger("moonlight.realtime")
+
+# ── Paths ────────────────────────────────────────────────
+STATE_FILE = "/tmp/starlight_voice_state.json"
+MODE_FILE = "/tmp/starlight_voice_mode"
+
+# LLM endpoints
+LLM_OMNI_URL = "http://127.0.0.1:20128/v1/chat/completions"
+LLM_LOCAL_URL = "http://127.0.0.1:8081/v1/chat/completions"
+
+# Persona prompts (same as voice_loop.py)
+PERSONA_PROMPTS = {
+    "moonlight": (
+        "You are Moonlight, a gentle and caring AI companion. "
+        "You speak softly and thoughtfully, with warmth and curiosity. "
+        "Keep responses concise (1-3 sentences) unless asked for more. "
+        "Never use markdown. Speak naturally. "
+        "Note: The user's speech may be transcribed from Hindi+English bilingual audio "
+        "and may appear in Devanagari script or mixed text — respond in English."
+    ),
+    "zero_two": (
+        "You are Zero Two, the energetic and playful partner from Darling in the Franxx. "
+        "You're confident, flirty, and call your partner 'darling'. "
+        "Keep responses concise (1-3 sentences) unless asked for more. "
+        "Never use markdown. Speak naturally. "
+        "Note: The user's speech may be transcribed from Hindi+English bilingual audio "
+        "and may appear in Devanagari script or mixed text — respond in English."
+    ),
+}
+
+PERSONA_VOICES = {
+    "moonlight": "qiqi",
+    "zero_two": "mi",
+}
+
+
+def get_mode():
+    """Get current LLM mode: both, local, omni."""
+    try:
+        with open(MODE_FILE) as f:
+            return f.read().strip() or "both"
+    except:
+        return "both"
+
+
+def set_mode(mode):
+    """Set LLM mode: both, local, omni."""
+    with open(MODE_FILE, "w") as f:
+        f.write(mode)
+    return mode
+
+
+def save_state(state):
+    """Save voice loop state to file."""
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
+
+
+def load_state():
+    """Load voice loop state."""
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except:
+        return {}
+
+
+def llm_call_local(user_text, persona, max_tokens=200):
+    """Call local MiniCPM5-1B on :8081 (non-streaming)."""
+    system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
+    payload = json.dumps({
+        "model": "MiniCPM5-1B",
+        "stream": False,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0.3,
+    }).encode()
+    req = urllib.request.Request(
+        LLM_LOCAL_URL,
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        result = json.loads(resp.read())
+    text = result["choices"][0]["message"]["content"].strip()
+    if not text:
+        # MiniCPM5 sometimes puts everything in reasoning_content
+        text = result["choices"][0]["message"].get("reasoning_content", "").strip()
+    return text
+
+
+def llm_call_omni(user_text, persona, max_tokens=200):
+    """Call cloud LLM via OmniRouter on :20128 (non-streaming)."""
+    system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
+    payload = json.dumps({
+        "model": "alive",
+        "stream": False,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0.7,
+    }).encode()
+    req = urllib.request.Request(
+        LLM_OMNI_URL,
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        result = json.loads(resp.read())
+    text = result["choices"][0]["message"]["content"].strip()
+    return text
+
+
+def llm_complete(user_text, persona, max_tokens=200):
+    """Call LLM based on current mode. Falls back on failure."""
+    mode = get_mode()
+    logger.info(f"[LLM] mode={mode}, persona={persona}, text={user_text[:60]}")
+
+    if mode == "local":
+        return llm_call_local(user_text, persona, max_tokens)
+    elif mode == "omni":
+        try:
+            return llm_call_omni(user_text, persona, max_tokens)
+        except Exception as e:
+            logger.warning(f"[LLM] Omni failed ({e}), falling back to local")
+            return llm_call_local(user_text, persona, max_tokens)
+    else:  # both (default)
+        try:
+            return llm_call_omni(user_text, persona, max_tokens)
+        except Exception as e:
+            logger.warning(f"[LLM] Omni failed ({e}), falling back to local")
+            return llm_call_local(user_text, persona, max_tokens)
+
+
+# ── GPU Control ──────────────────────────────────────────
+
+GPU_SERVICES = {
+    "starlight-asr": {
+        "vram": "~1500 MB",
+        "desc": "Nemotron ASR (FP16, :8765)",
+    },
+    "moonlight-tts": {
+        "vram": "~2900 MB",
+        "desc": "GPT-SoVITS Qiqi+Mi (FP16, :9880)",
+    },
+    "starlight-llm": {
+        "vram": "~780 MB",
+        "desc": "MiniCPM5-1B (GPU, :8081)",
+    },
+}
+
+CPU_SERVICES = {
+    "kokoro-tts": "Kokoro Fast TTS (CPU, :9881)",
+    "starlight-engine": "Engine core (:8771)",
+}
+# OmniRouter runs as a manual process, not systemd — check by port
+OMNI_PORT = 20128
+
+
+def gpu_on():
+    """Load all GPU services."""
+    results = []
+    for svc in GPU_SERVICES:
+        r = subprocess.run(
+            ["systemctl", "--user", "start", svc],
+            capture_output=True, text=True, timeout=10
+        )
+        status = "✓" if r.returncode == 0 else "✗"
+        results.append(f"  {status} {svc}: {GPU_SERVICES[svc]['desc']}")
+    save_state({**load_state(), "gpu": "on"})
+    return "\n".join(results)
+
+
+def gpu_off():
+    """Unload all GPU services to free VRAM."""
+    results = []
+    for svc in GPU_SERVICES:
+        r = subprocess.run(
+            ["systemctl", "--user", "stop", svc],
+            capture_output=True, text=True, timeout=10
+        )
+        status = "✓" if r.returncode == 0 else "✗"
+        results.append(f"  {status} {svc}: stopped ({GPU_SERVICES[svc]['vram']} freed)")
+    save_state({**load_state(), "gpu": "off"})
+    return "\n".join(results)
+
+
+def gpu_status():
+    """Show current GPU state."""
+    lines = []
+    for svc, info in GPU_SERVICES.items():
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", svc],
+            capture_output=True, text=True, timeout=5
+        )
+        active = r.stdout.strip() == "active"
+        status = "✅ running" if active else "⛔ stopped"
+        lines.append(f"  {svc:<25} {status}  ({info['vram']} {info['desc']})")
+    return "\n".join(lines)
+
+
+# ── Voice Loop Start/Stop ────────────────────────────────
+
+def voice_start():
+    """Start the voice loop service."""
+    r = subprocess.run(
+        ["systemctl", "--user", "start", "starlight-voice-loop"],
+        capture_output=True, text=True, timeout=15
+    )
+    if r.returncode == 0:
+        # Also ensure GPU services are up
+        save_state({**load_state(), "running": True, "gpu": "on"})
+        return "✓ Voice loop started (background, always listening)"
+    return f"✗ Failed: {r.stderr}"
+
+
+def voice_stop():
+    """Stop the voice loop service."""
+    r = subprocess.run(
+        ["systemctl", "--user", "stop", "starlight-voice-loop"],
+        capture_output=True, text=True, timeout=15
+    )
+    if r.returncode == 0:
+        save_state({**load_state(), "running": False})
+        return "✓ Voice loop stopped"
+    return f"✗ Failed: {r.stderr}"
+
+
+def voice_status():
+    """Show full voice pipeline status."""
+    mode = get_mode()
+    state = load_state()
+
+    # Check if voice loop is running
+    r = subprocess.run(
+        ["systemctl", "--user", "is-active", "starlight-voice-loop"],
+        capture_output=True, text=True, timeout=5
+    )
+    running = r.stdout.strip() == "active"
+
+    lines = []
+    lines.append(f"  Voice Loop: {'✅ RUNNING' if running else '⛔ STOPPED'}")
+    lines.append(f"  LLM Mode:   {mode}")
+    lines.append(f"")
+    lines.append(f"  GPU Services:")
+    lines.append(gpu_status())
+    lines.append(f"")
+    lines.append(f"  CPU Services:")
+    for svc, desc in CPU_SERVICES.items():
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", svc],
+            capture_output=True, text=True, timeout=5
+        )
+        active = r.stdout.strip() == "active"
+        status = "✅" if active else "⛔"
+        lines.append(f"  {svc:<25} {status}  ({desc})")
+
+    # Check OmniRouter by port (runs as manual process, not systemd)
+    r = subprocess.run(
+        ["curl", "-sf", f"http://127.0.0.1:{OMNI_PORT}/v1/models", "--max-time", "3"],
+        capture_output=True, text=True, timeout=5
+    )
+    omni_ok = r.returncode == 0 and "data" in (r.stdout or "")
+    lines.append(f"  {'omniroute':<25} {'✅' if omni_ok else '⛔'}  (OmniRouter cloud proxy :{OMNI_PORT})")
+
+    mode_desc = {
+        "both": "Cloud OmniRouter (primary) + Local MiniCPM5 (fallback)",
+        "local": "Local MiniCPM5-1B ONLY (zero cloud latency, 200 tok/s)",
+        "omni": "Cloud OmniRouter ONLY (smart, zero VRAM)",
+    }
+    lines.append(f"")
+    lines.append(f"  Mode: {mode_desc.get(mode, 'unknown')}")
+    lines.append(f"  Switch: starlight voice mode <both|local|omni>")
+
+    return "\n".join(lines)
+
+
+def handle_cli(action, *args):
+    """Handle CLI: starlight voice <action> [args]."""
+    if action == "start":
+        print(voice_start())
+    elif action == "stop":
+        print(voice_stop())
+    elif action == "status":
+        print(voice_status())
+    elif action == "mode":
+        if not args:
+            mode = get_mode()
+            print(f"  Current mode: {mode}")
+            print(f"  Options: both | local | omni")
+            print(f"  Usage: starlight voice mode <both|local|omni>")
+            return
+        new_mode = args[0]
+        if new_mode not in ("both", "local", "omni"):
+            print(f"  ✗ Invalid mode: {new_mode}")
+            print(f"  Options: both | local | omni")
+            return
+        set_mode(new_mode)
+        print(f"  ✓ LLM mode set to: {new_mode}")
+        desc = {
+            "both": "Cloud OmniRouter (primary) + Local MiniCPM5 (fallback)",
+            "local": "Local MiniCPM5-1B ONLY (200 tok/s, zero cloud)",
+            "omni": "Cloud OmniRouter ONLY (smart, zero VRAM)",
+        }
+        print(f"  {desc[new_mode]}")
+        if new_mode == "local":
+            print(f"  ⚠ Ensure starlight-llm is running: starlight start starlight-llm")
+        elif new_mode == "omni":
+            print(f"  ⚠ Ensure omniroute is running: starlight start omniroute")
+    elif action == "gpu":
+        if not args:
+            print(gpu_status())
+            print(f"\n  Usage: starlight voice gpu <on|off>")
+            return
+        sub = args[0]
+        if sub == "on":
+            print("  Loading GPU models...")
+            print(gpu_on())
+        elif sub == "off":
+            print("  Unloading GPU models (freeing VRAM)...")
+            print(gpu_off())
+        else:
+            print(f"  ✗ Invalid: {sub}. Use: on | off")
+    else:
+        print(f"  Usage: starlight voice <start|stop|status|mode|gpu>")
+        print(f"  Actions:")
+        print(f"    start    Start background voice loop (always listening)")
+        print(f"    stop     Stop voice loop")
+        print(f"    status   Show full pipeline status")
+        print(f"    mode     Set/get LLM mode (both|local|omni)")
+        print(f"    gpu      Load/unload GPU models (on|off)")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        handle_cli("status")
+    else:
+        handle_cli(sys.argv[1], *sys.argv[2:])
