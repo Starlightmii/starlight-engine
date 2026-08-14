@@ -653,43 +653,79 @@ WantedBy=default.target
 
     def tts_say(self, voice, text):
         """Speak text via TTS engine on :9880."""
-        text_escaped = text.replace('"', '\\"')
-        cmd = f'''curl -sf -X POST http://127.0.0.1:9880/say \
-            -H 'Content-Type: application/json' \
-            -d '{{"text": "{text_escaped}", "voice": "{voice}", "play": true}}' \
-            --max-time 30'''
-        out, err, rc = self._run(cmd, timeout=40)
-        if rc == 0:
+        # Try /say first (play=true), fall back to /synthesize (save WAV)
+        payload = json.dumps({"text": text, "voice": voice, "play": True})
+        r = subprocess.run(
+            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9880/say",
+             "-H", "Content-Type: application/json",
+             "-d", payload,
+             "--max-time", "30"],
+            capture_output=True, text=True, timeout=35
+        )
+        if r.returncode == 0:
             print(f"  {self.COLOR_HEALTHY}✓ '{voice}' speaking: {text}{self.COLOR_RESET}")
         else:
-            print(f"  {self.COLOR_FAILED}✗ TTS failed (rc={rc}): {err or out or 'unknown error'}{self.COLOR_RESET}")
-            if "Connection refused" in (err + out):
-                print(f"    Fix: switchboard start moonlight-tts")
+            # Fall back to /synthesize (save to file, don't play)
+            payload2 = json.dumps({"text": text, "voice": voice, "format": "wav", "speed": 1.15})
+            wav_path = "/tmp/starlight_tts_say.wav"
+            r2 = subprocess.run(
+                ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9880/synthesize",
+                 "-H", "Content-Type: application/json",
+                 "-d", payload2,
+                 "-o", wav_path,
+                 "--max-time", "30"],
+                capture_output=True, text=True, timeout=35
+            )
+            if r2.returncode == 0 and os.path.exists(wav_path):
+                # Play the audio
+                subprocess.run(["paplay", wav_path], capture_output=True, timeout=15)
+                print(f"  {self.COLOR_HEALTHY}✓ '{voice}' synthesized + played: {text}{self.COLOR_RESET}")
+            else:
+                print(f"  {self.COLOR_FAILED}✗ TTS failed: {r.stderr or 'unknown error'}{self.COLOR_RESET}")
+                if "Connection refused" in (r.stderr or ""):
+                    print(f"    Fix: starlight start moonlight-tts")
 
     def llm_chat(self, message):
-        """Chat with local LLM (MiniCPM5-1B on :8081)."""
+        """Chat with local LLM (MiniCPM5-1B on :8081, GPU)."""
         import time as _time
         t0 = _time.monotonic()
-        cmd = f'''curl -sf http://127.0.0.1:8081/v1/chat/completions \
-            -H 'Content-Type: application/json' \
-            -d '{{"model":"MiniCPM5-1B","messages":[{{"role":"user","content":"{message}"}}],"max_tokens":128,"temperature":0.3}}' \
-            --max-time 30'''
-        out, err, rc = self._run(cmd, timeout=40)
+        payload = json.dumps({
+            "model": "MiniCPM5-1B",
+            "stream": False,
+            "messages": [{"role": "user", "content": message}],
+            "max_tokens": 128,
+            "temperature": 0.3
+        })
+        r = subprocess.run(
+            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8081/v1/chat/completions",
+             "-H", "Content-Type: application/json",
+             "-H", "Accept: application/json",
+             "-d", payload,
+             "--max-time", "30"],
+            capture_output=True, text=True, timeout=35
+        )
         elapsed = _time.monotonic() - t0
-        if rc == 0 and out:
+        if r.returncode == 0 and r.stdout:
             try:
-                data = json.loads(out)
-                reply = data["choices"][0]["message"]["content"]
+                data = json.loads(r.stdout)
+                choice = data["choices"][0]["message"]
+                reply = choice.get("content", "").strip()
+                reasoning = choice.get("reasoning_content", "").strip()
                 usage = data.get("usage", {})
                 tt = usage.get("total_tokens", "?")
                 print(f"  {self.COLOR_HEALTHY}⭐ MiniCPM5-1B{self.COLOR_RESET} ({elapsed:.1f}s, {tt} tokens)")
-                print(f"  {reply}")
-            except:
+                if reply:
+                    print(f"  {reply}")
+                elif reasoning:
+                    print(f"  {self.COLOR_WAITING}[reasoning] {reasoning[:200]}{self.COLOR_RESET}")
+                else:
+                    print(f"  {self.COLOR_WAITING}(empty reply){self.COLOR_RESET}")
+            except Exception as e:
                 print(f"  {self.COLOR_HEALTHY}⭐ Reply ({elapsed:.1f}s):{self.COLOR_RESET}")
-                print(f"  {out[:300]}")
+                print(f"  {r.stdout[:300]}")
         else:
-            print(f"  {self.COLOR_FAILED}✗ LLM failed (rc={rc}): {err or 'check if starlight-llm is running'}{self.COLOR_RESET}")
-            print(f"    Fix: switchboard start starlight-llm")
+            print(f"  {self.COLOR_FAILED}✗ LLM failed (rc={r.returncode}): {r.stderr or 'check if starlight-llm is running'}{self.COLOR_RESET}")
+            print(f"    Fix: starlight start starlight-llm")
 
     def metrics(self):
         """Show service uptime, restart counts, and resource usage."""
