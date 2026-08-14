@@ -1,0 +1,1 @@
+/home/starlight/.hermes/moonlight-voice/enroll.py

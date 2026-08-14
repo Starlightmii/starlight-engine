@@ -1,0 +1,1 @@
+/home/starlight/.hermes/moonlight-tts/moonlight_server.py

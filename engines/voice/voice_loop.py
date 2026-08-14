@@ -1,0 +1,1 @@
+/home/starlight/.hermes/moonlight-voice/voice_loop.py

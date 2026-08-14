@@ -1,19 +1,24 @@
 system:
-  data_dir: "/run/media/starlight/Data Storage/MOONLIGHT V2"
+  data_dir: /run/media/starlight/Data Storage/MOONLIGHT V2
   vram_budget_mb: 5500
-
 toggles:
   semantic_vad: true
   barge_in: true
   gpu_juggler: false
   auto_ack_backchannel: true
-
 providers:
-  asr: "nemotron_stream"
-  llm: "cloud_omni"
-  tts: "gpt_sovits_opt"
-
+  asr: nemotron_stream
+  llm: cloud_omni
+  tts: gpt_sovits_opt
+  tts_endpoint: http://localhost:9880
+  asr_endpoint: ws://localhost:8765/ws
+  llm_endpoint: http://localhost:20128/v1
+  llm_model: alive
 fallbacks:
-  on_tts_oom: "kokoro_base"
-  on_llm_timeout: "cloud_omni"
-  on_asr_wedge: "auto_restart"
+  on_tts_oom: kokoro_base
+  on_llm_timeout: cloud_omni
+  on_asr_wedge: auto_restart
+fallback:
+  on_tts_oom: kokoro_base
+  on_llm_timeout: cloud_omni
+  on_asr_wedge: auto_restart

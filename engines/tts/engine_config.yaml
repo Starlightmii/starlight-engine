@@ -1,0 +1,26 @@
+# Starlight Engine TTS Config
+# References the managed Moonlight TTS engines
+
+qiqi:
+  adapter: gpt_sovits_opt
+  fp16: true
+  vram_budget_mb: 1600
+  sample_steps: 12
+  top_k: 5
+  cut_method: cut0
+  streaming: false
+  ref_audio_path: ref_audio/ref.wav
+
+mi:
+  adapter: gpt_sovits_opt
+  fp16: true
+  vram_budget_mb: 1900
+  sample_steps: 12
+  top_k: 5
+  cut_method: cut0
+  streaming: false
+  ref_audio_path: ref_audio/ref.wav
+
+fallback:
+  on_oom: kokoro_base
+  on_crash: kokoro_base
