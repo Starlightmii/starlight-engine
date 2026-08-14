@@ -1,0 +1,16 @@
+[Unit]
+Description=Starlight Engine — unified AI voice runtime
+After=network.target pipewire.service wireplumber.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/home/starlight/Projects/starlight/.venv/bin/python /home/starlight/Projects/starlight/main.py
+WorkingDirectory=/home/starlight/Projects/starlight
+Restart=always
+RestartSec=3
+WatchdogSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
