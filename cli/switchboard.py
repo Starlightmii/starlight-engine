@@ -1545,101 +1545,113 @@ WantedBy=default.target
 def show_usage():
     print(f"""
 {'='*80}
-  🌙 STARLIGHT SWITCHBOARD — Master Control for all Moonlight/Starlight services
+  🌙 STARLIGHT — Moonlight Voice Runtime Engine
+  Unified CLI for the full real-time pipeline
 {'='*80}
 
-  Usage:  python main.py switchboard <command> [args]
+  Usage:  starlight <command> [args]
 
-  Commands:
-    status              Show all services + state
-    health              Run health checks on TTS/ASR/LLM/pipeline
-    tts-say <voice> <text>  Speak text via Qiqi or Mi (e.g. tts-say qiqi "hi there")
-    llm-chat <msg>      Chat with local MiniCPM5-1B LLM on :8081
-    metrics             Show service uptime, restart counts, resource usage
+  ── SERVICE MANAGEMENT ──────────────────────────────────────────
+    status              Show all services + state in a table
+    health              Check TTS/ASR/LLM/pipeline health
     start [svc|all]     Start a specific service or all
     stop  [svc|all]     Stop a specific service or all
     restart [svc|all]   Restart a specific service or all
+    restart-failed      Reset failed state for all failed services
     enable  <svc>       Enable a service/timer to start on boot
     disable <svc>       Disable a service/timer
-    restart-failed      Reset failed state for all failed services
-    logs  [svc|all] [N] Show N lines of logs for service (default 50)
+    logs  [svc|all] [N] Show N lines of logs (default 50)
     logs  <svc> -f      Follow logs in real-time (colorized)
     fix                 Auto-fix known failing services
     watch               Live mode: auto-refresh status every 10s
+    metrics             Show uptime, restart counts, memory usage
 
-  Real-Time Tests (NEW):
+  ── REAL-TIME TESTS ─────────────────────────────────────────────
     test gpu            GPU diagnostic: VRAM, consumers, temp, util
     test audio          Mic capture + RMS probe + voice-loop activity
-    test asr [lang]     Stream test WAV through Nemotron ASR, measure latency
-    test tts [voice] [text]  Synthesize same text in quality+fast modes
-    test llm [prompt]   Local + cloud LLM speed test
+    test asr [lang]     Stream test audio → Nemotron ASR (latency + WER)
+    test tts [voice] [text]  Synthesize in quality + fast modes
+    test llm [prompt]   Local MiniCPM5-1B + Cloud OmniRouter speed test
     test pipeline       Full e2e: synthetic wake → ASR → LLM → TTS
-    test latency        Round-trip latency for all services
+    test latency        Round-trip latency for all 8 services
     diagnose            Run all tests in sequence (interactive)
 
-  Services:
-    moonlight-tts          TTS engine (Qiqi + Mi, :9880)
-    moonlight-guardian     TTS auto-restart watcher
-    starlight-voice-loop   Wake → ASR → LLM → TTS pipeline
-    starlight-gpu-manager  VRAM residency manager
-    starlight-tg-companion Telegram bot
-    starlight-dashboard    Status dashboard (:4300)
-    starlight-ui           UI bridge (:4100)
-    starlight-wiki-*       Wiki maintenance suite (nightly/seed/lint)
-    starlight-moonlight-*  Soul heartbeat + memory sync
-    pi-telegram            Pi coding agent bridge
-    (plus 12 more...)
+  ── INTERACTIVE ─────────────────────────────────────────────────
+    tts-say <voice> <text>  Speak text via Qiqi or Mi
+    llm-chat <msg>      Chat with local MiniCPM5-1B LLM (GPU, :8081)
+
+  ── VOICES ──────────────────────────────────────────────────────
+    qiqi                Moonlight persona (calm, warm)
+    mi                  Zero Two persona (playful, bold)
+
+  ── SERVICES ────────────────────────────────────────────────────
+    starlight-engine        Engine core (:8771)
+    starlight-asr           ASR Nemotron GPU (:8765/:8766)
+    moonlight-tts           TTS GPT-SoVITS (:9880)
+    kokoro-tts              TTS Kokoro Fast (:9881)
+    starlight-llm           LLM MiniCPM5 GPU (:8081)
+    omniroute              LLM Router (:20128)
+    starlight-voice-loop    Wake → ASR → LLM → TTS pipeline
+    starlight-discovery-beacon  UDP discovery (:8773)
+    starlight-fix-mic-gain Mic gain 56% one-shot
+    moonlight-guardian      TTS auto-restart watcher
+
+  ── PORT MAP ────────────────────────────────────────────────────
+    :8771  Engine    :8765  ASR (WS)    :9880  TTS Quality
+    :9881  TTS Fast  :8081  LLM GPU     :20128 LLM Router
+    :8773  Discovery
 
   Examples:
-    python main.py switchboard status
-    python main.py switchboard logs moonlight-tts -f
-    python main.py switchboard fix
-    python main.py switchboard restart all
-    python main.py switchboard tts-say mi "hello starlight"
-    python main.py switchboard metrics
-    python main.py switchboard restart-failed
+    starlight status
+    starlight test gpu
+    starlight test pipeline
+    starlight tts-say qiqi "hello starlight"
+    starlight llm-chat "tell me a joke"
+    starlight logs moonlight-tts -f
+    starlight restart all
+    starlight diagnose
 
 {'='*80}
 """)
 
 
 def main():
-    if len(sys.argv) < 2:
+    # Handle --help, -h, help, or no args
+    if len(sys.argv) < 2 or sys.argv[1] in ("--help", "-h", "help"):
         show_usage()
-        sys.exit(1)
+        sys.exit(0)
 
     cmd = sys.argv[1]
 
-    # If invoked via main.py, sys.argv[1] is "switchboard" and sys.argv[2] is the command
-    # If invoked directly as python cli/switchboard.py status
-    # If invoked as python main.py switchboard status -> argv[1] is "switchboard"
+    # If invoked via main.py, sys.argv[1] might be "switchboard" and sys.argv[2] the command
+    # If invoked directly: starlight test gpu → argv[1]="test"
     if cmd == "switchboard":
         if len(sys.argv) < 3:
             show_usage()
-            sys.exit(1)
+            sys.exit(0)
         cmd = sys.argv[2]
         # Re-slice argv so services args align
         sys.argv = [sys.argv[0]] + sys.argv[2:]
     else:
-        # Remove the command itself from argv for the handlers
+        # Direct invocation: starlight <cmd> [args]
         sys.argv = [sys.argv[0]] + sys.argv[1:]
     sb = Switchboard()
 
-    if cmd == "status":
+    if cmd in ("status",):
         sb.status()
     elif cmd == "health":
         sb.health()
     elif cmd == "tts-say":
         if len(sys.argv) < 4:
-            print(f"  Usage: switchboard tts-say <voice> <text>")
-            print(f"  Voices: qiqi, zero_two (mi)")
+            print(f"  Usage: starlight tts-say <voice> <text>")
+            print(f"  Voices: qiqi, mi")
             sys.exit(1)
         voice = sys.argv[2]
         text = " ".join(sys.argv[3:])
         sb.tts_say(voice, text)
     elif cmd == "llm-chat":
         if len(sys.argv) < 3:
-            print(f"  Usage: switchboard llm-chat <message>")
+            print(f"  Usage: starlight llm-chat <message>")
             sys.exit(1)
         msg = " ".join(sys.argv[2:])
         sb.llm_chat(msg)
@@ -1647,12 +1659,12 @@ def main():
         sb.metrics()
     elif cmd == "enable":
         if len(sys.argv) < 3:
-            print(f"  Usage: switchboard enable <service>")
+            print(f"  Usage: starlight enable <service>")
             sys.exit(1)
         sb.enable(sys.argv[2])
     elif cmd == "disable":
         if len(sys.argv) < 3:
-            print(f"  Usage: switchboard disable <service>")
+            print(f"  Usage: starlight disable <service>")
             sys.exit(1)
         sb.disable(sys.argv[2])
     elif cmd == "restart-failed":
@@ -1684,7 +1696,7 @@ def main():
         target = sys.argv[2] if len(sys.argv) > 2 else ""
         args = sys.argv[3:]
         if not target:
-            print("  Usage: switchboard test <target> [args]")
+            print("  Usage: starlight test <target> [args]")
             print("  Targets: gpu | audio | asr | tts | llm | pipeline | latency")
             sys.exit(1)
         sb.test(target, *args)

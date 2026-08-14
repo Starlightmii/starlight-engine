@@ -79,12 +79,16 @@ async def main():
 
 if __name__ == "__main__":
     # CLI entry: support subcommands via cli/ module
-    if len(sys.argv) > 1 and sys.argv[1] in ("switchboard", "status", "health",
-                                             "tts-say", "llm-chat", "metrics",
-                                             "start", "stop", "restart", "restart-failed",
-                                             "enable", "disable",
-                                             "logs", "fix", "watch"):
-        import sys
+    CLI_COMMANDS = (
+        "switchboard", "status", "health",
+        "tts-say", "llm-chat", "metrics",
+        "start", "stop", "restart", "restart-failed",
+        "enable", "disable",
+        "logs", "fix", "watch",
+        "test", "diagnose",
+        "--help", "-h", "help",
+    )
+    if len(sys.argv) > 1 and (sys.argv[1] in CLI_COMMANDS or sys.argv[1] == "switchboard"):
         import os
         # Ensure project root is in sys.path
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
