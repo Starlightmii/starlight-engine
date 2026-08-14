@@ -788,6 +788,759 @@ WantedBy=default.target
         except KeyboardInterrupt:
             print(f"\n  Stopped watching.")
 
+    # ─── REAL-TIME TESTING / DIAGNOSTIC FEATURES ──────────────────────────
+
+    def test(self, target, *args):
+        """Route test commands. Usage: test <target> [args]"""
+        targets = {
+            "audio": self.test_audio,
+            "asr": self.test_asr,
+            "tts": self.test_tts,
+            "llm": self.test_llm,
+            "gpu": self.test_gpu,
+            "pipeline": self.test_pipeline,
+            "latency": self.test_latency,
+            "mic": self.test_audio,  # alias
+        }
+        fn = targets.get(target)
+        if not fn:
+            print(f"  {self.COLOR_FAILED}✗ Unknown test target: {target}{self.COLOR_RESET}")
+            print(f"    Available: {', '.join(targets.keys())}")
+            return
+        fn(*args)
+
+    def test_gpu(self):
+        """Real-time GPU diagnostic: VRAM budget, consumers, temperature, util."""
+        print(f"\n{'='*80}")
+        print(f"  🎮 GPU REAL-TIME DIAGNOSTIC")
+        print(f"{'='*80}\n")
+
+        # Summary
+        out, _, rc = self._run("nvidia-smi --query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits", timeout=5)
+        if not out:
+            print(f"  {self.COLOR_FAILED}✗ nvidia-smi not available{self.COLOR_RESET}")
+            return
+        parts = [p.strip() for p in out.split(",")]
+        name, used, free, total, util, temp, power = parts
+        used, free, total = int(used), int(free), int(total)
+        util, temp, power = int(util) if util.isdigit() else 0, int(temp) if temp.isdigit() else 0, power
+        pct = used * 100 // total
+        bar_filled = "█" * (pct // 5)
+        bar_empty = "░" * (20 - pct // 5)
+
+        print(f"  GPU: {name}")
+        print(f"  VRAM: {used}/{total} MB ({pct}%) — free {free} MB")
+        print(f"  [{bar_filled}{bar_empty}] {pct}%")
+        print(f"  Util: {util}% | Temp: {temp}°C | Power: {power}W")
+        print()
+
+        # Consumers
+        out2, _, _ = self._run("nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits", timeout=5)
+        if out2:
+            print(f"  VRAM consumers:")
+            print(f"  {'PID':<10} {'PROCESS':<55} {'VRAM':>8}")
+            print(f"  {'-'*10} {'-'*55} {'-'*8}")
+            for line in out2.strip().split("\n"):
+                p, n, m = line.split(",")
+                m = m.strip().replace(" MiB", "")
+                print(f"  {p:<10} {n:<55} {m:>5} MB")
+        else:
+            print(f"  (no GPU compute processes)")
+        print()
+
+        # Budget check vs pipeline doc — check individual service VRAM by process
+        tts_vram_mb = 0
+        asr_vram_mb = 0
+        llm_vram_mb = 0
+        if out2:
+            for line in out2.strip().split("\n"):
+                parts = line.split(",")
+                if len(parts) >= 3:
+                    proc_name = parts[1].lower()
+                    vram_str = parts[2].strip().replace(" MiB", "")
+                    try:
+                        v = int(vram_str)
+                    except:
+                        continue
+                    # Match by process / location
+                    if "moonlight-tts" in proc_name or "moonlight_tts" in proc_name or ".hermes/moonlight-tts" in parts[1]:
+                        # moonlight-tts venv uses its own python
+                        tts_vram_mb = v
+                    elif "moonlight v2" in proc_name or "MOONLIGHT V2" in parts[1] or "MOONLIGHT V2" in parts[1].upper():
+                        # ASR uses MOONLIGHT V2/.venv/bin/python3
+                        asr_vram_mb = v
+                    elif "llama-server" in proc_name or "llama_server" in proc_name:
+                        llm_vram_mb = v
+
+        print(f"  Pipeline budget (Moonlight doc):")
+        tts_ok = 2500 <= tts_vram_mb <= 3300
+        asr_ok = 1100 <= asr_vram_mb <= 2500
+        llm_ok = 700 <= llm_vram_mb <= 1200
+        print(f"    TTS (Qiqi+Mi FP16): measured={tts_vram_mb}MB  expected ~2,889MB  {'✓' if tts_ok else '✗'}")
+        print(f"    ASR (Nemotron FP16): measured={asr_vram_mb}MB  expected ~1,236MB  {'✓' if asr_ok else '✗'}")
+        print(f"    LLM (MiniCPM5 GPU): measured={llm_vram_mb}MB  expected ~780MB  {'✓' if llm_ok else '✗'}")
+        print(f"    Total GPU used: {used}MB / {total}MB")
+        print(f"    Headroom: {free} MB for spikes")
+
+        if free < 300:
+            print(f"\n  {self.COLOR_FAILED}⚠ CRITICAL: <300 MB headroom — risk of CUDA OOM{self.COLOR_RESET}")
+        elif free < 700:
+            print(f"\n  {self.COLOR_WAITING}⚠ LOW: <700 MB headroom{self.COLOR_RESET}")
+        else:
+            print(f"\n  {self.COLOR_HEALTHY}✓ Healthy headroom{self.COLOR_RESET}")
+        print()
+
+    def test_audio(self):
+        """Real-time audio capture test: mic state, PipeWire levels, RMS."""
+        print(f"\n{'='*80}")
+        print(f"  🎙️  AUDIO CAPTURE REAL-TIME TEST")
+        print(f"{'='*80}\n")
+
+        # 1. PipeWire source state
+        out, _, _ = self._run("pactl list sources short 2>/dev/null | grep -v monitor", timeout=3)
+        if out:
+            print(f"  PipeWire sources:")
+            for line in out.strip().split("\n"):
+                print(f"    {line}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ No PipeWire sources found{self.COLOR_RESET}")
+
+        # 2. Default source + volume
+        out2, _, _ = self._run("pactl get-default-source 2>/dev/null", timeout=3)
+        if out2:
+            print(f"\n  Default source: {out2}")
+            out3, _, _ = self._run(f"pactl get-source-volume {out2} 2>/dev/null", timeout=3)
+            print(f"  Volume: {out3}")
+
+        # 3. Voice loop process (mic capture active?)
+        out4, _, _ = self._run("pgrep -af 'voice_loop.py' | head -2", timeout=3)
+        if out4:
+            print(f"\n  {self.COLOR_HEALTHY}✓ Voice loop process:{self.COLOR_RESET}")
+            for line in out4.strip().split("\n"):
+                print(f"    {line[:120]}")
+        else:
+            print(f"\n  {self.COLOR_FAILED}✗ Voice loop not running — no mic capture{self.COLOR_RESET}")
+            print(f"    Fix: switchboard start starlight-voice-loop")
+            return
+
+        # 4. Recent wake events (mic is seeing audio)
+        out5, _, _ = self._run("journalctl --user -u starlight-voice-loop -n 100 --no-pager --no-hostname 2>/dev/null | grep -iE 'wake|rms|chunk|audio' | tail -10", timeout=5)
+        if out5:
+            print(f"\n  Recent voice-loop activity:")
+            for line in out5.strip().split("\n"):
+                print(f"    {line[:150]}")
+        else:
+            print(f"\n  ⚠ No recent wake/RMS log entries")
+
+        # 5. Quick RMS test: record 2s and measure
+        print(f"\n  2-second RMS probe...")
+        rms_cmd = "timeout 2 pw-record --target=- --format=s16 --rate=16000 --channels=1 - 2>/dev/null | python3 -c \"import sys, numpy as np; d = np.frombuffer(sys.stdin.buffer.read(), dtype=np.int16); r = np.sqrt(np.mean(d.astype(np.float32)**2)) if len(d) > 0 else 0; print(f'RMS={r:.0f} samples={len(d)}')\""
+        out6, _, _ = self._run(rms_cmd, timeout=5)
+        if out6:
+            print(f"  {out6.strip()}")
+            try:
+                rms = float(out6.split("RMS=")[1].split(" ")[0])
+                if rms < 100:
+                    print(f"  {self.COLOR_FAILED}⚠ Mic too quiet (RMS={rms:.0f}) — speak louder or check gain{self.COLOR_RESET}")
+                elif rms > 25000:
+                    print(f"  {self.COLOR_WAITING}⚠ Mic very loud (RMS={rms:.0f}) — may clip{self.COLOR_RESET}")
+                else:
+                    print(f"  {self.COLOR_HEALTHY}✓ Mic level OK{self.COLOR_RESET}")
+            except:
+                pass
+        else:
+            print(f"  ⚠ RMS probe failed (mic busy or unavailable)")
+        print()
+
+    def test_asr(self, lang="auto"):
+        """Test ASR end-to-end: synthesize test audio → stream to Nemotron → measure latency."""
+        import time as _time
+        print(f"\n{'='*80}")
+        print(f"  🎧 ASR REAL-TIME TEST (lang={lang})")
+        print(f"{'='*80}\n")
+
+        # 1. Server check
+        out, _, _ = self._run("curl -sf http://127.0.0.1:8766/health --max-time 3", timeout=5)
+        if not out:
+            print(f"  {self.COLOR_FAILED}✗ ASR server not responding on :8766{self.COLOR_RESET}")
+            print(f"    Fix: switchboard start starlight-asr")
+            return
+        try:
+            data = json.loads(out)
+            print(f"  Backend: {data.get('backend', 'unknown')}")
+            print(f"  State: {data.get('state', '?')}")
+            print(f"  CUDA: {data.get('cuda_available', '?')}")
+            print(f"  VRAM: {data.get('vram_mb', '?')} MB")
+        except:
+            print(f"  Response: {out[:200]}")
+
+        # 2. Generate test WAV (try espeak-ng, fall back to TTS quality)
+        test_text = "the quick brown fox jumps over the lazy dog"
+        print(f"\n  Step 1: Generate test WAV (\"{test_text}\")")
+        t0 = _time.monotonic()
+        wav_path = "/tmp/asr_test_input.wav"
+        espeak_ok = False
+        try:
+            r = subprocess.run(
+                ["espeak-ng", "-v", "en-us", "-s", "150", "-w", wav_path, test_text],
+                capture_output=True, text=True, timeout=10
+            )
+            if r.returncode == 0 and os.path.exists(wav_path) and os.path.getsize(wav_path) > 1000:
+                espeak_ok = True
+        except (FileNotFoundError, OSError):
+            r = None
+
+        if not espeak_ok:
+            # Fall back to TTS quality (synthesize the text, capture raw bytes)
+            print("  ⚠ espeak-ng unavailable, using TTS quality as source...")
+            try:
+                r2 = subprocess.run(
+                    ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9880/synthesize",
+                     "-H", "Content-Type: application/json",
+                     "-d", json.dumps({"text": test_text, "voice": "qiqi", "format": "wav", "speed": 1.15}),
+                     "-o", wav_path, "--max-time", "30"],
+                    capture_output=True, text=True, timeout=35
+                )
+            except (FileNotFoundError, OSError) as e:
+                print(f"  {self.COLOR_FAILED}✗ curl not available: {e}{self.COLOR_RESET}")
+                return
+            if r2.returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
+                print(f"  {self.COLOR_FAILED}✗ Cannot generate test audio (need espeak-ng OR TTS quality){self.COLOR_RESET}")
+                return
+        wav_size = os.path.getsize(wav_path)
+        elapsed_tts = _time.monotonic() - t0
+        print(f"  ✓ Generated {wav_size} bytes in {elapsed_tts:.2f}s")
+
+        # 3. Stream WAV through Nemotron ASR via WebSocket
+        print(f"\n  Step 2: Stream to Nemotron ASR via WS")
+        try:
+            import websocket  # type: ignore
+        except ImportError:
+            print(f"  {self.COLOR_FAILED}✗ websocket-client not installed{self.COLOR_RESET}")
+            print(f"    Run: pip3 install --break-system-packages websocket-client")
+            return
+
+        # Server expects PCM at SAMPLE_RATE (16kHz); our TTS output is 32kHz, must resample
+        ws_url = "ws://127.0.0.1:8765/ws"
+        partials = []
+        final_text = None
+        t_start = _time.monotonic()
+        t_first_partial = None
+        t_final = None
+
+        try:
+            ws = websocket.create_connection(ws_url, timeout=30)
+            # Read WAV file as PCM
+            import wave
+            with wave.open(wav_path, "rb") as wf:
+                rate = wf.getframerate()
+                n_frames = wf.getnframes()
+                audio_bytes = wf.readframes(n_frames)
+                channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+
+            print(f"  WAV: {rate}Hz, {channels}ch, {sampwidth*8}-bit, {n_frames} frames")
+
+            # Resample to 16kHz mono if needed (Nemotron expects 16kHz PCM)
+            target_rate = 16000
+            if rate != target_rate or channels != 1:
+                try:
+                    import numpy as np
+                    samples = np.frombuffer(audio_bytes, dtype=np.int16)
+                    if channels > 1:
+                        samples = samples[::channels]  # take first channel
+                    # Linear resample
+                    n_in = len(samples)
+                    n_out = int(n_in * target_rate / rate)
+                    indices = np.linspace(0, n_in - 1, n_out).astype(np.int64)
+                    resampled = samples[indices]
+                    audio_bytes = resampled.tobytes()
+                    rate = target_rate
+                    channels = 1
+                    print(f"  Resampled to {target_rate}Hz mono, {len(resampled)} samples")
+                except ImportError:
+                    print(f"  ⚠ numpy not available, sending at native rate")
+
+            # Send in ~100ms chunks
+            chunk_ms = 100
+            chunk_samples = rate * chunk_ms // 1000
+            chunk_bytes = chunk_samples * 2  # int16 = 2 bytes
+            ws.settimeout(2)
+
+            for i in range(0, len(audio_bytes), chunk_bytes):
+                chunk = audio_bytes[i:i + chunk_bytes]
+                if not chunk:
+                    break
+                ws.send(chunk, opcode=websocket.ABNF.OPCODE_BINARY)
+                time.sleep(0.05)  # stream at ~real-time
+                # Drain any partials
+                ws.settimeout(0.01)
+                try:
+                    while True:
+                        msg = ws.recv()
+                        if not msg:
+                            break
+                        elapsed = _time.monotonic() - t_start
+                        try:
+                            payload = json.loads(msg)
+                            if "partial" in payload:
+                                text = payload["partial"]
+                                if text and text not in partials:
+                                    partials.append(text)
+                                    if t_first_partial is None:
+                                        t_first_partial = elapsed
+                                    print(f"    [{elapsed:.2f}s] partial: {text!r}")
+                            elif "final" in payload:
+                                final_text = payload["final"]
+                                t_final = elapsed
+                                print(f"    [{elapsed:.2f}s] FINAL: {final_text!r}")
+                                break
+                        except json.JSONDecodeError:
+                            pass
+                except websocket.WebSocketTimeoutException:
+                    pass
+                ws.settimeout(2)
+
+            # Send end signal
+            ws.send(json.dumps({"type": "end"}))
+            # Wait for final
+            ws.settimeout(10)
+            try:
+                deadline = _time.monotonic() + 15
+                while _time.monotonic() < deadline:
+                    try:
+                        msg = ws.recv()
+                        if not msg:
+                            break
+                        elapsed = _time.monotonic() - t_start
+                        payload = json.loads(msg)
+                        if "final" in payload:
+                            final_text = payload["final"]
+                            t_final = elapsed
+                            print(f"    [{elapsed:.2f}s] FINAL: {final_text!r}")
+                            break
+                        elif "partial" in payload:
+                            text = payload["partial"]
+                            if text and text not in partials:
+                                partials.append(text)
+                                if t_first_partial is None:
+                                    t_first_partial = elapsed
+                                print(f"    [{elapsed:.2f}s] partial: {text!r}")
+                    except websocket.WebSocketTimeoutException:
+                        break
+            except Exception:
+                pass
+            ws.close()
+        except Exception as e:
+            print(f"  {self.COLOR_FAILED}✗ WS error: {e}{self.COLOR_RESET}")
+            return
+
+        # 4. Results
+        total = _time.monotonic() - t_start
+        print(f"\n  Step 3: Results")
+        print(f"  Total streaming time: {total:.2f}s")
+        if t_first_partial:
+            print(f"  First partial latency: {t_first_partial:.2f}s")
+        if t_final:
+            print(f"  Final result latency: {t_final:.2f}s")
+        print(f"  Partials received: {len(partials)}")
+        print(f"  Final transcript:  {final_text!r}")
+
+        # Compare
+        if final_text:
+            ref = test_text.lower().split()
+            hyp = final_text.lower().split()
+            match = sum(1 for w in ref if w in hyp)
+            wer = 1 - match / len(ref)
+            print(f"  Word match: {match}/{len(ref)} (WER ≈ {wer*100:.0f}%)")
+            if wer < 0.2:
+                print(f"  {self.COLOR_HEALTHY}✓ Excellent accuracy{self.COLOR_RESET}")
+            elif wer < 0.5:
+                print(f"  {self.COLOR_WAITING}⚠ Moderate accuracy{self.COLOR_RESET}")
+            else:
+                print(f"  {self.COLOR_FAILED}✗ Poor accuracy — check ASR loading{self.COLOR_RESET}")
+        print()
+
+    def test_tts(self, voice="qiqi", text="hello starlight, this is a real time test"):
+        """Test TTS quality + fast: synthesize same text, measure latency."""
+        import time as _time
+        print(f"\n{'='*80}")
+        print(f"  🔊 TTS REAL-TIME TEST (voice={voice})")
+        print(f"{'='*80}\n")
+        print(f"  Text: \"{text}\"")
+
+        # 1. Quality mode (:9880)
+        print(f"\n  ── Quality Mode (:9880, GPT-SoVITS) ──")
+        out_q, _, rc_q = self._run("curl -sf http://127.0.0.1:9880/health --max-time 3", timeout=5)
+        if out_q:
+            print(f"  {self.COLOR_HEALTHY}✓ Server up{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Quality TTS (:9880) down{self.COLOR_RESET}")
+            rc_q = -1
+
+        if rc_q == 0:
+            wav_q = "/tmp/tts_quality.wav"
+            t0 = _time.monotonic()
+            r = subprocess.run(
+                ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9880/synthesize",
+                 "-H", "Content-Type: application/json",
+                 "-d", json.dumps({"text": text, "voice": voice, "format": "wav", "speed": 1.15}),
+                 "-o", wav_q, "--max-time", "30"],
+                capture_output=True, text=True, timeout=40
+            )
+            elapsed_q = _time.monotonic() - t0
+            if r.returncode == 0 and os.path.exists(wav_q):
+                size = os.path.getsize(wav_q)
+                # Get audio duration
+                import wave
+                try:
+                    with wave.open(wav_q, "rb") as wf:
+                        dur = wf.getnframes() / wf.getframerate()
+                    rtf = elapsed_q / dur if dur > 0 else 0
+                    print(f"  ✓ Synthesized in {elapsed_q:.2f}s → {size} bytes ({dur:.2f}s audio, RTF={rtf:.2f})")
+                except Exception as e:
+                    print(f"  ✓ Synthesized in {elapsed_q:.2f}s → {size} bytes")
+            else:
+                print(f"  {self.COLOR_FAILED}✗ Quality synth failed{self.COLOR_RESET}")
+
+        # 2. Fast mode (:9881)
+        print(f"\n  ── Fast Mode (:9881, Kokoro wrapper) ──")
+        out_f, _, rc_f = self._run("curl -sf http://127.0.0.1:9881/health --max-time 3", timeout=5)
+        if out_f:
+            print(f"  {self.COLOR_HEALTHY}✓ Server up{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Fast TTS (:9881) down{self.COLOR_RESET}")
+            rc_f = -1
+
+        if rc_f == 0:
+            # Map qiqi→af_sky, mi→af_heart
+            voice_fast = "af_sky" if voice == "qiqi" else "af_heart" if voice == "mi" else voice
+            wav_f = "/tmp/tts_fast.wav"
+            t0 = _time.monotonic()
+            r = subprocess.run(
+                ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9881/synth",
+                 "-H", "Content-Type: application/json",
+                 "-d", json.dumps({"text": text, "voice": voice_fast}),
+                 "-o", wav_f, "--max-time", "30"],
+                capture_output=True, text=True, timeout=40
+            )
+            elapsed_f = _time.monotonic() - t0
+            if r.returncode == 0 and os.path.exists(wav_f):
+                size = os.path.getsize(wav_f)
+                try:
+                    import wave
+                    with wave.open(wav_f, "rb") as wf:
+                        dur = wf.getnframes() / wf.getframerate()
+                    rtf = elapsed_f / dur if dur > 0 else 0
+                    print(f"  ✓ Synthesized in {elapsed_f:.2f}s → {size} bytes ({dur:.2f}s audio, RTF={rtf:.2f})")
+                except Exception as e:
+                    print(f"  ✓ Synthesized in {elapsed_f:.2f}s → {size} bytes")
+            else:
+                print(f"  {self.COLOR_FAILED}✗ Fast synth failed{self.COLOR_RESET}")
+
+        # 3. Latency summary
+        print(f"\n  ── Summary ──")
+        if rc_q == 0 and rc_f == 0:
+            print(f"  Quality (GPT-SoVITS): see above")
+            print(f"  Fast (Kokoro):        see above")
+            print(f"  {self.COLOR_HEALTHY}✓ Both modes functional{self.COLOR_RESET}")
+        elif rc_q == 0:
+            print(f"  {self.COLOR_WAITING}⚠ Only quality mode works{self.COLOR_RESET}")
+        elif rc_f == 0:
+            print(f"  {self.COLOR_WAITING}⚠ Only fast mode works{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Both modes down{self.COLOR_RESET}")
+        print()
+
+    def test_llm(self, prompt="Explain quantum entanglement in one sentence."):
+        """Test local + cloud LLM latency and basic output."""
+        import time as _time
+        print(f"\n{'='*80}")
+        print(f"  🧠 LLM REAL-TIME TEST")
+        print(f"{'='*80}\n")
+        print(f"  Prompt: \"{prompt}\"")
+
+        # 1. Local MiniCPM5 (:8081)
+        print(f"\n  ── Local MiniCPM5-1B (:8081, GPU) ──")
+        out, _, rc = self._run("curl -sf http://127.0.0.1:8081/health --max-time 3", timeout=5)
+        if rc != 0:
+            print(f"  {self.COLOR_FAILED}✗ Local LLM down{self.COLOR_RESET}")
+            rc = -1
+        else:
+            t0 = _time.monotonic()
+            r = subprocess.run(
+                ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8081/v1/chat/completions",
+                 "-H", "Content-Type: application/json",
+                 "-H", "Accept: application/json",
+                 "-d", json.dumps({"model": "MiniCPM5-1B", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 100, "temperature": 0.3}),
+                 "--max-time", "60"],
+                capture_output=True, text=True, timeout=70
+            )
+            elapsed = _time.monotonic() - t0
+            if r.returncode == 0 and r.stdout:
+                try:
+                    data = json.loads(r.stdout)
+                    reply = data["choices"][0]["message"]["content"].strip()
+                    if not reply:
+                        # MiniCPM5 may put everything in reasoning_content; show both
+                        rc_field = data["choices"][0]["message"].get("reasoning_content", "")
+                        if rc_field:
+                            reply = f"[reasoning] {rc_field}"
+                    usage = data.get("usage", {})
+                    tt = usage.get("total_tokens", "?")
+                    rate = tt / elapsed if elapsed > 0 and isinstance(tt, int) else 0
+                    print(f"  ✓ {elapsed:.2f}s ({tt} tokens, {rate:.1f} tok/s)")
+                    print(f"  Reply: {reply[:200]}")
+                except Exception as e:
+                    print(f"  {self.COLOR_FAILED}✗ Parse error: {e}{self.COLOR_RESET}")
+                    print(f"  Raw: {r.stdout[:200]}")
+                    rc = -1
+            else:
+                print(f"  {self.COLOR_FAILED}✗ Local LLM request failed: {r.stderr}{self.COLOR_RESET}")
+                rc = -1
+
+        # 2. Cloud via OmniRouter (:20128)
+        print(f"\n  ── Cloud via OmniRouter (:20128) ──")
+        out2, _, rc2 = self._run("curl -sf http://127.0.0.1:20128/v1/models --max-time 3", timeout=5)
+        if rc2 != 0:
+            print(f"  {self.COLOR_FAILED}✗ OmniRouter down{self.COLOR_RESET}")
+            rc2 = -1
+        else:
+            # Cloud can be flaky (provider rotation); retry once with shorter timeout
+            t0 = _time.monotonic()
+            reply = None
+            for attempt in range(2):
+                r = subprocess.run(
+                    ["curl", "-sf", "-X", "POST", "http://127.0.0.1:20128/v1/chat/completions",
+                     "-H", "Content-Type: application/json",
+                     "-H", "Accept: application/json",
+                     "-d", json.dumps({"model": "alive", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 100, "temperature": 0.3}),
+                     "--max-time", "25"],
+                    capture_output=True, text=True, timeout=30
+                )
+                if r.returncode == 0 and r.stdout:
+                    try:
+                        data = json.loads(r.stdout)
+                        reply = data["choices"][0]["message"]["content"].strip()
+                        usage = data.get("usage", {})
+                        tt = usage.get("total_tokens", "?")
+                        elapsed = _time.monotonic() - t0
+                        print(f"  ✓ {elapsed:.2f}s ({tt} tokens)" + (f" [attempt {attempt+1}]" if attempt > 0 else ""))
+                        print(f"  Reply: {reply[:200]}")
+                        break
+                    except Exception as e:
+                        if attempt == 1:
+                            print(f"  {self.COLOR_FAILED}✗ Parse error: {e}{self.COLOR_RESET}")
+                            print(f"  Raw: {r.stdout[:200]}")
+                            rc2 = -1
+                elif attempt == 0:
+                    print(f"  ⚠ Attempt 1 failed, retrying...")
+                    time.sleep(1)
+            if reply is None and rc2 == 0:
+                elapsed = _time.monotonic() - t0
+                print(f"  {self.COLOR_FAILED}✗ Cloud LLM failed after retries ({elapsed:.1f}s){self.COLOR_RESET}")
+                rc2 = -1
+
+        print()
+        if rc == 0 and rc2 == 0:
+            print(f"  {self.COLOR_HEALTHY}✓ Both LLMs working{self.COLOR_RESET}")
+        elif rc == 0:
+            print(f"  {self.COLOR_WAITING}⚠ Only local LLM works{self.COLOR_RESET}")
+        elif rc2 == 0:
+            print(f"  {self.COLOR_WAITING}⚠ Only cloud LLM works{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Both LLMs down{self.COLOR_RESET}")
+        print()
+
+    def test_pipeline(self):
+        """Full end-to-end pipeline test: synthetic wake → ASR stub → LLM → TTS."""
+        import time as _time
+        print(f"\n{'='*80}")
+        print(f"  🔁 FULL PIPELINE E2E TEST")
+        print(f"{'='*80}\n")
+
+        # Check engine :8771
+        out, _, rc = self._run("curl -sf http://127.0.0.1:8771/health --max-time 3", timeout=5)
+        if rc != 0:
+            print(f"  {self.COLOR_FAILED}✗ Engine :8771 not responding{self.COLOR_RESET}")
+            print(f"    Fix: switchboard start starlight-engine")
+            return
+        print(f"  {self.COLOR_HEALTHY}✓ Engine up{self.COLOR_RESET}")
+
+        # Snapshot event counters BEFORE
+        out0, _, _ = self._run("curl -sf http://127.0.0.1:8771/metrics --max-time 3", timeout=5)
+        before_counters = {}
+        if out0:
+            try:
+                d0 = json.loads(out0)
+                # Engine uses 'event_counters' (and may also have 'counters')
+                before_counters = d0.get("event_counters", d0.get("counters", {}))
+            except:
+                pass
+        before_total = sum(before_counters.values()) if before_counters else 0
+
+        # Fire synthetic wake turn (async — returns turn_id)
+        print(f"\n  Firing synthetic wake → ASR → LLM → TTS...")
+        t0 = _time.monotonic()
+        r = subprocess.run(
+            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8771/turn",
+             "-H", "Content-Type: application/json",
+             "-d", json.dumps({"persona": "moonlight", "text": "Tell me a haiku about moonlight."}),
+             "--max-time", "10"],
+            capture_output=True, text=True, timeout=15
+        )
+        if r.returncode != 0:
+            print(f"  {self.COLOR_FAILED}✗ Engine rejected request: {r.stderr[:200]}{self.COLOR_RESET}")
+            return
+        try:
+            turn = json.loads(r.stdout)
+            turn_id = turn.get("turn_id", "?")
+            print(f"  ✓ Turn fired: {turn_id}")
+        except:
+            turn_id = "?"
+            print(f"  ✓ Turn fired (no turn_id)")
+
+        # Poll metrics until events flow or timeout
+        print(f"\n  Polling metrics for event activity (max 30s)...")
+        deadline = _time.monotonic() + 30
+        after_counters = {}
+        while _time.monotonic() < deadline:
+            out1, _, _ = self._run("curl -sf http://127.0.0.1:8771/metrics --max-time 3", timeout=5)
+            if out1:
+                try:
+                    d1 = json.loads(out1)
+                    after_counters = d1.get("event_counters", d1.get("counters", {}))
+                    after_total = sum(after_counters.values())
+                    new_events = after_total - before_total
+                    if new_events >= 5:
+                        break
+                except:
+                    pass
+            time.sleep(0.5)
+
+        elapsed = _time.monotonic() - t0
+        new_total = sum(after_counters.values()) - before_total
+
+        print(f"\n  Step: Results ({elapsed:.1f}s elapsed)")
+        print(f"  New events fired: {new_total}")
+        if after_counters:
+            # Show delta
+            deltas = {k: after_counters.get(k, 0) - before_counters.get(k, 0) for k in after_counters}
+            deltas = {k: v for k, v in deltas.items() if v > 0}
+            for name, count in sorted(deltas.items()):
+                print(f"    {name}: +{count}")
+            if deltas:
+                print(f"  {self.COLOR_HEALTHY}✓ Pipeline events flowed{self.COLOR_RESET}")
+            else:
+                print(f"  {self.COLOR_WAITING}⚠ No new events — engine may not be wired to ASR/LLM/TTS{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ No metrics response{self.COLOR_RESET}")
+        print()
+
+    def test_latency(self):
+        """Measure round-trip latency for each service."""
+        import time as _time
+        print(f"\n{'='*80}")
+        print(f"  ⏱️  PIPELINE LATENCY BENCHMARK")
+        print(f"{'='*80}\n")
+
+        results = []
+
+        # TTS quality
+        t0 = _time.monotonic()
+        self._run("curl -sf http://127.0.0.1:9880/health --max-time 3", timeout=5)
+        results.append(("TTS quality (:9880) /health", _time.monotonic() - t0))
+
+        # TTS fast
+        t0 = _time.monotonic()
+        self._run("curl -sf http://127.0.0.1:9881/health --max-time 3", timeout=5)
+        results.append(("TTS fast (:9881) /health", _time.monotonic() - t0))
+
+        # ASR admin
+        t0 = _time.monotonic()
+        self._run("curl -sf http://127.0.0.1:8766/health --max-time 3", timeout=5)
+        results.append(("ASR admin (:8766) /health", _time.monotonic() - t0))
+
+        # Engine
+        t0 = _time.monotonic()
+        self._run("curl -sf http://127.0.0.1:8771/health --max-time 3", timeout=5)
+        results.append(("Engine (:8771) /health", _time.monotonic() - t0))
+
+        # LLM
+        t0 = _time.monotonic()
+        self._run("curl -sf http://127.0.0.1:8081/health --max-time 3", timeout=5)
+        results.append(("LLM local (:8081) /health", _time.monotonic() - t0))
+
+        # OmniRouter
+        t0 = _time.monotonic()
+        self._run("curl -sf http://127.0.0.1:20128/v1/models --max-time 3", timeout=5)
+        results.append(("OmniRouter (:20128) /v1/models", _time.monotonic() - t0))
+
+        # LLM chat (real latency)
+        t0 = _time.monotonic()
+        subprocess.run(
+            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8081/v1/chat/completions",
+             "-H", "Content-Type: application/json",
+             "-d", json.dumps({"model": "alive", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "stream": False}),
+             "--max-time", "30"],
+            capture_output=True, text=True, timeout=35
+        )
+        results.append(("LLM local 5 tokens", _time.monotonic() - t0))
+
+        # TTS actual synth (smallest meaningful)
+        t0 = _time.monotonic()
+        subprocess.run(
+            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9881/synth",
+             "-H", "Content-Type: application/json",
+             "-d", json.dumps({"text": "hi", "voice": "af_sky"}),
+             "-o", "/tmp/latency_test.wav", "--max-time", "20"],
+            capture_output=True, text=True, timeout=25
+        )
+        results.append(("TTS fast synth 'hi'", _time.monotonic() - t0))
+
+        print(f"  {'Service':<40} {'Latency':>10}")
+        print(f"  {'-'*40} {'-'*10}")
+        for name, lat in results:
+            color = self.COLOR_HEALTHY if lat < 0.1 else self.COLOR_WAITING if lat < 1.0 else self.COLOR_FAILED
+            print(f"  {name:<40} {color}{lat*1000:>8.1f}ms{self.COLOR_RESET}")
+
+        # Wake→speak estimate
+        print(f"\n  Estimated wake→speak (warm, 1 sentence):")
+        print(f"    Wake detect:        ~5ms     (CPU)")
+        print(f"    ASR streaming:      ~300ms   (GPU FP16)")
+        print(f"    LLM TTFT:           ~50ms    (GPU MiniCPM5)")
+        print(f"    LLM 1 sentence:     ~150ms   (GPU MiniCPM5)")
+        print(f"    TTS 1 sentence:     ~700ms   (Kokoro fast) or ~1000ms (quality)")
+        print(f"    ────────────────────────────────────")
+        print(f"    Total (fast mode):  ~1.2s")
+        print(f"    Total (quality):    ~1.5s")
+        print()
+
+    def diagnose(self):
+        """Run all diagnostic tests and produce a health report."""
+        print(f"\n{'='*80}")
+        print(f"  🩺 STARLIGHT FULL DIAGNOSTIC — auto-running all tests")
+        print(f"{'='*80}\n")
+
+        # 1. GPU
+        self.test_gpu()
+        print()
+        input("  [Press Enter for next test... Ctrl+C to abort] ")
+        # 2. Audio
+        self.test_audio()
+        print()
+        input("  [Press Enter for next test...] ")
+        # 3. LLM (light, skip TTS/ASR that produce large outputs)
+        self.test_llm()
+        print()
+        input("  [Press Enter for next test...] ")
+        # 4. Latency
+        self.test_latency()
+
+        print(f"\n{'='*80}")
+        print(f"  ✓ Diagnostic complete")
+        print(f"{'='*80}\n")
+
 
 def show_usage():
     print(f"""
@@ -813,6 +1566,16 @@ def show_usage():
     logs  <svc> -f      Follow logs in real-time (colorized)
     fix                 Auto-fix known failing services
     watch               Live mode: auto-refresh status every 10s
+
+  Real-Time Tests (NEW):
+    test gpu            GPU diagnostic: VRAM, consumers, temp, util
+    test audio          Mic capture + RMS probe + voice-loop activity
+    test asr [lang]     Stream test WAV through Nemotron ASR, measure latency
+    test tts [voice] [text]  Synthesize same text in quality+fast modes
+    test llm [prompt]   Local + cloud LLM speed test
+    test pipeline       Full e2e: synthetic wake → ASR → LLM → TTS
+    test latency        Round-trip latency for all services
+    diagnose            Run all tests in sequence (interactive)
 
   Services:
     moonlight-tts          TTS engine (Qiqi + Mi, :9880)
@@ -917,6 +1680,16 @@ def main():
         sb.fix()
     elif cmd == "watch":
         sb.watch()
+    elif cmd == "test":
+        target = sys.argv[2] if len(sys.argv) > 2 else ""
+        args = sys.argv[3:]
+        if not target:
+            print("  Usage: switchboard test <target> [args]")
+            print("  Targets: gpu | audio | asr | tts | llm | pipeline | latency")
+            sys.exit(1)
+        sb.test(target, *args)
+    elif cmd == "diagnose":
+        sb.diagnose()
     else:
         print(f"  Unknown command: {cmd}")
         show_usage()
