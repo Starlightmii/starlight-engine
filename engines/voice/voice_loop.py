@@ -31,7 +31,7 @@ ASR_WS_URL = "ws://127.0.0.1:8765/ws"
 ASR_ADMIN = "http://127.0.0.1:8765"
 TTS_BASE = "http://127.0.0.1:9880"
 LLM_BASE = "http://127.0.0.1:20128/v1"
-LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "alive")
+LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "Fastest")  # T5: cloud "Fastest" primary
 
 # Persona → TTS voice mapping
 PERSONA_VOICES = {
@@ -267,9 +267,9 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         url = LLM_LOCAL_URL
         model = "MiniCPM5-1B"
     else:
-        # both or omni — try cloud, fallback to local on error
+        # both or omni — T5: cloud "Fastest" primary, fallback to local on error
         url = LLM_OMNI_URL
-        model = "alive"
+        model = "Fastest"
     
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
     
@@ -396,8 +396,41 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
 
 # ── TTS via GPT-SoVITS ───────────────────────────────────
 
+def _kokoro_emergency(text: str, voice: str) -> dict:
+    """T6: Kokoro emergency fallback — ONLY when GPT-SoVITS :9880 is unreachable.
+
+    Never primary. CPU-only, used solely so the voice loop can still speak if
+    the GPU TTS server is down/crashed. Maps persona voices to Kokoro voices.
+    """
+    kokoro_voice = "af_heart" if voice == "mi" else "af_sky"  # qiqi->af_sky, mi->af_heart
+    try:
+        payload = json.dumps({"voice": kokoro_voice, "text": text}).encode()
+        req = urllib.request.Request(
+            "http://127.0.0.1:9881/synthesize",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read())
+        # Kokoro returns wav_hex — decode and play via aplay
+        wav_bytes = bytes.fromhex(data["wav_hex"])
+        import subprocess as _sp
+        p = _sp.Popen(["aplay", "-q", "-"], stdin=_sp.PIPE)
+        p.communicate(input=wav_bytes, timeout=30)
+        logger.warning(f"[TTS] EMERGENCY: spoke via Kokoro ({kokoro_voice}) — GPT-SoVITS was down")
+        return {"status": "ok", "voice": kokoro_voice, "engine": "kokoro_emergency"}
+    except Exception as e:
+        logger.error(f"[TTS] Kokoro emergency also failed: {e}")
+        return {"status": "error", "voice": voice, "error": f"both engines down: {e}"}
+
+
 def tts_speak(text: str, voice: str) -> dict:
-    """Send text to TTS /say endpoint — plays directly to speakers."""
+    """Send text to TTS /say endpoint — plays directly to speakers.
+
+    Primary: GPT-SoVITS :9880 (qiqi/mi). On HTTPError: qiqi fallback.
+    On connection failure (:9880 down): T6 Kokoro emergency-only fallback.
+    """
     # Clear any stale STOP_PLAYBACK flag from previous barge-in
     try:
         resume_req = urllib.request.Request(
@@ -408,7 +441,7 @@ def tts_speak(text: str, voice: str) -> dict:
     except Exception:
         pass
     
-    payload = json.dumps({"text": text, "voice": voice}).encode()
+    payload = json.dumps({"text": text, "voice": voice, "streaming_mode": False, "play": True}).encode()
     req = urllib.request.Request(
         f"{TTS_BASE}/say",
         data=payload,
@@ -422,7 +455,7 @@ def tts_speak(text: str, voice: str) -> dict:
         logger.warning(f"[TTS] /say {voice} failed (HTTP {e.code}), trying qiqi fallback")
         # Voice swap OOM on 6GB GPU — fallback to qiqi
         if voice != "qiqi":
-            payload_fb = json.dumps({"text": text, "voice": "qiqi"}).encode()
+            payload_fb = json.dumps({"text": text, "voice": "qiqi", "streaming_mode": False, "play": True}).encode()
             req_fb = urllib.request.Request(
                 f"{TTS_BASE}/say",
                 data=payload_fb,
@@ -435,6 +468,10 @@ def tts_speak(text: str, voice: str) -> dict:
             except Exception:
                 pass
         return {"status": "error", "voice": voice, "error": str(e)}
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+        # T6: :9880 unreachable (server down/crashed) — Kokoro emergency only
+        logger.warning(f"[TTS] GPT-SoVITS :9880 unreachable ({e}) — Kokoro emergency fallback")
+        return _kokoro_emergency(text, voice)
 
 
 def tts_preload(voice: str) -> dict:

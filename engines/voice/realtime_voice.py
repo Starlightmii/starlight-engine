@@ -118,8 +118,46 @@ def _is_hindi(text: str) -> bool:
     return False
 
 
+def _ensure_local_llm_running():
+    """T5: MiniCPM5 is offline-fallback-only. Load it on demand if cloud failed.
+
+    Returns True if the local LLM endpoint is reachable (after possibly starting it).
+    """
+    # Fast path: already running?
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as resp:
+            if resp.status == 200:
+                return True
+    except Exception:
+        pass
+    # Not running — start it (offline fallback)
+    logger.info("[LLM] Local MiniCPM5 not running — starting for offline fallback")
+    try:
+        subprocess.run(["systemctl", "--user", "start", "starlight-llm"],
+                       capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        logger.warning(f"[LLM] Failed to start starlight-llm: {e}")
+        return False
+    # Wait for it to come up (llama-server loads ~780MB model)
+    for _ in range(30):
+        time.sleep(1)
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as resp:
+                if resp.status == 200:
+                    logger.info("[LLM] Local MiniCPM5 ready (offline fallback loaded)")
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 def llm_call_local(user_text, persona, max_tokens=200):
-    """Call local MiniCPM5-1B on :8081 (non-streaming)."""
+    """Call local MiniCPM5-1B on :8081 (non-streaming).
+
+    T5: loads MiniCPM5 on demand if not already running (offline fallback).
+    """
+    if not _ensure_local_llm_running():
+        raise RuntimeError("Local MiniCPM5 unavailable")
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
     payload = json.dumps({
         "model": "MiniCPM5-1B",
@@ -182,10 +220,13 @@ def llm_call_local(user_text, persona, max_tokens=200):
 
 
 def llm_call_omni(user_text, persona, max_tokens=200):
-    """Call cloud LLM via OmniRouter on :20128 (non-streaming)."""
+    """Call cloud LLM via OmniRouter on :20128 (non-streaming).
+
+    T5: uses the "Fastest" routing alias as cloud primary (zero VRAM).
+    """
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
     payload = json.dumps({
-        "model": "alive",
+        "model": "Fastest",
         "stream": False,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -315,9 +356,13 @@ def voice_start():
     )
     gain_status = "✓ mic gain 56%" if r.returncode == 0 else "⚠ mic gain failed"
 
-    # Ensure GPU services are running (ASR + TTS + LLM)
+    # Ensure GPU services are running (ASR + TTS).
+    # T5: starlight-llm (MiniCPM5) is NOT auto-started — cloud "Fastest" is
+    # primary (zero VRAM). MiniCPM5 is offline-fallback-only and loads on demand.
     gpu_started = []
     for svc in GPU_SERVICES:
+        if svc == "starlight-llm":
+            continue  # offline fallback only — loaded on demand, not at boot
         r = subprocess.run(
             ["systemctl", "--user", "is-active", svc],
             capture_output=True, text=True, timeout=5

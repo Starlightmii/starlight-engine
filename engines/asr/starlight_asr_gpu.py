@@ -110,34 +110,40 @@ def _get_text(result):
 
 
 def transcribe_audio(pcm_bytes):
-    """Transcribe PCM16 LE audio bytes via GPU FP16."""
+    """Transcribe PCM16 LE audio bytes via GPU FP16.
+
+    T4: passes numpy directly to NeMo (skips WAV file write/delete I/O).
+    """
     if ADMIN_STATE != "loaded" or MODEL is None:
         return ""
     audio_i16 = np.frombuffer(pcm_bytes, dtype=np.int16)
     if audio_i16.size == 0:
         return ""
     audio_float = np.clip(audio_i16.astype(np.float32) / 32768.0, -1.0, 1.0)
-    tmp_wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir="/home/starlight/tmp")
-    tmp_name = tmp_wav.name
-    tmp_wav.close()
-    sf.write(tmp_name, audio_float, SAMPLE_RATE, subtype='FLOAT')
-    try:
-        with MODEL_LOCK:
-            for locale in LANGS:
-                try:
-                    result = _transcribe(tmp_name, target_lang=locale)
-                    text = _get_text(result)
-                    if text:
-                        return text
-                except Exception as e:
-                    print(f"  [{locale}] {e}", flush=True)
-                    continue
+    return _transcribe_numpy(audio_float)
+
+
+def _transcribe_numpy(audio_float):
+    """Run NeMo transcribe on a float32 numpy array (no temp WAV file)."""
+    if ADMIN_STATE != "loaded" or MODEL is None:
         return ""
-    finally:
-        try:
-            os.unlink(tmp_name)
-        except:
-            pass
+    if audio_float.size == 0:
+        return ""
+    with MODEL_LOCK:
+        for locale in LANGS:
+            try:
+                result = MODEL.transcribe(
+                    [audio_float],
+                    target_lang=locale,
+                    batch_size=1, verbose=False, num_workers=0,
+                )
+                text = _get_text(result)
+                if text:
+                    return text
+            except Exception as e:
+                print(f"  [{locale}] {e}", flush=True)
+                continue
+    return ""
 
 
 # ── HTTP Admin Endpoints ─────────────────────────────────────────────────────
@@ -261,9 +267,18 @@ async def handle_websocket(websocket):
                         if len(pcm_buffer) < 1600:
                             await websocket.send(json.dumps({"final": ""}))
                         else:
-                            snapshot = bytes(pcm_buffer)
-                            text = await asyncio.get_event_loop().run_in_executor(None, transcribe_audio, snapshot)
-                            print(f"[WS] Final: {text!r}", flush=True)
+                            # T4: reuse the last partial if the buffer barely grew
+                            # since it was computed (< 0.5s of new audio). This
+                            # avoids a redundant full re-transcription of the whole
+                            # buffer, saving one full NeMo inference pass (~3-5s).
+                            new_audio = len(pcm_buffer) - last_partial_len
+                            if last_partial and new_audio < int(SAMPLE_RATE * PARTIAL_MIN_SECONDS):
+                                text = last_partial
+                                print(f"[WS] Final (reused partial): {text!r}", flush=True)
+                            else:
+                                snapshot = bytes(pcm_buffer)
+                                text = await asyncio.get_event_loop().run_in_executor(None, transcribe_audio, snapshot)
+                                print(f"[WS] Final: {text!r}", flush=True)
                             await websocket.send(json.dumps({"final": text}))
                         pcm_buffer.clear()
                         last_partial = ""
