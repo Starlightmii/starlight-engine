@@ -464,6 +464,29 @@ def tts_begin_turn() -> int:
         return 0  # server without turn support → ungated (backward compatible)
 
 
+def tts_wait_done(timeout: float = 60.0) -> bool:
+    """Block until the TTS server has ACTUALLY finished playing all queued audio.
+
+    Critical (2026-08-16): /say returns as soon as audio is QUEUED (sd.play is
+    non-blocking), so without this the voice loop re-opens the mic while she is
+    still speaking → ASR transcribes her own voice → she answers herself.
+    Polls GET /playing until playing=false. Returns True when done, False on
+    timeout/error (caller should still proceed)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(f"{TTS_BASE}/playing", method="GET")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read())
+            if not data.get("playing", False):
+                return True
+            # Sleep just past the reported remaining time (min 50ms poll floor)
+            time.sleep(max(0.05, min(float(data.get("remaining_s", 0.2)), 1.0)))
+        except Exception:
+            time.sleep(0.2)  # server hiccup — keep waiting briefly
+    return False
+
+
 def tts_speak(text: str, voice: str, turn_id: "int | None" = None) -> dict:
     """Send text to TTS /say endpoint — plays directly to speakers.
 
@@ -549,7 +572,7 @@ class VoiceLoop:
         self.timeline.append(entry)
         logger.info(f"[TIMELINE] {t:.3f}s {event}: {json.dumps(data or {}, default=str)[:100]}")
 
-    def _wake_only_ack(self, result: dict, persona: str, voice: str) -> dict:
+    def _wake_only_ack(self, result: dict, persona: str, voice: str, pipeline=None) -> dict:
         """Wake word spoken with no command → short in-persona ack (the "haan?"
         moment). Speaks immediately, no LLM round-trip."""
         acks = {
@@ -562,7 +585,14 @@ class VoiceLoop:
         result["response"] = ack
         result["wake_only_ack"] = True
         turn_id = tts_begin_turn()
+        if pipeline:
+            pipeline.set_tts_playing(True)
         tts_speak(ack, voice, turn_id=turn_id)
+        # Wait for REAL playback end before re-opening the mic — otherwise she
+        # hears her own ack and answers herself.
+        tts_wait_done(timeout=15)
+        if pipeline:
+            pipeline.set_tts_playing(False)
         return result
     
     def process_command(self, audio_int16: np.ndarray, persona: str, 
@@ -605,7 +635,7 @@ class VoiceLoop:
             # Wake-word-only ping ("moonlight" with no command) — answer with a
             # short in-persona ack instead of silence (the dream's "haan?" moment).
             if result.get("wake_only"):
-                return self._wake_only_ack(result, persona, voice)
+                return self._wake_only_ack(result, persona, voice, pipeline)
             self._timeline("asr_empty", {"error": "no transcript"})
             return result
 
@@ -634,7 +664,7 @@ class VoiceLoop:
             # Wake-word-only ping ("moonlight" with no command) — answer with a
             # short in-persona ack instead of silence (the dream's "haan?" moment).
             if result.get("wake_only"):
-                return self._wake_only_ack(result, persona, voice)
+                return self._wake_only_ack(result, persona, voice, pipeline)
             self._timeline("asr_wake_only", {"error": "only wake word, no command"})
             return result
 
@@ -684,6 +714,9 @@ class VoiceLoop:
                 tts_speak(fast, voice, turn_id=turn_id)
             except Exception as e:
                 logger.error(f"[TTS] fast-reply speak failed: {e}")
+            # Wait for REAL playback end before re-opening the mic — otherwise
+            # she hears her own voice (sd.play is non-blocking).
+            tts_wait_done(timeout=30)
             if pipeline:
                 pipeline.set_tts_playing(False)
             history = self.conversation_history.get(persona, [])
@@ -715,6 +748,8 @@ class VoiceLoop:
                 tts_speak(intent_res.reply, voice, turn_id=turn_id)
             except Exception as e:
                 logger.error(f"[TTS] intent-reply speak failed: {e}")
+            # Wait for REAL playback end before re-opening the mic.
+            tts_wait_done(timeout=30)
             if pipeline:
                 pipeline.set_tts_playing(False)
             history = self.conversation_history.get(persona, [])
@@ -876,6 +911,10 @@ class VoiceLoop:
         history.append({"role": "user", "content": transcript})
         history.append({"role": "assistant", "content": stored_response})
         self.conversation_history[persona] = history
+        
+        # Wait for REAL playback end before re-opening the mic — otherwise she
+        # hears her own voice (sd.play is non-blocking; /say returned long ago).
+        tts_wait_done(timeout=60)
         
         # Tell pipeline TTS stopped
         if pipeline:

@@ -316,7 +316,7 @@ class VoicePipeline:
                     if not result.get("response") and not self._last_wake_was_conversation:
                         import random as _rnd
                         try:
-                            from voice_loop import tts_begin_turn, tts_speak, PERSONA_VOICES
+                            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
                             persona = self.last_wake_persona or "moonlight"
                             acks = {
                                 "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening."],
@@ -324,7 +324,12 @@ class VoicePipeline:
                             }
                             ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
                             turn_id = tts_begin_turn()
+                            self.set_tts_playing(True)
                             tts_speak(ack, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
+                            # Wait for REAL playback end before re-opening the mic —
+                            # otherwise she hears her own ack and answers herself.
+                            tts_wait_done(timeout=15)
+                            self.set_tts_playing(False)
                             result["response"] = ack
                             result["fallback_ack"] = True
                             logger.info(f"[PIPELINE] Empty transcript after real wake → fallback ack: '{ack}'")
