@@ -31,6 +31,7 @@ from semantic_vad import SemanticVAD
 from verifier import SpeakerVerifier
 from barge_in import BargeInController
 from backchannel import BackchannelPlayer
+from live_asr import LiveASRStream
 
 logging.basicConfig(
     level=logging.INFO,
@@ -143,6 +144,10 @@ class VoicePipeline:
             max_per_utterance=bc.get("max_per_utterance", 3),
             min_utterance=bc.get("min_utterance", 2.0),
         )
+        # Live ASR streaming (2026-08-16): transcribe WHILE the user speaks so
+        # the final transcript is ready the instant silence is detected —
+        # removes the ~0.4s post-silence re-transcription dead time.
+        self.live_asr = LiveASRStream(on_partial=self._on_asr_partial)
         self._tts_stop_time = 0  # track when TTS stopped (for post-TTS cooldown)
         self.tts_cooldown = 1.5  # seconds after TTS stops before wake resumes
         self.conversation_window = 10.0  # 10s conversation mode after TTS (no wake needed)
@@ -250,6 +255,9 @@ class VoicePipeline:
                     # be transcribed by ASR as part of the user's command.
                     if not self.backchannel.is_muted():
                         self.cmd_buf.add_chunk(clean_chunk)
+                        # Live ASR: stream the same chunk so the transcript is
+                        # ready the instant silence is detected.
+                        self.live_asr.send_chunk(clean_chunk)
                 else:
                     # Not recording — keep the rolling pre-roll buffer fresh so
                     # speech spoken during/right-after the wake word is captured.
@@ -270,11 +278,22 @@ class VoicePipeline:
 
         # Start command buffer with pre-roll (speech spoken during/right-after
         # the wake word is preserved instead of lost to the 2s detection window)
-        self.cmd_buf.start(pre_buffer=list(self._pre_roll))
+        pre = list(self._pre_roll)
+        self.cmd_buf.start(pre_buffer=pre)
         self._pre_roll.clear()
         self.semantic_vad.reset()
         self.vad.reset()
         self.backchannel.reset()  # fresh engagement-ack budget per utterance
+
+        # Live ASR streaming (2026-08-16): start transcribing NOW, feeding the
+        # pre-roll so speech spoken during the wake word is included. The final
+        # transcript will be ready the instant silence is detected.
+        try:
+            self.live_asr.start()
+            for c in pre:
+                self.live_asr.send_chunk(c)
+        except Exception as e:
+            logger.warning(f"[PIPELINE] live ASR start failed: {e}")
 
         # Play ack backchannel (disabled — causes unwanted beep before TTS)
         # self._play_ack(persona)
@@ -330,6 +349,23 @@ class VoicePipeline:
         # Skip if audio is too short (likely no-speech timeout, just noise)
         if duration < 1.0:
             logger.info(f"[PIPELINE] Audio too short ({duration:.1f}s), skipping")
+            self.live_asr.cancel()  # abandon any in-flight live stream
+            self.post_wake = False
+            return
+
+        # Quiet-audio short-circuit (2026-08-16): a false wake followed by pure
+        # silence produces a long buffer of near-zero RMS. Transcribing it is
+        # wasted work — detect it here and skip the voice loop entirely. The
+        # fallback-ack logic below still answers a REAL wake with a short ack.
+        rms = 0.0
+        if len(audio):
+            rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
+        if rms < 0.004:
+            logger.info(f"[PIPELINE] Quiet audio (rms={rms:.4f}), skipping transcription")
+            self.live_asr.cancel()
+            # Real wake (not a speculative conversation auto-trigger) → ack
+            if not self._last_wake_was_conversation:
+                self._speak_fallback_ack()
             self.post_wake = False
             return
 
@@ -348,38 +384,33 @@ class VoicePipeline:
             import threading
             def _run_loop():
                 try:
+                    # Live ASR (2026-08-16): finish the stream HERE (background
+                    # thread) — never in the audio loop, or mic capture stalls.
+                    # Near-instant when the server already computed partials.
+                    live_transcript = ""
+                    try:
+                        t_fin = time.time()
+                        live_transcript = self.live_asr.finish(timeout=6.0)
+                        logger.info(f"[PIPELINE] live ASR final in {time.time()-t_fin:.3f}s: '{live_transcript[:60]}'")
+                    except Exception as e:
+                        logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
+
                     from voice_loop import VoiceLoop
                     loop = VoiceLoop()
                     result = loop.process_command(
                         audio, self.last_wake_persona or "moonlight",
                         pipeline=self,
+                        pre_transcript=live_transcript,
                     )
                     # Guaranteed answer (2026-08-16): after a REAL wake word,
                     # never leave Starlight in silence. If ASR heard nothing
                     # usable, speak a short in-persona ack. (Conversation-mode
                     # auto-triggers stay silent — those are speculative.)
                     if not result.get("response") and not self._last_wake_was_conversation:
-                        import random as _rnd
-                        try:
-                            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
-                            persona = self.last_wake_persona or "moonlight"
-                            acks = {
-                                "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening."],
-                                "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~"],
-                            }
-                            ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
-                            turn_id = tts_begin_turn()
-                            self.set_tts_playing(True)
-                            tts_speak(ack, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
-                            # Wait for REAL playback end before re-opening the mic —
-                            # otherwise she hears her own ack and answers herself.
-                            tts_wait_done(timeout=15)
-                            self.set_tts_playing(False)
+                        ack = self._speak_fallback_ack()
+                        if ack:
                             result["response"] = ack
                             result["fallback_ack"] = True
-                            logger.info(f"[PIPELINE] Empty transcript after real wake → fallback ack: '{ack}'")
-                        except Exception as ack_err:
-                            logger.warning(f"[PIPELINE] fallback ack failed: {ack_err}")
                     log_event("VoiceLoopComplete", {
                         "transcript": result.get("transcript", "")[:80],
                         "response": result.get("response", "")[:80],
@@ -433,11 +464,20 @@ class VoicePipeline:
         self._last_wake_was_conversation = True
         # Fresh command buffer seeded with pre-roll (captures the user's
         # interrupting speech that started before/during the cut).
-        self.cmd_buf.start(pre_buffer=list(self._pre_roll))
+        pre = list(self._pre_roll)
+        self.cmd_buf.start(pre_buffer=pre)
         self._pre_roll.clear()
         self.semantic_vad.reset()
         self.vad.reset()
         self.backchannel.reset()
+        # Live ASR streaming (2026-08-16): transcribe the interrupting speech
+        # live so the final transcript is ready the instant they pause.
+        try:
+            self.live_asr.start()
+            for c in pre:
+                self.live_asr.send_chunk(c)
+        except Exception as e:
+            logger.warning(f"[PIPELINE] live ASR start failed (barge-in): {e}")
         logger.info("[PIPELINE] Barge-in: cut TTS, now listening to user")
 
     def _play_ack(self, persona: str):
@@ -477,6 +517,11 @@ class VoicePipeline:
             if self.cmd_buf.is_recording:
                 logger.info("[PIPELINE] TTS started, cancelling command buffer (echo prevention)")
                 self.cmd_buf.cancel()
+                # Also abort the live ASR stream for that abandoned utterance
+                try:
+                    self.live_asr.cancel()
+                except Exception:
+                    pass
             # NOTE (2026-08-16): do NOT reset post_wake here. The old reset
             # re-armed wake detection during the 1.0s barge-in arm delay, so the
             # tail of the user's own speech triggered a PHANTOM re-wake → empty
@@ -495,6 +540,42 @@ class VoicePipeline:
     def update_transcript(self, partial: str):
         """Feed ASR partial transcript to Semantic VAD."""
         self.semantic_vad.update_transcript(partial)
+
+    def _on_asr_partial(self, partial: str):
+        """Live ASR partial arrived (2026-08-16) — feed semantic VAD + log."""
+        try:
+            self.semantic_vad.update_transcript(partial)
+            logger.info(f"[PIPELINE] live ASR partial: '{partial[:60]}'")
+        except Exception:
+            pass
+
+    def _speak_fallback_ack(self) -> str:
+        """Speak a short in-persona ack after a real wake with no usable speech.
+
+        Returns the ack text spoken, or "" on failure. Waits for REAL playback
+        end before returning so the mic doesn't reopen while she's audible.
+        """
+        import random as _rnd
+        try:
+            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
+            persona = self.last_wake_persona or "moonlight"
+            acks = {
+                "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening."],
+                "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~"],
+            }
+            ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
+            turn_id = tts_begin_turn()
+            self.set_tts_playing(True)
+            tts_speak(ack, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
+            # Wait for REAL playback end before re-opening the mic —
+            # otherwise she hears her own ack and answers herself.
+            tts_wait_done(timeout=15)
+            self.set_tts_playing(False)
+            logger.info(f"[PIPELINE] fallback ack: '{ack}'")
+            return ack
+        except Exception as ack_err:
+            logger.warning(f"[PIPELINE] fallback ack failed: {ack_err}")
+            return ""
 
     def stop(self):
         """Stop the pipeline."""

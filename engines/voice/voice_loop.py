@@ -611,13 +611,15 @@ class VoiceLoop:
         return result
     
     def process_command(self, audio_int16: np.ndarray, persona: str, 
-                        pipeline=None) -> dict:
+                        pipeline=None, pre_transcript: str = "") -> dict:
         """Full voice loop: audio → ASR → LLM → TTS.
         
         Args:
             audio_int16: Command audio as int16 numpy array (16kHz)
             persona: "moonlight" or "zero_two"
             pipeline: VoicePipeline instance (for barge-in/AEC integration)
+            pre_transcript: If provided (live ASR streaming), skip re-transcription
+                            and use this transcript directly (2026-08-16).
         
         Returns:
             dict with transcript, response, timeline, latency breakdown
@@ -636,12 +638,19 @@ class VoiceLoop:
         # ASR is always resident on GPU — no juggling needed
         # (both ASR ~1.5GB + TTS ~2.9GB + LLM ~0.8GB = 5.2GB < 6GB budget)
         
-        # Transcribe via WebSocket
-        try:
-            transcript = transcribe_audio(audio_int16)
-        except Exception as e:
-            logger.error(f"[ASR] failed: {e}", exc_info=True)
-            transcript = ""
+        # Live ASR streaming (2026-08-16): if the pipeline already transcribed
+        # the audio WHILE the user spoke, use that transcript directly — skips
+        # the ~0.4s post-silence re-transcription entirely.
+        if pre_transcript and pre_transcript.strip():
+            transcript = pre_transcript
+            logger.info(f"[ASR] Using live pre-transcript: '{transcript[:80]}'")
+        else:
+            # Fall back to batch transcription (legacy path)
+            try:
+                transcript = transcribe_audio(audio_int16)
+            except Exception as e:
+                logger.error(f"[ASR] failed: {e}", exc_info=True)
+                transcript = ""
         
         self._timeline("asr_done", {"transcript": transcript})
         result["transcript"] = transcript
