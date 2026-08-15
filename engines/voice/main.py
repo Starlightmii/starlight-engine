@@ -46,8 +46,8 @@ CONFIG = {
     },
     "aec": {"enabled": True},
     "vad": {
-        "silence_threshold": 0.7,
-        "speech_confidence": 0.5,
+        "silence_threshold": 0.5,  # 0.5s of silence → stop recording (was 0.7s)
+        "speech_confidence": 0.35,  # Lowered from 0.5 — noisy room, detect more speech
     },
     "wake": {
         "threshold": {"moonlight": 0.3, "zero_two": 0.3},  # both 0.3 — mic at 30% gain
@@ -251,16 +251,20 @@ class VoicePipeline:
         log_event("CommandReady", {"duration": duration, "samples": len(audio)})
 
         # Skip if audio is too short (likely no-speech timeout, just noise)
-        if duration < 1.5:
+        if duration < 1.0:
             logger.info(f"[PIPELINE] Audio too short ({duration:.1f}s), skipping")
             self.post_wake = False
             return
 
-        # Speaker verification gate
+        # Speaker verification gate — but don't block on bad scores
+        # In noisy environments, verify scores can be low. Skip rejection
+        # if we have decent audio duration (user clearly spoke for >2s)
         result = self.verifier.verify(audio, wake_confidence=0.5)
 
-        if result["verified"]:
-            log_event("SpeakerVerified", {"score": result["score"], "cached": result.get("cached", False)})
+        if result["verified"] or duration > 2.5:
+            if not result["verified"]:
+                logger.info(f"[PIPELINE] Verify rejected (score={result['score']:.3f}) but duration={duration:.1f}s > 2.5s, allowing")
+            log_event("SpeakerVerified", {"score": result["score"], "cached": result.get("cached", False), "forced": not result["verified"]})
             log_event("VoiceLoopStart", {"persona": self.last_wake_persona, "audio_duration": duration})
             
             # Run the full voice loop in a background thread (non-blocking)

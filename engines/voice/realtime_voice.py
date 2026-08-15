@@ -200,7 +200,7 @@ def llm_call_omni(user_text, persona, max_tokens=200):
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=8) as resp:  # 8s timeout — fast fallback to local
         result = json.loads(resp.read())
     text = result["choices"][0]["message"]["content"].strip()
     
