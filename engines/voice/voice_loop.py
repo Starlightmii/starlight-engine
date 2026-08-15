@@ -548,6 +548,22 @@ class VoiceLoop:
         entry = {"t": round(t, 3), "event": event, "data": data or {}}
         self.timeline.append(entry)
         logger.info(f"[TIMELINE] {t:.3f}s {event}: {json.dumps(data or {}, default=str)[:100]}")
+
+    def _wake_only_ack(self, result: dict, persona: str, voice: str) -> dict:
+        """Wake word spoken with no command → short in-persona ack (the "haan?"
+        moment). Speaks immediately, no LLM round-trip."""
+        acks = {
+            "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening.", "Yes? Tell me."],
+            "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~", "Hmm? What is it, darling?"],
+        }
+        import random as _rnd
+        ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
+        self._timeline("wake_only_ack", {"ack": ack})
+        result["response"] = ack
+        result["wake_only_ack"] = True
+        turn_id = tts_begin_turn()
+        tts_speak(ack, voice, turn_id=turn_id)
+        return result
     
     def process_command(self, audio_int16: np.ndarray, persona: str, 
                         pipeline=None) -> dict:
@@ -586,6 +602,10 @@ class VoiceLoop:
         result["transcript"] = transcript
 
         if not transcript.strip():
+            # Wake-word-only ping ("moonlight" with no command) — answer with a
+            # short in-persona ack instead of silence (the dream's "haan?" moment).
+            if result.get("wake_only"):
+                return self._wake_only_ack(result, persona, voice)
             self._timeline("asr_empty", {"error": "no transcript"})
             return result
 
@@ -608,8 +628,13 @@ class VoiceLoop:
             logger.info(f"[ASR] Stripped wake word: '{transcript}' → '{transcript_stripped}'")
             transcript = transcript_stripped
             result["transcript"] = transcript
+            result["wake_only"] = True  # audio demonstrably contained the wake word
 
         if not transcript.strip():
+            # Wake-word-only ping ("moonlight" with no command) — answer with a
+            # short in-persona ack instead of silence (the dream's "haan?" moment).
+            if result.get("wake_only"):
+                return self._wake_only_ack(result, persona, voice)
             self._timeline("asr_wake_only", {"error": "only wake word, no command"})
             return result
 

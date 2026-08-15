@@ -51,7 +51,11 @@ CONFIG = {
         "semantic_vad_enabled": False,  # Disabled — blocks silence detection forever (no ASR partials during recording)
     },
     "wake": {
-        "threshold": {"moonlight": 0.3, "zero_two": 0.3},  # both 0.3 — mic at 30% gain
+        # zero_two lowered to 0.15 (2026-08-16): after mic gain fix (56%), live
+        # zero_two scores dropped below 0.3 and it stopped triggering. Measured
+        # false-positive ceiling on ALL negatives (moonlight speech, general
+        # speech, zero_two negs) = 0.023 → 0.15 keeps a 6x safety margin.
+        "threshold": {"moonlight": 0.3, "zero_two": 0.15},
         "consecutive_frames": 1,  # single hit enough (ONNX discrimination is strong)
         "cooldown": 3.0,  # 3s cooldown between triggers
         "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
@@ -126,6 +130,7 @@ class VoicePipeline:
         self._thread = None
         self.post_wake = False
         self.last_wake_persona = None
+        self._last_wake_was_conversation = False
 
         # N3/pre-roll: rolling buffer of recent audio chunks so speech spoken
         # during/right-after the wake word is not lost. The wake word uses a
@@ -223,6 +228,7 @@ class VoicePipeline:
         confidence = data.get("confidence", 0.0)
         self.post_wake = True
         self.last_wake_persona = persona
+        self._last_wake_was_conversation = bool(data.get("conversation"))
         log_event("WakeDetected", {"persona": persona, "confidence": confidence})
 
         # Start command buffer with pre-roll (speech spoken during/right-after
@@ -235,18 +241,30 @@ class VoicePipeline:
         # Play ack backchannel (disabled — causes unwanted beep before TTS)
         # self._play_ack(persona)
 
-        # Start no-speech timeout: if no speech in 5s, cancel command buffer
+        # Start no-speech timeout: if no speech in 5s, cancel command buffer.
+        # RMS-aware (2026-08-16): the old version trusted only VAD confidence,
+        # which flickers at 0.35-0.42 in this room → buffers got killed while
+        # the user was still speaking. Now checks RMS of the last ~2s of audio
+        # and retries up to 15s total before force-stopping.
         def _no_speech_timeout():
-            time.sleep(5.0)
-            if self.cmd_buf.is_recording and self.post_wake:
-                # Check if any speech was detected
-                if not self.vad.is_speaking and self.cmd_buf.total_samples > 0:
-                    # No speech detected — auto-stop with whatever we have
-                    logger.warning("[PIPELINE] No speech detected within 5s, auto-stopping command buffer")
+            for _attempt in range(3):  # up to 15s total
+                time.sleep(5.0)
+                if not (self.cmd_buf.is_recording and self.post_wake):
+                    return  # already processed or cancelled
+                recent = self.cmd_buf.buffer[-25:]  # ~2s of 80ms chunks
+                recent_rms = 0.0
+                if recent:
+                    audio = np.concatenate(recent)
+                    recent_rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
+                if not self.vad.is_speaking and recent_rms < 0.01:
+                    logger.warning("[PIPELINE] No speech in last 5s, auto-stopping command buffer")
                     if self.cmd_buf.is_recording:
                         self.cmd_buf.stop()
-                    elif self.post_wake:
-                        self.post_wake = False
+                    return
+            # 15s elapsed — stop with whatever we have
+            if self.cmd_buf.is_recording and self.post_wake:
+                logger.warning("[PIPELINE] 15s command window elapsed, stopping buffer")
+                self.cmd_buf.stop()
 
         import threading
         t = threading.Thread(target=_no_speech_timeout, daemon=True)
@@ -291,6 +309,27 @@ class VoicePipeline:
                         audio, self.last_wake_persona or "moonlight",
                         pipeline=self,
                     )
+                    # Guaranteed answer (2026-08-16): after a REAL wake word,
+                    # never leave Starlight in silence. If ASR heard nothing
+                    # usable, speak a short in-persona ack. (Conversation-mode
+                    # auto-triggers stay silent — those are speculative.)
+                    if not result.get("response") and not self._last_wake_was_conversation:
+                        import random as _rnd
+                        try:
+                            from voice_loop import tts_begin_turn, tts_speak, PERSONA_VOICES
+                            persona = self.last_wake_persona or "moonlight"
+                            acks = {
+                                "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening."],
+                                "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~"],
+                            }
+                            ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
+                            turn_id = tts_begin_turn()
+                            tts_speak(ack, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
+                            result["response"] = ack
+                            result["fallback_ack"] = True
+                            logger.info(f"[PIPELINE] Empty transcript after real wake → fallback ack: '{ack}'")
+                        except Exception as ack_err:
+                            logger.warning(f"[PIPELINE] fallback ack failed: {ack_err}")
                     log_event("VoiceLoopComplete", {
                         "transcript": result.get("transcript", "")[:80],
                         "response": result.get("response", "")[:80],
