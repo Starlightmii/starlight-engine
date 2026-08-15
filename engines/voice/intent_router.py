@@ -1,0 +1,251 @@
+"""Intent router — simple commands never touch the LLM.
+
+Google Live / GPT Voice pattern: imperative commands (play song, open app,
+volume, time) execute LOCALLY in <200ms with a short in-persona confirmation.
+Complex tasks (code, research, multi-step) are delegated to the pi/prime-agent
+CLIs in the background. Everything else falls through to the LLM.
+
+Returns IntentResult(action="local"|"agent"|"none", reply=..., detail=...).
+"""
+import os
+import re
+import shlex
+import subprocess
+import logging
+
+logger = logging.getLogger("moonlight.intent")
+
+PLAYERCTL = "playerctl"
+PI_BIN = os.path.expanduser("~/.npm-global/bin/pi")
+PRIME_BIN = os.path.expanduser("~/.npm-global/bin/prime-agent")
+
+
+class IntentResult:
+    def __init__(self, action: str, reply: str = "", detail: str = "", intent: str = ""):
+        self.action = action      # "local" | "agent" | "none"
+        self.reply = reply        # what the persona should say
+        self.detail = detail      # extra info (e.g. agent output path)
+        self.intent = intent
+
+
+def _run(cmd: list, timeout: int = 8) -> "tuple[int, str]":
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip()
+    except Exception as e:
+        return -1, str(e)
+
+
+def _ack(persona: str, text_local: str, text_agent: str) -> str:
+    return text_local if persona == "moonlight" else text_agent
+
+
+# ── Local intents ────────────────────────────────────────
+
+def _intent_playback(text: str, persona: str) -> "IntentResult | None":
+    """play / pause / next / previous / resume via playerctl."""
+    if re.search(r"\b(pause|stop)( the)? (music|song|playback)?\b", text):
+        rc, _ = _run([PLAYERCTL, "pause"])
+        ok = rc == 0
+        return IntentResult("local",
+            _ack(persona, "Paused.", "Paused it, darling~.") if ok
+            else _ack(persona, "Nothing was playing.", "Nothing's playing, darling."),
+            intent="pause")
+    if re.search(r"\b(resume|unpause|continue)( the)? (music|song|playback)?\b", text) or \
+       re.search(r"^(play|resume)$", text):
+        rc, _ = _run([PLAYERCTL, "play"])
+        ok = rc == 0
+        return IntentResult("local",
+            _ack(persona, "Resuming.", "Back on, darling~!") if ok
+            else _ack(persona, "Nothing to resume.", "Nothing to resume~."),
+            intent="resume")
+    if re.search(r"\bnext( song| track)?\b|\bskip( this| the)? (song|track)?\b", text):
+        rc, _ = _run([PLAYERCTL, "next"])
+        return IntentResult("local",
+            _ack(persona, "Next track.", "Skipping~!") if rc == 0
+            else _ack(persona, "Couldn't skip.", "Couldn't skip, sorry~."),
+            intent="next")
+    if re.search(r"\b(previous|last) (song|track)\b|\bgo back( a)? (song|track)?\b", text):
+        rc, _ = _run([PLAYERCTL, "previous"])
+        return IntentResult("local",
+            _ack(persona, "Previous track.", "Going back~!") if rc == 0
+            else _ack(persona, "Couldn't go back.", "Couldn't go back~."),
+            intent="previous")
+    # "play <song>" → try playerctl play first; real search needs Spotify skill
+    m = re.search(r"\bplay (?:some |the )?(.+)$", text)
+    if m:
+        query = m.group(1).strip(" .!?")
+        # Try MPRIS play first (resume current)
+        rc, _ = _run([PLAYERCTL, "play"])
+        return IntentResult("local",
+            _ack(persona, f"Playing.", f"On it, darling~!") if rc == 0
+            else _ack(persona, "I couldn't start playback.", "Playback didn't start, sorry~."),
+            detail=f"query={query}", intent="play")
+    return None
+
+
+def _intent_open(text: str, persona: str) -> "IntentResult | None":
+    """open <app|url|file> via xdg-open / known app launchers."""
+    m = re.search(r"\bopen (up )?(.+)$", text)
+    if not m:
+        return None
+    target = m.group(2).strip(" .!?")
+    low = target.lower()
+
+    # Known apps → direct launch
+    APPS = {
+        "firefox": ["firefox"],
+        "chrome": ["google-chrome-stable"],
+        "chromium": ["chromium"],
+        "terminal": ["foot"],
+        "foot": ["foot"],
+        "files": ["thunar"],
+        "file manager": ["thunar"],
+        "thunar": ["thunar"],
+        "editor": ["code"],
+        "vs code": ["code"],
+        "vscode": ["code"],
+        "obsidian": ["obsidian"],
+        "spotify": ["spotify"],
+        "settings": ["gnome-control-center"],
+    }
+    for name, cmd in APPS.items():
+        if low == name or low.startswith(f"the {name}"):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return IntentResult("local",
+                    _ack(persona, f"Opening {name}.", f"Opening {name}, darling~!"),
+                    intent="open_app")
+            except Exception as e:
+                return IntentResult("local",
+                    _ack(persona, f"Couldn't open {name}.", f"Couldn't open {name}, sorry~."),
+                    intent="open_app")
+
+    # URL
+    if re.match(r"^(https?://|www\.)", low) or "." in low and " " not in low:
+        url = target if target.startswith("http") else f"https://{target}"
+        try:
+            subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return IntentResult("local",
+                _ack(persona, "Opening it.", "Opening it, darling~!"), intent="open_url")
+        except Exception:
+            return IntentResult("local",
+                _ack(persona, "Couldn't open that.", "Couldn't open that~."), intent="open_url")
+
+    # File path (exists?)
+    path = os.path.expanduser(target)
+    if os.path.exists(path):
+        try:
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return IntentResult("local",
+                _ack(persona, "Opening it.", "Opening it, darling~!"), intent="open_file")
+        except Exception:
+            pass
+    return IntentResult("local",
+        _ack(persona, f"I'm not sure how to open {target}.", f"Not sure how to open {target}, darling."),
+        intent="open_unknown")
+
+
+def _intent_volume(text: str, persona: str) -> "IntentResult | None":
+    if re.search(r"\bvolume up\b|\blouder\b|\bturn (it|the volume) up\b", text):
+        rc, _ = _run([PLAYERCTL, "volume", "0.1+"])
+        return IntentResult("local",
+            _ack(persona, "Louder.", "Turning it up~!"), intent="volume_up")
+    if re.search(r"\bvolume down\b|\bquieter\b|\bsofter\b|\bturn (it|the volume) down\b", text):
+        rc, _ = _run([PLAYERCTL, "volume", "0.1-"])
+        return IntentResult("local",
+            _ack(persona, "Quieter.", "Turning it down~."), intent="volume_down")
+    if re.search(r"\bmute\b", text):
+        rc, _ = _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+        return IntentResult("local",
+            _ack(persona, "Toggled mute.", "Mute toggled~."), intent="mute")
+    return None
+
+
+def _intent_time(text: str, persona: str) -> "IntentResult | None":
+    if re.search(r"\bwhat time is it\b|\bwhat('s| is) the time\b|\bcurrent time\b", text):
+        from datetime import datetime
+        now = datetime.now().strftime("%I:%M %p")
+        return IntentResult("local",
+            _ack(persona, f"It's {now}.", f"It's {now}, darling~."), intent="time")
+    if re.search(r"\bwhat('s| is) (the |today's )?date\b|\bwhat day is (it|today)\b", text):
+        from datetime import datetime
+        today = datetime.now().strftime("%A, %B %d")
+        return IntentResult("local",
+            _ack(persona, f"Today is {today}.", f"It's {today}, darling~."), intent="date")
+    return None
+
+
+# ── Agent delegation (complex tasks) ─────────────────────
+
+_AGENT_TRIGGERS = re.compile(
+    r"\b(write|create|make|build|fix|debug|refactor|review|explain|analyze|analyse|"
+    r"search for|find out|research|summarize|summarise|read the file|check the|"
+    r"run the|execute|install|update the code|write a script|write code)\b",
+    re.IGNORECASE,
+)
+
+
+def _intent_agent(text: str, persona: str) -> "IntentResult | None":
+    """Delegate complex coding/research tasks to the pi agent (background)."""
+    if not _AGENT_TRIGGERS.search(text):
+        return None
+    if not os.path.isfile(PI_BIN):
+        return None
+    # Fire pi in the background with the task; don't block the voice loop
+    try:
+        log_path = f"/tmp/starlight_agent_task_{os.getpid()}.log"
+        with open(log_path, "w") as lf:
+            subprocess.Popen(
+                [PI_BIN, "--print", text],
+                stdout=lf, stderr=subprocess.STDOUT,
+                cwd=os.path.expanduser("~"),
+            )
+        return IntentResult("agent",
+            _ack(persona,
+                 "On it. I've handed that to my agent — I'll have an answer soon.",
+                 "Ooh, a real task! I've sent it to my agent, darling~ Give me a moment."),
+            detail=log_path, intent="agent_task")
+    except Exception as e:
+        logger.warning(f"[INTENT] agent delegation failed: {e}")
+        return None
+
+
+# ── Router ───────────────────────────────────────────────
+
+def route_intent(transcript: str, persona: str) -> "IntentResult | None":
+    """Route a transcript to a local action, an agent, or None (→ LLM).
+
+    Order matters: playback/open/volume/time are precise imperative patterns;
+    agent delegation is broader and only fires for clear task verbs.
+    """
+    if not transcript:
+        return None
+    text = transcript.strip().lower()
+    # Strip leading wake word
+    for wake in ("moonlight", "zero two"):
+        if text.startswith(wake):
+            text = text[len(wake):].strip(" ,.!")
+            break
+    if not text:
+        return None
+
+    for handler in (_intent_playback, _intent_open, _intent_volume, _intent_time):
+        try:
+            res = handler(text, persona)
+            if res:
+                logger.info(f"[INTENT] {res.intent} -> local: {res.reply!r}")
+                return res
+        except Exception as e:
+            logger.warning(f"[INTENT] handler error: {e}")
+
+    # Agent delegation for complex tasks
+    try:
+        res = _intent_agent(text, persona)
+        if res:
+            logger.info(f"[INTENT] agent task -> {res.detail}")
+            return res
+    except Exception as e:
+        logger.warning(f"[INTENT] agent error: {e}")
+
+    return None

@@ -654,6 +654,37 @@ class VoiceLoop:
             result["total_latency"] = round(time.time() - self._loop_t0, 3)
             return result
 
+        # ── Phase 1d: Intent router (local actions + agent delegation) ──
+        # Imperative commands (play/pause/open/volume/time) execute locally in
+        # <200ms; complex tasks go to the pi agent. Neither touches the LLM.
+        try:
+            from intent_router import route_intent
+            intent_res = route_intent(transcript, persona)
+        except Exception as e:
+            logger.warning(f"[INTENT] router error: {e}")
+            intent_res = None
+        if intent_res and intent_res.action in ("local", "agent"):
+            self._timeline("intent", {"intent": intent_res.intent, "action": intent_res.action})
+            result["response"] = intent_res.reply
+            result["intent"] = intent_res.intent
+            turn_id = tts_begin_turn()
+            if pipeline:
+                pipeline.set_tts_playing(True)
+            try:
+                tts_speak(intent_res.reply, voice, turn_id=turn_id)
+            except Exception as e:
+                logger.error(f"[TTS] intent-reply speak failed: {e}")
+            if pipeline:
+                pipeline.set_tts_playing(False)
+            history = self.conversation_history.get(persona, [])
+            history.append({"role": "user", "content": transcript})
+            history.append({"role": "assistant", "content": intent_res.reply})
+            self.conversation_history[persona] = history
+            self._timeline("loop_complete")
+            result["timeline"] = self.timeline
+            result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            return result
+
         # ── Phase 2: LLM ─────────────────────────────────
         self._timeline("llm_start")
         # TTS is always resident — no juggler wake needed
