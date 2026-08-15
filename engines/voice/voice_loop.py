@@ -419,6 +419,18 @@ class VoiceLoop:
         self._timeline("llm_start")
         # TTS is always resident — no juggler wake needed
         
+        # Preload TTS voice IN PARALLEL with LLM (saves ~3s on cold voice swap)
+        import threading
+        preload_done = threading.Event()
+        def _preload_tts():
+            try:
+                tts_preload(voice)
+            except Exception as e:
+                logger.warning(f"[TTS] preload failed: {e}")
+            finally:
+                preload_done.set()
+        threading.Thread(target=_preload_tts, daemon=True).start()
+        
         history = self.conversation_history.get(persona, [])
         
         try:
@@ -451,8 +463,8 @@ class VoiceLoop:
         # ── Phase 3: TTS ─────────────────────────────────
         self._timeline("tts_start", {"voice": voice, "sentences": len(sentences)})
         
-        # Preload voice
-        tts_preload(voice)
+        # Wait for parallel preload to finish (should be done by now if LLM took >2s)
+        preload_done.wait(timeout=10)
         self._timeline("tts_voice_loaded", {"voice": voice})
         
         # Tell pipeline TTS is playing (for barge-in + AEC)
