@@ -9,6 +9,10 @@ import * as THREE from "three";
 import { useEngine } from "../store/useEngine";
 import Core from "./Core";
 import Rings from "./Rings";
+import WireShell from "./WireShell";
+import ArcSegments from "./ArcSegments";
+import DataOrbiters from "./DataOrbiters";
+import ProjectionCone from "./ProjectionCone";
 import ParticleField from "./ParticleField";
 import WaveformRing from "./WaveformRing";
 import MicRipples from "./MicRipples";
@@ -116,11 +120,15 @@ export default function HoloCanvas({ dimmed = false }: { dimmed?: boolean }) {
       <Suspense fallback={null}>
         <CameraRig />
         <Core />
+        <WireShell />
         <Rings />
+        <ArcSegments />
+        <DataOrbiters />
         <WaveformRing />
         <MicRipples />
         <Shockwave />
         <ParticleField />
+        <ProjectionCone />
         <HexGrid />
       </Suspense>
     </Canvas>
