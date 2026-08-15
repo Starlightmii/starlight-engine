@@ -270,7 +270,12 @@ def gpu_status():
 
 def voice_start():
     """Start the voice loop service + ensure all GPU services are up."""
-    # Fix mic gain first (ensure 56%)
+    # Fix mic default source (must be the mic input, NOT the monitor!)
+    r = subprocess.run(
+        ["pactl", "set-default-source", "alsa_input.pci-0000_00_1f.3.analog-stereo"],
+        capture_output=True, text=True, timeout=5
+    )
+    # Fix mic gain (ensure 56%)
     r = subprocess.run(
         ["pactl", "set-source-volume", "alsa_input.pci-0000_00_1f.3.analog-stereo", "56%"],
         capture_output=True, text=True, timeout=5

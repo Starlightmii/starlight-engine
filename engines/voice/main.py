@@ -317,8 +317,17 @@ class VoicePipeline:
 
     def set_tts_playing(self, playing: bool):
         """Tell pipeline TTS is playing (for barge-in + AEC reference)."""
-        if not playing and self.barge_in.is_playing:
-            self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
+        if playing:
+            # Cancel any in-progress command recording — TTS echo would be captured
+            if self.cmd_buf.is_recording:
+                logger.info("[PIPELINE] TTS started, cancelling command buffer (echo prevention)")
+                self.cmd_buf.cancel()
+            if self.post_wake:
+                self.post_wake = False
+                logger.info("[PIPELINE] Reset post_wake (TTS starting)")
+        else:
+            if self.barge_in.is_playing:
+                self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
         self.barge_in.set_playing(playing)
 
     def feed_tts_reference(self, tts_chunk: np.ndarray):

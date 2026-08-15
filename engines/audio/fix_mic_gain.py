@@ -107,26 +107,40 @@ def set_via_pactl():
         return False, "pactl not available"
 
     sources = []
+    mic_source = None
     for line in out.split("\n"):
         if not line.strip():
             continue
         parts = line.split("\t")
         if len(parts) >= 2:
-            sources.append(parts[1])
+            src_name = parts[1]
+            sources.append(src_name)
+            # Find the actual mic input (not .monitor)
+            if ".monitor" not in src_name and "input" in src_name:
+                mic_source = src_name
 
     if not sources:
         return False, "no pulse sources"
 
+    # Set volume on the mic input only (skip monitor sources)
     target = f"{TARGET_PCT}%"
     for src in sources:
-        # Try setting as default + volume
-        run(f"pactl set-source-volume {src} {target}", timeout=5)
-        log.info(f"pactl set-source-volume '{src}' to {target} OK")
+        if ".monitor" not in src:
+            run(f"pactl set-source-volume {src} {target}", timeout=5)
+            log.info(f"pactl set-source-volume '{src}' to {target} OK")
 
-    # Set default source
-    if sources:
-        run(f"pactl set-default-source {sources[0]}", timeout=5)
-    return True, f"pactl adjusted {len(sources)} source(s) to {target}"
+    # Set default source to the MIC INPUT (not the monitor!)
+    if mic_source:
+        run(f"pactl set-default-source {mic_source}", timeout=5)
+        log.info(f"pactl set-default-source '{mic_source}' OK")
+    elif sources:
+        # Fallback: use first non-monitor source
+        non_monitor = [s for s in sources if ".monitor" not in s]
+        if non_monitor:
+            run(f"pactl set-default-source {non_monitor[0]}", timeout=5)
+            log.info(f"pactl set-default-source '{non_monitor[0]}' OK")
+
+    return True, f"pactl adjusted mic to {target}, default={mic_source or 'fallback'}"
 
 
 def main():
