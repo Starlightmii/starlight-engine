@@ -317,6 +317,16 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
 
 def tts_speak(text: str, voice: str) -> dict:
     """Send text to TTS /say endpoint — plays directly to speakers."""
+    # Clear any stale STOP_PLAYBACK flag from previous barge-in
+    try:
+        resume_req = urllib.request.Request(
+            f"{TTS_BASE}/resume", data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        urllib.request.urlopen(resume_req, timeout=3)
+    except Exception:
+        pass
+    
     payload = json.dumps({"text": text, "voice": voice}).encode()
     req = urllib.request.Request(
         f"{TTS_BASE}/say",
