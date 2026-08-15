@@ -21,6 +21,8 @@ export default function App() {
 
   useEffect(() => {
     startEngineSocket();
+    // debug hook — lets verification scripts / DEBUG mode poke the store
+    (window as unknown as Record<string, unknown>).__holo = useEngine;
     return () => stopEngineSocket();
   }, []);
 
