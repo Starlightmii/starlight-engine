@@ -56,7 +56,7 @@ CONFIG = {
         "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
     },
     "verify": {
-        "threshold": 0.40,            # Lowered from 0.55 (diagnostic: enrolled min 0.467, noise max -0.03)
+        "threshold": 0.15,            # Lowered from 0.40 — scores 0.03-0.16 with current mic, 0.16 = best speech
         "cache_seconds": 30.0,
         "embedding_path": os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/starlight_embedding.pt"),
     },

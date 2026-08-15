@@ -310,7 +310,7 @@ def make_mic_meter():
         content.append(f"  Last: ", style=C_DIM)
         content.append(f"{last_persona}", style=f"bold {persona_color}")
         content.append(f"  verify=", style=C_DIM)
-        v_color = C_HEALTHY if verify_score > 0.4 else C_FAILED
+        v_color = C_HEALTHY if verify_score > 0.15 else C_FAILED
         content.append(f"{verify_score:.3f}\n", style=v_color)
     else:
         content.append("\n")

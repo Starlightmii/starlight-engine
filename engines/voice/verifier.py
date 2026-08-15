@@ -109,6 +109,12 @@ class SpeakerVerifier:
             else:
                 audio_f32 = audio.astype(np.float32)
 
+            # Minimum audio energy check — skip verify if recording is too quiet
+            rms = float(np.sqrt(np.mean(audio_f32 ** 2)))
+            if rms < 0.01:
+                logger.warning(f"[VERIFY] Audio too quiet (rms={rms:.4f}), skipping verification")
+                return {"verified": False, "score": 0.0, "cached": False, "mode": "too_quiet"}
+
             tensor = torch.from_numpy(audio_f32).unsqueeze(0)
             embedding = self.classifier.encode_batch(tensor).squeeze()
 
