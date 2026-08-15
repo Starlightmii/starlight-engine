@@ -336,8 +336,8 @@ def make_mic_meter():
     content.append("  Wake:\n", style=C_DIM)
     for name in WAKE_MODELS:
         score = wake_scores.get(name, 0)
-        # Thresholds: moonlight=0.4, zero_two=0.3 (lowered — model undertrained)
-        threshold = 0.3 if name == "zero_two" else 0.4
+        # Thresholds: both 0.3 (matched to source CONFIG)
+        threshold = 0.3
         # Score bar (0 to 1.0)
         score_norm = min(float(score) / 1.0, 1.0) if score else 0
         sw = 25
