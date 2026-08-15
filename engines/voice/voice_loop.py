@@ -267,6 +267,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         url = LLM_LOCAL_URL
         model = "MiniCPM5-1B"
     else:
+        # both or omni — try cloud, fallback to local on error
         url = LLM_OMNI_URL
         model = "alive"
     
@@ -296,7 +297,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     )
     
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=8 if mode != "local" else 60) as resp:
             import re as _re
             buffer = ""
             for line in resp:
