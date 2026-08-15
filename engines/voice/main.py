@@ -50,7 +50,7 @@ CONFIG = {
         "speech_confidence": 0.5,
     },
     "wake": {
-        "threshold": {"moonlight": 0.4, "zero_two": 0.3},  # per-word ONNX thresholds (zero_two lowered — model undertrained)
+        "threshold": {"moonlight": 0.3, "zero_two": 0.3},  # both 0.3 — mic at 30% gain
         "consecutive_frames": 1,  # single hit enough (ONNX discrimination is strong)
         "cooldown": 3.0,  # 3s cooldown between triggers
         "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
@@ -209,14 +209,14 @@ class VoicePipeline:
         # Play ack backchannel (disabled — causes unwanted beep before TTS)
         # self._play_ack(persona)
 
-        # Start no-speech timeout: if no speech in 8s, cancel command buffer
+        # Start no-speech timeout: if no speech in 5s, cancel command buffer
         def _no_speech_timeout():
-            time.sleep(8.0)
+            time.sleep(5.0)
             if self.cmd_buf.is_recording and self.post_wake:
                 # Check if any speech was detected
                 if not self.vad.is_speaking and self.cmd_buf.total_samples > 0:
                     # No speech detected — auto-stop with whatever we have
-                    logger.warning("[PIPELINE] No speech detected within 8s, auto-stopping command buffer")
+                    logger.warning("[PIPELINE] No speech detected within 5s, auto-stopping command buffer")
                     if self.cmd_buf.is_recording:
                         self.cmd_buf.stop()
                     elif self.post_wake:

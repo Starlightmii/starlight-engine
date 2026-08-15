@@ -410,6 +410,15 @@ class VoiceLoop:
             self._timeline("asr_empty", {"error": "no transcript"})
             return result
         
+        # ── Filter: reject tiny/noise transcripts ────────
+        transcript_clean = transcript.strip().lower()
+        NOISE_WORDS = {"huh", "uh", "ah", "oh", "um", "hmm", "hm", "heh", "eh", "huh.", "uh.", "ah.", "oh.", "um.", "hmm.", "hm.", "the ahi", "sam and jhk", "simon hk", "saman jk"}
+        # Reject if transcript is 1-2 characters or a known noise word
+        if len(transcript_clean) <= 2 or transcript_clean in NOISE_WORDS:
+            logger.info(f"[ASR] Rejecting noise transcript: '{transcript}'")
+            self._timeline("asr_noise", {"transcript": transcript})
+            return result
+        
         # ── Phase 1b: Persona override from transcript ────
         transcript_lower = transcript.lower()
         if any(kw in transcript_lower for kw in ["zero two", "zero2", "002", "zero to", "darling"]):
