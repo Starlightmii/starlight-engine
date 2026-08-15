@@ -209,14 +209,14 @@ class VoicePipeline:
         # Play ack backchannel
         self._play_ack(persona)
 
-        # Start no-speech timeout: if no speech in 5s, cancel command buffer
+        # Start no-speech timeout: if no speech in 8s, cancel command buffer
         def _no_speech_timeout():
-            time.sleep(5.0)
+            time.sleep(8.0)
             if self.cmd_buf.is_recording and self.post_wake:
                 # Check if any speech was detected
                 if not self.vad.is_speaking and self.cmd_buf.total_samples > 0:
                     # No speech detected — auto-stop with whatever we have
-                    logger.warning("[PIPELINE] No speech detected within 5s, auto-stopping command buffer")
+                    logger.warning("[PIPELINE] No speech detected within 8s, auto-stopping command buffer")
                     if self.cmd_buf.is_recording:
                         self.cmd_buf.stop()
                     elif self.post_wake:
