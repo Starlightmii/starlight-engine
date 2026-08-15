@@ -137,6 +137,11 @@ interface EngineStore {
   mode: AvatarMode;
   setMode: (m: AvatarMode) => void;
 
+  // engine health (from /health 1s)
+  engineUp: boolean;
+  engineUptimeS: number | null;
+  setEngineHealth: (up: boolean, uptimeS: number | null) => void;
+
   // audio
   audioLevel: number;
   audioHistory: number[]; // 64-sample ring for waveform ring
@@ -228,6 +233,10 @@ export const useEngine = create<EngineStore>((set, get) => ({
 
   mode: "idle",
   setMode: (m) => set({ mode: m }),
+
+  engineUp: true,
+  engineUptimeS: null,
+  setEngineHealth: (up, uptimeS) => set({ engineUp: up, engineUptimeS: uptimeS }),
 
   audioLevel: 0,
   audioHistory: new Array(64).fill(0),

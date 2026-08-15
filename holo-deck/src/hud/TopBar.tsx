@@ -9,6 +9,14 @@ import { useDataTick } from "./primitives";
 
 const BOOT_HASH = "3f616a7"; // last engine commit — wake UX fix
 
+function formatUptime(s: number): string {
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${h}h${m.toString().padStart(2, "0")}`;
+}
+
 const MODE_META: Record<string, { label: string; color: string }> = {
   idle: { label: "STANDBY", color: "var(--text-dim)" },
   listening: { label: "LISTENING", color: "#60a5fa" },
@@ -30,6 +38,8 @@ export default function TopBar() {
   const conn = useEngine((s) => s.conn);
   const mode = useEngine((s) => s.mode);
   const toggles = useEngine((s) => s.toggles);
+  const engineUp = useEngine((s) => s.engineUp);
+  const engineUptimeS = useEngine((s) => s.engineUptimeS);
   const clock = useClock();
   const tok = PERSONA_TOKENS[persona];
   const modeTick = useDataTick(mode, [mode]);
@@ -82,6 +92,17 @@ export default function TopBar() {
           }}
         >
           ● {conn.toUpperCase()}
+        </span>
+        <span
+          className="data tabular t3"
+          style={{ fontSize: 9, color: engineUp ? undefined : "var(--alert)" }}
+          title="engine uptime"
+        >
+          {engineUp && engineUptimeS != null
+            ? `ENG ${formatUptime(engineUptimeS)}`
+            : engineUp
+              ? "ENG —"
+              : "ENG DOWN"}
         </span>
       </div>
 

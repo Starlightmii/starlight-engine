@@ -125,13 +125,14 @@ function startPollers() {
     }, 200)
   );
 
-  // /health @ 1s — engine liveness
+  // /health @ 1s — engine liveness + uptime
   timers.push(
     setInterval(async () => {
-      const d = (await jget(`${ENGINE}/health`, 900)) as { status?: string } | null;
-      if (!d || d.status !== "ok") {
-        // engine down → mark dots accordingly via /status failure path
-      }
+      const d = (await jget(`${ENGINE}/health`, 900)) as
+        | { status?: string; uptime_s?: number }
+        | null;
+      const up = !!d && d.status === "ok";
+      useEngine.getState().setEngineHealth(up, up ? d!.uptime_s ?? null : null);
     }, 1000)
   );
 
