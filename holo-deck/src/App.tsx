@@ -17,6 +17,8 @@ import LatencyPanel from "./hud/LatencyPanel";
 import ControlsBar from "./hud/ControlsBar";
 import SettingsDrawer from "./hud/SettingsDrawer";
 import MemoryPanel from "./hud/MemoryPanel";
+import StageRail from "./hud/StageRail";
+import EmotionPanel from "./hud/EmotionPanel";
 import HoloCanvas from "./three/HoloCanvas";
 import WakeFlash from "./three/WakeFlash";
 import AsciiAvatar from "./ascii/AsciiAvatar";
@@ -109,6 +111,7 @@ export default function App() {
   return (
     <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>
       <div className="holo-grid-bg" />
+      <div className="holo-core-glow" />
       <BootSequence />
       <TopBar />
 
@@ -117,6 +120,7 @@ export default function App() {
         {booted && <HoloCanvas dimmed={showAscii} />}
         {showAscii && <AsciiAvatar />}
         <WakeFlash />
+        {!showAscii && <StageRail />}
 
         {/* left column: Vitals + WakeMeter */}
         <div
@@ -135,6 +139,7 @@ export default function App() {
         >
           <div style={{ pointerEvents: "auto" }}><VitalsPanel /></div>
           <div style={{ pointerEvents: "auto" }}><WakeMeter /></div>
+          <div style={{ pointerEvents: "auto" }}><EmotionPanel /></div>
         </div>
 
         {/* right column: Transcript + Ticker + Latency */}
