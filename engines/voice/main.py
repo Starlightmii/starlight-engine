@@ -313,7 +313,7 @@ class VoicePipeline:
                 if recent:
                     audio = np.concatenate(recent)
                     recent_rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
-                if not self.vad.is_speaking and recent_rms < 0.01:
+                if not self.vad.is_speaking and recent_rms < 0.06:
                     logger.warning("[PIPELINE] No speech in last 5s, auto-stopping command buffer")
                     if self.cmd_buf.is_recording:
                         self.cmd_buf.stop()
@@ -354,14 +354,26 @@ class VoicePipeline:
             return
 
         # Quiet-audio short-circuit (2026-08-16): a false wake followed by pure
-        # silence produces a long buffer of near-zero RMS. Transcribing it is
+        # silence produces a long buffer of near-ambient RMS. Transcribing it is
         # wasted work — detect it here and skip the voice loop entirely. The
         # fallback-ack logic below still answers a REAL wake with a short ack.
-        rms = 0.0
+        #
+        # Robust detector: count 100ms windows whose RMS exceeds the speech
+        # threshold. Real speech produces MANY consecutive above-threshold
+        # windows; ambient noise only produces isolated spikes. Require at least
+        # 5 above-threshold windows (>=0.5s of genuine speech energy).
+        # Room-calibrated: ambient floor 0.029-0.041 (56% gain), speech ~0.15,
+        # so 0.06 (1.5x ambient p90) cleanly separates them.
+        speech_windows = 0
         if len(audio):
-            rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
-        if rms < 0.004:
-            logger.info(f"[PIPELINE] Quiet audio (rms={rms:.4f}), skipping transcription")
+            audio_f = audio.astype(np.float32) / 32768.0
+            win = 1600  # 100ms at 16kHz
+            n_win = max(1, len(audio_f) // win)
+            wins = audio_f[: n_win * win].reshape(n_win, win)
+            win_rms = np.sqrt(np.mean(wins ** 2, axis=1))
+            speech_windows = int((win_rms > 0.06).sum())
+        if speech_windows < 5:
+            logger.info(f"[PIPELINE] Quiet audio ({speech_windows} speech-windows < 5), skipping transcription")
             self.live_asr.cancel()
             # Real wake (not a speculative conversation auto-trigger) → ack
             if not self._last_wake_was_conversation:
