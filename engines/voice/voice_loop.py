@@ -332,8 +332,56 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
             if buffer.strip():
                 yield buffer
     except Exception as e:
-        logger.warning(f"[LLM] streaming failed ({e}), falling back to non-streaming")
-        # Fallback: non-streaming
+        logger.warning(f"[LLM] streaming failed ({e})")
+        # If cloud failed and we're in both mode, try local streaming directly
+        if mode != "local":
+            logger.info("[LLM] Retrying with local MiniCPM5 streaming")
+            try:
+                local_req = urllib.request.Request(
+                    LLM_LOCAL_URL,
+                    data=json.dumps({
+                        "model": "MiniCPM5-1B",
+                        "messages": messages,
+                        "max_tokens": 300,
+                        "temperature": 0.7,
+                        "stream": True,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(local_req, timeout=60) as resp:
+                    import re as _re
+                    buffer = ""
+                    for line in resp:
+                        line = line.decode("utf-8").strip()
+                        if not line or line == "data: [DONE]":
+                            continue
+                        if line.startswith("data: "):
+                            try:
+                                chunk = json.loads(line[6:])
+                                delta = chunk["choices"][0].get("delta", {})
+                                text = delta.get("content", "")
+                                if text:
+                                    text = _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF]', '', text)
+                                    buffer += text
+                                    while buffer:
+                                        m = _re.search(r'[.!?。！？\n]', buffer)
+                                        if m:
+                                            sentence = buffer[:m.end()]
+                                            buffer = buffer[m.end():]
+                                            if sentence.strip():
+                                                yield sentence
+                                        else:
+                                            break
+                            except (json.JSONDecodeError, KeyError, IndexError):
+                                continue
+                    if buffer.strip():
+                        yield buffer
+                    return
+            except Exception as e2:
+                logger.error(f"[LLM] local streaming also failed: {e2}")
+        # Last resort: non-streaming
         from realtime_voice import llm_complete
         response = llm_complete(user_text, persona, max_tokens=200)
         if response:
