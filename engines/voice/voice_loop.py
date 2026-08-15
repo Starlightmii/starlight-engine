@@ -539,7 +539,7 @@ class VoiceLoop:
         voice = PERSONA_VOICES.get(persona, "qiqi")
         # T3: both qiqi+mi are resident (FP16, ~4.4GB total) — no swap OOM.
         # Zero Two speaks with Mi's voice as designed.
-        result = {"persona": persona, "voice": voice}
+        result: dict = {"persona": persona, "voice": voice}
         
         # ── Phase 1: ASR ──────────────────────────────────
         self._timeline("asr_start")
@@ -611,6 +611,37 @@ class VoiceLoop:
                 result["persona"] = persona
                 result["voice"] = voice
         
+        # ── Phase 1c: Fast-reply (instant local small-talk, no LLM) ──
+        # Google Live / GPT Voice pattern: trivial utterances get a canned
+        # in-persona reply in <100ms instead of a cloud round-trip.
+        try:
+            from fast_reply import match_fast_reply
+            fast = match_fast_reply(transcript, persona)
+        except Exception as e:
+            logger.warning(f"[FAST_REPLY] engine error: {e}")
+            fast = None
+        if fast:
+            self._timeline("fast_reply", {"response": fast})
+            result["response"] = fast
+            result["fast_reply"] = True
+            turn_id = tts_begin_turn()
+            if pipeline:
+                pipeline.set_tts_playing(True)
+            try:
+                tts_speak(fast, voice, turn_id=turn_id)
+            except Exception as e:
+                logger.error(f"[TTS] fast-reply speak failed: {e}")
+            if pipeline:
+                pipeline.set_tts_playing(False)
+            history = self.conversation_history.get(persona, [])
+            history.append({"role": "user", "content": transcript})
+            history.append({"role": "assistant", "content": fast})
+            self.conversation_history[persona] = history
+            self._timeline("loop_complete")
+            result["timeline"] = self.timeline
+            result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            return result
+
         # ── Phase 2: LLM ─────────────────────────────────
         self._timeline("llm_start")
         # TTS is always resident — no juggler wake needed
