@@ -236,22 +236,34 @@ def gpu_status():
 # ── Voice Loop Start/Stop ────────────────────────────────
 
 def voice_start():
-    """Start the voice loop service."""
+    """Start the voice loop service + ensure all GPU services are up."""
     # Fix mic gain first (ensure 56%)
     r = subprocess.run(
         ["pactl", "set-source-volume", "alsa_input.pci-0000_00_1f.3.analog-stereo", "56%"],
         capture_output=True, text=True, timeout=5
     )
     gain_status = "✓ mic gain 56%" if r.returncode == 0 else "⚠ mic gain failed"
-    
+
+    # Ensure GPU services are running (ASR + TTS + LLM)
+    gpu_started = []
+    for svc in GPU_SERVICES:
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", svc],
+            capture_output=True, text=True, timeout=5
+        )
+        if r.stdout.strip() != "active":
+            subprocess.run(["systemctl", "--user", "start", svc], capture_output=True, text=True, timeout=15)
+            gpu_started.append(svc)
+
+    # Start voice loop
     r = subprocess.run(
         ["systemctl", "--user", "start", "starlight-voice-loop"],
         capture_output=True, text=True, timeout=15
     )
     if r.returncode == 0:
-        # Also ensure GPU services are up
         save_state({**load_state(), "running": True, "gpu": "on"})
-        return f"✓ Voice loop started (background, always listening) [{gain_status}]"
+        gpu_msg = f" + started {','.join(gpu_started)}" if gpu_started else ""
+        return f"✓ Voice loop started (background, always listening) [{gain_status}{gpu_msg}]"
     return f"✗ Failed: {r.stderr}"
 
 
