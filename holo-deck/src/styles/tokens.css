@@ -1,10 +1,15 @@
-/* HOLO-DECK design tokens — JARVIS / ULTRON (§3) */
+/* HOLO-DECK design tokens — JARVIS / ULTRON (§3)
+ * Upgraded per FUI research: 3 signal tiers, corner brackets, segmented gauges,
+ * tabular numerals, technical grid, event-tied motion. All CSS-only (no GPU bloom).
+ */
 :root {
   --bg: #05070d;
-  --panel: rgba(10, 14, 26, 0.72);
+  --bg-grid: rgba(90, 130, 255, 0.035);
+  --panel: rgba(10, 14, 26, 0.66);
   --panel-border: rgba(120, 160, 255, 0.14);
   --text: #d7e0f2;
   --text-dim: #6b7a99;
+  --text-faint: #3d4a66;
   --ok: #34d399;
   --warn: #fbbf24;
   --alert: #ef4444;
@@ -26,6 +31,11 @@
     14px 100%,
     0 calc(100% - 14px)
   );
+
+  /* signal-tier opacities (FUI: mission-critical bright → tertiary faint) */
+  --t1: 1;
+  --t2: 0.72;
+  --t3: 0.42;
 }
 
 html[data-persona="zero_two"] {
@@ -51,7 +61,25 @@ body,
   font-family: var(--font-body);
 }
 
-/* micro-labels */
+/* technical grid backdrop — aligned readout substrate (FUI layout principle) */
+.holo-grid-bg {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image:
+    linear-gradient(var(--bg-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse at center, transparent 30%, #000 78%);
+}
+
+/* ── signal tiers ─────────────────────────────────────────────── */
+.t1 { opacity: var(--t1); }
+.t2 { opacity: var(--t2); }
+.t3 { opacity: var(--t3); }
+
+/* micro-labels — wide tracking only for short labels (FUI type rule) */
 .mlabel {
   font-family: var(--font-mono);
   font-size: 9px;
@@ -60,29 +88,12 @@ body,
   color: var(--text-dim);
 }
 
-/* angular panel */
-.holo-panel {
-  background: var(--panel);
-  border: 1px solid var(--panel-border);
-  clip-path: var(--clip-corner);
-  padding: 10px 12px;
-  backdrop-filter: blur(6px);
-  position: relative;
-}
-.holo-panel::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  clip-path: var(--clip-corner);
-  border: 1px solid color-mix(in srgb, var(--primary) 22%, transparent);
-  pointer-events: none;
-}
-
-/* thin glow border utility */
-.glow-border {
-  box-shadow:
-    0 0 8px color-mix(in srgb, var(--primary) 18%, transparent),
-    inset 0 0 12px rgba(0, 0, 0, 0.5);
+/* ── tabular numerals: kill jitter on live-updating readouts ──── */
+.data,
+.data-big,
+.tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
 }
 
 /* data readouts */
@@ -97,20 +108,66 @@ body,
   color: var(--highlight);
 }
 
-/* bars */
+/* ── angular panel + corner brackets (FUI shape language) ─────── */
+.holo-panel {
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  clip-path: var(--clip-corner);
+  padding: 10px 12px;
+  backdrop-filter: blur(6px);
+  position: relative;
+}
+/* inner persona-tinted hairline */
+.holo-panel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  clip-path: var(--clip-corner);
+  border: 1px solid color-mix(in srgb, var(--primary) 20%, transparent);
+  pointer-events: none;
+}
+/* corner brackets at the two square corners + edge ticks */
+.holo-panel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    /* top-left bracket */
+    linear-gradient(var(--primary), var(--primary)) 0 0 / 14px 1px,
+    linear-gradient(var(--primary), var(--primary)) 0 0 / 1px 14px,
+    /* bottom-right bracket */
+    linear-gradient(var(--primary), var(--primary)) 100% 100% / 14px 1px,
+    linear-gradient(var(--primary), var(--primary)) 100% 100% / 1px 14px;
+  background-repeat: no-repeat;
+  opacity: 0.85;
+}
+
+/* thin glow border utility */
+.glow-border {
+  box-shadow:
+    0 0 8px color-mix(in srgb, var(--primary) 18%, transparent),
+    inset 0 0 12px rgba(0, 0, 0, 0.5);
+}
+
+/* ── bars: segmented technical gauge (FUI linework) ───────────── */
 .bar-track {
   height: 6px;
   background: rgba(255, 255, 255, 0.06);
   clip-path: polygon(0 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
   overflow: hidden;
+  position: relative;
 }
 .bar-fill {
   height: 100%;
   background: linear-gradient(90deg, var(--secondary), var(--primary));
-  transition: width 120ms linear;
+  transition: width 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  /* segment the fill into gauge ticks */
+  -webkit-mask-image: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px);
+  mask-image: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px);
 }
 
-/* buttons */
+/* ── buttons ──────────────────────────────────────────────────── */
 .holo-btn {
   font-family: var(--font-mono);
   font-size: 10px;
@@ -135,11 +192,27 @@ body,
   background: color-mix(in srgb, var(--primary) 18%, transparent);
   box-shadow: 0 0 10px color-mix(in srgb, var(--primary) 30%, transparent);
 }
+/* keyboard focus ring (accessibility) */
+.holo-btn:focus-visible {
+  outline: 1px solid var(--highlight);
+  outline-offset: 2px;
+}
 
-/* scrollbars */
+/* ── scrollbars ───────────────────────────────────────────────── */
 ::-webkit-scrollbar {
   width: 4px;
 }
 ::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--primary) 30%, transparent);
+}
+
+/* ── reduced motion: respect user preference ──────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
 }

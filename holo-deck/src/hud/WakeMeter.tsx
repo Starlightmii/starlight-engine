@@ -1,9 +1,11 @@
 /**
  * WakeMeter — /debug/wake 5Hz: two horizontal bars moonlight/zero_two,
  * live score vs threshold + RMS readout; bar flashes on fire (§5).
+ * Upgraded: segmented gauges, threshold ticks, data-ticks, tabular numerals.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useEngine, PERSONA_TOKENS, type PersonaId } from "../store/useEngine";
+import { Panel, Gauge, useDataTick } from "./primitives";
 
 function WakeBar({ persona }: { persona: PersonaId }) {
   const score = useEngine((s) => s.wake.scores[persona] ?? 0);
@@ -21,9 +23,7 @@ function WakeBar({ persona }: { persona: PersonaId }) {
     }
   }, [fired, firedTs, persona]);
 
-  // bar scale: score 0..1 but thresholds are low — show 0..0.6 range for detail
-  const pct = Math.min(100, (score / 0.6) * 100);
-  const thPct = Math.min(100, (threshold / 0.6) * 100);
+  const nearThreshold = score >= threshold * 0.8;
 
   return (
     <div style={{ marginBottom: 8 }}>
@@ -32,60 +32,45 @@ function WakeBar({ persona }: { persona: PersonaId }) {
           {tok.name}
         </span>
         <span
-          className="data"
+          className="data tabular"
           style={{
             fontSize: 10,
-            color: flash ? tok.highlight : score >= threshold ? tok.primary : "var(--text-dim)",
+            color: flash ? tok.highlight : nearThreshold ? tok.primary : "var(--text-dim)",
           }}
         >
           {score.toFixed(3)} / {threshold.toFixed(2)}
         </span>
       </div>
-      <div className="bar-track" style={{ position: "relative", height: 8 }}>
-        <div
-          className="bar-fill"
-          style={{
-            width: `${pct}%`,
-            background: flash
-              ? `linear-gradient(90deg, ${tok.highlight}, #fff)`
-              : `linear-gradient(90deg, ${tok.secondary}, ${tok.primary})`,
-            boxShadow: flash ? `0 0 12px ${tok.primary}` : undefined,
-            transition: "width 90ms linear",
-          }}
-        />
-        {/* threshold tick */}
-        <div
-          style={{
-            position: "absolute",
-            left: `${thPct}%`,
-            top: -2,
-            bottom: -2,
-            width: 1,
-            background: "rgba(255,255,255,0.45)",
-          }}
-        />
-      </div>
+      <Gauge
+        value={score}
+        max={0.6}
+        threshold={threshold}
+        height={8}
+        color={
+          flash
+            ? `linear-gradient(90deg, ${tok.highlight}, #fff)`
+            : `linear-gradient(90deg, ${tok.secondary}, ${tok.primary})`
+        }
+      />
     </div>
   );
 }
 
 export default function WakeMeter() {
   const rms = useEngine((s) => s.wake.rms);
-  const rmsRef = useRef<HTMLSpanElement>(null);
+  const rmsTick = useDataTick(rms.toFixed(3), [rms.toFixed(3)]);
 
   return (
-    <div className="holo-panel" style={{ width: "100%" }}>
-      <div
-        className="mlabel"
-        style={{ color: "var(--primary)", marginBottom: 8, display: "flex", justifyContent: "space-between" }}
-      >
-        <span>▸ WAKE DETECTORS</span>
-        <span ref={rmsRef} style={{ color: "var(--text-dim)" }}>
+    <Panel
+      title="WAKE DETECTORS"
+      right={
+        <span className={`data tabular t3 ${rmsTick ? "data-tick" : ""}`} style={{ fontSize: 9 }}>
           RMS {rms.toFixed(4)}
         </span>
-      </div>
+      }
+    >
       <WakeBar persona="moonlight" />
       <WakeBar persona="zero_two" />
-    </div>
+    </Panel>
   );
 }

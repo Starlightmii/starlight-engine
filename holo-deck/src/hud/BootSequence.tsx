@@ -63,7 +63,7 @@ export default function BootSequence() {
         {lines.map((l, idx) => (
           <div
             key={idx}
-            className="data"
+            className={`data row-in ${l.includes("OK") ? "" : "t1"}`}
             style={{
               fontSize: 12,
               lineHeight: 1.9,
@@ -72,7 +72,7 @@ export default function BootSequence() {
             }}
           >
             {l}
-            {idx === lines.length - 1 && <span style={{ color: "var(--primary)" }}>▊</span>}
+            {idx === lines.length - 1 && <span className="cursor-blink" style={{ color: "var(--primary)" }}>▊</span>}
           </div>
         ))}
         <div className="bar-track" style={{ marginTop: 20 }}>

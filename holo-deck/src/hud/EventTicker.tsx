@@ -1,7 +1,9 @@
 /**
  * EventTicker — last 20 events, timestamp + colored icon per §2.2.
+ * Upgraded: row-in animation on new events, signal tiers, tabular timestamps.
  */
 import { useEngine } from "../store/useEngine";
+import { Panel } from "./primitives";
 
 const ICONS: Record<string, { icon: string; color: string }> = {
   WakeDetected: { icon: "◉", color: "var(--primary)" },
@@ -24,25 +26,36 @@ const ICONS: Record<string, { icon: string; color: string }> = {
   ASRTimeout: { icon: "⏱", color: "var(--warn)" },
   VoiceLoopComplete: { icon: "✓", color: "var(--ok)" },
   SilenceDetected: { icon: "◌", color: "var(--text-dim)" },
-  audio_level: { icon: "∿", color: "var(--text-dim)" },
-  avatar_state: { icon: "☾", color: "var(--text-dim)" },
   ToggleChanged: { icon: "⚙", color: "var(--warn)" },
+};
+
+// alerts get tier 1; routine flow tier 2; noise tier 3
+const TIER: Record<string, string> = {
+  SpeakerRejected: "t1",
+  UserInterrupted: "t1",
+  ASRTimeout: "t1",
+  WakeDetected: "t1",
+  VoiceLoopComplete: "t1",
 };
 
 export default function EventTicker() {
   const events = useEngine((s) => s.events);
-  // hide high-frequency noise from the ticker, keep meaningful ones
-  const visible = events.filter((e) => !["audio_level", "avatar_state", "_keepalive"].includes(e.event));
+  const visible = events
+    .filter((e) => !["audio_level", "avatar_state", "_keepalive"].includes(e.event))
+    .slice(-20);
 
   return (
-    <div className="holo-panel" style={{ width: "100%", flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
-      <div className="mlabel" style={{ color: "var(--primary)", marginBottom: 6 }}>
-        ▸ EVENT TICKER
-      </div>
+    <Panel
+      title="EVENT TICKER"
+      style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}
+      right={<span className="data tabular t3" style={{ fontSize: 8 }}>{visible.length}/20</span>}
+    >
       <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column-reverse", minHeight: 0 }}>
         <div>
-          {visible.slice(-20).map((e, i) => {
+          {visible.map((e, i) => {
             const meta = ICONS[e.event] ?? { icon: "·", color: "var(--text-dim)" };
+            const tier = TIER[e.event] ?? "t2";
+            const isNewest = i === visible.length - 1;
             const detail = Object.entries(e)
               .filter(([k]) => !["event", "ts", "src"].includes(k))
               .map(([k, v]) => `${k}=${typeof v === "number" ? (k === "score" || k === "confidence" ? Number(v).toFixed(2) : v) : String(v).slice(0, 24)}`)
@@ -51,20 +64,20 @@ export default function EventTicker() {
             return (
               <div
                 key={`${e.ts}-${i}`}
-                className="data"
+                className={`data ${tier} ${isNewest ? "row-in" : ""}`}
                 style={{ fontSize: 9.5, lineHeight: 1.85, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
               >
-                <span style={{ color: "var(--text-dim)" }}>
+                <span className="tabular" style={{ color: "var(--text-faint)" }}>
                   {new Date(e.ts * 1000).toLocaleTimeString("en-GB", { hour12: false })}
                 </span>{" "}
                 <span style={{ color: meta.color }}>{meta.icon}</span>{" "}
                 <span style={{ color: meta.color }}>{e.event}</span>{" "}
-                <span style={{ color: "var(--text-dim)" }}>{detail}</span>
+                <span className="t3">{detail}</span>
               </div>
             );
           })}
         </div>
       </div>
-    </div>
+    </Panel>
   );
 }
