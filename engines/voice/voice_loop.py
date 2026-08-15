@@ -219,6 +219,14 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
         system_prompt += " " + emotion_prompt_addendum(persona, user_text)
     except Exception:
         pass
+    # Memory vault: inject the persona's real identity + history
+    try:
+        from memory_vault import identity_prompt_addendum
+        addendum = identity_prompt_addendum(persona)
+        if addendum:
+            system_prompt += "\n\n" + addendum
+    except Exception:
+        pass
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
@@ -282,6 +290,14 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     try:
         from emotion_lexicon import emotion_prompt_addendum
         system_prompt += " " + emotion_prompt_addendum(persona, user_text)
+    except Exception:
+        pass
+    # Memory vault: inject the persona's real identity + history
+    try:
+        from memory_vault import identity_prompt_addendum
+        addendum = identity_prompt_addendum(persona)
+        if addendum:
+            system_prompt += "\n\n" + addendum
     except Exception:
         pass
 
