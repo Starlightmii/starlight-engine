@@ -421,23 +421,30 @@ def _kokoro_emergency(text: str, voice: str) -> dict:
         return {"status": "error", "voice": voice, "error": f"both engines down: {e}"}
 
 
-def tts_speak(text: str, voice: str) -> dict:
+def tts_begin_turn() -> int:
+    """Start a new TTS turn: flush queued audio from any previous turn and get
+    a turn id. All /say calls this turn carry the id; if a newer turn begins
+    (barge-in), the server discards this turn's remaining sentences."""
+    try:
+        req = urllib.request.Request(
+            f"{TTS_BASE}/begin_turn", data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return int(json.loads(resp.read()).get("turn_id", 0))
+    except Exception:
+        return 0  # server without turn support → ungated (backward compatible)
+
+
+def tts_speak(text: str, voice: str, turn_id: "int | None" = None) -> dict:
     """Send text to TTS /say endpoint — plays directly to speakers.
 
     Primary: GPT-SoVITS :9880 (qiqi/mi). On HTTPError: qiqi fallback.
     On connection failure (:9880 down): T6 Kokoro emergency-only fallback.
+    turn_id: gates this sentence to the current turn (stale → discarded).
     """
-    # Clear any stale STOP_PLAYBACK flag from previous barge-in
-    try:
-        resume_req = urllib.request.Request(
-            f"{TTS_BASE}/resume", data=b"{}",
-            headers={"Content-Type": "application/json"}, method="POST",
-        )
-        urllib.request.urlopen(resume_req, timeout=3)
-    except Exception:
-        pass
-    
-    payload = json.dumps({"text": text, "voice": voice, "streaming_mode": False, "play": True}).encode()
+    payload = json.dumps({"text": text, "voice": voice, "streaming_mode": False,
+                          "play": True, "turn_id": turn_id}).encode()
     req = urllib.request.Request(
         f"{TTS_BASE}/say",
         data=payload,
@@ -451,7 +458,8 @@ def tts_speak(text: str, voice: str) -> dict:
         logger.warning(f"[TTS] /say {voice} failed (HTTP {e.code}), trying qiqi fallback")
         # Voice swap OOM on 6GB GPU — fallback to qiqi
         if voice != "qiqi":
-            payload_fb = json.dumps({"text": text, "voice": "qiqi", "streaming_mode": False, "play": True}).encode()
+            payload_fb = json.dumps({"text": text, "voice": "qiqi", "streaming_mode": False,
+                                     "play": True, "turn_id": turn_id}).encode()
             req_fb = urllib.request.Request(
                 f"{TTS_BASE}/say",
                 data=payload_fb,
@@ -529,11 +537,8 @@ class VoiceLoop:
         
         self._loop_t0 = time.time()
         voice = PERSONA_VOICES.get(persona, "qiqi")
-        # On 6GB GPU, voice swap (qiqi→mi) causes OOM. Use qiqi for both personas
-        # until TTS server supports sequential unload+load.
-        if voice == "mi":
-            logger.info(f"[TTS] Using qiqi instead of mi (6GB VRAM swap OOM workaround)")
-            voice = "qiqi"
+        # T3: both qiqi+mi are resident (FP16, ~4.4GB total) — no swap OOM.
+        # Zero Two speaks with Mi's voice as designed.
         result = {"persona": persona, "voice": voice}
         
         # ── Phase 1: ASR ──────────────────────────────────
@@ -632,7 +637,13 @@ class VoiceLoop:
         # Wait for parallel preload to finish (should be done by now)
         preload_done.wait(timeout=10)
         self._timeline("tts_voice_loaded", {"voice": voice})
-        
+
+        # Turn gating: flush any leftover audio from a previous turn and claim
+        # a turn id. Stale sentences from a barged-in turn get discarded by the
+        # server, so they can't repeat before this reply.
+        turn_id = tts_begin_turn()
+        self._timeline("tts_turn_begin", {"turn_id": turn_id})
+
         # Tell pipeline TTS is playing (for barge-in + AEC)
         if pipeline:
             pipeline.set_tts_playing(True)
@@ -671,7 +682,7 @@ class VoiceLoop:
                         def _speak(s, idx):
                             self._timeline(f"tts_say_{idx}", {"text": s[:60]})
                             try:
-                                tts_result = tts_speak(s, voice)
+                                tts_result = tts_speak(s, voice, turn_id=turn_id)
                                 self._timeline(f"tts_done_{idx}", tts_result)
                             except Exception as e:
                                 logger.error(f"[TTS] sentence {idx} failed: {e}")
@@ -692,7 +703,7 @@ class VoiceLoop:
                         def _speak_last(s, idx):
                             self._timeline(f"tts_say_{idx}", {"text": s[:60]})
                             try:
-                                tts_result = tts_speak(s, voice)
+                                tts_result = tts_speak(s, voice, turn_id=turn_id)
                                 self._timeline(f"tts_done_{idx}", tts_result)
                             except Exception as e:
                                 logger.error(f"[TTS] last sentence failed: {e}")
@@ -725,7 +736,7 @@ class VoiceLoop:
                         continue
                     self._timeline(f"tts_say_{i}", {"text": sentence[:60]})
                     try:
-                        tts_result = tts_speak(sentence, voice)
+                        tts_result = tts_speak(sentence, voice, turn_id=turn_id)
                         self._timeline(f"tts_done_{i}", tts_result)
                     except Exception as e:
                         logger.error(f"[TTS] sentence {i} failed: {e}")
