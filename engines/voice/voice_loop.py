@@ -21,6 +21,7 @@ import struct
 import wave
 import re
 import urllib.request
+import urllib.error
 import numpy as np
 
 logger = logging.getLogger("moonlight.voice_loop")
@@ -323,8 +324,26 @@ def tts_speak(text: str, voice: str) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        logger.warning(f"[TTS] /say {voice} failed (HTTP {e.code}), trying qiqi fallback")
+        # Voice swap OOM on 6GB GPU — fallback to qiqi
+        if voice != "qiqi":
+            payload_fb = json.dumps({"text": text, "voice": "qiqi"}).encode()
+            req_fb = urllib.request.Request(
+                f"{TTS_BASE}/say",
+                data=payload_fb,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req_fb, timeout=30) as resp:
+                    return json.loads(resp.read())
+            except Exception:
+                pass
+        return {"status": "error", "voice": voice, "error": str(e)}
 
 
 def tts_preload(voice: str) -> dict:
