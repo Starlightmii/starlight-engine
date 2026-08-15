@@ -471,14 +471,61 @@ def handle_cli(action, *args):
         for r in results:
             print(r)
         print(f"\n  Check TUI (starlight voice ui) or events to see pipeline fire")
+    elif action == "tts":
+        # Toggle TTS on/off
+        sub = args[0] if args else ""
+        if sub == "on":
+            subprocess.run(["systemctl", "--user", "start", "moonlight-tts"], capture_output=True)
+            print("  ✓ TTS enabled (moonlight-tts started)")
+        elif sub == "off":
+            subprocess.run(["systemctl", "--user", "stop", "moonlight-tts"], capture_output=True)
+            print("  ✓ TTS disabled (moonlight-tts stopped)")
+        else:
+            r = subprocess.run(["systemctl", "--user", "is-active", "moonlight-tts"], capture_output=True, text=True)
+            print(f"  TTS: {r.stdout.strip()}")
+            print(f"  Usage: starlight voice tts <on|off>")
+    elif action == "asr":
+        # Toggle ASR on/off
+        sub = args[0] if args else ""
+        if sub == "on":
+            subprocess.run(["systemctl", "--user", "start", "starlight-asr"], capture_output=True)
+            print("  ✓ ASR enabled (starlight-asr started)")
+        elif sub == "off":
+            subprocess.run(["systemctl", "--user", "stop", "starlight-asr"], capture_output=True)
+            print("  ✓ ASR disabled (starlight-asr stopped)")
+        else:
+            r = subprocess.run(["systemctl", "--user", "is-active", "starlight-asr"], capture_output=True, text=True)
+            print(f"  ASR: {r.stdout.strip()}")
+            print(f"  Usage: starlight voice asr <on|off>")
+    elif action == "wake":
+        # Toggle wake detection on/off (disable = raise threshold to 1.0)
+        sub = args[0] if args else ""
+        import urllib.request
+        if sub == "off":
+            try:
+                req = urllib.request.Request("http://127.0.0.1:8760/config", data=json.dumps({"wake_enabled": False}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                urllib.request.urlopen(req, timeout=3)
+            except: pass
+            print("  ✓ Wake detection disabled (won't respond to wake words)")
+        elif sub == "on":
+            try:
+                req = urllib.request.Request("http://127.0.0.1:8760/config", data=json.dumps({"wake_enabled": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                urllib.request.urlopen(req, timeout=3)
+            except: pass
+            print("  ✓ Wake detection enabled")
+        else:
+            print(f"  Usage: starlight voice wake <on|off>")
     else:
-        print(f"  Usage: starlight voice <start|stop|status|mode|gpu|ui|test-wake>")
+        print(f"  Usage: starlight voice <start|stop|status|mode|gpu|tts|asr|wake|ui|test-wake>")
         print(f"  Actions:")
         print(f"    start    Start background voice loop (always listening)")
         print(f"    stop     Stop voice loop")
         print(f"    status   Show full pipeline status")
         print(f"    mode     Set/get LLM mode (both|local|omni)")
         print(f"    gpu      Load/unload GPU models (on|off)")
+        print(f"    tts      Enable/disable TTS (on|off)")
+        print(f"    asr      Enable/disable ASR (on|off)")
+        print(f"    wake     Enable/disable wake detection (on|off)")
         print(f"    ui       Launch beautiful live terminal dashboard")
 
 

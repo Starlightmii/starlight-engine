@@ -62,8 +62,8 @@ CONFIG = {
         "embedding_path": os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/starlight_embedding.pt"),
     },
     "barge_in": {
-        "rms_threshold": 0.08,          # Raised from 0.05 — TTS echo produces ~0.03-0.05 RMS
-        "rms_duration": 0.3,
+        "rms_threshold": 0.12,          # Raised from 0.08 — user's own echo was false-triggering barge-in
+        "rms_duration": 0.5,            # Needs 0.5s of loud audio (was 0.3s)
     },
     "command_buffer": {
         "max_duration": 30.0,
@@ -472,6 +472,15 @@ class DebugHandler(BaseHTTPRequestHandler):
             playing = body.get("playing", False)
             PIPELINE.set_tts_playing(playing)
             self._send_json(200, {"status": "ok", "playing": playing})
+        elif path == "/config":
+            # Toggle wake detection on/off
+            wake_enabled = body.get("wake_enabled", True)
+            if wake_enabled:
+                CONFIG["wake"]["threshold"] = {"moonlight": 0.3, "zero_two": 0.3}
+            else:
+                CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
+            PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+            self._send_json(200, {"status": "ok", "wake_enabled": wake_enabled, "threshold": CONFIG["wake"]["threshold"]})
 
         elif path == "/transcript":
             partial = body.get("text", "")

@@ -40,7 +40,7 @@ for name in ['nemo', 'pytorch_lightning', 'lhotse', 'omegaconf', 'hydra']:
     logging.getLogger(name).setLevel(logging.ERROR)
 
 SAMPLE_RATE = 16000
-LANGS = ['auto', 'en-US', 'hi-IN']
+LANGS = ['en-US', 'hi-IN']  # English first — user speaks 80% English, 20% Hindi. Skip 'auto' (hallucinates Chinese)
 
 # Admin state: "loaded" (model in memory, ready), "sleeping" (paused)
 ADMIN_STATE = "loaded"
@@ -62,7 +62,7 @@ def load_model():
     t0 = time.time()
     import torch
     from moonlight_asr_v2.listener import _apply_nemo_prompts_workaround
-    _apply_nemo_prompts_workaround(default_language="auto")
+    _apply_nemo_prompts_workaround(default_language="en-US")  # English first, not auto (was hallucinating Chinese)
     from nemo.collections.asr.models import ASRModel
     NEMO_PATH = os.path.realpath(os.path.expanduser(
         '~/.cache/huggingface/hub/models--nvidia--nemotron-3.5-asr-streaming-0.6b/'
