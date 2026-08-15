@@ -398,6 +398,23 @@ class VoiceLoop:
             self._timeline("asr_empty", {"error": "no transcript"})
             return result
         
+        # ── Phase 1b: Persona override from transcript ────
+        transcript_lower = transcript.lower()
+        if any(kw in transcript_lower for kw in ["zero two", "zero2", "002", "zero to", "darling"]):
+            if persona != "zero_two":
+                logger.info(f"[PERSONA] Switching moonlight→zero_two (transcript: '{transcript[:40]}')")
+                persona = "zero_two"
+                voice = PERSONA_VOICES.get(persona, "mi")
+                result["persona"] = persona
+                result["voice"] = voice
+        elif any(kw in transcript_lower for kw in ["moonlight", "moon lite", "moon light"]):
+            if persona != "moonlight":
+                logger.info(f"[PERSONA] Switching zero_two→moonlight (transcript: '{transcript[:40]}')")
+                persona = "moonlight"
+                voice = PERSONA_VOICES.get(persona, "qiqi")
+                result["persona"] = persona
+                result["voice"] = voice
+        
         # ── Phase 2: LLM ─────────────────────────────────
         self._timeline("llm_start")
         # TTS is always resident — no juggler wake needed

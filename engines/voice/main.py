@@ -50,7 +50,7 @@ CONFIG = {
         "speech_confidence": 0.5,
     },
     "wake": {
-        "threshold": {"moonlight": 0.4, "zero_two": 0.5},  # per-word ONNX thresholds
+        "threshold": {"moonlight": 0.4, "zero_two": 0.3},  # per-word ONNX thresholds (zero_two lowered — model undertrained)
         "consecutive_frames": 1,  # single hit enough (ONNX discrimination is strong)
         "cooldown": 3.0,  # 3s cooldown between triggers
         "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
