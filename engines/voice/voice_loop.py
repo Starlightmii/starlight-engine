@@ -487,6 +487,21 @@ def tts_wait_done(timeout: float = 60.0) -> bool:
     return False
 
 
+def tts_turn_aborted(turn_id: int) -> bool:
+    """Check whether our turn was invalidated (user barged in → /stop bumped it).
+
+    Streaming threads poll this between sentences so an interrupted reply stops
+    generating/sending immediately instead of wasting GPU and leaking tail audio.
+    Returns False on any error (fail-open: keep speaking if we can't tell)."""
+    try:
+        req = urllib.request.Request(f"{TTS_BASE}/turn", method="GET")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            current = int(json.loads(resp.read()).get("turn_id", turn_id))
+        return current != turn_id
+    except Exception:
+        return False
+
+
 def tts_speak(text: str, voice: str, turn_id: "int | None" = None) -> dict:
     """Send text to TTS /say endpoint — plays directly to speakers.
 
@@ -813,7 +828,19 @@ class VoiceLoop:
                 self._timeline("llm_start")
                 self._timeline("tts_start", {"voice": voice, "streaming": True})
                 
+                _last_abort_check = 0.0
                 for chunk in llm_stream(transcript, persona, conversation_history=history):
+                    # Barge-in abort (2026-08-16): if the user interrupted this
+                    # turn, /stop bumped the turn id — stop generating so we
+                    # don't waste GPU or leak tail sentences into the next reply.
+                    # Throttled to ~2 checks/sec to avoid HTTP spam.
+                    _now = time.time()
+                    if _now - _last_abort_check > 0.5:
+                        _last_abort_check = _now
+                        if tts_turn_aborted(turn_id):
+                            logger.info(f"[LLM] Turn {turn_id} aborted (barge-in), stopping stream")
+                            self._timeline("llm_aborted", {"turn_id": turn_id})
+                            break
                     sentence_buffer += chunk
                     all_text += chunk
                     # Check if we have a complete sentence

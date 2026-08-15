@@ -30,6 +30,7 @@ from command_buffer import CommandBuffer
 from semantic_vad import SemanticVAD
 from verifier import SpeakerVerifier
 from barge_in import BargeInController
+from backchannel import BackchannelPlayer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,9 +47,21 @@ CONFIG = {
     },
     "aec": {"enabled": True},
     "vad": {
-        "silence_threshold": 0.5,  # 0.5s of silence → stop recording (was 0.7s)
+        "silence_threshold": 0.9,  # 0.9s of silence → end of utterance (was 0.5s).
+                                   # ChatGPT-style: wait for the FULL thought; 0.5s
+                                   # cut users off mid-sentence at natural pauses.
         "speech_confidence": 0.35,  # Lowered from 0.5 — noisy room, detect more speech
         "semantic_vad_enabled": False,  # Disabled — blocks silence detection forever (no ASR partials during recording)
+    },
+    "backchannel": {
+        # ChatGPT Advanced Voice style: while the user speaks, she stays quiet
+        # and drops short engagement acks ("mm-hmm", "yeah") into their pauses —
+        # never talking over them, replying only after the full utterance.
+        "enabled": True,
+        "trigger_silence": 0.5,     # s of user pause before an ack plays
+        "cooldown": 4.0,            # min s between two backchannels
+        "max_per_utterance": 3,     # don't overdo it
+        "min_utterance": 2.0,       # only after user has spoken this long
     },
     "wake": {
         # zero_two lowered to 0.15 (2026-08-16): after mic gain fix (56%), live
@@ -121,6 +134,14 @@ class VoicePipeline:
         self.barge_in = BargeInController(
             rms_threshold=CONFIG["barge_in"]["rms_threshold"],
             rms_duration=CONFIG["barge_in"]["rms_duration"],
+        )
+        bc = CONFIG.get("backchannel", {})
+        self.backchannel = BackchannelPlayer(
+            enabled=bc.get("enabled", True),
+            trigger_silence=bc.get("trigger_silence", 0.5),
+            cooldown=bc.get("cooldown", 4.0),
+            max_per_utterance=bc.get("max_per_utterance", 3),
+            min_utterance=bc.get("min_utterance", 2.0),
         )
         self._tts_stop_time = 0  # track when TTS stopped (for post-TTS cooldown)
         self.tts_cooldown = 1.5  # seconds after TTS stops before wake resumes
@@ -212,7 +233,23 @@ class VoicePipeline:
 
                 # 5. Command buffer: add chunks while recording
                 if self.cmd_buf.is_recording:
-                    self.cmd_buf.add_chunk(clean_chunk)
+                    # ChatGPT-style backchannels: track user speech/pauses and
+                    # drop short engagement acks ("mm-hmm") into their pauses.
+                    chunk_dt = len(clean_chunk) / 16000.0
+                    if vad_state:
+                        self.backchannel.add_speech_time(chunk_dt)
+                    else:
+                        # User paused — maybe play an engagement ack.
+                        bc_voice = {"moonlight": "qiqi", "zero_two": "mi"}.get(
+                            self.last_wake_persona or "moonlight", "qiqi")
+                        self.backchannel.maybe_play(
+                            bc_voice, vad_result.get("silence_duration", 0.0))
+
+                    # While a backchannel ack plays, do NOT feed mic chunks into
+                    # the command buffer — the ack's speaker echo would otherwise
+                    # be transcribed by ASR as part of the user's command.
+                    if not self.backchannel.is_muted():
+                        self.cmd_buf.add_chunk(clean_chunk)
                 else:
                     # Not recording — keep the rolling pre-roll buffer fresh so
                     # speech spoken during/right-after the wake word is captured.
@@ -237,6 +274,7 @@ class VoicePipeline:
         self._pre_roll.clear()
         self.semantic_vad.reset()
         self.vad.reset()
+        self.backchannel.reset()  # fresh engagement-ack budget per utterance
 
         # Play ack backchannel (disabled — causes unwanted beep before TTS)
         # self._play_ack(persona)
@@ -355,15 +393,36 @@ class VoicePipeline:
         self.post_wake = False
 
     def _on_barge_in(self, event: dict):
-        """Handle user interruption during TTS."""
+        """Handle user interruption during TTS.
+
+        ChatGPT Advanced Voice behavior: when the user starts speaking while she
+        is talking, she cuts her own speech and IMMEDIATELY starts listening to
+        the user — no re-wake needed. The user's interrupted-utterance audio is
+        captured via the pre-roll + fresh command buffer.
+        """
         log_event("UserInterrupted", event)
-        # TODO: call TTS server POST /stop to halt playback
+        # Halt TTS playback (server /stop also invalidates the turn so stale
+        # tail sentences like a trailing "Hahaha!" get discarded).
         try:
             import requests
             requests.post("http://127.0.0.1:9880/stop", timeout=2)
-            logger.info("[PIPELINE] Sent /stop to TTS server")
+            logger.info("[PIPELINE] Sent /stop to TTS server (barge-in)")
         except Exception:
             pass
+
+        # Immediately start listening to the user (no re-wake).
+        # Mark TTS as stopped so cooldown/conversation timers reset cleanly.
+        self._tts_stop_time = time.time()
+        self.post_wake = True
+        self._last_wake_was_conversation = True
+        # Fresh command buffer seeded with pre-roll (captures the user's
+        # interrupting speech that started before/during the cut).
+        self.cmd_buf.start(pre_buffer=list(self._pre_roll))
+        self._pre_roll.clear()
+        self.semantic_vad.reset()
+        self.vad.reset()
+        self.backchannel.reset()
+        logger.info("[PIPELINE] Barge-in: cut TTS, now listening to user")
 
     def _play_ack(self, persona: str):
         """Play a random backchannel ack."""
