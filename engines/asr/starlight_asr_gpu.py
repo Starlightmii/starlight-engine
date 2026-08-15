@@ -149,6 +149,9 @@ def _latin_ratio(text):
 
 # High-frequency English words — used to tell real English apart from the
 # hi-IN model's Devanagari *transliteration* of English speech.
+# Expanded 2026-08-16 with voice-command vocabulary so real commands
+# ("open the file manager", "play some music") score high and can skip the
+# redundant hi-IN final pass (~0.3s saved on the 80% English case).
 _EN_WORDS = {
     "the", "a", "an", "is", "are", "was", "were", "be", "am", "i", "you", "he",
     "she", "it", "we", "they", "to", "of", "and", "or", "in", "on", "at", "for",
@@ -159,6 +162,22 @@ _EN_WORDS = {
     "good", "morning", "night", "time", "help", "want", "need", "like", "know",
     "get", "make", "go", "come", "see", "tell", "say", "said", "me", "so", "if",
     "there", "here", "now", "then", "very", "really", "just", "about", "okay",
+    # Voice-command actions
+    "open", "close", "play", "pause", "stop", "resume", "next", "previous",
+    "skip", "restart", "start", "run", "launch", "show", "hide", "search",
+    "find", "set", "turn", "switch", "toggle", "increase", "decrease", "raise",
+    "lower", "mute", "unmute", "shuffle", "repeat",
+    # Voice-command objects
+    "file", "files", "manager", "folder", "browser", "music", "song", "songs",
+    "track", "video", "volume", "sound", "app", "apps", "window", "settings",
+    "terminal", "editor", "camera", "bluetooth", "wifi", "screen", "brightness",
+    # Common apps / services
+    "firefox", "chrome", "spotify", "youtube", "google",
+    # Misc conversational + status
+    "all", "systems", "online", "offline", "ready", "sure", "sorry", "maybe",
+    "right", "left", "up", "down", "more", "less", "again", "back", "forward",
+    "wait", "listen", "listening", "hearing", "working", "done", "great",
+    "fine", "cool", "nice", "love", "darling", "starlight",
 }
 
 
@@ -233,6 +252,15 @@ def _transcribe_numpy_smart(audio_float, en_hint=""):
             except Exception as e:
                 print(f"  [en-US] {e}", flush=True)
                 en = ""
+
+    # Fast path (2026-08-16): if the en-US hypothesis already reads like real
+    # English (high-frequency-word score >= 0.2), skip the hi-IN pass entirely.
+    # The hi-IN model only transliterates English into Devanagari garbage in
+    # this case, and _pick_best would have chosen en anyway. Saves ~0.3s on
+    # the ~80% English case. Genuine Hindi speech scores low here (Devanagari
+    # has no Latin letters) so it still gets the full dual-language treatment.
+    if en and _english_score(en) >= 0.2:
+        return en
 
     hi = ""
     with MODEL_LOCK:
