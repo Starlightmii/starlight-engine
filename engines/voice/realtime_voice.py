@@ -237,6 +237,13 @@ def gpu_status():
 
 def voice_start():
     """Start the voice loop service."""
+    # Fix mic gain first (ensure 56%)
+    r = subprocess.run(
+        ["pactl", "set-source-volume", "alsa_input.pci-0000_00_1f.3.analog-stereo", "56%"],
+        capture_output=True, text=True, timeout=5
+    )
+    gain_status = "✓ mic gain 56%" if r.returncode == 0 else "⚠ mic gain failed"
+    
     r = subprocess.run(
         ["systemctl", "--user", "start", "starlight-voice-loop"],
         capture_output=True, text=True, timeout=15
@@ -244,7 +251,7 @@ def voice_start():
     if r.returncode == 0:
         # Also ensure GPU services are up
         save_state({**load_state(), "running": True, "gpu": "on"})
-        return "✓ Voice loop started (background, always listening)"
+        return f"✓ Voice loop started (background, always listening) [{gain_status}]"
     return f"✗ Failed: {r.stderr}"
 
 
