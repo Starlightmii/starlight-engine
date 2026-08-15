@@ -56,8 +56,8 @@ CONFIG = {
         "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
     },
     "verify": {
-        "threshold": 0.15,            # Lowered from 0.40 — scores 0.03-0.16 with current mic, 0.16 = best speech
-        "cache_seconds": 30.0,
+        "threshold": 0.02,            # Lowered — scores 0.02-0.16 on real audio with 30% mic gain
+        "cache_seconds": 120.0,       # Cache verify for 2min (was 30s) — less rejections during conversation
         "embedding_path": os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/starlight_embedding.pt"),
     },
     "barge_in": {
@@ -238,6 +238,12 @@ class VoicePipeline:
         duration = data["duration"]
         log_event("CommandReady", {"duration": duration, "samples": len(audio)})
 
+        # Skip if audio is too short (likely no-speech timeout, just noise)
+        if duration < 1.5:
+            logger.info(f"[PIPELINE] Audio too short ({duration:.1f}s), skipping")
+            self.post_wake = False
+            return
+
         # Speaker verification gate
         result = self.verifier.verify(audio, wake_confidence=0.5)
 
@@ -376,7 +382,7 @@ class DebugHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, fmt, *args):
-        print(f"[DEBUG] {self.address_string()} {fmt % args}", flush=True)
+        pass  # Silence HTTP request logging (was spamming /stats /events polls)
 
     def do_GET(self):
         path = urlparse(self.path).path

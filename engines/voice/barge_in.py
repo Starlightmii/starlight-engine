@@ -81,6 +81,14 @@ class BargeInController:
         Returns:
             event dict for the event bus
         """
+        # Actually stop any playing audio
+        try:
+            import sounddevice as sd
+            sd.stop()  # Kill all sounddevice playback
+            logger.info("[BARGE] sd.stop() called — audio halted")
+        except Exception as e:
+            logger.debug(f"[BARGE] sd.stop() failed: {e}")
+
         event = {
             "event": "UserInterrupted",
             "timestamp": time.time(),
