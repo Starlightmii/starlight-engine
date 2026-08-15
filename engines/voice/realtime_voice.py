@@ -21,6 +21,7 @@ import os
 import sys
 import json
 import time
+import re
 import logging
 import subprocess
 import urllib.request
@@ -113,10 +114,40 @@ def llm_call_local(user_text, persona, max_tokens=200):
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         result = json.loads(resp.read())
-    text = result["choices"][0]["message"]["content"].strip()
-    if not text:
-        # MiniCPM5 sometimes puts everything in reasoning_content
-        text = result["choices"][0]["message"].get("reasoning_content", "").strip()
+    msg = result["choices"][0]["message"]
+    text = msg.get("content", "").strip()
+    reasoning = msg.get("reasoning_content", "").strip()
+    
+    # MiniCPM5 often leaks chain-of-thought into content
+    # If content starts with reasoning patterns, try to extract just the final answer
+    reasoning_patterns = [
+        "First,", "I need to", "The user", "Let me", "I should",
+        "Okay,", "Now I", "So the", "The response", "Let's",
+        "This means", "I'll", "The instruction", "The user's message",
+    ]
+    
+    if text and any(text.startswith(p) for p in reasoning_patterns):
+        # Try to find the actual response — usually after the last sentence break
+        # or look for quoted response
+        lines = text.split("\n")
+        # Filter out reasoning lines
+        response_lines = [
+            l for l in lines 
+            if l.strip() 
+            and not any(l.strip().startswith(p) for p in reasoning_patterns)
+            and not l.strip().startswith('"')
+        ]
+        if response_lines:
+            text = " ".join(response_lines)
+        else:
+            # Last resort: take the last sentence
+            sentences = re.split(r'(?<=[.!?])\s+', text)
+            if len(sentences) > 1:
+                text = sentences[-1].strip()
+    
+    # Strip any remaining reasoning leak (common: "Response: " prefix)
+    text = re.sub(r'^(Response:\s*|Answer:\s*|Output:\s*)', '', text, flags=re.IGNORECASE)
+    
     return text
 
 
