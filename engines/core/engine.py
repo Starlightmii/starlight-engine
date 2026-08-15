@@ -80,6 +80,7 @@ class EventBus:
         self.subscribers = set()
         self.history = deque(maxlen=200)
         self.counters = {}
+        self.on_publish = None  # HOLO-DECK: avatar_state derivation hook (callable)
 
     def publish(self, event_type: str, payload=None):
         if payload is None:
@@ -87,6 +88,12 @@ class EventBus:
         ev = {"event": event_type, "ts": time.time(), **payload}
         self.history.append(ev)
         self.counters[event_type] = self.counters.get(event_type, 0) + 1
+        # HOLO-DECK: drive avatar_state from EVERY published event
+        if self.on_publish is not None:
+            try:
+                self.on_publish(ev)
+            except Exception:
+                pass
         # Broadcast to all subscribers (async-safe)
         for queue in list(self.subscribers):
             try:
@@ -104,6 +111,7 @@ class EventBus:
 
 
 bus = EventBus()
+# wired after _avatar_apply_event is defined (see below holo additions)
 
 
 # ── HTTP routes ──────────────────────────────────────────────────────────────
@@ -341,6 +349,11 @@ def _avatar_apply_event(ev):
         a["emotion"]["confidence"] = min(1.0, float(data.get("score", 0.5)) + 0.3)
     elif name == "SpeakerRejected":
         a["emotion"]["confidence"] = 0.2; a["emotion"]["seriousness"] = 0.8
+
+
+# Wire avatar derivation into the bus so synthetic turns + bridge + any future
+# publisher all drive avatar_state consistently.
+bus.on_publish = _avatar_apply_event
 
 
 async def audio_level_emitter():
