@@ -130,6 +130,7 @@ def llm_call_local(user_text, persona, max_tokens=200):
         ],
         "max_tokens": max_tokens,
         "temperature": 0.3,
+        "chat_template_kwargs": {"enable_thinking": False},
     }).encode()
     req = urllib.request.Request(
         LLM_LOCAL_URL,

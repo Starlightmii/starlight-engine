@@ -254,11 +254,22 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
 
 
 def llm_stream(user_text: str, persona: str, conversation_history: list = None):
-    """Stream LLM response, yield sentence chunks for TTS.
+    """Stream LLM response, yield text chunks for TTS.
     
-    Yields complete sentences as they arrive (for low-latency TTS).
-    OmniRouter only supports streaming — we parse SSE chunks.
+    Uses mode-aware endpoint (local/omni/both) from realtime_voice.
+    Falls back to non-streaming if streaming fails.
     """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from realtime_voice import get_mode, LLM_LOCAL_URL, LLM_OMNI_URL
+    
+    mode = get_mode()
+    if mode == "local":
+        url = LLM_LOCAL_URL
+        model = "MiniCPM5-1B"
+    else:
+        url = LLM_OMNI_URL
+        model = "alive"
+    
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
     
     messages = [{"role": "system", "content": system_prompt}]
@@ -267,50 +278,68 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     messages.append({"role": "user", "content": user_text})
     
     payload = {
-        "model": LLM_MODEL,
+        "model": model,
         "messages": messages,
-        "max_tokens": 200,
+        "max_tokens": 300,  # Higher — reasoning tokens eat budget, need room for actual response
         "temperature": 0.7,
         "stream": True,
+        # Tell llama.cpp to disable reasoning mode for MiniCPM5
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
-        f"{LLM_BASE}/chat/completions",
+        f"{url}/chat/completions",
         data=data,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     
-    buffer = ""
-    sentence_end = re.compile(r'[.!?。！？\n]')
-    
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        for line in resp:
-            line = line.decode("utf-8").strip()
-            if not line or line == "data: [DONE]":
-                continue
-            if line.startswith("data: "):
-                try:
-                    chunk = json.loads(line[6:])
-                    delta = chunk["choices"][0].get("delta", {})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            buffer = ""
+            for line in resp:
+                line = line.decode("utf-8").strip()
+                if not line or line == "data: [DONE]":
+                    continue
+                if line.startswith("data: "):
+                    try:
+                        chunk = json.loads(line[6:])
+                        delta = chunk["choices"][0].get("delta", {})
+                        # Skip reasoning_content — only collect actual content
+                        text = delta.get("content", "")
+                        # Filter out reasoning leak patterns
+                        if text:
+                            buffer += text
+                            # Yield text chunks as they arrive
+                            while buffer:
+                                # Find sentence boundary
+                                m = re.search(r'[.!?。！？\n]', buffer)
+                                if m:
+                                    sentence = buffer[:m.end()]
+                                    buffer = buffer[m.end():]
+                                    if sentence.strip():
+                                        yield sentence
+                                else:
+                                    break
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+            # Yield any remaining text
+            if buffer.strip():
+                yield buffer
+    except Exception as e:
+        logger.warning(f"[LLM] streaming failed ({e}), falling back to non-streaming")
+        # Fallback: non-streaming
+        from realtime_voice import llm_complete
+        response = llm_complete(user_text, persona, max_tokens=200)
+        if response:
+            for sentence in re.split(r'(?<=[.!?。！？\n])\s+', response):
+                if sentence.strip():
+                    yield sentence
                     # Skip reasoning_content — only collect actual content
                     content = delta.get("content", "")
                     if content:
                         buffer += content
-                        # Check for sentence boundary
-                        while sentence_end.search(buffer):
-                            match = sentence_end.search(buffer)
-                            sentence = buffer[:match.end()].strip()
-                            buffer = buffer[match.end():]
-                            if sentence:
-                                yield sentence
-                except (json.JSONDecodeError, KeyError, IndexError):
-                    pass
-    
-    # Flush remaining buffer
-    if buffer.strip():
-        yield buffer.strip()
 
 
 # ── TTS via GPT-SoVITS ───────────────────────────────────
@@ -486,37 +515,12 @@ class VoiceLoop:
         
         history = self.conversation_history.get(persona, [])
         
-        try:
-            # Use mode-aware LLM (local/omni/both) from realtime_voice
-            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-            from realtime_voice import llm_complete as _llm_complete, get_mode
-            mode = get_mode()
-            logger.info(f"[LLM] mode={mode}, persona={persona}")
-            
-            response = _llm_complete(transcript, persona, max_tokens=400)
-            if not response:
-                response = "I'm sorry, I couldn't generate a response right now."
-            sentences = re.split(r'(?<=[.!?。！？\n])\s+', response)
-            sentences = [s.strip() for s in sentences if s.strip()]
-            
-            response = " ".join(sentences)
-        except Exception as e:
-            logger.error(f"[LLM] stream failed: {e}", exc_info=True)
-            response = "I'm sorry, I couldn't generate a response right now."
-            sentences = [response]
+        # ── Phase 2+3 interleaved: Stream LLM tokens → TTS sentences concurrently ─
+        # Instead of waiting for full LLM response, we use streaming API to get
+        # sentences as they arrive and send each to TTS immediately.
+        # This is the ChatGPT Live Voice / Gemini Live approach.
         
-        self._timeline("llm_done", {"response": response[:100], "sentences": len(sentences)})
-        result["response"] = response
-        
-        # Store conversation history
-        history.append({"role": "user", "content": transcript})
-        history.append({"role": "assistant", "content": response})
-        self.conversation_history[persona] = history
-        
-        # ── Phase 3: TTS ─────────────────────────────────
-        self._timeline("tts_start", {"voice": voice, "sentences": len(sentences)})
-        
-        # Wait for parallel preload to finish (should be done by now if LLM took >2s)
+        # Wait for parallel preload to finish (should be done by now)
         preload_done.wait(timeout=10)
         self._timeline("tts_voice_loaded", {"voice": voice})
         
@@ -524,17 +528,103 @@ class VoiceLoop:
         if pipeline:
             pipeline.set_tts_playing(True)
         
-        # Speak each sentence
-        for i, sentence in enumerate(sentences):
-            if not sentence.strip():
-                continue
-            self._timeline(f"tts_say_{i}", {"text": sentence[:60]})
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from realtime_voice import llm_complete as _llm_complete, get_mode
+            
+            # Try streaming mode first — generates sentences while TTS speaks
             try:
-                tts_result = tts_speak(sentence, voice)
-                self._timeline(f"tts_done_{i}", tts_result)
-            except Exception as e:
-                logger.error(f"[TTS] sentence {i} failed: {e}")
-                self._timeline(f"tts_error_{i}", {"error": str(e)})
+                from voice_loop import llm_stream
+                sentences = []
+                sentence_buffer = ""
+                all_text = ""
+                tts_threads = []
+                
+                self._timeline("llm_start")
+                self._timeline("tts_start", {"voice": voice, "streaming": True})
+                
+                for chunk in llm_stream(transcript, persona, conversation_history=history):
+                    sentence_buffer += chunk
+                    all_text += chunk
+                    # Check if we have a complete sentence
+                    if re.search(r'[.!?。！？\n]\s*$', sentence_buffer.strip()):
+                        sentence = sentence_buffer.strip()
+                        sentence_buffer = ""
+                        if not sentence:
+                            continue
+                        sentences.append(sentence)
+                        # Send to TTS immediately in a background thread
+                        def _speak(s, idx):
+                            self._timeline(f"tts_say_{idx}", {"text": s[:60]})
+                            try:
+                                tts_result = tts_speak(s, voice)
+                                self._timeline(f"tts_done_{idx}", tts_result)
+                            except Exception as e:
+                                logger.error(f"[TTS] sentence {idx} failed: {e}")
+                                self._timeline(f"tts_error_{idx}", {"error": str(e)})
+                        t = threading.Thread(target=_speak, args=(sentence, len(sentences)-1), daemon=True)
+                        t.start()
+                        tts_threads.append(t)
+                
+                # Handle any remaining text as a final sentence
+                if sentence_buffer.strip():
+                    sentence = sentence_buffer.strip()
+                    sentences.append(sentence)
+                    def _speak_last(s, idx):
+                        self._timeline(f"tts_say_{idx}", {"text": s[:60]})
+                        try:
+                            tts_result = tts_speak(s, voice)
+                            self._timeline(f"tts_done_{idx}", tts_result)
+                        except Exception as e:
+                            logger.error(f"[TTS] last sentence failed: {e}")
+                    t = threading.Thread(target=_speak_last, args=(sentence, len(sentences)-1), daemon=True)
+                    t.start()
+                    tts_threads.append(t)
+                
+                self._timeline("llm_done", {"response": all_text[:100], "sentences": len(sentences)})
+                response = " ".join(sentences)
+                
+                # Wait for all TTS sentences to finish playing
+                for t in tts_threads:
+                    t.join(timeout=30)
+                    
+            except ImportError:
+                # Fallback: non-streaming (original approach)
+                response = _llm_complete(transcript, persona, max_tokens=400)
+                if not response:
+                    response = "I'm sorry, I couldn't generate a response right now."
+                sentences = re.split(r'(?<=[.!?。！？\n])\s+', response)
+                sentences = [s.strip() for s in sentences if s.strip()]
+                response = " ".join(sentences)
+                
+                self._timeline("llm_done", {"response": response[:100], "sentences": len(sentences)})
+                self._timeline("tts_start", {"voice": voice, "sentences": len(sentences)})
+                
+                # Speak each sentence sequentially
+                for i, sentence in enumerate(sentences):
+                    if not sentence.strip():
+                        continue
+                    self._timeline(f"tts_say_{i}", {"text": sentence[:60]})
+                    try:
+                        tts_result = tts_speak(sentence, voice)
+                        self._timeline(f"tts_done_{i}", tts_result)
+                    except Exception as e:
+                        logger.error(f"[TTS] sentence {i} failed: {e}")
+                        self._timeline(f"tts_error_{i}", {"error": str(e)})
+            
+            if not response:
+                response = "I'm sorry, I couldn't generate a response right now."
+        except Exception as e:
+            logger.error(f"[LLM] failed: {e}", exc_info=True)
+            response = "I'm sorry, I couldn't generate a response right now."
+            sentences = [response]
+        
+        result["response"] = response
+        
+        # Store conversation history
+        history.append({"role": "user", "content": transcript})
+        history.append({"role": "assistant", "content": response})
+        self.conversation_history[persona] = history
         
         # Tell pipeline TTS stopped
         if pipeline:
