@@ -355,14 +355,19 @@ def handle_cli(action, *args):
             print(gpu_off())
         else:
             print(f"  ✗ Invalid: {sub}. Use: on | off")
+    elif action == "ui":
+        # Launch beautiful terminal dashboard
+        from engines.voice.voice_tui import main as tui_main
+        tui_main()
     else:
-        print(f"  Usage: starlight voice <start|stop|status|mode|gpu>")
+        print(f"  Usage: starlight voice <start|stop|status|mode|gpu|ui>")
         print(f"  Actions:")
         print(f"    start    Start background voice loop (always listening)")
         print(f"    stop     Stop voice loop")
         print(f"    status   Show full pipeline status")
         print(f"    mode     Set/get LLM mode (both|local|omni)")
         print(f"    gpu      Load/unload GPU models (on|off)")
+        print(f"    ui       Launch beautiful live terminal dashboard")
 
 
 if __name__ == "__main__":

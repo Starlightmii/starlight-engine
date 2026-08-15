@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Starlight Voice Loop — Beautiful Terminal UI Dashboard.
+
+Shows real-time pipeline state:
+  - Voice loop status (running/stopped)
+  - GPU services + VRAM breakdown
+  - CPU services
+  - LLM mode (local/omni/both)
+  - Live mic RMS meter
+  - Wake word scores (moonlight + zero_two)
+  - Recent events timeline
+  - Last transcript + response
+
+Usage:
+  starlight voice ui          # Launch dashboard (Ctrl+C to exit)
+"""
+import os
+import sys
+import time
+import json
+import subprocess
+import urllib.request
+import shutil
+from datetime import datetime
+
+# ── Rich TUI ─────────────────────────────────────────────
+try:
+    from rich.console import Console
+    from rich.layout import Layout
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+    from rich.align import Align
+    from rich.live import Live
+    from rich.bar import Bar
+    from rich import box
+    from rich.columns import Columns
+except ImportError:
+    print("✗ rich not installed. Run: pip3 install --user rich")
+    sys.exit(1)
+
+# ── Constants ────────────────────────────────────────────
+REFRESH_INTERVAL = 0.3  # 300ms refresh
+MODE_FILE = "/tmp/starlight_voice_mode"
+WAKE_MODELS = ["moonlight", "zero_two"]
+
+# ── Colors (TrueColor) ───────────────────────────────────
+C_MOONLIGHT = "#C4B5FD"  # purple
+C_ZERO_TWO = "#F472B6"   # pink
+C_HEALTHY = "#86EFAC"    # green
+C_FAILED = "#FCA5A5"     # red
+C_WAITING = "#FDE047"    # yellow
+C_DIM = "#6B7280"        # gray
+C_ACCENT = "#67E8F9"     # cyan
+C_BG = "#1E1B2E"         # dark bg (for borders)
+
+console = Console()
+
+
+def run(cmd, timeout=5):
+    """Run a shell command, return stdout or empty."""
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except:
+        return ""
+
+
+def curl_json(url, timeout=3):
+    """GET a URL and return parsed JSON or None."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except:
+        return None
+
+
+def get_mode():
+    try:
+        with open(MODE_FILE) as f:
+            return f.read().strip() or "both"
+    except:
+        return "both"
+
+
+def is_active(svc):
+    return run(f"systemctl --user is-active {svc}") == "active"
+
+
+def get_vram():
+    """Return (used_mb, total_mb, pct)."""
+    out = run("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits")
+    if out:
+        parts = out.split(",")
+        if len(parts) >= 2:
+            return int(parts[0].strip()), int(parts[1].strip())
+    return 0, 6144
+
+
+def get_gpu_procs():
+    """Return list of (pid, name, vram_mb)."""
+    out = run("nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits")
+    procs = []
+    for line in out.strip().split("\n"):
+        if line.strip() and "," in line:
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 3:
+                try:
+                    procs.append((parts[0], parts[1], int(parts[2])))
+                except:
+                    pass
+    return procs
+
+
+def get_mic_rms():
+    """Get current mic RMS from voice loop debug endpoint."""
+    data = curl_json("http://127.0.0.1:8760/debug/wake")
+    if data:
+        return data.get("last_chunk_rms", 0), data.get("wake_scores", {})
+    return 0, {}
+
+
+def get_voice_loop_stats():
+    """Get recent events from voice loop debug."""
+    data = curl_json("http://127.0.0.1:8760/stats")
+    if data:
+        return data
+    return {}
+
+
+def get_engine_metrics():
+    """Get EventBus counters + history from engine."""
+    data = curl_json("http://127.0.0.1:8771/metrics")
+    if data:
+        return data
+    return {}
+
+
+# ── UI Components ────────────────────────────────────────
+
+def make_header(mode):
+    """Title bar with mode + clock."""
+    now = datetime.now().strftime("%H:%M:%S")
+    title = Text()
+    title.append("🌙 ", style="bold white")
+    title.append("STARLIGHT", style=f"bold {C_MOONLIGHT}")
+    title.append(" VOICE LIVE", style="bold white")
+    title.append(f"  │  Mode: ", style=C_DIM)
+    mode_color = {"local": C_HEALTHY, "omni": C_ACCENT, "both": C_MOONLIGHT}.get(mode, C_WAITING)
+    title.append(mode.upper(), style=f"bold {mode_color}")
+    title.append(f"  │  ", style=C_DIM)
+    title.append(now, style=C_DIM)
+    return Panel(Align.center(title), border_style=C_MOONLIGHT, box=box.DOUBLE)
+
+
+def make_vram_bar():
+    """VRAM usage bar with per-service breakdown."""
+    used, total = get_vram()
+    pct = used / total * 100 if total else 0
+    free = total - used
+
+    # Color based on usage
+    if pct > 90:
+        bar_color = C_FAILED
+        status = "⚠ CRITICAL"
+    elif pct > 80:
+        bar_color = C_WAITING
+        status = "⚠ HIGH"
+    else:
+        bar_color = C_HEALTHY
+        status = "✓ OK"
+
+    # Build VRAM display
+    content = Text()
+    content.append(f"  VRAM: ", style=C_DIM)
+    content.append(f"{used:,}", style=f"bold {bar_color}")
+    content.append(f" / {total:,} MB ", style=C_DIM)
+    content.append(f"({pct:.0f}%) ", style=bar_color)
+    content.append(f"{status}\n", style=bar_color)
+
+    # Visual bar
+    content.append("  ")
+    bar_width = 40
+    filled = int(bar_width * pct / 100)
+    content.append("█" * filled, style=bar_color)
+    content.append("░" * (bar_width - filled), style=C_DIM)
+    content.append(f"  {free:,} MB free\n", style=C_DIM)
+
+    # Per-process breakdown
+    procs = get_gpu_procs()
+    if procs:
+        seen_pids = set()
+        for pid, name, vram in procs:
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            name_lower = name.lower()
+            # Match by process path — TTS runs from ~/.hermes/moonlight-tts/
+            # ASR runs from /run/media/starlight/Data Storage/MOONLIGHT V2/
+            # LLM is /usr/bin/llama-server
+            if ".hermes/moonlight-tts" in name_lower or "moonlight-tts" in name_lower:
+                label = "TTS (Qiqi+Mi FP16)"
+            elif "llama-server" in name_lower or "llama_server" in name_lower:
+                label = "LLM (MiniCPM5 GPU)"
+            elif "moonlight v2" in name_lower:
+                # Both ASR and TTS use MOONLIGHT V2 venv — check actual cmdline
+                cmdline = run(f"ps -p {pid} -o args= 2>/dev/null")
+                if "moonlight_server" in cmdline or "tts" in cmdline.lower():
+                    label = "TTS (GPT-SoVITS FP16)"
+                elif "asr" in cmdline.lower():
+                    label = "ASR (Nemotron FP16)"
+                elif vram > 2000:
+                    label = "TTS (GPT-SoVITS FP16)"
+                else:
+                    label = "ASR (Nemotron FP16)"
+            else:
+                label = name[:30]
+            content.append(f"    {label:<25} ", style=C_DIM)
+            content.append(f"{vram} MB\n", style="white")
+
+    return Panel(content, title="[bold]GPU[/]", border_style=bar_color, box=box.ROUNDED)
+
+
+def make_services():
+    """Service status table."""
+    table = Table(box=box.SIMPLE, show_header=True, header_style=f"bold {C_MOONLIGHT}", expand=True)
+    table.add_column("Service", style="white", no_wrap=True)
+    table.add_column("Status", justify="center", no_wrap=True)
+    table.add_column("Port", justify="center", style=C_DIM, no_wrap=True)
+    table.add_column("VRAM", justify="right", no_wrap=True)
+
+    services = [
+        ("starlight-voice-loop", "Voice Loop", "bg"),
+        ("starlight-asr", "ASR Nemotron", "8765"),
+        ("moonlight-tts", "TTS GPT-SoVITS", "9880"),
+        ("kokoro-tts", "TTS Kokoro Fast", "9881"),
+        ("starlight-llm", "LLM MiniCPM5", "8081"),
+        ("starlight-engine", "Engine", "8771"),
+    ]
+
+    for svc, label, port in services:
+        active = is_active(svc)
+        status = Text("● RUNNING", style=f"bold {C_HEALTHY}") if active else Text("○ STOPPED", style=C_DIM)
+        vram = ""
+        if active and "asr" in svc:
+            vram = "~1500 MB"
+        elif active and "tts" in svc and "moonlight" in svc:
+            vram = "~2900 MB"
+        elif active and "llm" in svc:
+            vram = "~780 MB"
+        table.add_row(label, status, port, vram)
+
+    # OmniRouter (check by port, not systemd)
+    omni = curl_json("http://127.0.0.1:20128/v1/models")
+    omni_status = Text("● RUNNING", style=f"bold {C_HEALTHY}") if omni else Text("○ STOPPED", style=C_DIM)
+    table.add_row("OmniRouter", omni_status, "20128", "0 MB")
+
+    return Panel(table, title="[bold]SERVICES[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
+def make_mic_meter():
+    """Live mic RMS meter + wake scores."""
+    rms, wake_scores = get_mic_rms()
+
+    content = Text()
+    content.append("  Mic RMS: ", style=C_DIM)
+
+    # RMS bar (0 to ~1.0)
+    rms_norm = min(float(rms) / 1.0, 1.0) if rms else 0
+    bar_width = 30
+    filled = int(bar_width * rms_norm)
+    if rms_norm > 0.7:
+        mic_color = C_FAILED
+    elif rms_norm > 0.3:
+        mic_color = C_HEALTHY
+    else:
+        mic_color = C_WAITING
+    content.append("█" * filled, style=mic_color)
+    content.append("░" * (bar_width - filled), style=C_DIM)
+    content.append(f"  {rms:.4f}\n", style="white" if rms > 0.01 else C_DIM)
+
+    # Wake word scores
+    content.append("  Wake Words:\n", style=C_DIM)
+    for name in WAKE_MODELS:
+        score = wake_scores.get(name, 0)
+        threshold = 0.4 if name == "moonlight" else 0.5
+        # Score bar (0 to 1.0)
+        score_norm = min(float(score), 1.0) if score else 0
+        sw = 20
+        sf = int(sw * score_norm)
+        if score >= threshold:
+            sc_color = C_HEALTHY
+            trigger = " ← TRIGGERED!"
+        elif score > threshold * 0.5:
+            sc_color = C_WAITING
+            trigger = ""
+        else:
+            sc_color = C_DIM
+            trigger = ""
+
+        persona_color = C_MOONLIGHT if name == "moonlight" else C_ZERO_TWO
+        content.append(f"    {name:<12}", style=persona_color)
+        content.append(f" score=", style=C_DIM)
+        content.append(f"{score:.3f}", style=sc_color)
+        content.append(f" thr={threshold:.1f}", style=C_DIM)
+        content.append(" █" * sf, style=sc_color)
+        content.append(" ░" * (sw - sf), style=C_DIM)
+        content.append(f"{trigger}\n", style=f"bold {C_HEALTHY}" if trigger else "")
+
+    return Panel(content, title="[bold]MIC & WAKE[/]", border_style=C_ZERO_TWO, box=box.ROUNDED)
+
+
+def make_events():
+    """Recent EventBus events from engine."""
+    metrics = get_engine_metrics()
+    counters = metrics.get("event_counters", {})
+    history_len = metrics.get("history_len", 0)
+    subscribers = metrics.get("subscribers", 0)
+
+    content = Text()
+    content.append(f"  EventBus: ", style=C_DIM)
+    content.append(f"{history_len}", style="white")
+    content.append(f" events / ", style=C_DIM)
+    content.append(f"{subscribers}", style="white")
+    content.append(f" subs\n\n", style=C_DIM)
+
+    # Event counters
+    if counters:
+        for event_name in ["WakeDetected", "SpeakerVerified", "ASRCompleted",
+                           "LLMStarted", "TTSStarted", "TTSFinished", "TurnComplete"]:
+            count = counters.get(event_name, 0)
+            icon = {"WakeDetected": "🔔", "SpeakerVerified": "🔐", "ASRCompleted": "🎧",
+                    "LLMStarted": "🧠", "TTSStarted": "🔊", "TTSFinished": "✅",
+                    "TurnComplete": "🔄"}.get(event_name, "•")
+            color = {"WakeDetected": C_MOONLIGHT, "SpeakerVerified": C_HEALTHY,
+                     "ASRCompleted": C_ACCENT, "LLMStarted": C_WAITING,
+                     "TTSStarted": C_ZERO_TWO, "TTSFinished": C_HEALTHY,
+                     "TurnComplete": C_DIM}.get(event_name, "white")
+            content.append(f"  {icon} {event_name:<20}", style=C_DIM)
+            content.append(f"{count}\n", style=f"bold {color}" if count > 0 else C_DIM)
+
+    return Panel(content, title="[bold]EVENT BUS[/]", border_style=C_HEALTHY, box=box.ROUNDED)
+
+
+def make_pipeline_flow():
+    """Visual pipeline flow diagram with live state."""
+    # Check each stage
+    mic_ok = True  # mic is always on
+    wake_ok = is_active("starlight-voice-loop")
+    asr_ok = is_active("starlight-asr")
+    llm_local = is_active("starlight-llm")
+    omni_ok = curl_json("http://127.0.0.1:20128/v1/models") is not None
+    tts_q = is_active("moonlight-tts")
+    tts_f = is_active("kokoro-tts")
+
+    mode = get_mode()
+    # Which LLM is active?
+    if mode == "local":
+        llm_active = llm_local
+        llm_label = "LLM LOCAL"
+    elif mode == "omni":
+        llm_active = omni_ok
+        llm_label = "LLM OMNI"
+    else:
+        llm_active = omni_ok or llm_local
+        llm_label = "LLM BOTH"
+
+    stages = [
+        ("MIC", mic_ok, C_MOONLIGHT),
+        ("WAKE", wake_ok, C_MOONLIGHT),
+        ("VERIFY", wake_ok, C_ZERO_TWO),
+        ("ASR", asr_ok, C_ACCENT),
+        (llm_label, llm_active, C_WAITING),
+        ("TTS", tts_q or tts_f, C_ZERO_TWO),
+        ("SPEAK", tts_q or tts_f, C_HEALTHY),
+    ]
+
+    content = Text()
+    content.append("  ")
+    for i, (label, active, color) in enumerate(stages):
+        if active:
+            content.append(f" [{label}] ", style=f"bold {color} on {C_BG}")
+        else:
+            content.append(f" [{label}] ", style=f"{C_DIM} on {C_BG}")
+        if i < len(stages) - 1:
+            content.append("→", style=C_DIM if not (active and stages[i+1][1]) else C_HEALTHY)
+            content.append(" ")
+    content.append("\n")
+
+    # Latency estimate
+    content.append(f"\n  Latency (warm): ", style=C_DIM)
+    if wake_ok and asr_ok and llm_active and (tts_q or tts_f):
+        content.append("~1.5s wake→speak\n", style=C_HEALTHY)
+    else:
+        content.append("pipeline incomplete\n", style=C_FAILED)
+
+    return Panel(content, title="[bold]PIPELINE FLOW[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
+def make_llm_mode():
+    """Current LLM mode panel."""
+    mode = get_mode()
+    content = Text()
+
+    mode_info = {
+        "both": ("CLOUD + LOCAL", C_MOONLIGHT, "OmniRouter primary, MiniCPM5 fallback"),
+        "local": ("LOCAL ONLY", C_HEALTHY, "MiniCPM5-1B GPU, 200 tok/s, zero cloud"),
+        "omni": ("CLOUD ONLY", C_ACCENT, "OmniRouter, smart, zero VRAM"),
+    }
+    label, color, desc = mode_info.get(mode, ("???", C_WAITING, "unknown"))
+    content.append(f"  Active: ", style=C_DIM)
+    content.append(f"{label}\n", style=f"bold {color}")
+    content.append(f"  {desc}\n", style=C_DIM)
+
+    # Quick switch hint
+    content.append(f"\n  Switch: ", style=C_DIM)
+    content.append("starlight voice mode <local|omni|both>\n", style="white")
+
+    return Panel(content, title="[bold]LLM MODE[/]", border_style=color, box=box.ROUNDED)
+
+
+def make_footer():
+    """Footer with controls."""
+    footer = Text()
+    footer.append("  ", style=C_DIM)
+    footer.append("Ctrl+C", style="bold white")
+    footer.append(" exit  │  ", style=C_DIM)
+    footer.append("starlight voice mode <local|omni|both>", style=C_ACCENT)
+    footer.append("  │  ", style=C_DIM)
+    footer.append("starlight voice gpu <on|off>", style=C_HEALTHY)
+    footer.append("  │  ", style=C_DIM)
+    footer.append("starlight voice stop", style=C_FAILED)
+    return Align.center(footer)
+
+
+def build_dashboard():
+    """Build the full dashboard layout."""
+    mode = get_mode()
+
+    layout = Layout()
+    layout.split_column(
+        Layout(name="header", size=3),
+        Layout(name="body"),
+        Layout(name="footer", size=1),
+    )
+
+    # Body: 3 columns
+    layout["body"].split_row(
+        Layout(name="left"),
+        Layout(name="center"),
+        Layout(name="right"),
+    )
+
+    # Left: VRAM + Services
+    layout["left"].split_column(
+        Layout(make_vram_bar(), name="vram"),
+        Layout(make_services(), name="services"),
+    )
+
+    # Center: Pipeline + Mic + LLM mode
+    layout["center"].split_column(
+        Layout(make_pipeline_flow(), name="flow"),
+        Layout(make_mic_meter(), name="mic"),
+        Layout(make_llm_mode(), name="llm_mode"),
+    )
+
+    # Right: EventBus
+    layout["right"].split_column(
+        Layout(make_events(), name="events"),
+    )
+
+    layout["header"].update(make_header(mode))
+    layout["footer"].update(make_footer())
+
+    return layout
+
+
+def main():
+    """Run the live dashboard."""
+    console.clear()
+
+    # Check voice loop is running
+    if not is_active("starlight-voice-loop"):
+        console.print(f"\n  [bold {C_FAILED}]⚠ Voice loop is not running![/]")
+        console.print(f"  [{C_DIM}]Start it with: [white]starlight voice start[/]")
+        console.print(f"  [{C_DIM}]Or run UI anyway? Press Ctrl+C to exit.[/]\n")
+        time.sleep(2)
+
+    console.print(f"  [{C_MOONLIGHT}]🌙 Launching Starlight Voice Live Dashboard...[/{C_MOONLIGHT}]")
+    console.print(f"  [{C_DIM}]Press Ctrl+C to exit[/]")
+    time.sleep(1)
+
+    try:
+        with Live(build_dashboard(), console=console, refresh_per_second=4, screen=True) as live:
+            while True:
+                time.sleep(REFRESH_INTERVAL)
+                live.update(build_dashboard())
+    except KeyboardInterrupt:
+        console.print(f"\n  [{C_MOONLIGHT}]🌙 Dashboard closed. Voice loop still running in background.[/]")
+        console.print(f"  [{C_DIM}]Stop it with: [white]starlight voice stop[/]")
+    except Exception as e:
+        console.print(f"\n  [{C_FAILED}]Error: {e}[/]")
+        console.print(f"  [{C_DIM}]The dashboard needs a terminal with at least 80x24 size.[/]")
+
+
+if __name__ == "__main__":
+    main()

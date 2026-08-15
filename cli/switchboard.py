@@ -1621,6 +1621,7 @@ def show_usage():
     voice mode omni     Cloud OmniRouter only (smart, zero VRAM)
     voice gpu on        Load all GPU models (ASR+TTS+LLM)
     voice gpu off       Unload all GPU models (free ~5GB VRAM)
+    voice ui            Launch beautiful live terminal dashboard
 
   ── INTERACTIVE ─────────────────────────────────────────────────
     tts-say <voice> <text>  Speak text via Qiqi or Mi
