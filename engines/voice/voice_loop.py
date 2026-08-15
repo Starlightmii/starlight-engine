@@ -289,7 +289,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
-        f"{url}/chat/completions",
+        url,  # URL already includes /v1/chat/completions
         data=data,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -552,7 +552,10 @@ class VoiceLoop:
                         sentence_buffer = ""
                         if not sentence:
                             continue
-                        sentences.append(sentence)
+                        # Skip emoji-only or very short (<2 char) sentences
+                        import re as _re
+                        if _re.sub(r'[\U0001F300-\U0001F9FF\U00002700-\U000027BF\s\W]', '', sentence).strip():
+                            sentences.append(sentence)
                         # Send to TTS immediately in a background thread
                         def _speak(s, idx):
                             self._timeline(f"tts_say_{idx}", {"text": s[:60]})
