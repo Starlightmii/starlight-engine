@@ -119,6 +119,7 @@ class VoicePipeline:
         )
         self._tts_stop_time = 0  # track when TTS stopped (for post-TTS cooldown)
         self.tts_cooldown = 1.5  # seconds after TTS stops before wake resumes
+        self.conversation_window = 10.0  # 10s conversation mode after TTS (no wake needed)
 
         self.running = False
         self._thread = None
@@ -179,6 +180,17 @@ class VoicePipeline:
 
                 # 4. Wake word detection — ONLY when TTS NOT playing AND post-TTS cooldown passed
                 in_tts_cooldown = (time.time() - self._tts_stop_time) < self.tts_cooldown if self._tts_stop_time > 0 else False
+                
+                # Conversational mode: after TTS, stay listening for follow-ups (no wake needed)
+                # ChatGPT Live Voice / Gemini Live approach — 10s window after TTS
+                in_conversation = (time.time() - self._tts_stop_time) < self.conversation_window if self._tts_stop_time > 0 else False
+                if in_conversation and not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
+                    # Auto-detect speech in conversation mode — VAD triggers command buffer
+                    if vad_state and not self.cmd_buf.is_recording:
+                        logger.info("[PIPELINE] Conversation mode: VAD speech detected, starting recording")
+                        self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
+                
+                # Normal wake word detection
                 if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown and self.wake.mode in ("onnx", "verifier"):
                     if self.wake.mode == "onnx" or vad_state:
                         persona = self.wake.check_wake(clean_chunk)
