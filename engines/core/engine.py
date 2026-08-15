@@ -23,6 +23,7 @@ Run: python3 /home/starlight/Projects/starlight/engines/core/engine.py
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -214,8 +215,14 @@ async def handle_ws(request):
             except asyncio.TimeoutError:
                 # Send keepalive
                 await ws.send_json({"event": "_keepalive", "ts": time.time()})
-            # Read any client input (e.g. synthetic turn requests)
-            msg = await ws.receive(timeout=0)
+            # Read any client input (e.g. synthetic turn requests).
+            # HOLO-DECK FIX: aiohttp treats timeout=0 as "no timeout" (falsy),
+            # which blocked the loop forever after the first event. Use a tiny
+            # non-blocking poll instead — event delivery path unchanged.
+            try:
+                msg = await ws.receive(timeout=0.001)
+            except asyncio.TimeoutError:
+                continue
             if msg.type == web.WSMsgType.TEXT:
                 try:
                     req = json.loads(msg.data)
@@ -287,9 +294,323 @@ async def handle_llm_chat(request):
         return web.json_response({"error": str(e)}, status=500)
 
 
+# ── HOLO-DECK ADDITIONS (additive only — §2.3) ──────────────────────────────
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+MASTER_YAML = os.path.join(REPO_ROOT, "config", "master.yaml")
+
+# avatar_state derivation state (driven by bus events, read at 10Hz)
+_avatar = {
+    "persona": "moonlight",
+    "mode": "idle",          # idle | listening | thinking | talking
+    "emotion": {"energy": 0.3, "warmth": 0.6, "humor": 0.2,
+                "confidence": 0.5, "curiosity": 0.4, "seriousness": 0.3},
+    "mouth": 0.0,
+    "blink": False,
+}
+_avatar_mode_ts = time.time()
+_last_audio_level = 0.0
+
+
+def _avatar_apply_event(ev):
+    """Update avatar_state from a bus event (called inline on publish)."""
+    global _avatar_mode_ts
+    name = ev.get("event", "")
+    data = {k: v for k, v in ev.items() if k not in ("event", "ts")}
+    a = _avatar
+    if name == "WakeDetected":
+        a["persona"] = data.get("persona", a["persona"])
+        a["mode"] = "listening"; _avatar_mode_ts = time.time()
+        a["emotion"]["energy"] = 0.7; a["emotion"]["curiosity"] = 0.7
+    elif name == "SpeechDetected":
+        a["mode"] = "listening"; _avatar_mode_ts = time.time()
+    elif name in ("CommandReady", "ASRPartial", "ASRCompleted"):
+        a["mode"] = "listening"; _avatar_mode_ts = time.time()
+    elif name in ("LLMStarted", "LLMToken"):
+        a["mode"] = "thinking"; _avatar_mode_ts = time.time()
+        a["emotion"]["seriousness"] = 0.6
+    elif name in ("TTSStarted", "TTSSentencePlayed"):
+        a["mode"] = "talking"; _avatar_mode_ts = time.time()
+        a["emotion"]["warmth"] = 0.8
+    elif name in ("TTSFinished", "TurnComplete", "LLMFinished"):
+        a["mode"] = "idle"; _avatar_mode_ts = time.time()
+        a["emotion"]["energy"] = 0.3
+    elif name == "UserInterrupted":
+        a["mode"] = "listening"; _avatar_mode_ts = time.time()
+        a["emotion"]["energy"] = 0.9
+    elif name == "SpeakerVerified":
+        a["emotion"]["confidence"] = min(1.0, float(data.get("score", 0.5)) + 0.3)
+    elif name == "SpeakerRejected":
+        a["emotion"]["confidence"] = 0.2; a["emotion"]["seriousness"] = 0.8
+
+
+async def audio_level_emitter():
+    """(a) Emit audio_level {level:0-1} at ~20Hz while TTS plays.
+    Reuses playback RMS: captures the PipeWire monitor device in a thread."""
+    global _last_audio_level
+    import numpy as np
+
+    def _capture_loop():
+        global _last_audio_level
+        try:
+            import sounddevice as sd
+        except Exception as e:
+            log.warning(f"audio_level_emitter: sounddevice unavailable: {e}")
+            return
+        sr = 44100
+        chunk = int(sr * 0.05)  # 50ms → 20Hz
+        dev = None
+        try:
+            devs = sd.query_devices()
+            for i, d in enumerate(devs):
+                if d["max_input_channels"] > 0 and "pipewire" in d["name"].lower():
+                    dev = i
+                    break
+        except Exception:
+            pass
+        log.info(f"audio_level_emitter: monitor device={dev}")
+        while True:
+            try:
+                rec = sd.rec(chunk, samplerate=sr, channels=1, device=dev, dtype="float32")
+                sd.wait()
+                rms = float(np.sqrt(np.mean(np.square(rec))))
+                # scale: RMS 0.3 ≈ full voice → clamp to 1.0
+                _last_audio_level = max(0.0, min(1.0, rms / 0.3))
+            except Exception:
+                time.sleep(1.0)
+
+    import threading
+    threading.Thread(target=_capture_loop, daemon=True, name="audio-level").start()
+    playing = False
+    check_every = 0  # re-check playing state at 4Hz, publish at 20Hz
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=0.5)) as s:
+        while True:
+            check_every -= 1
+            if check_every <= 0:
+                check_every = 5  # 5 * 50ms = 250ms
+                try:
+                    async with s.get("http://127.0.0.1:8760/tts/playing") as r:
+                        playing = bool((await r.json()).get("tts_playing"))
+                except Exception:
+                    playing = False
+            if playing:
+                bus.publish("audio_level", {"level": round(_last_audio_level, 3)})
+            await asyncio.sleep(0.05)
+
+
+async def avatar_state_emitter():
+    """(b) Emit avatar_state at ~10Hz."""
+    import random
+    blink_until = 0.0
+    next_blink = time.time() + random.uniform(2, 5)
+    while True:
+        now = time.time()
+        # auto-decay to idle if no events for 8s
+        if now - _avatar_mode_ts > 8 and _avatar["mode"] != "idle":
+            _avatar["mode"] = "idle"
+        # blink scheduling
+        if now >= next_blink:
+            blink_until = now + 0.15
+            next_blink = now + random.uniform(2.5, 6)
+        _avatar["blink"] = now < blink_until
+        # mouth follows audio_level while talking, else 0
+        _avatar["mouth"] = round(_last_audio_level, 2) if _avatar["mode"] == "talking" else 0.0
+        bus.publish("avatar_state", {**_avatar, "emotion": dict(_avatar["emotion"])})
+        await asyncio.sleep(0.1)
+
+
+async def voice_loop_bridge():
+    """Bridge REAL voice-loop events (:8760 /events) into the :8771 bus so the
+    UI sees the live pipeline. Polls 2Hz, forwards only new events. Additive."""
+    seen_ts = time.time()
+    while True:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as s:
+                async with s.get("http://127.0.0.1:8760/events") as r:
+                    data = await r.json()
+            for ev in data.get("events", []):
+                ts = ev.get("timestamp", 0)
+                if ts <= seen_ts:
+                    continue
+                seen_ts = max(seen_ts, ts)
+                name = ev.get("event", "")
+                payload = dict(ev.get("data", {}))
+                payload["src"] = "voice_loop"
+                bus.publish(name, payload)
+                _avatar_apply_event({"event": name, **payload})
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+
+
+async def handle_get_toggles(request):
+    """(c) GET /toggles — current master.yaml toggles."""
+    try:
+        import yaml
+        with open(MASTER_YAML) as f:
+            cfg = yaml.safe_load(f) or {}
+        return web.json_response({"toggles": cfg.get("toggles", {}),
+                                  "providers": cfg.get("providers", {})})
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+
+async def handle_post_toggles(request):
+    """(c) POST /toggles {key, value} — hot toggle in master.yaml (toggles.* only)."""
+    try:
+        data = await request.json()
+        key, value = data.get("key"), data.get("value")
+        if not key:
+            return web.json_response({"error": "key required"}, status=400)
+        import yaml
+        with open(MASTER_YAML) as f:
+            cfg = yaml.safe_load(f) or {}
+        cfg.setdefault("toggles", {})[key] = value
+        with open(MASTER_YAML, "w") as f:
+            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
+        bus.publish("ToggleChanged", {"key": key, "value": value})
+        return web.json_response({"ok": True, "key": key, "value": value})
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+
+async def handle_resources(request):
+    """/resources — GPU util/VRAM/temp + per-engine VRAM (1Hz poll target)."""
+    out = {"gpu": {"util": None, "temp": None, "vram_used_mb": None,
+                   "vram_total_mb": None, "vram_budget_mb": 5500},
+           "engines": {}, "ts": time.time()}
+    try:
+        p = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2)
+        if p.returncode == 0:
+            util, temp, mu, mt = [x.strip() for x in p.stdout.strip().split(",")]
+            out["gpu"] = {"util": int(util), "temp": int(temp),
+                          "vram_used_mb": int(mu), "vram_total_mb": int(mt),
+                          "vram_budget_mb": 5500}
+    except Exception:
+        pass
+    # per-engine VRAM from their own /health endpoints
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5)) as s:
+        for name, url in (("tts", "http://127.0.0.1:9880/health"),
+                          ("asr", "http://127.0.0.1:8766/health")):
+            try:
+                async with s.get(url) as r:
+                    d = await r.json()
+                    out["engines"][name] = {"vram_mb": d.get("vram_mb"),
+                                            "status": d.get("status", "ok")}
+            except Exception:
+                out["engines"][name] = {"vram_mb": None, "status": "down"}
+    out["engines"]["llm"] = {"vram_mb": None, "status": "unknown"}
+    out["engines"]["rvc"] = {"vram_mb": None, "status": "off"}
+    return web.json_response(out)
+
+
+async def handle_timeline(request):
+    """/timeline — proxy to voice loop's real timeline (2s poll target)."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as s:
+            async with s.get("http://127.0.0.1:8760/timeline") as r:
+                data = await r.json()
+        events = data.get("timeline", [])
+        # compute per-turn latency stats from VoiceLoopComplete events
+        latencies = [e["data"].get("latency", 0) * 1000
+                     for e in events
+                     if e.get("event") == "VoiceLoopComplete" and e.get("data", {}).get("latency")]
+        latencies = sorted(l for l in latencies if l > 0)
+        stats = {}
+        if latencies:
+            stats = {"last_ms": round(latencies[-1]),
+                     "p95_ms": round(latencies[int(len(latencies) * 0.95) - 1] if len(latencies) > 1 else latencies[-1]),
+                     "count": len(latencies)}
+        return web.json_response({"timeline": events[-50:], "latency": stats,
+                                  "count": len(events)})
+    except Exception as e:
+        return web.json_response({"timeline": [], "latency": {}, "error": str(e)})
+
+
+async def handle_capabilities(request):
+    """/capabilities — static engine capability manifest (30s poll target)."""
+    return web.json_response({
+        "service": "starlight-engine", "version": "0.4",
+        "personas": {k: {"name": v["name"], "wake_phrase": v["wake_phrase"],
+                         "color": v["color"], "voice_id": v["voice_id"]}
+                     for k, v in PERSONAS.items()},
+        "endpoints": {"ws": f"ws://127.0.0.1:{ENGINE_PORT}/ws",
+                      "sse": f"http://127.0.0.1:{ENGINE_PORT}/events",
+                      "health": "/health", "resources": "/resources",
+                      "debug_wake": "/debug/wake", "timeline": "/timeline",
+                      "toggles": "/toggles", "memory_search": "/memory/search"},
+        "events": ["WakeDetected", "SpeechDetected", "CommandReady", "ASRPartial",
+                   "ASRCompleted", "SpeakerVerified", "SpeakerRejected", "LLMStarted",
+                   "LLMToken", "LLMFinished", "AckPlaying", "TTSStarted",
+                   "TTSSentencePlayed", "TTSFinished", "UserInterrupted",
+                   "ResourceModeChanged", "EngineLoaded", "ASRTimeout",
+                   "audio_level", "avatar_state", "ToggleChanged", "TurnComplete"],
+        "ports": {"engine": ENGINE_PORT, "voice_loop": 8760, "asr": 8765,
+                  "tts_quality": 9880, "tts_fast": 9881, "llm_router": 20128,
+                  "local_llm": 8081},
+    })
+
+
+async def handle_memory_search(request):
+    """/memory/search?q=... — read-only vault catalog search (on demand)."""
+    q = request.query.get("q", "").strip()
+    if not q:
+        return web.json_response({"error": "q required"}, status=400)
+    vault = os.path.expanduser("~/Documents/Starlight Memories")
+    tool = os.path.join(vault, "scripts", "wiki_tool.py")
+    if not os.path.exists(tool):
+        return web.json_response({"error": "vault tool missing"}, status=500)
+    try:
+        p = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: subprocess.run(
+                ["python3", tool, "search-catalog", "--query", q],
+                capture_output=True, text=True, timeout=30, cwd=vault))
+        return web.json_response({"query": q, "results": (p.stdout or p.stderr).strip()[:8000]})
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+
 # ── App setup ────────────────────────────────────────────────────────────────
+@web.middleware
+async def cors_middleware(request, handler):
+    """HOLO-DECK ADDITION (d): CORS for 127.0.0.1 origins ONLY. No token needed
+    for localhost; non-localhost origins get nothing (auth behavior unchanged)."""
+    if request.method == "OPTIONS":
+        resp = web.Response(status=204)
+    else:
+        try:
+            resp = await handler(request)
+        except web.HTTPException as e:
+            resp = e
+    origin = request.headers.get("Origin", "")
+    host = origin.split("//")[-1].split(":")[0] if "//" in origin else ""
+    if host in ("127.0.0.1", "localhost"):
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Max-Age"] = "3600"
+    return resp
+
+
+@asynccontextmanager
+async def holo_lifespan(app):
+    """HOLO-DECK additive background emitters (§2.3 a/b) + voice-loop bridge.
+    Separate ctx so the original (unregistered) lifespan stays untouched."""
+    audio_task = asyncio.create_task(audio_level_emitter())
+    avatar_task = asyncio.create_task(avatar_state_emitter())
+    bridge_task = asyncio.create_task(voice_loop_bridge())
+    log.info("HOLO-DECK emitters started (audio_level 20Hz, avatar_state 10Hz, voice bridge 2Hz)")
+    yield
+    audio_task.cancel()
+    avatar_task.cancel()
+    bridge_task.cancel()
+
+
 def build_app():
-    app = web.Application()
+    app = web.Application(middlewares=[cors_middleware])
+    app.cleanup_ctx.append(holo_lifespan)
     app.router.add_get("/health", handle_health)
     app.router.add_get("/status", handle_status)
     app.router.add_get("/metrics", handle_metrics)
@@ -299,6 +620,17 @@ def build_app():
     app.router.add_get("/ws", handle_ws)
     app.router.add_get("/events", handle_sse)
     app.router.add_post("/v1/chat/completions", handle_llm_chat)
+    # HOLO-DECK additions (c + UI data endpoints)
+    app.router.add_get("/toggles", handle_get_toggles)
+    app.router.add_post("/toggles", handle_post_toggles)
+    app.router.add_get("/resources", handle_resources)
+    app.router.add_get("/timeline", handle_timeline)
+    app.router.add_get("/capabilities", handle_capabilities)
+    app.router.add_get("/memory/search", handle_memory_search)
+
+    async def _options_noop(request):
+        return web.Response(status=204)
+    app.router.add_options("/toggles", _options_noop)
     return app
 
 
