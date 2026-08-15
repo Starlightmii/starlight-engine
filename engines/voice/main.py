@@ -445,6 +445,20 @@ class DebugHandler(BaseHTTPRequestHandler):
         elif path == "/tts/playing":
             self._send_json(200, {"tts_playing": PIPELINE.barge_in.is_playing})
 
+        elif path in ("/jarvis", "/ui", "/"):
+            # Jarvis visualizer UI (same-origin → no CORS, polls /debug/wake etc.)
+            ui = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jarvis_ui.html")
+            try:
+                with open(ui, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                self._send_json(404, {"error": "jarvis_ui.html missing"})
+
         elif path == "/last_result":
             # Last transcript + response from event log
             with EVENT_LOCK:
