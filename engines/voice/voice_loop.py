@@ -153,58 +153,56 @@ def juggler_asr_wake():
 # ── ASR via WebSocket ────────────────────────────────────
 
 def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000) -> str:
-    """Send audio to ASR WebSocket server, get transcript back.
-    
-    Uses the juggler: ASR must be on GPU. TTS must be sleeping.
-    """
+    """Send audio to ASR WebSocket server, get transcript back."""
     import websockets
     
     async def _transcribe():
         chunk_size = 3200  # 200ms at 16kHz
         total_samples = len(audio_int16)
         
-        async with websockets.connect(ASR_WS_URL, max_size=10_000_000, open_timeout=10) as ws:
-            # Send all audio chunks without waiting for partials
-            for i in range(0, total_samples, chunk_size):
-                chunk = audio_int16[i:i + chunk_size]
-                await ws.send(chunk.astype(np.int16).tobytes())
-                # Drain any messages to avoid blocking, but don't wait
-                try:
-                    while True:
-                        msg = await asyncio.wait_for(ws.recv(), timeout=0.01)
+        try:
+            async with websockets.connect(ASR_WS_URL, max_size=10_000_000, open_timeout=10) as ws:
+                # Send all audio chunks
+                for i in range(0, total_samples, chunk_size):
+                    chunk = audio_int16[i:i + chunk_size]
+                    await ws.send(chunk.astype(np.int16).tobytes())
+                    # Drain partials without blocking
+                    try:
+                        while True:
+                            msg = await asyncio.wait_for(ws.recv(), timeout=0.01)
+                            d = json.loads(msg)
+                            if d.get("partial"):
+                                logger.info(f"[ASR] partial: {d['partial'][:80]}")
+                    except asyncio.TimeoutError:
+                        pass
+                    await asyncio.sleep(0.01)
+                
+                # Send end signal
+                await ws.send(json.dumps({"type": "end"}))
+                logger.info("[ASR] sent end, waiting for final...")
+                
+                # Collect final — read messages until we get a final or timeout
+                final_text = ""
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    try:
+                        msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
                         d = json.loads(msg)
-                        if d.get("partial"):
-                            logger.info(f"[ASR] partial: {d['partial'][:80]}")
-                except asyncio.TimeoutError:
-                    pass
-                await asyncio.sleep(0.01)  # gentle pace
-            
-            # Send end signal
-            await ws.send(json.dumps({"type": "end"}))
-            logger.info("[ASR] sent end, waiting for final...")
-            
-            # Collect final — read messages until we get a final or timeout
-            final_text = ""
-            deadline = time.time() + 30
-            while time.time() < deadline:
-                try:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
-                    d = json.loads(msg)
-                    if "final" in d:
-                        final_text = d["final"]
-                        break
-                    elif "partial" in d:
-                        # Server sends final as last partial after end
-                        final_text = d["partial"]
-                        logger.info(f"[ASR] last partial (as final): {final_text[:80]}")
-                        # Keep reading in case a proper final follows
-                        continue
-                except asyncio.TimeoutError:
-                    if final_text:
-                        break
-                    raise
-            
-            return final_text
+                        if "final" in d:
+                            final_text = d["final"]
+                            break
+                        elif "partial" in d:
+                            final_text = d["partial"]
+                            logger.info(f"[ASR] last partial: {final_text[:80]}")
+                            continue
+                    except asyncio.TimeoutError:
+                        break  # Don't raise — just return what we have
+                
+                logger.info(f"[ASR] transcript: '{final_text[:80]}'")
+                return final_text
+        except Exception as e:
+            logger.error(f"[ASR] connection failed: {e}")
+            return ""
     
     return asyncio.run(_transcribe())
 
