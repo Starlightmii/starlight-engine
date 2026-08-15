@@ -8,9 +8,11 @@ import { postToggle, sendWsCommand } from "../net/engineSocket";
 export default function ControlsBar({
   onSettings,
   onMemory,
+  onHelp,
 }: {
   onSettings: () => void;
   onMemory: () => void;
+  onHelp: () => void;
 }) {
   const uiMode = useEngine((s) => s.uiMode);
   const setUiMode = useEngine((s) => s.setUiMode);
@@ -83,6 +85,8 @@ export default function ControlsBar({
       <span className="mlabel" style={{ fontSize: 8, color: "var(--text-dim)" }}>V/A/D</span>
 
       <span style={{ width: 12 }} />
+      <button className="holo-btn" onClick={onHelp} title="Help (?)">? HELP</button>
+      <span style={{ width: 6 }} />
       <button className="holo-btn" onClick={onMemory}>◈ MEMORY</button>
       <button className="holo-btn" onClick={onSettings}>⚙ SETTINGS</button>
     </div>

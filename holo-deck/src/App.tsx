@@ -21,6 +21,7 @@ import StageRail from "./hud/StageRail";
 import EmotionPanel from "./hud/EmotionPanel";
 import ViewportFrame from "./hud/ViewportFrame";
 import Reticle from "./hud/Reticle";
+import HelpOverlay from "./hud/HelpOverlay";
 import HoloCanvas from "./three/HoloCanvas";
 import WakeFlash from "./three/WakeFlash";
 import AsciiAvatar from "./ascii/AsciiAvatar";
@@ -79,6 +80,7 @@ export default function App() {
   const manualRef = useAutoAscii();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
 
   // persona → CSS var theme swap (<300ms crossfade via CSS transition)
   useEffect(() => {
@@ -92,7 +94,7 @@ export default function App() {
     return () => stopEngineSocket();
   }, []);
 
-  // keyboard: V=HOLO A=ASCII D=DEBUG (§5)
+  // keyboard: V=HOLO A=ASCII D=DEBUG · ?=help · Esc=close overlays (§5)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement) return;
@@ -101,6 +103,12 @@ export default function App() {
       if (map[k]) {
         manualRef.current = map[k];
         useEngine.getState().setUiMode(map[k]);
+      } else if (e.key === "?") {
+        setHelpOpen((v) => !v);
+      } else if (e.key === "Escape") {
+        setHelpOpen(false);
+        setSettingsOpen(false);
+        setMemoryOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -176,9 +184,11 @@ export default function App() {
       <ControlsBar
         onSettings={() => setSettingsOpen((v) => !v)}
         onMemory={() => setMemoryOpen((v) => !v)}
+        onHelp={() => setHelpOpen((v) => !v)}
       />
       <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <MemoryPanel open={memoryOpen} onClose={() => setMemoryOpen(false)} />
+      {helpOpen && <HelpOverlay onClose={() => setHelpOpen(false)} />}
       <div className="scanlines" />
       <div className="vignette" />
     </div>
