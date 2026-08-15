@@ -137,3 +137,9 @@
 body {
   transition: background 280ms ease;
 }
+
+/* reticle lock-ring rotation (thinking mode) */
+@keyframes reticle-spin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}

@@ -19,6 +19,8 @@ import SettingsDrawer from "./hud/SettingsDrawer";
 import MemoryPanel from "./hud/MemoryPanel";
 import StageRail from "./hud/StageRail";
 import EmotionPanel from "./hud/EmotionPanel";
+import ViewportFrame from "./hud/ViewportFrame";
+import Reticle from "./hud/Reticle";
 import HoloCanvas from "./three/HoloCanvas";
 import WakeFlash from "./three/WakeFlash";
 import AsciiAvatar from "./ascii/AsciiAvatar";
@@ -121,6 +123,8 @@ export default function App() {
         {showAscii && <AsciiAvatar />}
         <WakeFlash />
         {!showAscii && <StageRail />}
+        {!showAscii && <ViewportFrame />}
+        {!showAscii && <Reticle />}
 
         {/* left column: Vitals + WakeMeter */}
         <div
