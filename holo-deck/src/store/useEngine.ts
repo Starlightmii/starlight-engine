@@ -274,7 +274,14 @@ export const useEngine = create<EngineStore>((set, get) => ({
 
   events: [],
   pushEvent: (e) =>
-    set((s) => ({ events: [...s.events.slice(-19), e] })),
+    set((s) => {
+      // keep high-frequency streams out of the 20-slot ticker ring —
+      // they have dedicated store fields (audioLevel, avatar) already
+      if (e.event === "audio_level" || e.event === "avatar_state" || e.event === "_keepalive") {
+        return s;
+      }
+      return { events: [...s.events.slice(-19), e] };
+    }),
 
   resources: null,
   setResources: (r) => set({ resources: r }),
