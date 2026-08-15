@@ -40,7 +40,7 @@ except ImportError:
     sys.exit(1)
 
 # ── Constants ────────────────────────────────────────────
-REFRESH_INTERVAL = 0.3  # 300ms refresh
+REFRESH_INTERVAL = 0.15  # 150ms refresh (~6.5fps)
 MODE_FILE = "/tmp/starlight_voice_mode"
 WAKE_MODELS = ["moonlight", "zero_two"]
 
@@ -116,8 +116,15 @@ def get_mic_rms():
     """Get current mic RMS from voice loop debug endpoint."""
     data = curl_json("http://127.0.0.1:8760/debug/wake")
     if data:
-        return data.get("last_chunk_rms", 0), data.get("wake_scores", {})
-    return 0, {}
+        # Data structure: {"wake": {"last_scores": {...}}, "capture": {"rms": ..., "peak": ...}, "post_wake": bool}
+        capture = data.get("capture", {})
+        wake = data.get("wake", {})
+        rms = capture.get("rms", 0)
+        wake_scores = wake.get("last_scores", {})
+        post_wake = data.get("post_wake", False)
+        vad_speaking = data.get("vad", {}).get("is_speaking", False)
+        return rms, wake_scores, post_wake, vad_speaking
+    return 0, {}, False, False
 
 
 def get_voice_loop_stats():
@@ -259,38 +266,52 @@ def make_services():
 
 
 def make_mic_meter():
-    """Live mic RMS meter + wake scores."""
-    rms, wake_scores = get_mic_rms()
+    """Live mic RMS meter + wake scores + pipeline state."""
+    rms, wake_scores, post_wake, vad_speaking = get_mic_rms()
 
     content = Text()
-    content.append("  Mic RMS: ", style=C_DIM)
 
-    # RMS bar (0 to ~1.0)
-    rms_norm = min(float(rms) / 1.0, 1.0) if rms else 0
-    bar_width = 30
-    filled = int(bar_width * rms_norm)
-    if rms_norm > 0.7:
-        mic_color = C_FAILED
-    elif rms_norm > 0.3:
-        mic_color = C_HEALTHY
+    # Pipeline state indicator
+    if post_wake:
+        state_text = "🎧 LISTENING (post-wake)  "
+        state_color = C_MOONLIGHT
+    elif vad_speaking:
+        state_text = "🗣  SPEECH DETECTED      "
+        state_color = C_HEALTHY
     else:
+        state_text = "🌙 IDLE — say 'moonlight'"
+        state_color = C_DIM
+    content.append(f"  State: ", style=C_DIM)
+    content.append(f"{state_text}\n", style=f"bold {state_color}")
+
+    # Mic RMS bar — animate by scaling to visible range
+    content.append("  Mic:    ", style=C_DIM)
+    # Scale: 0 to 0.1 (normal ambient ~0.01-0.03, speaking ~0.1+)
+    rms_scaled = min(float(rms) / 0.15, 1.0) if rms else 0
+    bar_width = 30
+    filled = int(bar_width * rms_scaled)
+    if rms > 0.08:
+        mic_color = C_HEALTHY
+    elif rms > 0.02:
         mic_color = C_WAITING
+    else:
+        mic_color = C_DIM
     content.append("█" * filled, style=mic_color)
     content.append("░" * (bar_width - filled), style=C_DIM)
-    content.append(f"  {rms:.4f}\n", style="white" if rms > 0.01 else C_DIM)
+    content.append(f"  {rms:.4f}\n", style="white" if rms > 0.02 else C_DIM)
 
-    # Wake word scores
-    content.append("  Wake Words:\n", style=C_DIM)
+    # Wake word scores — animate the bars
+    content.append("  Wake:\n", style=C_DIM)
     for name in WAKE_MODELS:
         score = wake_scores.get(name, 0)
         threshold = 0.4 if name == "moonlight" else 0.5
-        # Score bar (0 to 1.0)
-        score_norm = min(float(score), 1.0) if score else 0
-        sw = 20
+        # Score bar (0 to 1.0) — scale to make small values visible
+        score_norm = min(float(score) / 1.0, 1.0) if score else 0
+        sw = 25
         sf = int(sw * score_norm)
         if score >= threshold:
             sc_color = C_HEALTHY
-            trigger = " ← TRIGGERED!"
+            trigger = " 🔔 TRIGGERED!"
         elif score > threshold * 0.5:
             sc_color = C_WAITING
             trigger = ""
@@ -299,23 +320,34 @@ def make_mic_meter():
             trigger = ""
 
         persona_color = C_MOONLIGHT if name == "moonlight" else C_ZERO_TWO
-        content.append(f"    {name:<12}", style=persona_color)
-        content.append(f" score=", style=C_DIM)
-        content.append(f"{score:.3f}", style=sc_color)
-        content.append(f" thr={threshold:.1f}", style=C_DIM)
-        content.append(" █" * sf, style=sc_color)
-        content.append(" ░" * (sw - sf), style=C_DIM)
+        content.append(f"    {name:<12}", style=f"bold {persona_color}")
+        content.append(f" ", style=C_DIM)
+        content.append("▓" * sf, style=sc_color)
+        content.append("░" * (sw - sf), style=C_DIM)
+        content.append(f" {score:.3f}/{threshold:.1f}", style=C_DIM)
         content.append(f"{trigger}\n", style=f"bold {C_HEALTHY}" if trigger else "")
+
+    # Hint
+    content.append(f"\n  💡 Say ", style=C_DIM)
+    content.append(f"\"moonlight\"", style=f"bold {C_MOONLIGHT}")
+    content.append(f" or ", style=C_DIM)
+    content.append(f"\"zero two\"", style=f"bold {C_ZERO_TWO}")
+    content.append(f" to wake", style=C_DIM)
 
     return Panel(content, title="[bold]MIC & WAKE[/]", border_style=C_ZERO_TWO, box=box.ROUNDED)
 
 
 def make_events():
-    """Recent EventBus events from engine."""
+    """Recent EventBus events from engine + voice loop debug."""
+    # Engine event counters
     metrics = get_engine_metrics()
     counters = metrics.get("event_counters", {})
     history_len = metrics.get("history_len", 0)
     subscribers = metrics.get("subscribers", 0)
+
+    # Voice loop recent events
+    vl_events = curl_json("http://127.0.0.1:8760/events")
+    recent_events = vl_events.get("events", []) if vl_events else []
 
     content = Text()
     content.append(f"  EventBus: ", style=C_DIM)
@@ -339,7 +371,31 @@ def make_events():
             content.append(f"  {icon} {event_name:<20}", style=C_DIM)
             content.append(f"{count}\n", style=f"bold {color}" if count > 0 else C_DIM)
 
-    return Panel(content, title="[bold]EVENT BUS[/]", border_style=C_HEALTHY, box=box.ROUNDED)
+    # Recent events from voice loop
+    if recent_events:
+        content.append(f"\n  Recent:\n", style=C_DIM)
+        for ev in recent_events[-5:]:
+            ev_name = ev.get("event", "?")
+            ev_data = ev.get("data", {})
+            ts = ev.get("timestamp", 0)
+            t_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else ""
+            color = {"WakeDetected": C_MOONLIGHT, "SpeakerVerified": C_HEALTHY,
+                     "SpeakerRejected": C_FAILED, "ASRCompleted": C_ACCENT,
+                     "CommandReady": C_WAITING, "VoiceLoopStart": C_HEALTHY,
+                     "VoiceLoopComplete": C_HEALTHY, "VoiceLoopError": C_FAILED,
+                     "SilenceDetected": C_DIM}.get(ev_name, C_DIM)
+            extra = ""
+            if "persona" in ev_data:
+                extra = f" {ev_data['persona']}"
+            elif "score" in ev_data:
+                extra = f" {ev_data['score']:.2f}"
+            elif "transcript" in ev_data:
+                extra = f" \"{ev_data['transcript'][:30]}\""
+            elif "error" in ev_data:
+                extra = f" {ev_data['error'][:30]}"
+            content.append(f"  {t_str} {ev_name}{extra}\n", style=color)
+
+    return Panel(content, title="[bold]ACTIVITY[/]", border_style=C_HEALTHY, box=box.ROUNDED)
 
 
 def make_pipeline_flow():
@@ -491,7 +547,7 @@ def main():
     time.sleep(1)
 
     try:
-        with Live(build_dashboard(), console=console, refresh_per_second=4, screen=True) as live:
+        with Live(build_dashboard(), console=console, refresh_per_second=7, screen=True) as live:
             while True:
                 time.sleep(REFRESH_INTERVAL)
                 live.update(build_dashboard())

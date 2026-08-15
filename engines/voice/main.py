@@ -255,6 +255,9 @@ class VoicePipeline:
             # Play not-verified sound
             self._play_not_verified()
 
+        # Always reset post_wake after command processing (whether verified or rejected)
+        self.post_wake = False
+
     def _on_barge_in(self, event: dict):
         """Handle user interruption during TTS."""
         log_event("UserInterrupted", event)
