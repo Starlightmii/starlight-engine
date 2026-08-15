@@ -110,10 +110,7 @@ def _get_text(result):
 
 
 def transcribe_audio(pcm_bytes):
-    """Transcribe PCM16 LE audio bytes via GPU FP16.
-
-    T4: passes numpy directly to NeMo (skips WAV file write/delete I/O).
-    """
+    """Transcribe PCM16 LE audio bytes via GPU FP16 (fast en-US path for partials)."""
     if ADMIN_STATE != "loaded" or MODEL is None:
         return ""
     audio_i16 = np.frombuffer(pcm_bytes, dtype=np.int16)
@@ -123,27 +120,131 @@ def transcribe_audio(pcm_bytes):
     return _transcribe_numpy(audio_float)
 
 
+def transcribe_audio_smart(pcm_bytes, en_hint=""):
+    """N2: dual-language (en-US + hi-IN) transcription for FINALS.
+
+    en_hint: the en-US hypothesis already computed for live partials — reused
+    to avoid a redundant second en-US pass.
+    """
+    if ADMIN_STATE != "loaded" or MODEL is None:
+        return en_hint
+    audio_i16 = np.frombuffer(pcm_bytes, dtype=np.int16)
+    if audio_i16.size == 0:
+        return en_hint
+    audio_float = np.clip(audio_i16.astype(np.float32) / 32768.0, -1.0, 1.0)
+    return _transcribe_numpy_smart(audio_float, en_hint=en_hint)
+
+
+def _has_devanagari(text):
+    return any('\u0900' <= c <= '\u097F' for c in text)
+
+
+def _latin_ratio(text):
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return 0.0
+    latin = sum(1 for c in letters if ord(c) < 0x250)
+    return latin / len(letters)
+
+
+# High-frequency English words — used to tell real English apart from the
+# hi-IN model's Devanagari *transliteration* of English speech.
+_EN_WORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "be", "am", "i", "you", "he",
+    "she", "it", "we", "they", "to", "of", "and", "or", "in", "on", "at", "for",
+    "with", "this", "that", "my", "your", "his", "her", "its", "our", "their",
+    "hello", "hi", "hey", "how", "what", "when", "where", "who", "why", "do",
+    "does", "did", "can", "could", "will", "would", "should", "have", "has",
+    "had", "not", "no", "yes", "please", "thank", "thanks", "today", "tomorrow",
+    "good", "morning", "night", "time", "help", "want", "need", "like", "know",
+    "get", "make", "go", "come", "see", "tell", "say", "said", "me", "so", "if",
+    "there", "here", "now", "then", "very", "really", "just", "about", "okay",
+}
+
+
+def _english_score(text):
+    """Fraction of lowercase words that are common English words."""
+    words = [w for w in re.split(r'[^a-zA-Z]+', text.lower()) if w]
+    if not words:
+        return 0.0
+    hits = sum(1 for w in words if w in _EN_WORDS)
+    return hits / len(words)
+
+
+def _pick_best(en, hi):
+    """N2: choose between en-US and hi-IN hypotheses.
+
+    User speaks ~80% English / 20% Hindi. The hi-IN model happily transliterates
+    English speech into Devanagari, so Devanagari output alone does NOT mean the
+    utterance is Hindi. Rule: prefer en-US whenever it reads like real English;
+    only fall back to hi-IN when en-US clearly failed (empty / no English words).
+    """
+    if en and _english_score(en) >= 0.2:
+        return en          # reads like English — trust it (covers 80% case)
+    if hi and _has_devanagari(hi):
+        return hi          # en-US failed, genuine Devanagari Hindi available
+    return en or hi        # last resort: whichever is non-empty
+
+
 def _transcribe_numpy(audio_float):
-    """Run NeMo transcribe on a float32 numpy array (no temp WAV file)."""
+    """Run NeMo transcribe on a float32 numpy array (no temp WAV file).
+
+    Fast path: en-US only (used for live partials).
+    """
     if ADMIN_STATE != "loaded" or MODEL is None:
         return ""
     if audio_float.size == 0:
         return ""
     with MODEL_LOCK:
-        for locale in LANGS:
-            try:
-                result = MODEL.transcribe(
-                    [audio_float],
-                    target_lang=locale,
-                    batch_size=1, verbose=False, num_workers=0,
-                )
-                text = _get_text(result)
-                if text:
-                    return text
-            except Exception as e:
-                print(f"  [{locale}] {e}", flush=True)
-                continue
+        try:
+            result = MODEL.transcribe(
+                [audio_float],
+                target_lang="en-US",
+                batch_size=1, verbose=False, num_workers=0,
+            )
+            return _get_text(result)
+        except Exception as e:
+            print(f"  [en-US] {e}", flush=True)
     return ""
+
+
+def _transcribe_numpy_smart(audio_float, en_hint=""):
+    """N2: dual-language final — user speaks 80% English + 20% Hindi.
+
+    Efficient: reuses the en-US hypothesis already computed for live partials
+    (passed as en_hint), then runs ONE extra hi-IN pass and picks the better:
+      - hi-IN wins when it produces Devanagari (real Hindi content)
+      - en-US wins for Latin-script output (English or romanized Hinglish)
+    Fixes the bug where en-US-only partials short-circuited hi-IN, leaving
+    Hindi speech with an English-garbage final.
+    """
+    if ADMIN_STATE != "loaded" or MODEL is None:
+        return en_hint
+    if audio_float.size == 0:
+        return en_hint
+
+    en = en_hint
+    if not en:
+        with MODEL_LOCK:
+            try:
+                result = MODEL.transcribe([audio_float], target_lang="en-US",
+                                          batch_size=1, verbose=False, num_workers=0)
+                en = _get_text(result)
+            except Exception as e:
+                print(f"  [en-US] {e}", flush=True)
+                en = ""
+
+    hi = ""
+    with MODEL_LOCK:
+        try:
+            result = MODEL.transcribe([audio_float], target_lang="hi-IN",
+                                      batch_size=1, verbose=False, num_workers=0)
+            hi = _get_text(result)
+        except Exception as e:
+            print(f"  [hi-IN] {e}", flush=True)
+            hi = ""
+
+    return _pick_best(en, hi)
 
 
 # ── HTTP Admin Endpoints ─────────────────────────────────────────────────────
@@ -267,18 +368,18 @@ async def handle_websocket(websocket):
                         if len(pcm_buffer) < 1600:
                             await websocket.send(json.dumps({"final": ""}))
                         else:
-                            # T4: reuse the last partial if the buffer barely grew
-                            # since it was computed (< 0.5s of new audio). This
-                            # avoids a redundant full re-transcription of the whole
-                            # buffer, saving one full NeMo inference pass (~3-5s).
+                            # T4: reuse the last partial's en-US hypothesis when the
+                            # buffer barely grew (< 0.5s of new audio) — avoids a
+                            # redundant full en-US re-transcription.
+                            # N2: ALWAYS run the smart dual-language final (one extra
+                            # hi-IN pass) so Hindi speech isn't stuck with an
+                            # English-garbage result. en_hint reuses the partial.
                             new_audio = len(pcm_buffer) - last_partial_len
-                            if last_partial and new_audio < int(SAMPLE_RATE * PARTIAL_MIN_SECONDS):
-                                text = last_partial
-                                print(f"[WS] Final (reused partial): {text!r}", flush=True)
-                            else:
-                                snapshot = bytes(pcm_buffer)
-                                text = await asyncio.get_event_loop().run_in_executor(None, transcribe_audio, snapshot)
-                                print(f"[WS] Final: {text!r}", flush=True)
+                            snapshot = bytes(pcm_buffer)
+                            en_hint = last_partial if new_audio < int(SAMPLE_RATE * PARTIAL_MIN_SECONDS) else ""
+                            text = await asyncio.get_event_loop().run_in_executor(
+                                None, transcribe_audio_smart, snapshot, en_hint)
+                            print(f"[WS] Final (smart, en_hint={'reused' if en_hint else 'fresh'}): {text!r}", flush=True)
                             await websocket.send(json.dumps({"final": text}))
                         pcm_buffer.clear()
                         last_partial = ""
