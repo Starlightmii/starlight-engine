@@ -213,7 +213,13 @@ def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000) -> str:
 def llm_complete(user_text: str, persona: str, conversation_history: list = None) -> str:
     """Send transcript to LLM, get response text."""
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
-    
+    # Emotion lexicon: match the user's tone, allow real vocalizations
+    try:
+        from emotion_lexicon import emotion_prompt_addendum
+        system_prompt += " " + emotion_prompt_addendum(persona, user_text)
+    except Exception:
+        pass
+
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
         messages.extend(conversation_history[-6:])  # last 3 turns
@@ -272,7 +278,13 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         model = "Fastest"
     
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
-    
+    # Emotion lexicon: match the user's tone, allow real vocalizations
+    try:
+        from emotion_lexicon import emotion_prompt_addendum
+        system_prompt += " " + emotion_prompt_addendum(persona, user_text)
+    except Exception:
+        pass
+
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
         messages.extend(conversation_history[-6:])
@@ -782,9 +794,15 @@ class VoiceLoop:
         
         result["response"] = response
         
-        # Store conversation history
+        # Store conversation history (emotion tokens stripped — keep memory clean,
+        # the spoken audio already had the real laughs/sighs)
+        try:
+            from emotion_lexicon import strip_emotion_tokens
+            stored_response = strip_emotion_tokens(response)
+        except Exception:
+            stored_response = response
         history.append({"role": "user", "content": transcript})
-        history.append({"role": "assistant", "content": response})
+        history.append({"role": "assistant", "content": stored_response})
         self.conversation_history[persona] = history
         
         # Tell pipeline TTS stopped
