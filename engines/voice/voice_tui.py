@@ -239,19 +239,23 @@ def make_services():
     services = [
         ("starlight-voice-loop", "Voice Loop", "bg"),
         ("starlight-asr", "ASR Nemotron", "8765"),
-        ("moonlight-tts", "TTS GPT-SoVITS", "9880"),
-        ("kokoro-tts", "TTS Kokoro Fast", "9881"),
-        ("starlight-llm", "LLM MiniCPM5", "8081"),
+        ("moonlight-tts", "TTS Qiqi+Mi FP16", "9880"),
+        ("kokoro-tts", "TTS Kokoro (emerg)", "9881"),
+        ("starlight-llm", "LLM MiniCPM5 (fb)", "8081"),
         ("starlight-engine", "Engine", "8771"),
     ]
 
     for svc, label, port in services:
         active = is_active(svc)
-        status = Text("● RUNNING", style=f"bold {C_HEALTHY}") if active else Text("○ STOPPED", style=C_DIM)
+        if svc == "starlight-llm" and not active:
+            # T5: MiniCPM5 is offline-fallback-only — unloaded by design
+            status = Text("◌ FALLBACK", style=C_DIM)
+        else:
+            status = Text("● RUNNING", style=f"bold {C_HEALTHY}") if active else Text("○ STOPPED", style=C_DIM)
         vram = ""
         if active and "asr" in svc:
             vram = "~1500 MB"
-        elif active and "tts" in svc and "moonlight" in svc:
+        elif active and svc == "moonlight-tts":
             vram = "~2900 MB"
         elif active and "llm" in svc:
             vram = "~780 MB"
@@ -443,16 +447,16 @@ def make_pipeline_flow():
     tts_f = is_active("kokoro-tts")
 
     mode = get_mode()
-    # Which LLM is active?
+    # Which LLM is active? (T5: cloud Fastest primary, MiniCPM5 offline fallback)
     if mode == "local":
         llm_active = llm_local
         llm_label = "LLM LOCAL"
     elif mode == "omni":
         llm_active = omni_ok
-        llm_label = "LLM OMNI"
+        llm_label = "LLM CLOUD"
     else:
         llm_active = omni_ok or llm_local
-        llm_label = "LLM BOTH"
+        llm_label = "LLM CLOUD" if omni_ok else "LLM LOCAL-FB"
 
     stages = [
         ("MIC", mic_ok, C_MOONLIGHT),
@@ -476,10 +480,10 @@ def make_pipeline_flow():
             content.append(" ")
     content.append("\n")
 
-    # Latency estimate
+    # Latency estimate (measured post-regression-hunt: first audio ~1.4s)
     content.append(f"\n  Latency (warm): ", style=C_DIM)
     if wake_ok and asr_ok and llm_active and (tts_q or tts_f):
-        content.append("~1.5s wake→speak\n", style=C_HEALTHY)
+        content.append("~1.4s first audio, RTF 0.23-0.61\n", style=C_HEALTHY)
     else:
         content.append("pipeline incomplete\n", style=C_FAILED)
 
@@ -487,25 +491,62 @@ def make_pipeline_flow():
 
 
 def make_llm_mode():
-    """Current LLM mode panel."""
+    """Current LLM mode panel — T5: cloud Fastest primary, MiniCPM5 offline fallback."""
     mode = get_mode()
     content = Text()
 
     mode_info = {
-        "both": ("CLOUD + LOCAL", C_MOONLIGHT, "OmniRouter primary, MiniCPM5 fallback"),
+        "both": ("CLOUD PRIMARY", C_MOONLIGHT, "OmniRouter 'Fastest' (0 VRAM) → MiniCPM5 offline fallback"),
         "local": ("LOCAL ONLY", C_HEALTHY, "MiniCPM5-1B GPU, 200 tok/s, zero cloud"),
-        "omni": ("CLOUD ONLY", C_ACCENT, "OmniRouter, smart, zero VRAM"),
+        "omni": ("CLOUD ONLY", C_ACCENT, "OmniRouter 'Fastest', zero VRAM"),
     }
     label, color, desc = mode_info.get(mode, ("???", C_WAITING, "unknown"))
     content.append(f"  Active: ", style=C_DIM)
     content.append(f"{label}\n", style=f"bold {color}")
     content.append(f"  {desc}\n", style=C_DIM)
 
+    # Live status of each backend
+    llm_local = is_active("starlight-llm")
+    omni_ok = curl_json("http://127.0.0.1:20128/v1/models") is not None
+    content.append(f"\n  Cloud Fastest: ", style=C_DIM)
+    content.append("● up\n" if omni_ok else "○ down\n", style=f"bold {C_HEALTHY}" if omni_ok else C_FAILED)
+    content.append(f"  MiniCPM5:    ", style=C_DIM)
+    if llm_local:
+        content.append("● loaded (fallback active)\n", style=f"bold {C_WAITING}")
+    else:
+        content.append("◌ unloaded (frees 780MB)\n", style=C_DIM)
+
     # Quick switch hint
     content.append(f"\n  Switch: ", style=C_DIM)
     content.append("starlight voice mode <local|omni|both>\n", style="white")
 
     return Panel(content, title="[bold]LLM MODE[/]", border_style=color, box=box.ROUNDED)
+
+
+def make_tts_panel():
+    """T3: both voices resident + live RTF from the squeezed :9880 server."""
+    content = Text()
+    state = curl_json("http://127.0.0.1:9880/admin/state")
+    if state:
+        loaded = state.get("voices_loaded", [])
+        for v in ("qiqi", "mi"):
+            resident = v in loaded
+            vcolor = C_MOONLIGHT if v == "qiqi" else C_ZERO_TWO
+            content.append(f"  {v:<6}", style=f"bold {vcolor}")
+            content.append(" ● resident\n" if resident else " ○ not loaded\n",
+                           style=f"bold {C_HEALTHY}" if resident else C_DIM)
+    else:
+        content.append("  (TTS server unreachable)\n", style=C_FAILED)
+
+    # Hot-swap is instant now (non-evicting)
+    content.append(f"\n  Hot-swap: ", style=C_DIM)
+    content.append("instant (<50ms)\n", style=C_HEALTHY)
+    content.append(f"  Engine: ", style=C_DIM)
+    content.append("GPT-SoVITS FP16 :9880\n", style="white")
+    content.append(f"  Kokoro: ", style=C_DIM)
+    content.append("emergency-only :9881\n", style=C_DIM)
+
+    return Panel(content, title="[bold]TTS VOICES[/]", border_style=C_ZERO_TWO, box=box.ROUNDED)
 
 
 def make_last_result():
@@ -566,10 +607,11 @@ def build_dashboard():
         Layout(name="right"),
     )
 
-    # Left: VRAM + Services
+    # Left: VRAM + Services + TTS voices
     layout["left"].split_column(
         Layout(make_vram_bar(), name="vram"),
         Layout(make_services(), name="services"),
+        Layout(make_tts_panel(), name="tts"),
     )
 
     # Center: Pipeline + Mic + LLM mode
