@@ -95,6 +95,29 @@ def load_state():
         return {}
 
 
+def _strip_hindi(text: str) -> str:
+    """Remove any Devanagari (Hindi) characters from the response."""
+    # Devanagari Unicode range: U+0900 to U+097F
+    import re
+    cleaned = re.sub(r'[\u0900-\u097F]+', ' ', text).strip()
+    # Clean up leftover whitespace/punctuation from removal
+    cleaned = re.sub(r'\s{2,}', ' ', cleaned).strip()
+    cleaned = re.sub(r'^[,\-.:;]+\s*', '', cleaned).strip()
+    cleaned = re.sub(r'\s+([,\-.:;])', r'\1', cleaned).strip()  # fix " ," → ","
+    # If everything was Hindi (cleaned is empty or punctuation only), return fallback
+    if len(cleaned) < 3 or not any(c.isalpha() for c in cleaned):
+        return "I'm here to help. What would you like to know?"
+    return cleaned
+
+
+def _is_hindi(text: str) -> bool:
+    """Check if text contains Devanagari characters."""
+    for ch in text:
+        if '\u0900' <= ch <= '\u097F':
+            return True
+    return False
+
+
 def llm_call_local(user_text, persona, max_tokens=200):
     """Call local MiniCPM5-1B on :8081 (non-streaming)."""
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
@@ -150,6 +173,10 @@ def llm_call_local(user_text, persona, max_tokens=200):
     # Strip any remaining reasoning leak (common: "Response: " prefix)
     text = re.sub(r'^(Response:\s*|Answer:\s*|Output:\s*)', '', text, flags=re.IGNORECASE)
     
+    # Strip Hindi/Devanagari if leaked — English only
+    if _is_hindi(text):
+        text = _strip_hindi(text)
+    
     return text
 
 
@@ -175,6 +202,11 @@ def llm_call_omni(user_text, persona, max_tokens=200):
     with urllib.request.urlopen(req, timeout=45) as resp:
         result = json.loads(resp.read())
     text = result["choices"][0]["message"]["content"].strip()
+    
+    # Strip Hindi/Devanagari if leaked — English only
+    if _is_hindi(text):
+        text = _strip_hindi(text)
+    
     return text
 
 

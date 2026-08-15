@@ -240,6 +240,16 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
         result = json.loads(resp.read())
     
     text = result["choices"][0]["message"]["content"].strip()
+    
+    # Strip Hindi/Devanagari — English only
+    for ch in text:
+        if '\u0900' <= ch <= '\u097F':
+            import re
+            text = re.sub(r'[\u0900-\u097F]+', '', text).strip()
+            text = re.sub(r'\s{2,}', ' ', text).strip()
+            text = re.sub(r'^[,\-.:;]+\s*', '', text).strip()
+            break
+    
     logger.info(f"[LLM] {persona} → {text[:100]}")
     return text
 
