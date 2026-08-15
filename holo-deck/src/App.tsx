@@ -4,7 +4,7 @@
  * P5: ASCII auto-switch (GPU>85% for 10s OR ResourceModeChanged gaming),
  * manual override via V/A/D keys.
  */
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useEngine, type UiMode } from "./store/useEngine";
 import { startEngineSocket, stopEngineSocket } from "./net/engineSocket";
 import BootSequence from "./hud/BootSequence";
@@ -15,6 +15,8 @@ import TranscriptPanel from "./hud/TranscriptPanel";
 import EventTicker from "./hud/EventTicker";
 import LatencyPanel from "./hud/LatencyPanel";
 import ControlsBar from "./hud/ControlsBar";
+import SettingsDrawer from "./hud/SettingsDrawer";
+import MemoryPanel from "./hud/MemoryPanel";
 import HoloCanvas from "./three/HoloCanvas";
 import WakeFlash from "./three/WakeFlash";
 import AsciiAvatar from "./ascii/AsciiAvatar";
@@ -71,6 +73,8 @@ export default function App() {
   const booted = useEngine((s) => s.booted);
   const uiMode = useEngine((s) => s.uiMode);
   const manualRef = useAutoAscii();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
 
   // persona → CSS var theme swap (<300ms crossfade via CSS transition)
   useEffect(() => {
@@ -159,7 +163,12 @@ export default function App() {
         {showDebug && <DebugOverlay />}
       </div>
 
-      <ControlsBar />
+      <ControlsBar
+        onSettings={() => setSettingsOpen((v) => !v)}
+        onMemory={() => setMemoryOpen((v) => !v)}
+      />
+      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <MemoryPanel open={memoryOpen} onClose={() => setMemoryOpen(false)} />
       <div className="scanlines" />
       <div className="vignette" />
     </div>

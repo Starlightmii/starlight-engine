@@ -5,7 +5,13 @@
 import { useEngine } from "../store/useEngine";
 import { postToggle, sendWsCommand } from "../net/engineSocket";
 
-export default function ControlsBar() {
+export default function ControlsBar({
+  onSettings,
+  onMemory,
+}: {
+  onSettings: () => void;
+  onMemory: () => void;
+}) {
   const uiMode = useEngine((s) => s.uiMode);
   const setUiMode = useEngine((s) => s.setUiMode);
   const persona = useEngine((s) => s.persona);
@@ -75,6 +81,10 @@ export default function ControlsBar() {
         </button>
       ))}
       <span className="mlabel" style={{ fontSize: 8, color: "var(--text-dim)" }}>V/A/D</span>
+
+      <span style={{ width: 12 }} />
+      <button className="holo-btn" onClick={onMemory}>◈ MEMORY</button>
+      <button className="holo-btn" onClick={onSettings}>⚙ SETTINGS</button>
     </div>
   );
 }
