@@ -206,8 +206,8 @@ class VoicePipeline:
         self.semantic_vad.reset()
         self.vad.reset()
 
-        # Play ack backchannel
-        self._play_ack(persona)
+        # Play ack backchannel (disabled — causes unwanted beep before TTS)
+        # self._play_ack(persona)
 
         # Start no-speech timeout: if no speech in 8s, cancel command buffer
         def _no_speech_timeout():

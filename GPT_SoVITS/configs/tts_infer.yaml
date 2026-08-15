@@ -1,11 +1,11 @@
 custom:
-  bert_base_path: /home/starlight/.hermes/moonlight-tts/qiqi_tts/weights/chinese-roberta-wwm-ext-large
-  cnhuhbert_base_path: /home/starlight/.hermes/moonlight-tts/qiqi_tts/weights/chinese-hubert-base
+  bert_base_path: /home/starlight/.hermes/moonlight-tts/mi_tts/weights/chinese-roberta-wwm-ext-large
+  cnhuhbert_base_path: /home/starlight/.hermes/moonlight-tts/mi_tts/weights/chinese-hubert-base
   device: cuda
   is_half: true
-  t2s_weights_path: /home/starlight/.hermes/moonlight-tts/qiqi_tts/weights/QiQi Voice-e50.ckpt
+  t2s_weights_path: /home/starlight/.hermes/moonlight-tts/mi_tts/weights/Hu Tao Voice-e50.ckpt
   version: v2ProPlus
-  vits_weights_path: /home/starlight/.hermes/moonlight-tts/qiqi_tts/weights/QiQi Voice_e25_s1575.pth
+  vits_weights_path: /home/starlight/.hermes/moonlight-tts/mi_tts/weights/Hu Tao Voice_e25_s5200.pth
 v1:
   bert_base_path: GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large
   cnhuhbert_base_path: GPT_SoVITS/pretrained_models/chinese-hubert-base
