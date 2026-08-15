@@ -117,6 +117,8 @@ class VoicePipeline:
             rms_threshold=CONFIG["barge_in"]["rms_threshold"],
             rms_duration=CONFIG["barge_in"]["rms_duration"],
         )
+        self._tts_stop_time = 0  # track when TTS stopped (for post-TTS cooldown)
+        self.tts_cooldown = 1.5  # seconds after TTS stops before wake resumes
 
         self.running = False
         self._thread = None
@@ -167,19 +169,17 @@ class VoicePipeline:
                 if self.barge_in.is_playing:
                     if self.barge_in.check_barge_in(clean_rms):
                         self.barge_in.handle_barge_in()
-                    # Also check wake word for instant interrupt
-                    if self.wake.mode in ("onnx", "verifier"):
-                        persona = self.wake.check_wake(clean_chunk)
-                        if persona:
-                            self.barge_in.handle_barge_in()
-                            self._on_wake({"persona": persona, "confidence": 0.9})
+                    # DO NOT run wake word detection during TTS — the TTS audio
+                    # itself triggers false wakes (e.g. "Simon HK" loop).
+                    # Only barge-in (loud user speech above TTS) can interrupt.
 
                 # 3. VAD: detect speech/silence
                 vad_result = self.vad.process_chunk(clean_chunk)
                 vad_state = vad_result["is_speech"] if isinstance(vad_result, dict) else bool(vad_result)
 
-                # 4. Wake word detection (ONNX runs continuously, verifier VAD-gated)
-                if not self.post_wake and self.wake.mode in ("onnx", "verifier"):
+                # 4. Wake word detection — ONLY when TTS NOT playing AND post-TTS cooldown passed
+                in_tts_cooldown = (time.time() - self._tts_stop_time) < self.tts_cooldown if self._tts_stop_time > 0 else False
+                if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown and self.wake.mode in ("onnx", "verifier"):
                     if self.wake.mode == "onnx" or vad_state:
                         persona = self.wake.check_wake(clean_chunk)
                         if persona:
@@ -317,6 +317,8 @@ class VoicePipeline:
 
     def set_tts_playing(self, playing: bool):
         """Tell pipeline TTS is playing (for barge-in + AEC reference)."""
+        if not playing and self.barge_in.is_playing:
+            self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
         self.barge_in.set_playing(playing)
 
     def feed_tts_reference(self, tts_chunk: np.ndarray):
