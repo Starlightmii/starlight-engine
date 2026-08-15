@@ -68,7 +68,12 @@ class CommandBuffer:
         self.is_recording = False
 
         if not self.buffer:
-            logger.warning("[CMD_BUF] Empty buffer on stop")
+            # Fire with empty audio anyway (2026-08-16): the pipeline relies on
+            # on_command_ready to reset post_wake; an early return here stranded
+            # post_wake=True forever → wake detection never re-armed (deaf).
+            logger.warning("[CMD_BUF] Empty buffer on stop (firing callback with 0 samples)")
+            if self.on_command_ready:
+                self.on_command_ready({"audio": np.array([], dtype=np.int16), "duration": 0.0, "chunks": 0})
             return
 
         audio = np.concatenate(self.buffer)

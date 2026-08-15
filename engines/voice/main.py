@@ -313,7 +313,14 @@ class VoicePipeline:
         log_event("SilenceDetected", data)
         if self.cmd_buf.is_recording:
             self.cmd_buf.stop()
-        self.post_wake = False
+            # post_wake reset is owned by _on_command_ready (all paths: verified
+            # → voice-loop finally; rejected/too-short → immediate). Do NOT reset
+            # here — doing so re-armed wake detection while the voice loop was
+            # still running ASR→intent→TTS, letting the user's own speech tail
+            # trigger a PHANTOM re-wake → stray fallback ack. (2026-08-16)
+        else:
+            # Edge case: silence fired but nothing was recording — safe to reset.
+            self.post_wake = False
     def _on_command_ready(self, data: dict):
         """Handle command buffer complete → verify → ASR → LLM → TTS."""
         audio = data["audio"]
@@ -381,16 +388,25 @@ class VoicePipeline:
                 except Exception as e:
                     logger.error(f"Voice loop failed: {e}", exc_info=True)
                     log_event("VoiceLoopError", {"error": str(e)})
+                finally:
+                    # Re-arm wake detection only AFTER the full turn completes.
+                    # (Keeps wake gated during ASR→intent→TTS so the user's own
+                    # speech tail / TTS echo can't trigger a phantom re-wake.)
+                    self.post_wake = False
             
             t = threading.Thread(target=_run_loop, daemon=True)
             t.start()
+            # NOTE: post_wake stays True until _run_loop finishes (VoiceLoopComplete).
+            # Resetting it here (the old behavior) re-armed wake detection during
+            # the ~1s ASR→intent→TTS window, so the tail of the user's own speech
+            # (or TTS echo) triggered a PHANTOM second wake → empty VoiceLoop →
+            # stray fallback ack on top of the real answer. (2026-08-16)
         else:
             log_event("SpeakerRejected", {"score": result["score"]})
             # Play not-verified sound
             self._play_not_verified()
-
-        # Always reset post_wake after command processing (whether verified or rejected)
-        self.post_wake = False
+            # Rejected → safe to reset immediately (no voice loop running)
+            self.post_wake = False
 
     def _on_barge_in(self, event: dict):
         """Handle user interruption during TTS.
@@ -461,9 +477,12 @@ class VoicePipeline:
             if self.cmd_buf.is_recording:
                 logger.info("[PIPELINE] TTS started, cancelling command buffer (echo prevention)")
                 self.cmd_buf.cancel()
-            if self.post_wake:
-                self.post_wake = False
-                logger.info("[PIPELINE] Reset post_wake (TTS starting)")
+            # NOTE (2026-08-16): do NOT reset post_wake here. The old reset
+            # re-armed wake detection during the 1.0s barge-in arm delay, so the
+            # tail of the user's own speech triggered a PHANTOM re-wake → empty
+            # VoiceLoop → stray fallback ack on top of the real answer.
+            # post_wake now stays True until the voice loop's finally block
+            # resets it after VoiceLoopComplete.
         else:
             if self.barge_in.is_playing:
                 self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
