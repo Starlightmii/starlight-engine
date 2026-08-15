@@ -388,10 +388,6 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
             for sentence in re.split(r'(?<=[.!?。！？\n])\s+', response):
                 if sentence.strip():
                     yield sentence
-                    # Skip reasoning_content — only collect actual content
-                    content = delta.get("content", "")
-                    if content:
-                        buffer += content
 
 
 # ── TTS via GPT-SoVITS ───────────────────────────────────
@@ -555,11 +551,35 @@ class VoiceLoop:
         
         self._timeline("asr_done", {"transcript": transcript})
         result["transcript"] = transcript
-        
+
         if not transcript.strip():
             self._timeline("asr_empty", {"error": "no transcript"})
             return result
-        
+
+        # ── Strip wake word from transcript ──────────────
+        # The pre-roll buffer captures ~3s before the wake fires, so the wake
+        # word itself ("moonlight", "zero two", ...) lands at the start of the
+        # transcript. Remove it so only the actual command reaches the LLM.
+        WAKE_PHRASES = [
+            "moonlight", "moon lite", "moon light", "moonlite",
+            "zero two", "zero2", "zero too", "002", "zero to", "darling",
+        ]
+        transcript_stripped = transcript.strip()
+        low = transcript_stripped.lower()
+        for phrase in WAKE_PHRASES:
+            if low.startswith(phrase):
+                transcript_stripped = transcript_stripped[len(phrase):].lstrip(" ,.-")
+                low = transcript_stripped.lower()
+                break  # strip only the leading wake word
+        if transcript_stripped != transcript.strip():
+            logger.info(f"[ASR] Stripped wake word: '{transcript}' → '{transcript_stripped}'")
+            transcript = transcript_stripped
+            result["transcript"] = transcript
+
+        if not transcript.strip():
+            self._timeline("asr_wake_only", {"error": "only wake word, no command"})
+            return result
+
         # ── Filter: reject tiny/noise transcripts ────────
         transcript_clean = transcript.strip().lower()
         NOISE_WORDS = {"huh", "uh", "ah", "oh", "um", "hmm", "hm", "heh", "eh", "huh.", "uh.", "ah.", "oh.", "um.", "hmm.", "hm.", "the ahi", "sam and jhk", "simon hk", "saman jk"}

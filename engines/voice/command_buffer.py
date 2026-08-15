@@ -26,13 +26,24 @@ class CommandBuffer:
         # Callback
         self.on_command_ready: Optional[Callable] = None
 
-    def start(self):
-        """Start recording command audio."""
+    def start(self, pre_buffer: Optional[list[np.ndarray]] = None):
+        """Start recording command audio.
+
+        pre_buffer: optional list of audio chunks captured BEFORE the wake word
+        fired (rolling pre-roll). Prepended so speech spoken during/right-after
+        the wake word is not lost — fixes empty transcripts when the user says
+        "moonlight, <command>" as one phrase.
+        """
         self.buffer = []
+        self.total_samples = 0
+        if pre_buffer:
+            for chunk in pre_buffer:
+                self.buffer.append(chunk.copy())
+                self.total_samples += len(chunk)
         self.is_recording = True
         self.start_time = time.time()
-        self.total_samples = 0
-        logger.info("[CMD_BUF] Recording started")
+        pre_samples = sum(len(c) for c in self.buffer)
+        logger.info(f"[CMD_BUF] Recording started (pre-roll: {pre_samples/self.sample_rate:.2f}s)")
 
     def add_chunk(self, chunk: np.ndarray):
         """Add one audio chunk to the buffer."""

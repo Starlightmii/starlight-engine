@@ -127,6 +127,13 @@ class VoicePipeline:
         self.post_wake = False
         self.last_wake_persona = None
 
+        # N3/pre-roll: rolling buffer of recent audio chunks so speech spoken
+        # during/right-after the wake word is not lost. The wake word uses a
+        # 2s sliding window, so by the time it fires the user may have already
+        # started (or finished) their command. Keep ~3s of pre-roll.
+        from collections import deque
+        self._pre_roll = deque(maxlen=int(3.0 * 16000 / 1280))  # ~3s at 80ms chunks
+
         # Wire callbacks
         self.vad.semantic_vad = self.semantic_vad
         self.vad.on_speech_detected = lambda d: log_event("SpeechDetected", d)
@@ -201,6 +208,10 @@ class VoicePipeline:
                 # 5. Command buffer: add chunks while recording
                 if self.cmd_buf.is_recording:
                     self.cmd_buf.add_chunk(clean_chunk)
+                else:
+                    # Not recording — keep the rolling pre-roll buffer fresh so
+                    # speech spoken during/right-after the wake word is captured.
+                    self._pre_roll.append(clean_chunk)
 
             except Exception as e:
                 logger.error(f"Pipeline error: {e}", exc_info=True)
@@ -214,8 +225,10 @@ class VoicePipeline:
         self.last_wake_persona = persona
         log_event("WakeDetected", {"persona": persona, "confidence": confidence})
 
-        # Start command buffer
-        self.cmd_buf.start()
+        # Start command buffer with pre-roll (speech spoken during/right-after
+        # the wake word is preserved instead of lost to the 2s detection window)
+        self.cmd_buf.start(pre_buffer=list(self._pre_roll))
+        self._pre_roll.clear()
         self.semantic_vad.reset()
         self.vad.reset()
 
