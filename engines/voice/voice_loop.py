@@ -297,6 +297,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
+            import re as _re
             buffer = ""
             for line in resp:
                 line = line.decode("utf-8").strip()
@@ -308,8 +309,10 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
                         delta = chunk["choices"][0].get("delta", {})
                         # Skip reasoning_content — only collect actual content
                         text = delta.get("content", "")
-                        # Filter out reasoning leak patterns
+                        # Filter out reasoning_content — only collect actual content
                         if text:
+                            # Strip emojis from streaming text (causes TTS errors)
+                            text = _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF]', '', text)
                             buffer += text
                             # Yield text chunks as they arrive
                             while buffer:
@@ -554,8 +557,10 @@ class VoiceLoop:
                             continue
                         # Skip emoji-only or very short (<2 char) sentences
                         import re as _re
-                        if _re.sub(r'[\U0001F300-\U0001F9FF\U00002700-\U000027BF\s\W]', '', sentence).strip():
-                            sentences.append(sentence)
+                        if not _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF\s\W]', '', sentence).strip():
+                            logger.info(f"[TTS] Skipping emoji/short sentence: {sentence!r}")
+                            continue
+                        sentences.append(sentence)
                         # Send to TTS immediately in a background thread
                         def _speak(s, idx):
                             self._timeline(f"tts_say_{idx}", {"text": s[:60]})
@@ -572,17 +577,22 @@ class VoiceLoop:
                 # Handle any remaining text as a final sentence
                 if sentence_buffer.strip():
                     sentence = sentence_buffer.strip()
-                    sentences.append(sentence)
-                    def _speak_last(s, idx):
-                        self._timeline(f"tts_say_{idx}", {"text": s[:60]})
-                        try:
-                            tts_result = tts_speak(s, voice)
-                            self._timeline(f"tts_done_{idx}", tts_result)
-                        except Exception as e:
-                            logger.error(f"[TTS] last sentence failed: {e}")
-                    t = threading.Thread(target=_speak_last, args=(sentence, len(sentences)-1), daemon=True)
-                    t.start()
-                    tts_threads.append(t)
+                    # Skip emoji-only remaining text
+                    import re as _re
+                    if not _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF\s\W]', '', sentence).strip():
+                        pass  # Skip emoji-only
+                    else:
+                        sentences.append(sentence)
+                        def _speak_last(s, idx):
+                            self._timeline(f"tts_say_{idx}", {"text": s[:60]})
+                            try:
+                                tts_result = tts_speak(s, voice)
+                                self._timeline(f"tts_done_{idx}", tts_result)
+                            except Exception as e:
+                                logger.error(f"[TTS] last sentence failed: {e}")
+                        t = threading.Thread(target=_speak_last, args=(sentence, len(sentences)-1), daemon=True)
+                        t.start()
+                        tts_threads.append(t)
                 
                 self._timeline("llm_done", {"response": all_text[:100], "sentences": len(sentences)})
                 response = " ".join(sentences)
