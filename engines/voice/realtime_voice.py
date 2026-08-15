@@ -411,8 +411,30 @@ def handle_cli(action, *args):
         # Launch beautiful terminal dashboard
         from engines.voice.voice_tui import main as tui_main
         tui_main()
+    elif action == "test-wake":
+        # Fire synthetic wake for both personas and show results
+        import urllib.request
+        results = []
+        for persona in ("moonlight", "zero_two"):
+            try:
+                payload = json.dumps({"persona": persona}).encode()
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8760/wake/test",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    r = json.loads(resp.read())
+                    results.append(f"  ✓ {persona}: {r.get('status', '?')}")
+            except Exception as e:
+                results.append(f"  ✗ {persona}: {e}")
+        print("  Firing synthetic wake events:")
+        for r in results:
+            print(r)
+        print(f"\n  Check TUI (starlight voice ui) or events to see pipeline fire")
     else:
-        print(f"  Usage: starlight voice <start|stop|status|mode|gpu|ui>")
+        print(f"  Usage: starlight voice <start|stop|status|mode|gpu|ui|test-wake>")
         print(f"  Actions:")
         print(f"    start    Start background voice loop (always listening)")
         print(f"    stop     Stop voice loop")

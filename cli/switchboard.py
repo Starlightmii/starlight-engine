@@ -1622,6 +1622,7 @@ def show_usage():
     voice gpu on        Load all GPU models (ASR+TTS+LLM)
     voice gpu off       Unload all GPU models (free ~5GB VRAM)
     voice ui            Launch beautiful live terminal dashboard
+    voice test-wake     Fire synthetic wake events (test both personas)
 
   ── INTERACTIVE ─────────────────────────────────────────────────
     tts-say <voice> <text>  Speak text via Qiqi or Mi
