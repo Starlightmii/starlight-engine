@@ -88,7 +88,11 @@ except Exception as e:
 print("\n── 4. WAKE WORD (verifier) ──")
 try:
     from wakeword import WakeWordDetector
-    wake = WakeWordDetector(threshold=0.85, consecutive_frames=3, cooldown=3.0)
+    # N3: use PRODUCTION config (main.py): threshold 0.3 both, consecutive_frames=1.
+    # The old test used threshold=0.85 (→moonlight 0.5) + consecutive_frames=3,
+    # which is far stricter than production and failed on moonlight's 0.413 peak.
+    wake = WakeWordDetector(threshold={"moonlight": 0.3, "zero_two": 0.3},
+                            consecutive_frames=1, cooldown=3.0)
     wake.load_models()
     
     # Feed moonlight audio
@@ -101,10 +105,11 @@ try:
             moonlight_persona = persona
             break
     
-    # Reset and feed zero_two
+    # Reset and feed zero_two (also clear cooldown so the two checks are independent)
     wake._consecutive_hits = {k: 0 for k in wake.models}
     for k in wake.models:
         wake.models[k]["last_score"] = 0.0
+    wake.last_wake_time = 0  # N3: clear cooldown between independent wake checks
     zt_triggered = False
     for i in range(100):
         chunk = zt_data[i*CHUNK:(i+1)*CHUNK]

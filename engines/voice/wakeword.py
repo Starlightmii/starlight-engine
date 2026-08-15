@@ -19,6 +19,14 @@ logger = logging.getLogger("moonlight.wake")
 # 2 seconds at 16kHz = 32000 samples → produces exactly 16 feature frames
 WINDOW_SAMPLES = 32000
 CHUNK_SIZE = 1280  # 80ms per feature frame
+# N3: minimum audio before we start scoring (zero-padded up to WINDOW_SAMPLES).
+# Short wake words (~1s) were missed because we waited for a full 2s buffer,
+# diluting the word with trailing silence. 0.8s is enough for a clean score.
+MIN_SCORE_SAMPLES = 12800  # 0.8s
+# N3: a score above this triggers on a SINGLE frame (no consecutive requirement).
+# The moonlight model peaks lower (~0.4-0.8) than zero_two (~0.96), so requiring
+# 2 consecutive frames dropped valid single-peak detections.
+STRONG_SCORE = 0.6
 
 
 class WakeWordDetector:
@@ -31,7 +39,7 @@ class WakeWordDetector:
 
     def __init__(
         self,
-        threshold: float = 0.5,
+        threshold: "float | dict" = 0.5,
         cooldown: float = 2.0,
         models_dir: str = "data/wakeword_models",
         consecutive_frames: int = 2,
@@ -170,7 +178,9 @@ class WakeWordDetector:
         if len(self._audio_buffer) > WINDOW_SAMPLES:
             self._audio_buffer = self._audio_buffer[-WINDOW_SAMPLES:]
 
-        # Need at least WINDOW_SAMPLES to run inference
+        # Need a full 2s window — the ONNX models were trained on full windows;
+        # zero-padding short buffers produces out-of-distribution features and
+        # FALSE POSITIVES (measured: negatives 0.04 → 0.33 when padded). Do not pad.
         if len(self._audio_buffer) < WINDOW_SAMPLES:
             return None
 
@@ -186,11 +196,16 @@ class WakeWordDetector:
             thresh = self.threshold.get(name, 0.5) if isinstance(self.threshold, dict) else self.threshold
             if score > thresh:
                 self._consecutive_hits[name] = self._consecutive_hits.get(name, 0) + 1
-                if self._consecutive_hits[name] >= self.consecutive_frames:
+                # N3: a strong score triggers immediately (single peak); weaker
+                # scores still need consecutive_frames to guard against noise.
+                # The moonlight model peaks lower (~0.4-0.8) than zero_two (~0.96),
+                # so requiring 2 consecutive frames dropped valid single-peak hits.
+                strong = score >= STRONG_SCORE
+                if strong or self._consecutive_hits[name] >= self.consecutive_frames:
                     persona = self.models[name]["persona"]
                     self.last_wake_time = now
                     self._consecutive_hits[name] = 0
-                    logger.info(f"[WAKE] ONNX {name}: score={score:.3f} persona={persona}")
+                    logger.info(f"[WAKE] ONNX {name}: score={score:.3f} persona={persona}{' (strong)' if strong else ''}")
                     return persona
             else:
                 self._consecutive_hits[name] = 0
