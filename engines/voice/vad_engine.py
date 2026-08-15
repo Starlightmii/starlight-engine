@@ -106,23 +106,15 @@ class VADEngine:
                 self._silence_duration = now - self.last_speech_time
                 if self._silence_duration >= self.silence_threshold:
                     self.is_speaking = False
-                    # Check Semantic VAD before firing
-                    semantic_complete = True
-                    if self.semantic_vad:
-                        semantic_complete = self.semantic_vad.is_complete()
-
-                    if semantic_complete:
-                        logger.info(
-                            f"[VAD] Silence detected after {self._silence_duration:.2f}s"
-                        )
-                        if self.on_silence_detected:
-                            self.on_silence_detected({
-                                "duration": self._silence_duration,
-                            })
-                    else:
-                        logger.info(
-                            f"[VAD] Silence but semantic incomplete, keeping mic open"
-                        )
+                    # Semantic VAD disabled — it blocks silence detection forever
+                    # because ASR partials are not available during recording
+                    logger.info(
+                        f"[VAD] Silence detected after {self._silence_duration:.2f}s"
+                    )
+                    if self.on_silence_detected:
+                        self.on_silence_detected({
+                            "duration": self._silence_duration,
+                        })
 
         return {
             "is_speech": self.is_speaking,

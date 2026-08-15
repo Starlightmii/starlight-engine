@@ -48,6 +48,7 @@ CONFIG = {
     "vad": {
         "silence_threshold": 0.5,  # 0.5s of silence → stop recording (was 0.7s)
         "speech_confidence": 0.35,  # Lowered from 0.5 — noisy room, detect more speech
+        "semantic_vad_enabled": False,  # Disabled — blocks silence detection forever (no ASR partials during recording)
     },
     "wake": {
         "threshold": {"moonlight": 0.3, "zero_two": 0.3},  # both 0.3 — mic at 30% gain
