@@ -61,7 +61,7 @@ CONFIG = {
         "embedding_path": os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/starlight_embedding.pt"),
     },
     "barge_in": {
-        "rms_threshold": 0.05,
+        "rms_threshold": 0.08,          # Raised from 0.05 — TTS echo produces ~0.03-0.05 RMS
         "rms_duration": 0.3,
     },
     "command_buffer": {

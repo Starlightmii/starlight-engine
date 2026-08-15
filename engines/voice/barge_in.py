@@ -20,11 +20,14 @@ class BargeInController:
         rms_threshold: float = 0.05,
         rms_duration: float = 0.3,
         enabled: bool = True,
+        startup_delay: float = 1.0,
     ):
         self.is_playing = False
         self.rms_threshold = rms_threshold
         self.rms_duration = rms_duration    # must sustain this long
         self.enabled = enabled
+        self.startup_delay = startup_delay  # don't listen for first N seconds (TTS echo)
+        self._play_start_time = 0
         self._rms_start = 0
         self._interrupt_count = 0
 
@@ -37,7 +40,8 @@ class BargeInController:
         self.is_playing = playing
         if playing:
             self._rms_start = 0
-            logger.info("[BARGE] TTS playback started, listening for interrupt")
+            self._play_start_time = time.time()
+            logger.info(f"[BARGE] TTS playback started, listening for interrupt (after {self.startup_delay}s delay)")
         elif was_playing:
             logger.info("[BARGE] TTS playback ended")
 
@@ -54,6 +58,10 @@ class BargeInController:
             return False
 
         now = time.time()
+
+        # Ignore audio during startup delay (TTS echo from speakers)
+        if now - self._play_start_time < self.startup_delay:
+            return False
 
         if clean_rms > self.rms_threshold:
             if self._rms_start == 0:
