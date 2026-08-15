@@ -267,14 +267,34 @@ def make_services():
 
 def make_mic_meter():
     """Live mic RMS meter + wake scores + pipeline state."""
-    rms, wake_scores, post_wake, vad_speaking = get_mic_rms()
+    # Get full stats for more info
+    stats = curl_json("http://127.0.0.1:8760/stats")
+    debug = curl_json("http://127.0.0.1:8760/debug/wake")
+    
+    if stats and debug:
+        rms = stats.get("capture", {}).get("rms", 0)
+        peak = stats.get("capture", {}).get("peak", 0)
+        wake_scores = stats.get("wake", {}).get("last_scores", {})
+        post_wake = stats.get("post_wake", False)
+        last_persona = stats.get("last_wake_persona", "none")
+        vad_speaking = stats.get("vad", {}).get("is_speaking", False)
+        recording = stats.get("command_buffer", {}).get("recording", False)
+        rec_elapsed = stats.get("command_buffer", {}).get("elapsed", 0)
+        verify_score = stats.get("verifier", {}).get("last_score", 0)
+    else:
+        rms = 0; wake_scores = {}; post_wake = False; vad_speaking = False
+        recording = False; rec_elapsed = 0; verify_score = 0; last_persona = "none"
+        peak = 0
 
     content = Text()
 
     # Pipeline state indicator
-    if post_wake:
-        state_text = "🎧 LISTENING (post-wake)  "
+    if recording:
+        state_text = f"🎧 RECORDING ({rec_elapsed:.1f}s)  "
         state_color = C_MOONLIGHT
+    elif post_wake:
+        state_text = "⏳ PROCESSING...        "
+        state_color = C_WAITING
     elif vad_speaking:
         state_text = "🗣  SPEECH DETECTED      "
         state_color = C_HEALTHY
@@ -284,9 +304,20 @@ def make_mic_meter():
     content.append(f"  State: ", style=C_DIM)
     content.append(f"{state_text}\n", style=f"bold {state_color}")
 
+    # Last persona + verify score
+    if last_persona and last_persona != "none":
+        persona_color = C_MOONLIGHT if last_persona == "moonlight" else C_ZERO_TWO
+        content.append(f"  Last: ", style=C_DIM)
+        content.append(f"{last_persona}", style=f"bold {persona_color}")
+        content.append(f"  verify=", style=C_DIM)
+        v_color = C_HEALTHY if verify_score > 0.4 else C_FAILED
+        content.append(f"{verify_score:.3f}\n", style=v_color)
+    else:
+        content.append("\n")
+
     # Mic RMS bar — animate by scaling to visible range
     content.append("  Mic:    ", style=C_DIM)
-    # Scale: 0 to 0.1 (normal ambient ~0.01-0.03, speaking ~0.1+)
+    # Scale: 0 to 0.15 (normal ambient ~0.01-0.03, speaking ~0.1+)
     rms_scaled = min(float(rms) / 0.15, 1.0) if rms else 0
     bar_width = 30
     filled = int(bar_width * rms_scaled)
@@ -298,14 +329,15 @@ def make_mic_meter():
         mic_color = C_DIM
     content.append("█" * filled, style=mic_color)
     content.append("░" * (bar_width - filled), style=C_DIM)
-    content.append(f"  {rms:.4f}\n", style="white" if rms > 0.02 else C_DIM)
+    content.append(f"  {rms:.4f}", style="white" if rms > 0.02 else C_DIM)
+    content.append(f" (peak {peak:.3f})\n", style=C_DIM)
 
     # Wake word scores — animate the bars
     content.append("  Wake:\n", style=C_DIM)
     for name in WAKE_MODELS:
         score = wake_scores.get(name, 0)
         threshold = 0.4 if name == "moonlight" else 0.5
-        # Score bar (0 to 1.0) — scale to make small values visible
+        # Score bar (0 to 1.0)
         score_norm = min(float(score) / 1.0, 1.0) if score else 0
         sw = 25
         sf = int(sw * score_norm)

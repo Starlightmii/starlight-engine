@@ -381,9 +381,8 @@ class VoiceLoop:
         # ── Phase 1: ASR ──────────────────────────────────
         self._timeline("asr_start")
         
-        # Ensure ASR is on GPU, TTS voices unloaded
-        juggler_tts_sleep()
-        juggler_asr_wake()
+        # ASR is always resident on GPU — no juggling needed
+        # (both ASR ~1.5GB + TTS ~2.9GB + LLM ~0.8GB = 5.2GB < 6GB budget)
         
         # Transcribe via WebSocket
         try:
@@ -397,14 +396,11 @@ class VoiceLoop:
         
         if not transcript.strip():
             self._timeline("asr_empty", {"error": "no transcript"})
-            juggler_tts_wake()
             return result
         
-        # ── Phase 2: LLM (CPU-only, DON'T touch ASR) ─────
+        # ── Phase 2: LLM ─────────────────────────────────
         self._timeline("llm_start")
-        # Start TTS service back up (LLM runs on CPU, TTS can load on GPU)
-        # But DON'T sleep ASR — it doesn't use GPU during LLM anyway
-        juggler_tts_wake()
+        # TTS is always resident — no juggler wake needed
         
         history = self.conversation_history.get(persona, [])
         

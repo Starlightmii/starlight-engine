@@ -209,13 +209,29 @@ class VoicePipeline:
         # Play ack backchannel
         self._play_ack(persona)
 
+        # Start no-speech timeout: if no speech in 5s, cancel command buffer
+        def _no_speech_timeout():
+            time.sleep(5.0)
+            if self.cmd_buf.is_recording and self.post_wake:
+                # Check if any speech was detected
+                if not self.vad.is_speaking and self.cmd_buf.total_samples > 0:
+                    # No speech detected — auto-stop with whatever we have
+                    logger.warning("[PIPELINE] No speech detected within 5s, auto-stopping command buffer")
+                    if self.cmd_buf.is_recording:
+                        self.cmd_buf.stop()
+                    elif self.post_wake:
+                        self.post_wake = False
+
+        import threading
+        t = threading.Thread(target=_no_speech_timeout, daemon=True)
+        t.start()
+
     def _on_silence(self, data: dict):
         """Handle silence detected (VAD + Semantic VAD)."""
         log_event("SilenceDetected", data)
         if self.cmd_buf.is_recording:
             self.cmd_buf.stop()
         self.post_wake = False
-
     def _on_command_ready(self, data: dict):
         """Handle command buffer complete → verify → ASR → LLM → TTS."""
         audio = data["audio"]
