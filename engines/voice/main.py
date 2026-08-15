@@ -398,6 +398,29 @@ class DebugHandler(BaseHTTPRequestHandler):
         elif path == "/tts/playing":
             self._send_json(200, {"tts_playing": PIPELINE.barge_in.is_playing})
 
+        elif path == "/last_result":
+            # Last transcript + response from event log
+            with EVENT_LOCK:
+                events = list(EVENT_LOG)
+            last_transcript = ""
+            last_response = ""
+            last_persona = ""
+            for ev in reversed(events):
+                ev_name = ev.get("event", "")
+                ev_data = ev.get("data", {})
+                if ev_name == "VoiceLoopComplete" and not last_transcript:
+                    last_transcript = ev_data.get("transcript", "")
+                    last_response = ev_data.get("response", "")
+                if ev_name == "WakeDetected" and not last_persona:
+                    last_persona = ev_data.get("persona", "")
+                if last_transcript and last_persona:
+                    break
+            self._send_json(200, {
+                "transcript": last_transcript,
+                "response": last_response,
+                "persona": last_persona,
+            })
+
         else:
             self._send_json(404, {"error": f"unknown path: {path}"})
 

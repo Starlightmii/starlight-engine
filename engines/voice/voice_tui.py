@@ -507,6 +507,32 @@ def make_llm_mode():
     return Panel(content, title="[bold]LLM MODE[/]", border_style=color, box=box.ROUNDED)
 
 
+def make_last_result():
+    """Last transcript + response from voice loop."""
+    data = curl_json("http://127.0.0.1:8760/last_result")
+    if not data:
+        return Panel(Text("  (no data)", style=C_DIM), title="[bold]LAST TURN[/]", border_style=C_DIM, box=box.ROUNDED)
+
+    transcript = data.get("transcript", "")
+    response = data.get("response", "")
+    persona = data.get("persona", "")
+
+    content = Text()
+    if not transcript and not response:
+        content.append("  (no turns yet)", style=C_DIM)
+        content.append("\n  💡 Say 'moonlight' to start", style=C_DIM)
+    else:
+        persona_color = C_MOONLIGHT if persona == "moonlight" else C_ZERO_TWO
+        content.append(f"  Persona: ", style=C_DIM)
+        content.append(f"{persona}\n", style=f"bold {persona_color}")
+        content.append(f"\n  You: ", style=C_HEALTHY)
+        content.append(f"{transcript[:60]}\n", style="white")
+        content.append(f"\n  AI: ", style=C_MOONLIGHT)
+        content.append(f"{response[:80]}\n", style="white")
+
+    return Panel(content, title="[bold]LAST TURN[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
 def make_footer():
     """Footer with controls."""
     footer = Text()
@@ -552,9 +578,10 @@ def build_dashboard():
         Layout(make_llm_mode(), name="llm_mode"),
     )
 
-    # Right: EventBus
+    # Right: EventBus + Last turn
     layout["right"].split_column(
         Layout(make_events(), name="events"),
+        Layout(make_last_result(), name="last_result"),
     )
 
     layout["header"].update(make_header(mode))
