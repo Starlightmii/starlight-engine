@@ -143,8 +143,33 @@ def set_via_pactl():
     return True, f"pactl adjusted mic to {target}, default={mic_source or 'fallback'}"
 
 
+def enable_alsa_capture_switch():
+    """CRITICAL: enable the ALSA hardware Capture Switch + set gain.
+
+    Without this the ALC257 capture switch stays OFF and the mic stream is
+    all-zeros no matter what PipeWire volume says (2026-08-16 root cause).
+    Must run BEFORE the PipeWire volume steps.
+    """
+    rc, out, err = run("amixer -c 0 sset 'Capture' cap", timeout=5)
+    if rc != 0:
+        return False, f"amixer capture switch failed: {err[:80]}"
+    run("amixer -c 0 sset 'Capture' 56%", timeout=5)
+    run("amixer -c 0 sset 'Internal Mic Boost' 0", timeout=5)
+    # Verify switch is on
+    rc2, out2, _ = run("amixer -c 0 sget 'Capture'", timeout=5)
+    on = "[on]" in out2
+    return on, f"ALSA Capture switch {'ON' if on else 'STILL OFF'} + 56% gain"
+
+
 def main():
     log.info(f"Setting mic capture gain to {TARGET_PCT}%...")
+
+    # Step 0: ALWAYS enable the ALSA hardware capture switch first
+    try:
+        ok, msg = enable_alsa_capture_switch()
+        log.info(f"ALSA capture switch: {msg}")
+    except Exception as e:
+        log.warning(f"ALSA capture switch step raised: {e}")
 
     # Try each backend in order of preference
     for fn, name in [(set_via_wpctl, "wpctl (PipeWire)"),

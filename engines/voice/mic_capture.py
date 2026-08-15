@@ -31,21 +31,65 @@ class AudioCapture:
         self._last_stat_time = 0
         self._fallback_attempted = False
 
-    def start(self):
-        """Start audio capture on system default device."""
-        # Query default input
+    def _pick_input_device(self):
+        """Pick the physical analog mic, NOT the PipeWire 'default' aggregate.
+
+        PipeWire's 'default'/'pipewire' devices report in_ch=128 and return
+        all-zero audio under sounddevice (broken aggregate). Enumerate and
+        prefer the built-in analog input. Bluetooth headsets are avoided
+        (low gain, latency) unless nothing else exists.
+        """
         try:
-            info = sd.query_devices(kind="input")
-            self.native_rate = int(info["default_samplerate"])
+            devices = sd.query_devices()
+        except Exception:
+            return None, None
+
+        analog_idx, bt_idx = None, None
+        for i, d in enumerate(devices):
+            if d.get("max_input_channels", 0) <= 0:
+                continue
+            name = d.get("name", "").lower()
+            # Skip broken PipeWire aggregates (huge channel counts)
+            if d["max_input_channels"] >= 32:
+                continue
+            is_analog = any(k in name for k in
+                            ("built-in", "analog", "alc", "internal", "hda", "pch"))
+            is_bt = any(k in name for k in ("buds", "bluetooth", "bluez", "airpods", "headset"))
+            if is_analog and analog_idx is None:
+                analog_idx = i
+            elif is_bt and bt_idx is None:
+                bt_idx = i
+
+        idx = analog_idx if analog_idx is not None else bt_idx
+        if idx is None:
+            return None, None
+        return idx, devices[idx]
+
+    def start(self):
+        """Start audio capture on the physical analog mic (PipeWire-routed)."""
+        # Prefer the physical analog input over the broken 'default' aggregate
+        dev_idx, dev_info = self._pick_input_device()
+        if dev_idx is not None and dev_info is not None:
+            self.device = dev_idx
+            self.native_rate = int(dev_info["default_samplerate"])
             logger.info(
-                f"[CAPTURE] Default input: '{info['name']}' "
-                f"rate={self.native_rate} ch={info['max_input_channels']}"
+                f"[CAPTURE] Selected input [{dev_idx}] '{dev_info['name']}' "
+                f"rate={self.native_rate} ch={dev_info['max_input_channels']}"
             )
-        except Exception as e:
-            logger.warning(f"[CAPTURE] No default input ({e}), trying device 0")
-            self.native_rate = 44100
-            self.device = 0
-            self._fallback_attempted = True
+        else:
+            # Fall back to system default
+            try:
+                info = sd.query_devices(kind="input")
+                self.native_rate = int(info["default_samplerate"])
+                logger.info(
+                    f"[CAPTURE] Default input: '{info['name']}' "
+                    f"rate={self.native_rate} ch={info['max_input_channels']}"
+                )
+            except Exception as e:
+                logger.warning(f"[CAPTURE] No default input ({e}), trying device 0")
+                self.native_rate = 44100
+                self.device = 0
+                self._fallback_attempted = True
 
         native_chunk = int(self.native_rate * self.chunk_ms / 1000)
 
