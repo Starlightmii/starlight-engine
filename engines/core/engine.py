@@ -236,6 +236,21 @@ async def handle_ws(request):
                     req = json.loads(msg.data)
                     if req.get("type") == "synthetic_wake":
                         await handle_synthetic_wake_payload(req, bus)
+                    elif req.get("type") == "stop_tts":
+                        # HOLO-DECK: UI stop button — same path as barge-in
+                        try:
+                            async with aiohttp.ClientSession(
+                                timeout=aiohttp.ClientTimeout(total=2)) as s:
+                                await s.post(f"{TTS_QUALITY_URL}/stop")
+                            bus.publish("UserInterrupted", {"src": "ui_stop"})
+                        except Exception:
+                            pass
+                    elif req.get("type") == "force_persona":
+                        # HOLO-DECK: persona swap without a full turn
+                        p = req.get("persona", "moonlight")
+                        if p in PERSONAS:
+                            bus.publish("WakeDetected", {"persona": p,
+                                          "confidence": 1.0, "src": "ui_force"})
                 except Exception:
                     pass
             elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
@@ -468,7 +483,8 @@ async def handle_get_toggles(request):
 
 
 async def handle_post_toggles(request):
-    """(c) POST /toggles {key, value} — hot toggle in master.yaml (toggles.* only)."""
+    """(c) POST /toggles {key, value} — hot toggle in master.yaml.
+    Plain keys write toggles.*; dotted 'providers.llm' switches LLM mode."""
     try:
         data = await request.json()
         key, value = data.get("key"), data.get("value")
@@ -477,7 +493,13 @@ async def handle_post_toggles(request):
         import yaml
         with open(MASTER_YAML) as f:
             cfg = yaml.safe_load(f) or {}
-        cfg.setdefault("toggles", {})[key] = value
+        if key.startswith("providers."):
+            sub = key.split(".", 1)[1]
+            if sub not in ("llm",):
+                return web.json_response({"error": f"providers.{sub} not writable"}, status=400)
+            cfg.setdefault("providers", {})[sub] = value
+        else:
+            cfg.setdefault("toggles", {})[key] = value
         with open(MASTER_YAML, "w") as f:
             yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
         bus.publish("ToggleChanged", {"key": key, "value": value})

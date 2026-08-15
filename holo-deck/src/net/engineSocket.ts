@@ -190,6 +190,10 @@ function startPollers() {
     }, 30000)
   );
 
+  // /toggles @ 10s — keep ControlsBar LLM-mode chips in sync
+  fetchToggles();
+  timers.push(setInterval(() => void fetchToggles(), 10000));
+
   void st;
 }
 
@@ -211,6 +215,14 @@ export function stopEngineSocket() {
 }
 
 // ── Commands (ControlsBar / P6) ──────────────────────────────────────────────
+export function sendWsCommand(cmd: Record<string, unknown>): boolean {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(cmd));
+    return true;
+  }
+  return false;
+}
+
 export async function postToggle(key: string, value: unknown): Promise<boolean> {
   try {
     const r = await fetch(`${ENGINE}/toggles`, {
@@ -218,6 +230,14 @@ export async function postToggle(key: string, value: unknown): Promise<boolean> 
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key, value }),
     });
+    if (r.ok) {
+      // refresh store immediately
+      const d = (await jget(`${ENGINE}/toggles`, 2000)) as {
+        toggles?: Record<string, unknown>;
+        providers?: Record<string, unknown>;
+      } | null;
+      if (d) useEngine.getState().setToggles({ ...d.toggles, ...d.providers });
+    }
     return r.ok;
   } catch {
     return false;
@@ -225,8 +245,13 @@ export async function postToggle(key: string, value: unknown): Promise<boolean> 
 }
 
 export async function fetchToggles(): Promise<Record<string, unknown>> {
-  const d = (await jget(`${ENGINE}/toggles`, 2000)) as { toggles?: Record<string, unknown> } | null;
-  return d?.toggles ?? {};
+  const d = (await jget(`${ENGINE}/toggles`, 2000)) as {
+    toggles?: Record<string, unknown>;
+    providers?: Record<string, unknown>;
+  } | null;
+  const merged = { ...(d?.toggles ?? {}), ...(d?.providers ?? {}) };
+  useEngine.getState().setToggles(merged);
+  return merged;
 }
 
 export async function syntheticTurn(persona: string, text: string): Promise<boolean> {
