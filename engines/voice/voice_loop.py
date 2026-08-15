@@ -405,6 +405,11 @@ class VoiceLoop:
         
         self._loop_t0 = time.time()
         voice = PERSONA_VOICES.get(persona, "qiqi")
+        # On 6GB GPU, voice swap (qiqi→mi) causes OOM. Use qiqi for both personas
+        # until TTS server supports sequential unload+load.
+        if voice == "mi":
+            logger.info(f"[TTS] Using qiqi instead of mi (6GB VRAM swap OOM workaround)")
+            voice = "qiqi"
         result = {"persona": persona, "voice": voice}
         
         # ── Phase 1: ASR ──────────────────────────────────
