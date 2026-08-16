@@ -100,6 +100,53 @@ def _log_turn(persona: str, user_text: str, assistant_text: str, meta: dict = No
         logger.warning(f"[MEMORY] convo log write failed: {e}")
 
 
+def _load_history(max_turns_per_persona: int = 12):
+    """Restore _SHARED_HISTORY from the JSONL conversation log at startup.
+
+    BUG FIX (2026-08-16): the log was only ever APPENDED, never read back, so
+    every service restart wiped her short-term memory ("no memories"). Now we
+    replay the most recent turns per persona into the shared history so the
+    conversation continues across restarts.
+    """
+    if _SHARED_HISTORY:  # already loaded (module singleton)
+        return
+    try:
+        if not os.path.exists(CONVO_LOG_PATH):
+            return
+        per_persona = {}  # persona -> list of entries (keep insertion order)
+        with open(CONVO_LOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                p = e.get("persona") or "moonlight"
+                per_persona.setdefault(p, []).append(e)
+        for p, entries in per_persona.items():
+            hist = []
+            for e in entries[-max_turns_per_persona:]:
+                u = (e.get("user") or "").strip()
+                a = (e.get("assistant") or "").strip()
+                if u:
+                    hist.append({"role": "user", "content": u})
+                if a:
+                    hist.append({"role": "assistant", "content": a})
+            if hist:
+                _SHARED_HISTORY[p] = hist
+        total = sum(len(v) for v in _SHARED_HISTORY.values())
+        logger.info(f"[MEMORY] restored {total} history msgs for "
+                    f"{list(_SHARED_HISTORY.keys())} from conversation log")
+    except Exception as e:
+        logger.warning(f"[MEMORY] history restore failed: {e}")
+
+
+# Restore memory as soon as this module is imported (voice loop startup).
+_load_history()
+
+
 def recall_memories(query: str, max_results: int = 3, max_chars: int = 500) -> str:
     """Pull relevant memories from the vault for `query`, as a compact prompt
     block. Returns "" if nothing relevant (keeps the prompt lean)."""
@@ -330,7 +377,7 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
-        messages.extend(conversation_history[-6:])  # last 3 turns
+        messages.extend(conversation_history[-16:])  # last 8 turns
     messages.append({"role": "user", "content": user_text})
     
     payload = {
@@ -410,7 +457,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
-        messages.extend(conversation_history[-6:])
+        messages.extend(conversation_history[-16:])  # last 8 turns
     messages.append({"role": "user", "content": user_text})
     
     payload = {

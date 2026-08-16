@@ -762,6 +762,25 @@ class DebugHandler(BaseHTTPRequestHandler):
         elif path == "/stats":
             self._send_json(200, PIPELINE.stats())
 
+        elif path == "/memory":
+            # Conversation-memory state for the TUI: how many turns are loaded
+            # per persona + total log size.
+            try:
+                from voice_loop import _SHARED_HISTORY, CONVO_LOG_PATH
+                per = {p: len(v) for p, v in _SHARED_HISTORY.items()}
+                log_lines = 0
+                if os.path.exists(CONVO_LOG_PATH):
+                    with open(CONVO_LOG_PATH, "r", encoding="utf-8") as f:
+                        log_lines = sum(1 for _ in f)
+                self._send_json(200, {
+                    "loaded": True,
+                    "turns_per_persona": per,
+                    "total_msgs": sum(per.values()),
+                    "log_entries": log_lines,
+                })
+            except Exception as e:
+                self._send_json(200, {"loaded": False, "error": str(e)})
+
         elif path == "/events":
             with EVENT_LOCK:
                 events = list(EVENT_LOG[-50:])

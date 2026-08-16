@@ -578,6 +578,119 @@ def make_last_result():
     return Panel(content, title="[bold]LAST TURN[/]", border_style=C_ACCENT, box=box.ROUNDED)
 
 
+def make_live_asr():
+    """LIVE ASR — real-time partial transcript as the user speaks.
+
+    Pulls semantic_vad.transcript (the streaming hypothesis) + VAD voice-detect
+    detail (confidence, silence duration, speaking state) from /stats.
+    """
+    stats = curl_json("http://127.0.0.1:8760/stats")
+    content = Text()
+    if not stats:
+        content.append("  (voice loop offline)", style=C_FAILED)
+        return Panel(content, title="[bold]LIVE ASR[/]", border_style=C_DIM, box=box.ROUNDED)
+
+    svad = stats.get("semantic_vad", {})
+    vad = stats.get("vad", {})
+    partial = (svad.get("transcript") or "").strip()
+    is_complete = svad.get("is_complete", False)
+    speaking = vad.get("is_speaking", False)
+    conf = vad.get("confidence", 0.0)
+    silence = vad.get("silence_duration", 0.0)
+    recording = stats.get("command_buffer", {}).get("recording", False)
+
+    # Voice-detect state line
+    if speaking:
+        content.append("  🗣  SPEECH ", style=f"bold {C_HEALTHY}")
+        content.append(f"conf={conf:.2f}", style=C_HEALTHY)
+    elif recording:
+        content.append("  🎧 RECORDING ", style=f"bold {C_MOONLIGHT}")
+        content.append(f"conf={conf:.2f}", style=C_MOONLIGHT)
+    else:
+        content.append("  ·  quiet ", style=C_DIM)
+        content.append(f"conf={conf:.3f}", style=C_DIM)
+    content.append(f"   silence {silence:.1f}s\n", style=C_DIM)
+
+    # Live partial transcript (the thing that was missing)
+    content.append("\n")
+    if partial:
+        # Blinking cursor while still speaking, check when finalized
+        tail = "▌" if not is_complete else " ✓"
+        content.append("  ❝ ", style=C_ACCENT)
+        content.append(partial[:120], style="bold white")
+        content.append(tail, style=C_ACCENT if not is_complete else C_HEALTHY)
+    else:
+        content.append("  (listening… speak and the transcript appears here live)", style=C_DIM)
+
+    return Panel(content, title="[bold]LIVE ASR[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
+def make_memory_panel():
+    """Conversation-memory state: turns loaded per persona + log size."""
+    mem = curl_json("http://127.0.0.1:8760/memory")
+    content = Text()
+    if not mem or not mem.get("loaded"):
+        content.append("  (memory state unavailable)", style=C_DIM)
+        return Panel(content, title="[bold]MEMORY[/]", border_style=C_DIM, box=box.ROUNDED)
+
+    per = mem.get("turns_per_persona", {})
+    total = mem.get("total_msgs", 0)
+    log_entries = mem.get("log_entries", 0)
+
+    content.append(f"  Loaded: ", style=C_DIM)
+    content.append(f"{total} msgs", style=f"bold {C_HEALTHY}")
+    content.append(f"  ·  log {log_entries} turns\n\n", style=C_DIM)
+
+    for p in ("moonlight", "zero_two"):
+        n = per.get(p, 0)
+        pcolor = C_MOONLIGHT if p == "moonlight" else C_ZERO_TWO
+        icon = "🌙" if p == "moonlight" else "🩷"
+        content.append(f"  {icon} {p:<10}", style=f"bold {pcolor}")
+        if n:
+            content.append(f"{n} msgs in context\n", style=C_HEALTHY)
+        else:
+            content.append("no history yet\n", style=C_DIM)
+
+    content.append(f"\n  Persists across restarts ✓", style=C_DIM)
+    return Panel(content, title="[bold]MEMORY[/]", border_style=C_HEALTHY, box=box.ROUNDED)
+
+
+def make_bargein_panel():
+    """Barge-in + speaker-verifier live state."""
+    stats = curl_json("http://127.0.0.1:8760/stats")
+    content = Text()
+    if not stats:
+        content.append("  (offline)", style=C_DIM)
+        return Panel(content, title="[bold]BARGE-IN[/]", border_style=C_DIM, box=box.ROUNDED)
+
+    bi = stats.get("barge_in", {})
+    ver = stats.get("verifier", {})
+    playing = bi.get("is_playing", False)
+    listening = bi.get("listen_for_interrupt", False)
+    thr = bi.get("effective_threshold", bi.get("rms_threshold", 0.0))
+    baseline = bi.get("leak_baseline", 0.0)
+    interrupts = bi.get("interrupt_count", 0)
+    vscore = ver.get("last_score", 0.0)
+
+    content.append("  TTS: ", style=C_DIM)
+    content.append("● playing\n" if playing else "○ idle\n",
+                   style=f"bold {C_ZERO_TWO}" if playing else C_DIM)
+    content.append("  Interrupt: ", style=C_DIM)
+    if listening:
+        content.append("armed (voice)\n", style=f"bold {C_WAITING}")
+    else:
+        content.append("disarmed (text/idle)\n", style=C_DIM)
+    content.append(f"  Trigger: ", style=C_DIM)
+    content.append(f"thr={thr:.3f}", style="white")
+    content.append(f"  base={baseline:.3f}\n", style=C_DIM)
+    content.append(f"  Interrupts: ", style=C_DIM)
+    content.append(f"{interrupts}\n", style="white" if interrupts else C_DIM)
+    content.append(f"\n  Verify: ", style=C_DIM)
+    vcolor = C_HEALTHY if vscore > 0.02 else C_DIM
+    content.append(f"last={vscore:.3f}", style=vcolor)
+    return Panel(content, title="[bold]BARGE-IN[/]", border_style=C_WAITING, box=box.ROUNDED)
+
+
 # ── Text-box chat state ─────────────────────────────────
 # Shared mutable state between the raw-mode input thread and the render loop.
 CHAT = {
@@ -735,7 +848,13 @@ def make_footer():
 
 
 def build_dashboard():
-    """Build the full dashboard layout."""
+    """Build the full dashboard layout.
+
+    3 columns:
+      left   = system (VRAM, services, TTS voices, memory)
+      center = live audio (LIVE ASR transcript, mic & wake, barge-in)
+      right  = conversation (pipeline/LLM, chat log, text box, last turn)
+    """
     mode = get_mode()
 
     layout = Layout()
@@ -745,33 +864,35 @@ def build_dashboard():
         Layout(name="footer", size=1),
     )
 
-    # Body: 3 columns
     layout["body"].split_row(
-        Layout(name="left"),
-        Layout(name="center"),
-        Layout(name="right"),
+        Layout(name="left", ratio=10),
+        Layout(name="center", ratio=12),
+        Layout(name="right", ratio=12),
     )
 
-    # Left: VRAM + Services + TTS voices
+    # Left: system state
     layout["left"].split_column(
         Layout(make_vram_bar(), name="vram"),
         Layout(make_services(), name="services"),
         Layout(make_tts_panel(), name="tts"),
+        Layout(make_memory_panel(), name="memory"),
     )
 
-    # Center: Pipeline + Mic + LLM mode
+    # Center: live audio — LIVE ASR transcript is the star, then mic/wake,
+    # pipeline flow, and barge-in state.
     layout["center"].split_column(
-        Layout(make_pipeline_flow(), name="flow"),
+        Layout(make_live_asr(), name="live_asr", size=7),
         Layout(make_mic_meter(), name="mic"),
-        Layout(make_llm_mode(), name="llm_mode"),
+        Layout(make_pipeline_flow(), name="flow", size=6),
+        Layout(make_bargein_panel(), name="bargein"),
     )
 
-    # Right: EventBus + Chat log + Text box + Last turn
+    # Right: conversation — live activity log, chat, text box, last turn.
     layout["right"].split_column(
         Layout(make_events(), name="events"),
         Layout(make_chat_panel(), name="chat"),
         Layout(make_textbox(), name="textbox", size=5),
-        Layout(make_last_result(), name="last_result"),
+        Layout(make_last_result(), name="last_result", size=8),
     )
 
     layout["header"].update(make_header(mode))

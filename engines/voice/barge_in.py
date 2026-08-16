@@ -210,6 +210,7 @@ class BargeInController:
         return {
             "enabled": self.enabled,
             "is_playing": self.is_playing,
+            "listen_for_interrupt": self.listen_for_interrupt,
             "rms_threshold": self.rms_threshold,
             "rms_duration": self.rms_duration,
             "interrupt_count": self._interrupt_count,

@@ -332,6 +332,78 @@ class Switchboard:
         }
         return colors.get(state, self.COLOR_RESET)
 
+    def _pipeline_overview(self):
+        """Live snapshot of the voice pipeline: personas, voices, memory, VRAM.
+
+        Pulled from the running services so `switchboard status` shows what's
+        actually loaded right now, not just which units are active.
+        """
+        def _get(url, timeout=3):
+            out, _, _ = self._run(f"curl -sf {url} --max-time {timeout}", timeout=timeout + 2)
+            if out:
+                try:
+                    return json.loads(out)
+                except Exception:
+                    return None
+            return None
+
+        lines = []
+        lines.append(f"  {'─'*76}")
+        lines.append(f"  {self.COLOR_RUNNING}LIVE PIPELINE{self.COLOR_RESET}")
+
+        # Personas + voices (TTS :9880)
+        tts = _get("http://127.0.0.1:9880/health")
+        if tts:
+            voices = tts.get("voices_loaded", [])
+            q = "●" if "qiqi" in voices else "○"
+            m = "●" if "mi" in voices else "○"
+            qc = self.COLOR_HEALTHY if "qiqi" in voices else self.COLOR_DISABLED
+            mc = self.COLOR_HEALTHY if "mi" in voices else self.COLOR_DISABLED
+            lines.append(f"    Voices   {qc}{q} qiqi (Moonlight){self.COLOR_RESET}   {mc}{m} mi (Zero Two){self.COLOR_RESET}")
+        else:
+            lines.append(f"    Voices   {self.COLOR_FAILED}TTS unreachable{self.COLOR_RESET}")
+
+        # Memory (voice loop :8760/memory)
+        mem = _get("http://127.0.0.1:8760/memory")
+        if mem and mem.get("loaded"):
+            per = mem.get("turns_per_persona", {})
+            total = mem.get("total_msgs", 0)
+            lines.append(f"    Memory   {self.COLOR_HEALTHY}{total} msgs loaded{self.COLOR_RESET} "
+                         f"(moonlight {per.get('moonlight',0)}, zero_two {per.get('zero_two',0)}) · persists ✓")
+        else:
+            lines.append(f"    Memory   {self.COLOR_DISABLED}not loaded{self.COLOR_RESET}")
+
+        # LLM mode + backend
+        try:
+            with open(os.path.expanduser("~/.hermes/moonlight-voice/llm_mode")) as f:
+                mode = f.read().strip() or "both"
+        except Exception:
+            mode = "both"
+        llm_local = _get("http://127.0.0.1:8081/health") is not None
+        omni = _get("http://127.0.0.1:20128/v1/models") is not None
+        mode_label = {"local": "LOCAL", "omni": "CLOUD", "both": "LOCAL+CLOUD"}.get(mode, mode.upper())
+        backend = "cloud Fastest" if (mode == "omni" and omni) else ("local Qwen2.5-3B" if llm_local else ("cloud Fastest" if omni else "none"))
+        bc = self.COLOR_HEALTHY if backend != "none" else self.COLOR_FAILED
+        lines.append(f"    LLM      {self.COLOR_RUNNING}{mode_label}{self.COLOR_RESET} → {bc}{backend}{self.COLOR_RESET}")
+
+        # VRAM
+        out, _, _ = self._run("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits", timeout=4)
+        if out and "," in out:
+            used, total = [int(x.strip()) for x in out.split(",")[:2]]
+            pct = used / total * 100 if total else 0
+            vc = self.COLOR_HEALTHY if pct < 80 else (self.COLOR_WAITING if pct < 92 else self.COLOR_FAILED)
+            lines.append(f"    VRAM     {vc}{used:,}/{total:,} MB ({pct:.0f}%){self.COLOR_RESET}")
+
+        # Last turn (voice loop :8760/last_result)
+        last = _get("http://127.0.0.1:8760/last_result")
+        if last and (last.get("transcript") or last.get("response")):
+            persona = last.get("persona", "")
+            pc = self.COLOR_RUNNING if persona == "moonlight" else self.COLOR_WAITING
+            lines.append(f"    Last     {pc}{persona}{self.COLOR_RESET}: “{(last.get('response') or '')[:52]}”")
+
+        lines.append(f"  {'─'*76}")
+        return "\n".join(lines)
+
     def status(self):
         """Print full service status table."""
         print(f"\n{'='*80}")
@@ -340,6 +412,13 @@ class Switchboard:
         print(f"  Active Provider: custom:local-(localhost:20128)  |  Model: alive")
         print(f"  Project: {self.project_root}")
         print(f"{'='*80}\n")
+
+        # Live pipeline snapshot (personas, voices, memory, VRAM, LLM)
+        try:
+            print(self._pipeline_overview())
+            print()
+        except Exception:
+            pass
 
         print(f"  {'SERVICE':<32} {'STATE':<12} {'ENABLED':<10} {'CRITICAL':<9} {'LOCATION'}")
         print(f"  {'-'*32} {'-'*12} {'-'*10} {'-'*9} {'-'*30}")
