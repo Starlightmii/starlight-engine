@@ -23,6 +23,7 @@ import ViewportFrame from "./hud/ViewportFrame";
 import Reticle from "./hud/Reticle";
 import HelpOverlay from "./hud/HelpOverlay";
 import OfflineBanner from "./hud/OfflineBanner";
+import HeroStatus from "./hud/HeroStatus";
 import HoloCanvas from "./three/HoloCanvas";
 import WakeFlash from "./three/WakeFlash";
 import AsciiAvatar from "./ascii/AsciiAvatar";
@@ -134,6 +135,7 @@ export default function App() {
         {!showAscii && <StageRail />}
         {!showAscii && <ViewportFrame />}
         {!showAscii && <Reticle />}
+        {!showAscii && <HeroStatus />}
 
         {/* left column: Vitals + WakeMeter */}
         <div

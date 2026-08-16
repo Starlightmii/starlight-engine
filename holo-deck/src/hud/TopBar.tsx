@@ -5,7 +5,6 @@
  */
 import { useEffect, useState } from "react";
 import { useEngine, PERSONA_TOKENS } from "../store/useEngine";
-import { useDataTick } from "./primitives";
 
 const BOOT_HASH = "3f616a7"; // last engine commit — wake UX fix
 
@@ -16,13 +15,6 @@ function formatUptime(s: number): string {
   const m = Math.floor((s % 3600) / 60);
   return `${h}h${m.toString().padStart(2, "0")}`;
 }
-
-const MODE_META: Record<string, { label: string; color: string }> = {
-  idle: { label: "STANDBY", color: "var(--text-dim)" },
-  listening: { label: "LISTENING", color: "#60a5fa" },
-  thinking: { label: "PROCESSING", color: "var(--warn)" },
-  talking: { label: "RESPONDING", color: "var(--ok)" },
-};
 
 function useClock() {
   const [t, setT] = useState(() => new Date());
@@ -36,13 +28,11 @@ function useClock() {
 export default function TopBar() {
   const persona = useEngine((s) => s.persona);
   const conn = useEngine((s) => s.conn);
-  const mode = useEngine((s) => s.mode);
   const toggles = useEngine((s) => s.toggles);
   const engineUp = useEngine((s) => s.engineUp);
   const engineUptimeS = useEngine((s) => s.engineUptimeS);
   const clock = useClock();
   const tok = PERSONA_TOKENS[persona];
-  const modeTick = useDataTick(mode, [mode]);
 
   const llmProvider = String(toggles?.llm ?? "cloud");
   const modeChip =
@@ -52,8 +42,6 @@ export default function TopBar() {
   const dd = clock
     .toLocaleDateString("en-GB", { day: "2-digit", month: "short" })
     .toUpperCase();
-
-  const mm = MODE_META[mode] ?? MODE_META.idle;
 
   return (
     <div
@@ -106,39 +94,14 @@ export default function TopBar() {
         </span>
       </div>
 
-      {/* center: MODE — the primary signal (tier 1, prominent) */}
+      {/* center: clock + LLM chip (mode moved to HeroStatus — one dominant signal) */}
       <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
         <span className="data t3" style={{ fontSize: 11 }}>
           {dd}
         </span>
-        <span className="data-big tabular" style={{ fontSize: 16, letterSpacing: "0.12em" }}>
+        <span className="data-big tabular" style={{ fontSize: 17, letterSpacing: "0.12em" }}>
           {hh}
         </span>
-        <div
-          className={mode !== "idle" ? "mode-pulse" : undefined}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "4px 14px",
-            border: `1px solid ${mm.color}55`,
-            clipPath:
-              "polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px)",
-            background: `color-mix(in srgb, ${mm.color} 8%, transparent)`,
-          }}
-        >
-          <span
-            className={modeTick ? "data-tick" : undefined}
-            style={{
-              fontFamily: "var(--font-head)",
-              fontSize: 13,
-              letterSpacing: "0.28em",
-              color: mm.color,
-            }}
-          >
-            {mm.label}
-          </span>
-        </div>
         <span
           className="holo-btn active"
           style={{ padding: "3px 10px", fontSize: 9, cursor: "default" }}
