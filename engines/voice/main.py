@@ -781,6 +781,9 @@ class DebugHandler(BaseHTTPRequestHandler):
                 "vad": {
                     "silence_threshold": CONFIG["vad"]["silence_threshold"],
                     "speech_confidence": CONFIG["vad"]["speech_confidence"],
+                    "semantic_enabled": CONFIG["vad"]["semantic_enabled"],
+                    "semantic_min_silence": CONFIG["vad"]["semantic_min_silence"],
+                    "semantic_max_hold": CONFIG["vad"]["semantic_max_hold"],
                 },
                 "wake": {"threshold": CONFIG["wake"]["threshold"]},
                 "barge_in": {
