@@ -42,12 +42,14 @@ class BargeInController:
         leak_multiplier: float = 1.5,
         leak_floor: float = 0.03,
         leak_ema_alpha: float = 0.08,
+        clock=None,
     ):
         self.is_playing = False
         self.rms_threshold = rms_threshold   # static floor (legacy config)
         self.rms_duration = rms_duration     # must sustain this long
         self.enabled = enabled
         self.startup_delay = startup_delay   # don't listen for first N seconds (TTS echo)
+        self._clock = clock or time.time     # injectable for deterministic tests
         self._play_start_time = 0
         self._rms_start = 0
         self._interrupt_count = 0
@@ -70,7 +72,7 @@ class BargeInController:
         self.is_playing = playing
         if playing:
             self._rms_start = 0
-            self._play_start_time = time.time()
+            self._play_start_time = self._clock()
             self._baseline_samples = 0
             # Keep the previous leak_baseline as the prior — same room/speakers,
             # so it's a good starting point; it refines within ~0.5s of playback.
@@ -100,7 +102,7 @@ class BargeInController:
         if not self.enabled or not self.is_playing:
             return False
 
-        now = time.time()
+        now = self._clock()
         self._last_rms = clean_rms
 
         # Ignore audio during startup delay (TTS echo from speakers)
@@ -133,17 +135,19 @@ class BargeInController:
         return False
 
     def _learn_baseline(self, rms: float):
-        """Slow EMA of the echo level. Only samples below 2x the current
-        baseline count — the user's real voice must not drag it up."""
+        """Slow EMA of the echo level. Only samples BELOW the current effective
+        trigger are learned — anything above it is (potentially) the user's
+        voice and must never drag the baseline up. This is self-consistent:
+        echo sits under the trigger by construction, speech sits over it."""
+        if rms >= self.effective_threshold():
+            return
         if self._baseline_samples == 0 and self.leak_baseline <= 0:
             # first sample of a fresh playback: seed directly
             self.leak_baseline = rms
-            self._baseline_samples = 1
-            return
-        if rms <= max(self.leak_baseline * 2.0, self.leak_floor * 2.0):
+        else:
             a = self.leak_ema_alpha
             self.leak_baseline = (1 - a) * self.leak_baseline + a * rms
-            self._baseline_samples += 1
+        self._baseline_samples += 1
 
     def handle_barge_in(self) -> dict:
         """Execute barge-in: stop TTS, flush queue.
