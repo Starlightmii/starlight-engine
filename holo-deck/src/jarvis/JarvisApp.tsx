@@ -18,6 +18,7 @@ import VramArc from "./VramArc";
 import LatencyReadout from "./LatencyReadout";
 import EventStream from "./EventStream";
 import MicTestRing from "./MicTestRing";
+import CoreHint from "./CoreHint";
 import SettingsDrawer from "../hud/SettingsDrawer";
 import MemoryPanel from "../hud/MemoryPanel";
 import HelpOverlay from "../hud/HelpOverlay";
@@ -138,6 +139,7 @@ export default function JarvisApp() {
           <LatencyReadout />
           <EventStream />
           <MicTestRing />
+          <CoreHint />
           <ControlCluster
             onSettings={() => setSettingsOpen((v) => !v)}
             onMemory={() => setMemoryOpen((v) => !v)}

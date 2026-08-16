@@ -254,7 +254,7 @@ async def handle_ws(request):
                             voice_id = PERSONAS[p]["voice_id"]
                             try:
                                 async with aiohttp.ClientSession(
-                                    timeout=aiohttp.ClientTimeout(total=15)) as s:
+                                    timeout=aiohttp.ClientTimeout(total=60)) as s:
                                     async with s.post(
                                         f"{TTS_QUALITY_URL}/admin/switch_voice",
                                         json={"voice": voice_id}) as r:
