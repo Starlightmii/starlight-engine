@@ -1114,9 +1114,11 @@ class DebugHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {
                     "status": "ok",
                     "persona": result.get("persona", persona),
+                    "voice": result.get("voice"),
                     "response": result.get("response", ""),
                     "intent": result.get("intent"),
                     "fast_reply": bool(result.get("fast_reply")),
+                    "wake_only_ack": bool(result.get("wake_only_ack")),
                     "latency": result.get("total_latency", 0),
                 })
             else:

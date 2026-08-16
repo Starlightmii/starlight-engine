@@ -238,6 +238,47 @@ def _recall_convo_log(query: str, max_results: int = 3) -> "list[str]":
     return out
 
 
+# ── Script-agnostic wake/persona-word normalization ──────────────────────
+# The bilingual ASR (hi-IN/en-US) often transcribes English wake words in
+# Devanagari script — e.g. "zero two zero two" → "जिरो टू ज़ीरो टूल".
+# Persona-switch and wake-strip checks only match English keywords, so a
+# Devanagari transcript silently fails to switch persona. Normalize the
+# known phonetic spellings to English FIRST so all downstream checks work
+# regardless of which script ASR picked. (2026-08-17)
+_DEVANAGARI_WAKE_MAP = [
+    # zero two (Zero Two) — most common Devanagari spellings
+    ("ज़ीरो टू", "zero two"), ("जिरो टू", "zero two"), ("जीरो टू", "zero two"),
+    ("ज़ीरो टूल", "zero two"), ("जिरो टूल", "zero two"), ("जीरो टूल", "zero two"),
+    ("ज़ीरो टु", "zero two"), ("जिरो टु", "zero two"), ("जीरो टु", "zero two"),
+    ("ज़ीरो", "zero"), ("जिरो", "zero"), ("जीरो", "zero"),
+    ("टू", "two"), ("टु", "two"),
+    # moonlight
+    ("मूनलाइट", "moonlight"), ("मून लाइट", "moonlight"), ("मूनलाईट", "moonlight"),
+    ("मून", "moon"),
+    # darling
+    ("डार्लिंग", "darling"), ("डारलिंग", "darling"),
+]
+
+
+def normalize_wake_words(transcript: str) -> str:
+    """Map Devanagari phonetic spellings of wake/persona words to English.
+
+    Returns the transcript with known Devanagari wake-word spellings replaced
+    by their English equivalents, so persona-switch / wake-strip / is_addressed
+    checks work no matter which script the bilingual ASR emitted.
+
+    Applies LONGEST-match-first so "ज़ीरो टूल" is replaced whole instead of the
+    shorter "ज़ीरो टू" matching first and leaving a stray trailing character.
+    """
+    if not transcript:
+        return transcript
+    out = transcript
+    for dev, eng in sorted(_DEVANAGARI_WAKE_MAP, key=lambda kv: len(kv[0]), reverse=True):
+        if dev in out:
+            out = out.replace(dev, eng)
+    return out
+
+
 def is_addressed(transcript: str, persona: str) -> bool:
     """Decide whether an utterance is directed at the persona (should reply)
     vs ambient chatter (stay quiet, keep listening).
@@ -969,6 +1010,16 @@ class VoiceLoop:
         self._timeline("asr_done", {"transcript": transcript})
         result["transcript"] = transcript
 
+        # ── Script-agnostic wake-word normalization (2026-08-17) ──
+        # Bilingual ASR often writes English wake words in Devanagari
+        # ("zero two zero two" → "जिरो टू ज़ीरो टूल"). Normalize to English
+        # so wake-strip / persona-switch / is_addressed all match.
+        _norm = normalize_wake_words(transcript)
+        if _norm != transcript:
+            logger.info(f"[ASR] Normalized Devanagari wake words: '{transcript[:60]}' → '{_norm[:60]}'")
+            transcript = _norm
+            result["transcript"] = transcript
+
         if not transcript.strip():
             # Wake-word-only ping ("moonlight" with no command) — answer with a
             # short in-persona ack instead of silence (the dream's "haan?" moment).
@@ -977,31 +1028,66 @@ class VoiceLoop:
             self._timeline("asr_empty", {"error": "no transcript"})
             return result
 
-        # ── Strip wake word from transcript ──────────────
+        # ── Phase 1b: Persona override from transcript ────
+        # Detect BEFORE stripping wake words, so a pure name-call like
+        # "zero two zero two" (which strips to empty) still switches persona
+        # and acks in the NEW voice instead of the old one answering the STT.
+        # (2026-08-17: moved above the strip so wake-only switches work.)
+        _ZT_KW = ["zero two", "zero2", "002", "zero to", "darling"]
+        _ML_KW = ["moonlight", "moon lite", "moon light"]
+        transcript_lower_full = transcript.lower()
+        switched = False
+        if any(kw in transcript_lower_full for kw in _ZT_KW):
+            if persona != "zero_two":
+                logger.info(f"[PERSONA] Switching moonlight→zero_two (transcript: '{transcript[:40]}')")
+                persona = "zero_two"
+                voice = PERSONA_VOICES.get(persona, "mi")
+                result["persona"] = persona
+                result["voice"] = voice
+                switched = True
+        elif any(kw in transcript_lower_full for kw in _ML_KW):
+            if persona != "moonlight":
+                logger.info(f"[PERSONA] Switching zero_two→moonlight (transcript: '{transcript[:40]}')")
+                persona = "moonlight"
+                voice = PERSONA_VOICES.get(persona, "qiqi")
+                result["persona"] = persona
+                result["voice"] = voice
+                switched = True
+
+        # ── Strip wake word(s) from transcript ───────────
         # The pre-roll buffer captures ~3s before the wake fires, so the wake
         # word itself ("moonlight", "zero two", ...) lands at the start of the
-        # transcript. Remove it so only the actual command reaches the LLM.
+        # transcript. Remove ALL leading wake words (the user may repeat the
+        # name, e.g. "zero two zero two") so only the actual command reaches
+        # the LLM. (2026-08-17: loop, not single-strip.)
         WAKE_PHRASES = [
             "moonlight", "moon lite", "moon light", "moonlite",
             "zero two", "zero2", "zero too", "002", "zero to", "darling",
         ]
         transcript_stripped = transcript.strip()
-        low = transcript_stripped.lower()
-        for phrase in WAKE_PHRASES:
-            if low.startswith(phrase):
-                transcript_stripped = transcript_stripped[len(phrase):].lstrip(" ,.-")
-                low = transcript_stripped.lower()
-                break  # strip only the leading wake word
-        if transcript_stripped != transcript.strip():
-            logger.info(f"[ASR] Stripped wake word: '{transcript}' → '{transcript_stripped}'")
+        stripped_any = False
+        while True:
+            low = transcript_stripped.lower().lstrip(" ,.-")
+            matched = None
+            for phrase in WAKE_PHRASES:
+                if low.startswith(phrase):
+                    matched = phrase
+                    break
+            if not matched:
+                break
+            transcript_stripped = transcript_stripped.lstrip(" ,.-")[len(matched):].lstrip(" ,.-")
+            stripped_any = True
+        if stripped_any:
+            logger.info(f"[ASR] Stripped wake word(s): '{transcript}' → '{transcript_stripped}'")
             transcript = transcript_stripped
             result["transcript"] = transcript
             result["wake_only"] = True  # audio demonstrably contained the wake word
 
         if not transcript.strip():
-            # Wake-word-only ping ("moonlight" with no command) — answer with a
-            # short in-persona ack instead of silence (the dream's "haan?" moment).
-            if result.get("wake_only"):
+            # Wake-word-only ping — ack in the (possibly just-switched) persona's
+            # voice. e.g. "zero two zero two" → Zero Two says "Darling~?", NOT
+            # Moonlight answering the raw STT. (2026-08-17)
+            if result.get("wake_only") or switched:
                 return self._wake_only_ack(result, persona, voice, pipeline)
             self._timeline("asr_wake_only", {"error": "only wake word, no command"})
             return result
@@ -1015,23 +1101,19 @@ class VoiceLoop:
             logger.info(f"[ASR] Rejecting noise transcript: '{transcript}'")
             self._timeline("asr_noise", {"transcript": transcript})
             return result
-        
-        # ── Phase 1b: Persona override from transcript ────
-        transcript_lower = transcript.lower()
-        if any(kw in transcript_lower for kw in ["zero two", "zero2", "002", "zero to", "darling"]):
-            if persona != "zero_two":
-                logger.info(f"[PERSONA] Switching moonlight→zero_two (transcript: '{transcript[:40]}')")
-                persona = "zero_two"
-                voice = PERSONA_VOICES.get(persona, "mi")
-                result["persona"] = persona
-                result["voice"] = voice
-        elif any(kw in transcript_lower for kw in ["moonlight", "moon lite", "moon light"]):
-            if persona != "moonlight":
-                logger.info(f"[PERSONA] Switching zero_two→moonlight (transcript: '{transcript[:40]}')")
-                persona = "moonlight"
-                voice = PERSONA_VOICES.get(persona, "qiqi")
-                result["persona"] = persona
-                result["voice"] = voice
+
+        # ── Post-switch wake-only check (2026-08-17) ─────
+        # If the user said the other persona's name plus only filler/noise (no
+        # real command), acknowledge in the NEW persona's voice instead of
+        # shipping the bare name to the LLM.
+        if switched:
+            _left = transcript.strip().lower()
+            _left_is_wake_only = (not _left) or all(
+                w in WAKE_PHRASES or not w for w in _left.replace(",", " ").replace(".", " ").split()
+            ) or any(_left == p or (_left.startswith(p) and len(_left) - len(p) <= 3) for p in WAKE_PHRASES)
+            if _left_is_wake_only:
+                logger.info(f"[PERSONA] Wake-only switch → ack as {persona}")
+                return self._wake_only_ack(result, persona, voice, pipeline)
         
         # ── Attention gate (2026-08-16): reply only when addressed ──
         # User's request: after the wake word she feels presence and KEEPS
