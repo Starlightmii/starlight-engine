@@ -637,8 +637,12 @@ class VoicePipeline:
         except Exception as e:
             logger.warning(f"[PIPELINE] Not-verified beep failed: {e}")
 
-    def set_tts_playing(self, playing: bool):
-        """Tell pipeline TTS is playing (for barge-in + AEC reference)."""
+    def set_tts_playing(self, playing: bool, listen: bool = True):
+        """Tell pipeline TTS is playing (for barge-in + AEC reference).
+
+        listen=False → text-chat turn: keep wake suppressed while she speaks,
+        but disarm the interrupt trigger (user is typing, not talking).
+        """
         if playing:
             # Cancel any in-progress command recording — TTS echo would be captured
             if self.cmd_buf.is_recording:
@@ -658,7 +662,7 @@ class VoicePipeline:
         else:
             if self.barge_in.is_playing:
                 self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
-        self.barge_in.set_playing(playing)
+        self.barge_in.set_playing(playing, listen=listen)
 
     def feed_tts_reference(self, tts_chunk: np.ndarray):
         """Feed TTS audio to AEC as echo reference."""
@@ -943,6 +947,11 @@ class DebugHandler(BaseHTTPRequestHandler):
                         pre_transcript=text,
                         text_input=True,
                         speak=speak,
+                        # Text box: return as soon as the reply is GENERATED so
+                        # the UI prints it while she speaks — don't block on
+                        # playback end (that made voice finish before the text
+                        # appeared on screen).
+                        wait_for_playback=False,
                     )
                     log_event("VoiceLoopComplete", {
                         "transcript": result.get("transcript", "")[:80],
