@@ -60,16 +60,24 @@ class BargeInController:
         self.leak_ema_alpha = leak_ema_alpha     # EMA learning rate
         self.leak_baseline = 0.0                 # learned echo RMS
         self._baseline_samples = 0               # samples learned this playback
+        self.listen_for_interrupt = False        # armed only by set_playing(listen=True)
         self._last_effective_threshold = self.rms_threshold
         self._last_rms = 0.0
 
         # Callback: called when user interrupts
         self.on_barge_in: Optional[Callable] = None
 
-    def set_playing(self, playing: bool):
-        """Called when TTS starts/stops playing."""
+    def set_playing(self, playing: bool, listen: bool = True):
+        """Called when TTS starts/stops playing.
+
+        listen=False (text-chat turns): keep is_playing=True so wake detection
+        stays suppressed while she speaks, but DON'T arm the interrupt trigger
+        — the user is typing, not talking, so ambient room noise must never
+        kill the reply mid-generation.
+        """
         was_playing = self.is_playing
         self.is_playing = playing
+        self.listen_for_interrupt = playing and listen
         if playing:
             self._rms_start = 0
             self._play_start_time = self._clock()
@@ -77,7 +85,8 @@ class BargeInController:
             # Keep the previous leak_baseline as the prior — same room/speakers,
             # so it's a good starting point; it refines within ~0.5s of playback.
             logger.info(
-                f"[BARGE] TTS playback started, listening for interrupt "
+                f"[BARGE] TTS playback started, "
+                f"{'listening for interrupt' if listen else 'interrupt disabled (text chat)'} "
                 f"(after {self.startup_delay}s delay, leak_baseline={self.leak_baseline:.4f})")
         elif was_playing:
             logger.info("[BARGE] TTS playback ended")
@@ -100,6 +109,10 @@ class BargeInController:
             True if barge-in detected
         """
         if not self.enabled or not self.is_playing:
+            return False
+        # Text-chat turns: playback flag suppresses wake, but the interrupt
+        # trigger is disarmed — ambient noise must not kill a typed reply.
+        if not getattr(self, "listen_for_interrupt", True):
             return False
 
         now = self._clock()

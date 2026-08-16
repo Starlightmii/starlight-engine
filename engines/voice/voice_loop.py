@@ -20,6 +20,7 @@ import tempfile
 import struct
 import wave
 import re
+import threading
 import urllib.request
 import urllib.error
 import numpy as np
@@ -743,9 +744,10 @@ class VoiceLoop:
             pipeline.set_tts_playing(False)
         return result
     
-    def process_command(self, audio_int16: np.ndarray, persona: str, 
+    def process_command(self, audio_int16: np.ndarray, persona: str,
                         pipeline=None, pre_transcript: str = "",
-                        text_input: bool = False, speak: bool = True) -> dict:
+                        text_input: bool = False, speak: bool = True,
+                        wait_for_playback: bool = True) -> dict:
         """Full voice loop: audio → ASR → LLM → TTS.
         
         Args:
@@ -902,16 +904,25 @@ class VoiceLoop:
             if speak:
                 turn_id = tts_begin_turn()
                 if pipeline:
-                    pipeline.set_tts_playing(True)
+                    # Text chat: disarm the interrupt trigger (typing, not talking)
+                    pipeline.set_tts_playing(True, listen=not text_input)
                 try:
                     tts_speak(fast, voice, turn_id=turn_id)
                 except Exception as e:
                     logger.error(f"[TTS] fast-reply speak failed: {e}")
                 # Wait for REAL playback end before re-opening the mic — otherwise
                 # she hears her own voice (sd.play is non-blocking).
-                tts_wait_done(timeout=30)
-                if pipeline:
-                    pipeline.set_tts_playing(False)
+                if wait_for_playback:
+                    tts_wait_done(timeout=30)
+                    if pipeline:
+                        pipeline.set_tts_playing(False)
+                elif pipeline:
+                    # Text chat: return NOW so the UI prints the reply while she
+                    # speaks; clear the playing flag from the background.
+                    def _clear_flag_fr():
+                        tts_wait_done(timeout=30)
+                        pipeline.set_tts_playing(False)
+                    threading.Thread(target=_clear_flag_fr, daemon=True).start()
             history = self.conversation_history.get(persona, [])
             history.append({"role": "user", "content": transcript})
             history.append({"role": "assistant", "content": fast})
@@ -939,15 +950,22 @@ class VoiceLoop:
             if speak:
                 turn_id = tts_begin_turn()
                 if pipeline:
-                    pipeline.set_tts_playing(True)
+                    # Text chat: disarm the interrupt trigger (typing, not talking)
+                    pipeline.set_tts_playing(True, listen=not text_input)
                 try:
                     tts_speak(intent_res.reply, voice, turn_id=turn_id)
                 except Exception as e:
                     logger.error(f"[TTS] intent-reply speak failed: {e}")
                 # Wait for REAL playback end before re-opening the mic.
-                tts_wait_done(timeout=30)
-                if pipeline:
-                    pipeline.set_tts_playing(False)
+                if wait_for_playback:
+                    tts_wait_done(timeout=30)
+                    if pipeline:
+                        pipeline.set_tts_playing(False)
+                elif pipeline:
+                    def _clear_flag_in():
+                        tts_wait_done(timeout=30)
+                        pipeline.set_tts_playing(False)
+                    threading.Thread(target=_clear_flag_in, daemon=True).start()
             history = self.conversation_history.get(persona, [])
             history.append({"role": "user", "content": transcript})
             history.append({"role": "assistant", "content": intent_res.reply})
@@ -1001,8 +1019,10 @@ class VoiceLoop:
             self._timeline("tts_turn_begin", {"turn_id": turn_id})
 
             # Tell pipeline TTS is playing (for barge-in + AEC)
+            # Text chat: disarm the interrupt trigger — the user is typing,
+            # not talking, so ambient noise must not kill the reply.
             if pipeline:
-                pipeline.set_tts_playing(True)
+                pipeline.set_tts_playing(True, listen=not text_input)
         
         try:
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1089,8 +1109,11 @@ class VoiceLoop:
                 response = " ".join(sentences)
                 
                 # Wait for all TTS sentences to finish playing
-                for t in tts_threads:
-                    t.join(timeout=30)
+                # (text chat: skip — return immediately so the reply prints
+                #  while she speaks; audio keeps playing in the background)
+                if wait_for_playback:
+                    for t in tts_threads:
+                        t.join(timeout=30)
                     
             except ImportError:
                 # Fallback: non-streaming (original approach)
@@ -1141,12 +1164,18 @@ class VoiceLoop:
         
         # Wait for REAL playback end before re-opening the mic — otherwise she
         # hears her own voice (sd.play is non-blocking; /say returned long ago).
+        # Text chat (wait_for_playback=False): return NOW so the UI prints the
+        # reply while she speaks; the playing flag clears from the background.
         if speak:
-            tts_wait_done(timeout=60)
-
-            # Tell pipeline TTS stopped
-            if pipeline:
-                pipeline.set_tts_playing(False)
+            if wait_for_playback:
+                tts_wait_done(timeout=60)
+                if pipeline:
+                    pipeline.set_tts_playing(False)
+            elif pipeline:
+                def _clear_flag_llm():
+                    tts_wait_done(timeout=60)
+                    pipeline.set_tts_playing(False)
+                threading.Thread(target=_clear_flag_llm, daemon=True).start()
         
         self._timeline("loop_complete")
         result["timeline"] = self.timeline
