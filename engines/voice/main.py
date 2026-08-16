@@ -157,6 +157,9 @@ class VoicePipeline:
         self.post_wake = False
         self.last_wake_persona = None
         self._last_wake_was_conversation = False
+        self._heard_speech = False      # set when VAD hears speech during recording
+        self._presence_acked = False    # presence ack played at wake
+        self._attention_lapsed = False  # attention window closed with no speech
 
         # N3/pre-roll: rolling buffer of recent audio chunks so speech spoken
         # during/right-after the wake word is not lost. The wake word uses a
@@ -238,6 +241,10 @@ class VoicePipeline:
 
                 # 5. Command buffer: add chunks while recording
                 if self.cmd_buf.is_recording:
+                    # Track that we heard real speech (for attention window:
+                    # only close-on-silence if the user actually spoke).
+                    if vad_state:
+                        self._heard_speech = True
                     # ChatGPT-style backchannels: track user speech/pauses and
                     # drop short engagement acks ("mm-hmm") into their pauses.
                     chunk_dt = len(clean_chunk) / 16000.0
@@ -274,6 +281,8 @@ class VoicePipeline:
         self.post_wake = True
         self.last_wake_persona = persona
         self._last_wake_was_conversation = bool(data.get("conversation"))
+        self._heard_speech = False      # fresh attention window
+        self._attention_lapsed = False
         log_event("WakeDetected", {"persona": persona, "confidence": confidence})
 
         # Start command buffer with pre-roll (speech spoken during/right-after
@@ -284,6 +293,18 @@ class VoicePipeline:
         self.semantic_vad.reset()
         self.vad.reset()
         self.backchannel.reset()  # fresh engagement-ack budget per utterance
+
+        # Presence ack (2026-08-16): the user wants her to FEEL present the
+        # instant the wake word lands — a short "mm-hmm"/"yeah" from pre-synth
+        # WAVs (zero latency, no TTS round-trip). Only for a REAL wake word,
+        # not speculative conversation-mode auto-triggers.
+        self._presence_acked = False
+        if not self._last_wake_was_conversation:
+            bc_voice = {"moonlight": "qiqi", "zero_two": "mi"}.get(persona, "qiqi")
+            try:
+                self._presence_acked = self.backchannel.play_presence_ack(bc_voice)
+            except Exception as e:
+                logger.warning(f"[PIPELINE] presence ack failed: {e}")
 
         # Live ASR streaming (2026-08-16): start transcribing NOW, feeding the
         # pre-roll so speech spoken during the wake word is included. The final
@@ -298,29 +319,32 @@ class VoicePipeline:
         # Play ack backchannel (disabled — causes unwanted beep before TTS)
         # self._play_ack(persona)
 
-        # Start no-speech timeout: if no speech in 5s, cancel command buffer.
-        # RMS-aware (2026-08-16): the old version trusted only VAD confidence,
-        # which flickers at 0.35-0.42 in this room → buffers got killed while
-        # the user was still speaking. Now checks RMS of the last ~2s of audio
-        # and retries up to 15s total before force-stopping.
+        # Attention window (2026-08-16): after the wake word she STAYS PRESENT
+        # and keeps listening — the user may pause to think before speaking.
+        # The old version killed the buffer after just 5s of silence, so if
+        # Starlight said the wake word then paused >5s, she went deaf. Now the
+        # buffer stays open up to 30s of continuous silence; any speech activity
+        # extends the window, and normal VAD→silence→command flow handles the
+        # actual utterance. If the window lapses with no speech, close quietly
+        # (the presence ack already said "I'm here" — no second ack needed).
         def _no_speech_timeout():
-            for _attempt in range(3):  # up to 15s total
-                time.sleep(5.0)
+            deadline = time.time() + 30.0  # 30s attention window
+            while time.time() < deadline:
+                time.sleep(2.0)
                 if not (self.cmd_buf.is_recording and self.post_wake):
                     return  # already processed or cancelled
+                # Is the user speaking right now? If so, keep listening.
                 recent = self.cmd_buf.buffer[-25:]  # ~2s of 80ms chunks
                 recent_rms = 0.0
                 if recent:
                     audio = np.concatenate(recent)
                     recent_rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
-                if not self.vad.is_speaking and recent_rms < 0.06:
-                    logger.warning("[PIPELINE] No speech in last 5s, auto-stopping command buffer")
-                    if self.cmd_buf.is_recording:
-                        self.cmd_buf.stop()
-                    return
-            # 15s elapsed — stop with whatever we have
+                if self.vad.is_speaking or recent_rms >= 0.06:
+                    deadline = time.time() + 15.0  # extend: user is active
+            # Window elapsed in continuous silence — close quietly.
             if self.cmd_buf.is_recording and self.post_wake:
-                logger.warning("[PIPELINE] 15s command window elapsed, stopping buffer")
+                logger.info("[PIPELINE] Attention window elapsed (no speech), closing quietly")
+                self._attention_lapsed = True  # presence ack already said "I'm here"
                 self.cmd_buf.stop()
 
         import threading
@@ -331,6 +355,15 @@ class VoicePipeline:
         """Handle silence detected (VAD + Semantic VAD)."""
         log_event("SilenceDetected", data)
         if self.cmd_buf.is_recording:
+            # Attention window (2026-08-16): if the user hasn't actually spoken
+            # yet (just said the wake word and is pausing to think), do NOT
+            # close the buffer on this silence — keep listening. The 30s
+            # attention-window timer is the only thing allowed to close a
+            # no-speech buffer. This fixes "she stops listening a few seconds
+            # after the wake word".
+            if not self._heard_speech:
+                logger.info("[PIPELINE] Silence before any speech — keeping attention window open")
+                return
             self.cmd_buf.stop()
             # post_wake reset is owned by _on_command_ready (all paths: verified
             # → voice-loop finally; rejected/too-short → immediate). Do NOT reset
@@ -383,8 +416,11 @@ class VoicePipeline:
             if speech_windows < 3:
                 logger.info(f"[PIPELINE] Quiet audio ({speech_windows} speech-windows < 3), skipping transcription")
                 self.live_asr.cancel()
-                # Real wake (not a speculative conversation auto-trigger) → ack
-                if not self._last_wake_was_conversation:
+                # Real wake (not a speculative conversation auto-trigger) → ack.
+                # BUT if the presence ack already played at wake (or the attention
+                # window lapsed), don't speak a SECOND ack — she already said
+                # "I'm here". Avoids double-ack on a silent wake.
+                if not self._last_wake_was_conversation and not self._presence_acked and not self._attention_lapsed:
                     self._speak_fallback_ack()
                 self.post_wake = False
                 return
@@ -426,7 +462,12 @@ class VoicePipeline:
                     # never leave Starlight in silence. If ASR heard nothing
                     # usable, speak a short in-persona ack. (Conversation-mode
                     # auto-triggers stay silent — those are speculative.)
-                    if not result.get("response") and not self._last_wake_was_conversation:
+                    # Skip if the presence ack already played at wake — she
+                    # already said "I'm here", a second ack is redundant.
+                    if (not result.get("response")
+                            and not self._last_wake_was_conversation
+                            and not self._presence_acked
+                            and not self._attention_lapsed):
                         ack = self._speak_fallback_ack()
                         if ack:
                             result["response"] = ack

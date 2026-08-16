@@ -69,6 +69,89 @@ PERSONA_PROMPTS = {
     ),
 }
 
+# ── Persistent conversation memory (2026-08-16) ─────────
+# BUG FIX: VoiceLoop() was instantiated fresh on EVERY command, so
+# conversation_history reset to {} each turn — she forgot everything between
+# sentences. The history is now a module-level singleton shared across all
+# instances, AND every turn is appended to a JSONL log so the full conversation
+# is recorded and can be fed back to the LLM.
+_SHARED_HISTORY = {}  # persona → list of {role, content}, persists across turns
+CONVO_LOG_PATH = os.path.expanduser("~/.hermes/moonlight-voice/conversations.jsonl")
+_CONVO_LOG_LOCK = __import__("threading").Lock()
+
+
+def _log_turn(persona: str, user_text: str, assistant_text: str, meta: dict = None):
+    """Append one exchange to the persistent conversation log (JSONL)."""
+    try:
+        entry = {
+            "ts": time.time(),
+            "persona": persona,
+            "user": user_text,
+            "assistant": assistant_text,
+        }
+        if meta:
+            entry["meta"] = meta
+        os.makedirs(os.path.dirname(CONVO_LOG_PATH), exist_ok=True)
+        with _CONVO_LOG_LOCK:
+            with open(CONVO_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as e:
+        logger.warning(f"[MEMORY] convo log write failed: {e}")
+
+
+def recall_memories(query: str, max_results: int = 3, max_chars: int = 500) -> str:
+    """Pull relevant memories from the vault for `query`, as a compact prompt
+    block. Returns "" if nothing relevant (keeps the prompt lean)."""
+    try:
+        from memory_vault import recall
+        hits = recall(query, max_results=max_results)
+        if not hits:
+            return ""
+        block = "; ".join(hits)[:max_chars]
+        return (
+            "\nRelevant memories from Starlight's vault (use naturally if helpful): "
+            + block
+        )
+    except Exception:
+        return ""
+
+
+def is_addressed(transcript: str, persona: str) -> bool:
+    """Decide whether an utterance is directed at the persona (should reply)
+    vs ambient chatter (stay quiet, keep listening).
+
+    Addressed if it names the persona, or is an imperative/question/command
+    (listen, say, reply, tell, what, how, open, play, ...). Otherwise it's
+    treated as background conversation the persona should not answer.
+    """
+    t = (transcript or "").strip().lower()
+    if not t:
+        return False
+    # Named the persona → definitely addressed
+    names = {
+        "moonlight": ["moonlight", "moon light", "moon lite", "qiqi"],
+        "zero_two": ["zero two", "zero2", "002", "darling", "mi "],
+    }
+    if any(n in t for n in names.get(persona, [])):
+        return True
+    # Direct address verbs / question words → addressed
+    address_markers = [
+        "listen", "say ", "reply", "tell me", "tell ", "answer", "respond",
+        "what ", "what's", "whats", "how ", "why ", "when ", "where ", "who ",
+        "can you", "could you", "please", "open ", "play ", "stop ", "start ",
+        "turn ", "set ", "show ", "find ", "search", "help", "remind",
+    ]
+    if any(m in t for m in address_markers):
+        return True
+    # Ends with a question mark → addressed
+    if t.rstrip().endswith("?"):
+        return True
+    # Short imperative-ish one-liners default to addressed (safer to reply)
+    if len(t.split()) <= 3:
+        return True
+    return False
+
+
 # ── GPU Juggler ─────────────────────────────────────────
 
 def juggler_tts_sleep():
@@ -235,6 +318,14 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
             system_prompt += "\n\n" + addendum
     except Exception:
         pass
+    # Recall relevant memories for THIS query (2026-08-16) — she should know
+    # everything about things Starlight has talked about before.
+    try:
+        mem = recall_memories(user_text)
+        if mem:
+            system_prompt += "\n" + mem
+    except Exception:
+        pass
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
@@ -306,6 +397,13 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         addendum = identity_prompt_addendum(persona)
         if addendum:
             system_prompt += "\n\n" + addendum
+    except Exception:
+        pass
+    # Recall relevant memories for THIS query (2026-08-16)
+    try:
+        mem = recall_memories(user_text)
+        if mem:
+            system_prompt += "\n" + mem
     except Exception:
         pass
 
@@ -584,7 +682,10 @@ class VoiceLoop:
     """Orchestrates the full voice loop: ASR → LLM → TTS with GPU juggling."""
     
     def __init__(self):
-        self.conversation_history = {}  # persona → list of {role, content}
+        # Persistent shared history (2026-08-16): module-level singleton so the
+        # conversation survives across VoiceLoop instances (one is created per
+        # command). Previously each instance started with {} → total amnesia.
+        self.conversation_history = _SHARED_HISTORY
         self.timeline = []  # event timeline for reporting
         self._loop_t0 = 0
         self._first_llm_sentence_t = None  # HOLO-DECK H2: first LLM content (TTFT proxy)
@@ -750,6 +851,33 @@ class VoiceLoop:
                 result["persona"] = persona
                 result["voice"] = voice
         
+        # ── Attention gate (2026-08-16): reply only when addressed ──
+        # User's request: after the wake word she feels presence and KEEPS
+        # listening. If the utterance is directed at her (a question, command,
+        # her name, or listen/say/reply/tell...), she replies. If it's ambient
+        # chatter NOT about her, she stays quiet — but still records it to
+        # memory and keeps the conversation window open (keeps listening).
+        #
+        # Applied ONLY to conversation-mode auto-triggers (speculative follow-ups
+        # after TTS). An explicit wake-word command ALWAYS gets a reply, because
+        # the user deliberately called her by name.
+        _is_conversation = bool(getattr(pipeline, "_last_wake_was_conversation", False)) if pipeline else False
+        if _is_conversation and not is_addressed(transcript, persona):
+            logger.info(f"[ATTENTION] not addressed → staying quiet (recorded): '{transcript[:60]}'")
+            self._timeline("attention_not_addressed", {"transcript": transcript})
+            # Record to persistent memory so she knows about it, but don't reply.
+            _log_turn(persona, transcript, "", {"path": "ambient", "addressed": False})
+            history = self.conversation_history.get(persona, [])
+            history.append({"role": "user", "content": transcript})
+            self.conversation_history[persona] = history
+            result["response"] = ""
+            result["attention"] = "not_addressed"
+            self._timeline("loop_complete")
+            result["timeline"] = self.timeline
+            result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            result["stage_ms"] = self._compute_stage_ms()
+            return result
+
         # ── Phase 1c: Fast-reply (instant local small-talk, no LLM) ──
         # Google Live / GPT Voice pattern: trivial utterances get a canned
         # in-persona reply in <100ms instead of a cloud round-trip.
@@ -779,6 +907,7 @@ class VoiceLoop:
             history.append({"role": "user", "content": transcript})
             history.append({"role": "assistant", "content": fast})
             self.conversation_history[persona] = history
+            _log_turn(persona, transcript, fast, {"path": "fast_reply"})
             self._timeline("loop_complete")
             result["timeline"] = self.timeline
             result["total_latency"] = round(time.time() - self._loop_t0, 3)
@@ -813,6 +942,7 @@ class VoiceLoop:
             history.append({"role": "user", "content": transcript})
             history.append({"role": "assistant", "content": intent_res.reply})
             self.conversation_history[persona] = history
+            _log_turn(persona, transcript, intent_res.reply, {"path": "intent", "intent": intent_res.intent})
             self._timeline("loop_complete")
             result["timeline"] = self.timeline
             result["total_latency"] = round(time.time() - self._loop_t0, 3)
@@ -984,6 +1114,7 @@ class VoiceLoop:
         history.append({"role": "user", "content": transcript})
         history.append({"role": "assistant", "content": stored_response})
         self.conversation_history[persona] = history
+        _log_turn(persona, transcript, stored_response, {"path": "llm"})
         
         # Wait for REAL playback end before re-opening the mic — otherwise she
         # hears her own voice (sd.play is non-blocking; /say returned long ago).

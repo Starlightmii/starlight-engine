@@ -137,6 +137,37 @@ class BackchannelPlayer:
         )
         return True
 
+    def play_presence_ack(self, voice: str) -> bool:
+        """Play an instant presence ack right after the wake word (2026-08-16).
+
+        The user's request: after saying the wake word, she should FEEL present
+        immediately — a short "mm-hmm"/"yeah" from pre-synthesized WAVs (zero
+        latency, no GPU/TTS round-trip). This is the "I'm here, listening" cue.
+        Mutes the mic→buffer for the ack's duration so her own ack isn't
+        transcribed as part of the command.
+        """
+        if not self.enabled:
+            return False
+        if self.is_muted():
+            return False
+        entries = self._load_voice(voice)
+        if not entries:
+            return False
+        path, duration = random.choice(entries)
+        try:
+            import soundfile as sf
+            import sounddevice as sd
+            audio, sr = sf.read(path)
+            sd.play(audio, sr, blocking=False)
+        except Exception as e:
+            logger.warning(f"[BACKCHANNEL] presence ack failed: {e}")
+            return False
+        now = time.time()
+        self._last_play = now
+        self._mute_until = now + duration + 0.15
+        logger.info(f"[BACKCHANNEL] presence ack '{os.path.basename(path)}' (wake)")
+        return True
+
     def stats(self) -> dict:
         return {
             "enabled": self.enabled,
