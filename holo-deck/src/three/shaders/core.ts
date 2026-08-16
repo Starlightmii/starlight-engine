@@ -1,15 +1,22 @@
-// HOLO-DECK shaders — fresnel rim + noise displacement core (§4)
+// HOLO-DECK core shaders v2 — POINTS sphere + fresnel (§1).
+// ~3000 additive points; per-point fresnel rim from the sphere normal.
+// uSpike  = zero_two spiky displacement
+// uImplode = persona-switch implode→explode envelope (0→1→0 over 600ms)
+// uContract = listening contraction
 export const coreVertex = /* glsl */ `
 uniform float uTime;
-uniform float uAudio;      // 0-1 audio_level
-uniform float uBreath;     // breathing phase 0-1
-uniform float uModeSpin;   // ring-speed-style multiplier for displacement energy
-varying vec3 vNormal;
-varying vec3 vViewDir;
-varying float vNoise;
-varying float vWorldY;
+uniform float uAudio;     // 0-1 audio_level
+uniform float uSpin;      // mode speed multiplier
+uniform float uSpike;     // persona spikiness (zero_two)
+uniform float uImplode;   // persona morph envelope 0-1
+uniform float uContract;  // listening contraction (0.9..1)
+uniform float uBreath;    // idle breathing scale
+uniform float uSize;      // base point size
+attribute float aSeed;
+varying float vFres;
+varying float vSeed;
 
-// cheap 3D noise (iq-style hash noise, 1 octave — GPU budget §0.3)
+// cheap 3D hash noise (1 octave — GPU budget)
 float hash(vec3 p) {
   p = fract(p * 0.3183099 + 0.1);
   p *= 17.0;
@@ -28,45 +35,53 @@ float noise(vec3 x) {
 }
 
 void main() {
-  vec3 pos = position;
-  float n = noise(normal * 2.6 + uTime * (0.25 + 0.5 * uModeSpin));
-  vNoise = n;
-  vWorldY = position.y;
-  // displacement: gentle idle breathing + audio punch
-  float disp = 0.045 * n * (0.6 + 0.8 * uModeSpin) + 0.10 * uAudio * n;
-  pos += normal * disp;
+  vec3 n = normalize(position);
+  float t = uTime * (0.25 + 0.5 * uSpin);
+
+  // organic displacement + audio punch
+  float nz = noise(n * 2.6 + t);
+  // spiky persona layer — sharper, higher frequency, squared for spikes
+  float sp = noise(n * 5.2 + t * 1.4);
+  float disp = 0.05 * nz * (0.6 + 0.8 * uSpin)
+             + uSpike * 0.17 * sp * sp
+             + uAudio * 0.13 * nz;
+
+  float r = 1.0 + disp;
+  r *= uBreath;
+  r *= uContract;
+  r *= mix(1.0, 0.04, uImplode);   // implode→explode on persona switch
+
+  vec3 pos = n * r;
   vec4 mv = modelViewMatrix * vec4(pos, 1.0);
-  vNormal = normalize(normalMatrix * normal);
-  vViewDir = normalize(-mv.xyz);
+  vec3 viewDir = normalize(-mv.xyz);
+  vec3 nrm = normalize(normalMatrix * n);
+  vFres = pow(1.0 - max(dot(nrm, viewDir), 0.0), 1.7);
+  vSeed = aSeed;
+
   gl_Position = projectionMatrix * mv;
+  gl_PointSize = uSize * (1.0 + vFres * 1.6 + uAudio * 1.2) * (5.7 / -mv.z);
 }
 `;
 
 export const coreFragment = /* glsl */ `
-uniform vec3 uColor;       // persona primary
-uniform vec3 uColorHi;     // persona highlight
+uniform vec3 uColor;      // persona primary
+uniform vec3 uColorHi;    // persona highlight
 uniform float uAudio;
-uniform float uDim;        // 1.0 normal, lower when ASCII-pending / dimmed
-uniform float uTime;
-varying vec3 vNormal;
-varying vec3 vViewDir;
-varying float vNoise;
-varying float vWorldY;
+uniform float uDim;
+varying float vFres;
+varying float vSeed;
 
 void main() {
-  // fresnel rim — the fake-glow core trick (no bloom pass, §0.2)
-  float fres = pow(1.0 - max(dot(vNormal, vViewDir), 0.0), 2.2);
-  vec3 base = mix(uColor * 0.16, uColor, fres);
-  base += uColorHi * vNoise * 0.22;
-  base += uColor * uAudio * 0.55;          // pulse with voice
+  vec2 c = gl_PointCoord - 0.5;
+  float d = length(c);
+  if (d > 0.5) discard;
+  float soft = smoothstep(0.5, 0.1, d);
 
-  // holographic scan band — bright latitude line sweeping upward (classic
-  // projection-read effect, GMUNK/Westworld). Cheap: 1 smoothstep on vWorldY.
-  float scanPos = mod(uTime * 0.45, 2.6) - 1.3;   // -1.3 → 1.3 loop
-  float band = 1.0 - smoothstep(0.0, 0.14, abs(vWorldY - scanPos));
-  base += uColorHi * band * 0.5;
+  // fresnel rim = fake glow (no bloom pass)
+  vec3 col = mix(uColor * 0.4, uColorHi, vFres);
+  col += uColor * uAudio * 0.5;
 
-  float alpha = (0.28 + 0.72 * fres + band * 0.25) * uDim;
-  gl_FragColor = vec4(base * uDim, alpha);
+  float alpha = soft * (0.22 + 0.78 * vFres) * uDim;
+  gl_FragColor = vec4(col, alpha);
 }
 `;

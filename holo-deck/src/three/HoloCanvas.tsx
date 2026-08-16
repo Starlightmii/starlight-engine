@@ -1,59 +1,21 @@
 /**
- * HoloCanvas — the 3D scene root (§4, §8).
- * dpr ≤ 1.5 · no shadows · frameloop="demand" after 30s idle · mouse parallax ·
- * dolly-in 5% on thinking · faint cyan hex-grid plane.
+ * HoloCanvas — the 3D scene root (JARVIS rebuild §1/§2/§6).
+ * Void + depth fog · dpr ≤ 1.5 · no shadows · no bloom (additive glow) ·
+ * frameloop="demand" + idle governor (30fps-ish active, heartbeat idle) ·
+ * mouse parallax · dolly-in 5% on thinking.
  */
-import { Suspense, useEffect, useMemo, useRef } from "react";
+import { Suspense, useEffect, useRef } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { useEngine } from "../store/useEngine";
 import Core from "./Core";
 import Rings from "./Rings";
-import WireShell from "./WireShell";
-import ArcSegments from "./ArcSegments";
-import DataOrbiters from "./DataOrbiters";
-import ProjectionCone from "./ProjectionCone";
 import ParticleField from "./ParticleField";
 import WaveformRing from "./WaveformRing";
 import MicRipples from "./MicRipples";
 import Shockwave from "./Shockwave";
 
-/** Faint cyan hex-grid plane — 1 draw call (line segments). */
-function HexGrid() {
-  const geom = useMemo(() => {
-    const pts: number[] = [];
-    const size = 0.9;
-    const rows = 9;
-    const cols = 14;
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const cx = (c - cols / 2) * size * 1.74 + (r % 2 ? size * 0.87 : 0);
-        const cz = (r - rows / 2) * size * 1.5;
-        for (let i = 0; i < 6; i++) {
-          const a1 = (i / 6) * Math.PI * 2 + Math.PI / 6;
-          const a2 = ((i + 1) / 6) * Math.PI * 2 + Math.PI / 6;
-          pts.push(cx + Math.cos(a1) * size, 0, cz + Math.sin(a1) * size);
-          pts.push(cx + Math.cos(a2) * size, 0, cz + Math.sin(a2) * size);
-        }
-      }
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
-    return g;
-  }, []);
-
-  return (
-    <lineSegments geometry={geom} position={[0, -2.6, 0]} rotation={[0, 0, 0]}>
-      <lineBasicMaterial
-        color="#164e63"
-        transparent
-        opacity={0.22}
-        blending={THREE.AdditiveBlending}
-        depthWrite={false}
-      />
-    </lineSegments>
-  );
-}
+/** Faint cyan hex-grid plane — REMOVED in JARVIS rebuild (void spec §0). */
 
 /** Camera rig: mouse parallax + thinking dolly-in. */
 function CameraRig() {
@@ -208,20 +170,17 @@ export default function HoloCanvas({ dimmed = false }: { dimmed?: boolean }) {
       frameloop="demand"
     >
       <Suspense fallback={null}>
+        {/* void + radial depth fog (§0) */}
+        <fogExp2 attach="fog" args={["#02040a", 0.05]} />
         <FrameloopGovernor />
         <DprGovernor />
         <CameraRig />
         <Core />
-        <WireShell />
         <Rings />
-        <ArcSegments />
-        <DataOrbiters />
         <WaveformRing />
         <MicRipples />
         <Shockwave />
         <ParticleField />
-        <ProjectionCone />
-        <HexGrid />
       </Suspense>
     </Canvas>
   );

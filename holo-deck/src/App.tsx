@@ -1,12 +1,13 @@
 /**
- * HOLO-DECK — root layout (§3): top bar, center 3D canvas, left vitals+wake,
- * right transcript+ticker+latency, bottom controls. CSS scanlines+vignette.
- * P5: ASCII auto-switch (GPU>85% for 10s OR ResourceModeChanged gaming),
- * manual override via V/A/D keys.
+ * HOLO-DECK — root.
+ * Default view = JARVIS radial hologram (jarvis/JarvisApp).
+ * ?mode=mechanic keeps the old TUI dashboard for debugging only (§6).
+ * Socket lifecycle + __holo debug hook live here (shared by both views).
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useEngine, type UiMode } from "./store/useEngine";
 import { startEngineSocket, stopEngineSocket } from "./net/engineSocket";
+import JarvisApp from "./jarvis/JarvisApp";
 import BootSequence from "./hud/BootSequence";
 import TopBar from "./hud/TopBar";
 import VitalsPanel from "./hud/VitalsPanel";
@@ -45,9 +46,6 @@ function useAutoAscii() {
       const gaming = s.resourceMode === "gaming";
       const now = Date.now();
 
-      // track manual picks (uiMode changed outside this hook is manual)
-      // — we detect manual via a store flag set by the keyboard handler
-
       if (util > 85 || gaming) {
         hotSince.current ??= now;
         coolSince.current = null;
@@ -58,7 +56,6 @@ function useAutoAscii() {
         hotSince.current = null;
         if (util < 70) {
           coolSince.current ??= now;
-          // recover after 5s cool, only if we auto-switched (no manual pin)
           if (now - coolSince.current > 5000 && s.uiMode === "ASCII" && manualRef.current !== "ASCII") {
             s.setUiMode("HOLO");
           }
@@ -74,6 +71,23 @@ function useAutoAscii() {
 }
 
 export default function App() {
+  const mechanic = useMemo(
+    () => new URLSearchParams(window.location.search).get("mode") === "mechanic",
+    []
+  );
+
+  // shared engine socket + debug hook
+  useEffect(() => {
+    startEngineSocket();
+    (window as unknown as Record<string, unknown>).__holo = useEngine;
+    return () => stopEngineSocket();
+  }, []);
+
+  return mechanic ? <MechanicApp /> : <JarvisApp />;
+}
+
+/** The old TUI dashboard — kept at ?mode=mechanic for debugging only (§6). */
+function MechanicApp() {
   const persona = useEngine((s) => s.persona);
   const booted = useEngine((s) => s.booted);
   const uiMode = useEngine((s) => s.uiMode);
@@ -82,17 +96,9 @@ export default function App() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
 
-  // persona → CSS var theme swap (<300ms crossfade via CSS transition)
   useEffect(() => {
     document.documentElement.setAttribute("data-persona", persona);
   }, [persona]);
-
-  useEffect(() => {
-    startEngineSocket();
-    // debug hook — lets verification scripts / DEBUG mode poke the store
-    (window as unknown as Record<string, unknown>).__holo = useEngine;
-    return () => stopEngineSocket();
-  }, []);
 
   // keyboard: V=HOLO A=ASCII D=DEBUG · ?=help · Esc=close overlays (§5)
   useEffect(() => {
@@ -126,7 +132,6 @@ export default function App() {
       <TopBar />
 
       <div style={{ flex: 1, position: "relative", minHeight: 0 }}>
-        {/* center: 3D scene (dimmed in ASCII mode for instant recovery) */}
         {booted && <HoloCanvas dimmed={showAscii} />}
         {showAscii && <AsciiAvatar />}
         <WakeFlash />
@@ -176,7 +181,6 @@ export default function App() {
           <div style={{ pointerEvents: "auto" }}><LatencyPanel /></div>
         </div>
 
-        {/* DEBUG overlay: raw store dump */}
         {showDebug && <DebugOverlay />}
       </div>
 
