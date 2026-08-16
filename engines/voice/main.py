@@ -750,6 +750,13 @@ class DebugHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _query_param(self, name: str):
+        """Return a URL query param value (or None)."""
+        from urllib.parse import parse_qs
+        qs = parse_qs(urlparse(self.path).query)
+        vals = qs.get(name)
+        return vals[0] if vals else None
+
     def log_message(self, fmt, *args):
         pass  # Silence HTTP request logging (was spamming /stats /events polls)
 
@@ -780,6 +787,45 @@ class DebugHandler(BaseHTTPRequestHandler):
                 })
             except Exception as e:
                 self._send_json(200, {"loaded": False, "error": str(e)})
+
+        elif path == "/tools":
+            # Self-contained tool engine: list tools, or run one via ?q=...
+            try:
+                from tool_engine import list_tools, run_tool
+                q = self._query_param("q")
+                if q:
+                    reply = run_tool(q)
+                    self._send_json(200, {"query": q, "reply": reply,
+                                          "handled": reply is not None})
+                else:
+                    self._send_json(200, {"tools": list_tools()})
+            except Exception as e:
+                self._send_json(200, {"error": str(e)})
+
+        elif path == "/skills":
+            # Hermes skills bridge: list/search/get without Hermes dependency.
+            try:
+                from skills_bridge import list_skills, search_skills, get_skill
+                q = self._query_param("q")
+                name = self._query_param("name")
+                if name:
+                    skill = get_skill(name)
+                    self._send_json(200, skill or {"error": f"skill '{name}' not found"})
+                elif q:
+                    self._send_json(200, {"matches": search_skills(q)})
+                else:
+                    skills = list_skills()
+                    self._send_json(200, {"count": len(skills), "skills": skills})
+            except Exception as e:
+                self._send_json(200, {"error": str(e)})
+
+        elif path == "/agents":
+            # Agent bridge: live Hermes/Pi/Prime sessions + services + GPU.
+            try:
+                from agent_bridge import overview
+                self._send_json(200, overview())
+            except Exception as e:
+                self._send_json(200, {"error": str(e)})
 
         elif path == "/events":
             with EVENT_LOCK:

@@ -662,7 +662,6 @@ def make_bargein_panel():
     if not stats:
         content.append("  (offline)", style=C_DIM)
         return Panel(content, title="[bold]BARGE-IN[/]", border_style=C_DIM, box=box.ROUNDED)
-
     bi = stats.get("barge_in", {})
     ver = stats.get("verifier", {})
     playing = bi.get("is_playing", False)
@@ -689,6 +688,39 @@ def make_bargein_panel():
     vcolor = C_HEALTHY if vscore > 0.02 else C_DIM
     content.append(f"last={vscore:.3f}", style=vcolor)
     return Panel(content, title="[bold]BARGE-IN[/]", border_style=C_WAITING, box=box.ROUNDED)
+
+
+def make_agents_panel():
+    """Live agent sessions — what Hermes / Pi / Prime are doing right now."""
+    ov = curl_json("http://127.0.0.1:8760/agents")
+    content = Text()
+    if not ov or ov.get("error"):
+        content.append("  (agent bridge offline)", style=C_DIM)
+        return Panel(content, title="[bold]AGENTS[/]", border_style=C_DIM, box=box.ROUNDED)
+
+    def _line(label, sessions, color):
+        live = [s for s in sessions if s.get("live")]
+        content.append(f"  {label:<7}", style=f"bold {color}")
+        if live:
+            names = ", ".join((s.get("title") or s.get("id") or "?")[:22] for s in live[:2])
+            content.append(f"● {len(live)} live", style=C_HEALTHY)
+            content.append(f"  {names}\n", style="white")
+        else:
+            content.append("○ idle\n", style=C_DIM)
+
+    _line("Hermes", ov.get("hermes", []), C_MOONLIGHT)
+    _line("Pi", ov.get("pi", []), C_ACCENT)
+    _line("Prime", ov.get("prime", []), C_ZERO_TWO)
+
+    # Active services count + GPU
+    svcs = [s for s in ov.get("services", []) if s.get("state") == "active"]
+    content.append(f"\n  Services ", style=C_DIM)
+    content.append(f"{len(svcs)} active", style=C_HEALTHY)
+    g = ov.get("gpu")
+    if g:
+        content.append(f"  ·  GPU {g.get('vram_used_mb',0)}/{g.get('vram_total_mb',0)}MB", style=C_DIM)
+
+    return Panel(content, title="[bold]AGENTS[/]", border_style=C_ACCENT, box=box.ROUNDED)
 
 
 # ── Text-box chat state ─────────────────────────────────
@@ -876,6 +908,7 @@ def build_dashboard():
         Layout(make_services(), name="services"),
         Layout(make_tts_panel(), name="tts"),
         Layout(make_memory_panel(), name="memory"),
+        Layout(make_agents_panel(), name="agents"),
     )
 
     # Center: live audio — LIVE ASR transcript is the star, then mic/wake,

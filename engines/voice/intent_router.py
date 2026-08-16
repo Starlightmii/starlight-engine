@@ -176,6 +176,53 @@ def _intent_time(text: str, persona: str) -> "IntentResult | None":
     return None
 
 
+# ── General tools (self-contained tool engine) ───────────
+
+def _intent_tools(text: str, persona: str) -> "IntentResult | None":
+    """Route to the local tool engine (time/files/system/web/math/notes/...).
+
+    Runs BEFORE agent delegation so broad agent triggers ("check the",
+    "find out") don't hijack precise tool queries. Returns None when no tool
+    matches → falls through to agent/LLM.
+    """
+    try:
+        from tool_engine import run_tool
+        reply = run_tool(text)
+    except Exception as e:
+        logger.warning(f"[INTENT] tool engine error: {e}")
+        return None
+    if not reply:
+        return None
+    return IntentResult("local", reply, intent="tool")
+
+
+# ── Agent/session status (Hermes + Pi + Prime bridge) ────
+
+_AGENTS_STATUS_TRIGGERS = re.compile(
+    r"\bwhat('s| is) (everyone|everybody|hermes|pi|prime|the agents?|all the agents?) (doing|up to)\b|"
+    r"\bwhat('s| is) going on\b|\bagent status\b|\bagents? status\b|"
+    r"\bshow (me )?(the )?(running )?sessions?\b|\bwhat sessions\b|\bany live sessions\b|"
+    r"\bwho('s| is) working\b|\bwhat('s| is) (currently |right )?running\b|"
+    r"\bcurrent(ly)? running\b|\brunning sessions\b|\bwhat are (you|they) working on\b",
+    re.IGNORECASE,
+)
+
+
+def _intent_agents_status(text: str, persona: str) -> "IntentResult | None":
+    """What are Hermes/Pi/Prime doing right now — live sessions + services."""
+    if not _AGENTS_STATUS_TRIGGERS.search(text):
+        return None
+    try:
+        from agent_bridge import overview_speakable
+        summary = overview_speakable()
+    except Exception as e:
+        logger.warning(f"[INTENT] agent bridge error: {e}")
+        return None
+    if not summary:
+        return None
+    return IntentResult("local", summary, intent="agents_status")
+
+
 # ── Agent delegation (complex tasks) ─────────────────────
 
 _AGENT_TRIGGERS = re.compile(
@@ -230,7 +277,8 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
     if not text:
         return None
 
-    for handler in (_intent_playback, _intent_open, _intent_volume, _intent_time):
+    for handler in (_intent_playback, _intent_open, _intent_volume, _intent_time,
+                    _intent_agents_status, _intent_tools):
         try:
             res = handler(text, persona)
             if res:

@@ -154,14 +154,68 @@ def recall_memories(query: str, max_results: int = 3, max_chars: int = 500) -> s
         from memory_vault import recall
         hits = recall(query, max_results=max_results)
         if not hits:
-            return ""
-        block = "; ".join(hits)[:max_chars]
-        return (
-            "\nRelevant memories from Starlight's vault (use naturally if helpful): "
-            + block
-        )
+            hits = []
     except Exception:
+        hits = []
+    # Also search the conversation log — facts the user stated ("my favorite
+    # color is teal") live there, not in the wiki vault. This is what makes
+    # long-term memory actually work after the sliding window moves on.
+    try:
+        hits.extend(_recall_convo_log(query, max_results=max_results))
+    except Exception:
+        pass
+    if not hits:
         return ""
+    block = "; ".join(hits)[:max_chars]
+    return (
+        "\nRelevant memories from Starlight's vault (use naturally if helpful): "
+        + block
+    )
+
+
+def _recall_convo_log(query: str, max_results: int = 3) -> "list[str]":
+    """Keyword-search the persistent conversation log for relevant exchanges.
+
+    Scores each past turn by overlap between the query's keywords and the
+    user+assistant text, returns the best matches as 'you said X, I said Y'
+    strings. Self-contained: reads the JSONL directly, no external service.
+    """
+    import re as _re
+    if not query or not os.path.exists(CONVO_LOG_PATH):
+        return []
+    stop = {"what", "is", "my", "the", "a", "an", "do", "does", "i", "you",
+            "me", "tell", "about", "of", "to", "in", "it", "are", "was",
+            "your", "our", "and", "or", "how", "who", "when", "where", "why"}
+    keywords = [w for w in _re.findall(r"[a-z0-9']+", query.lower())
+                if len(w) > 2 and w not in stop]
+    if not keywords:
+        return []
+    scored = []
+    try:
+        with open(CONVO_LOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                u = (e.get("user") or "").lower()
+                a = (e.get("assistant") or "").lower()
+                hay = u + " " + a
+                score = sum(1 for k in keywords if k in hay)
+                if score:
+                    scored.append((score, e))
+    except Exception:
+        return []
+    scored.sort(key=lambda x: -x[0])
+    out = []
+    for score, e in scored[:max_results]:
+        u = (e.get("user") or "")[:90]
+        a = (e.get("assistant") or "")[:90]
+        out.append(f"earlier Starlight said \"{u}\" and you replied \"{a}\"")
+    return out
 
 
 def is_addressed(transcript: str, persona: str) -> bool:
