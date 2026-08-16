@@ -984,7 +984,6 @@ class VoiceLoop:
         # Preload TTS voice IN PARALLEL with LLM (saves ~3s on cold voice swap)
         # Silent text-chat mode: no audio is produced, so skip the preload
         # entirely (it can also 500 and waste the 10s wait).
-        import threading
         preload_done = threading.Event()
         if speak:
             def _preload_tts():
