@@ -2,6 +2,24 @@
 
 During TTS playback, keep mic listening (with AEC). If user speaks
 (RMS above threshold for 300ms) → stop TTS, flush queue, return to listening.
+
+P2 (Phase 8) — ADAPTIVE ECHO GUARD:
+A fixed RMS threshold is a losing game: set it low and her own speaker echo
+false-triggers; set it high and real interrupts get missed. Instead we LEARN
+the playback-leak baseline:
+
+  1. While TTS plays, the mic RMS settles around the echo/leak level. We
+     track it with a slow EMA (only updated by below-threshold samples so the
+     user's real voice can't drag it up).
+  2. Effective trigger = max(floor, leak_baseline * leak_multiplier).
+     Default leak_multiplier = 1.5 (spec): genuine speech must exceed the
+     learned echo by 50%.
+  3. Sustain rms_duration (0.3s) above the effective trigger → BARGE-IN.
+
+Detection budget: 0.3s sustain + ~80ms chunk ≈ 380ms < 500ms target.
+Stretch goal (real AEC via webrtc-audio-processing with the TTS playback
+buffer as reference) lives in aec_filter.py; this RMS guard is the fallback
+and runs regardless.
 """
 
 import numpy as np
@@ -21,15 +39,27 @@ class BargeInController:
         rms_duration: float = 0.3,
         enabled: bool = True,
         startup_delay: float = 1.0,
+        leak_multiplier: float = 1.5,
+        leak_floor: float = 0.03,
+        leak_ema_alpha: float = 0.08,
     ):
         self.is_playing = False
-        self.rms_threshold = rms_threshold
-        self.rms_duration = rms_duration    # must sustain this long
+        self.rms_threshold = rms_threshold   # static floor (legacy config)
+        self.rms_duration = rms_duration     # must sustain this long
         self.enabled = enabled
-        self.startup_delay = startup_delay  # don't listen for first N seconds (TTS echo)
+        self.startup_delay = startup_delay   # don't listen for first N seconds (TTS echo)
         self._play_start_time = 0
         self._rms_start = 0
         self._interrupt_count = 0
+
+        # P2 adaptive echo guard
+        self.leak_multiplier = leak_multiplier   # trigger = baseline * this
+        self.leak_floor = leak_floor             # minimum effective threshold
+        self.leak_ema_alpha = leak_ema_alpha     # EMA learning rate
+        self.leak_baseline = 0.0                 # learned echo RMS
+        self._baseline_samples = 0               # samples learned this playback
+        self._last_effective_threshold = self.rms_threshold
+        self._last_rms = 0.0
 
         # Callback: called when user interrupts
         self.on_barge_in: Optional[Callable] = None
@@ -41,9 +71,22 @@ class BargeInController:
         if playing:
             self._rms_start = 0
             self._play_start_time = time.time()
-            logger.info(f"[BARGE] TTS playback started, listening for interrupt (after {self.startup_delay}s delay)")
+            self._baseline_samples = 0
+            # Keep the previous leak_baseline as the prior — same room/speakers,
+            # so it's a good starting point; it refines within ~0.5s of playback.
+            logger.info(
+                f"[BARGE] TTS playback started, listening for interrupt "
+                f"(after {self.startup_delay}s delay, leak_baseline={self.leak_baseline:.4f})")
         elif was_playing:
             logger.info("[BARGE] TTS playback ended")
+
+    def effective_threshold(self) -> float:
+        """P2: adaptive trigger = max(floor, static, leak_baseline * multiplier)."""
+        return max(
+            self.leak_floor,
+            self.rms_threshold * 0.5,  # static config acts as a soft floor
+            self.leak_baseline * self.leak_multiplier,
+        )
 
     def check_barge_in(self, clean_rms: float) -> bool:
         """Check if user is interrupting TTS playback.
@@ -58,22 +101,49 @@ class BargeInController:
             return False
 
         now = time.time()
+        self._last_rms = clean_rms
 
         # Ignore audio during startup delay (TTS echo from speakers)
         if now - self._play_start_time < self.startup_delay:
+            # P2: learn the leak baseline during the startup delay too — the
+            # first second of playback IS the cleanest echo reference.
+            self._learn_baseline(clean_rms)
             return False
 
-        if clean_rms > self.rms_threshold:
+        # P2: learn from below-threshold samples (echo), never from speech.
+        self._learn_baseline(clean_rms)
+
+        thr = self.effective_threshold()
+        self._last_effective_threshold = thr
+
+        if clean_rms > thr:
             if self._rms_start == 0:
                 self._rms_start = now
             elif now - self._rms_start > self.rms_duration:
                 self._rms_start = 0
                 self._interrupt_count += 1
+                logger.info(
+                    f"[BARGE] trigger: rms={clean_rms:.4f} > thr={thr:.4f} "
+                    f"(leak={self.leak_baseline:.4f} x{self.leak_multiplier}) "
+                    f"sustained {self.rms_duration}s")
                 return True  # BARGE-IN!
         else:
             self._rms_start = 0
 
         return False
+
+    def _learn_baseline(self, rms: float):
+        """Slow EMA of the echo level. Only samples below 2x the current
+        baseline count — the user's real voice must not drag it up."""
+        if self._baseline_samples == 0 and self.leak_baseline <= 0:
+            # first sample of a fresh playback: seed directly
+            self.leak_baseline = rms
+            self._baseline_samples = 1
+            return
+        if rms <= max(self.leak_baseline * 2.0, self.leak_floor * 2.0):
+            a = self.leak_ema_alpha
+            self.leak_baseline = (1 - a) * self.leak_baseline + a * rms
+            self._baseline_samples += 1
 
     def handle_barge_in(self) -> dict:
         """Execute barge-in: stop TTS, flush queue.
@@ -81,6 +151,7 @@ class BargeInController:
         Returns:
             event dict for the event bus
         """
+        t0 = time.time()
         # Actually stop any playing audio
         try:
             import sounddevice as sd
@@ -93,6 +164,10 @@ class BargeInController:
             "event": "UserInterrupted",
             "timestamp": time.time(),
             "interrupt_number": self._interrupt_count,
+            "leak_baseline": round(self.leak_baseline, 4),
+            "effective_threshold": round(self._last_effective_threshold, 4),
+            "trigger_rms": round(self._last_rms, 4),
+            "stop_ms": round((time.time() - t0) * 1000, 1),
         }
         logger.info(f"[BARGE] User interrupted TTS (#{self._interrupt_count})")
 
@@ -110,4 +185,9 @@ class BargeInController:
             "rms_threshold": self.rms_threshold,
             "rms_duration": self.rms_duration,
             "interrupt_count": self._interrupt_count,
+            # P2 adaptive guard telemetry
+            "leak_baseline": round(self.leak_baseline, 4),
+            "leak_multiplier": self.leak_multiplier,
+            "effective_threshold": round(self._last_effective_threshold, 4),
+            "baseline_samples": self._baseline_samples,
         }

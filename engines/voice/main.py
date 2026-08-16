@@ -80,8 +80,14 @@ CONFIG = {
         "embedding_path": os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/starlight_embedding.pt"),
     },
     "barge_in": {
-        "rms_threshold": 0.12,          # Raised from 0.08 — user's own echo was false-triggering barge-in
-        "rms_duration": 0.5,            # Needs 0.5s of loud audio (was 0.3s)
+        # P2 (Phase 8): adaptive echo guard — the trigger is
+        # max(leak_floor, leak_baseline * leak_multiplier), learned live from
+        # playback echo. Static threshold is now just a soft floor, so it can
+        # drop back down without false-triggering on her own voice.
+        "rms_threshold": 0.06,          # soft floor (adaptive guard dominates)
+        "rms_duration": 0.3,            # spec: sustained 300ms
+        "leak_multiplier": 1.5,         # spec: trigger at 1.5x leak baseline
+        "leak_floor": 0.03,             # minimum effective threshold
     },
     "command_buffer": {
         "max_duration": 30.0,
@@ -135,6 +141,8 @@ class VoicePipeline:
         self.barge_in = BargeInController(
             rms_threshold=CONFIG["barge_in"]["rms_threshold"],
             rms_duration=CONFIG["barge_in"]["rms_duration"],
+            leak_multiplier=CONFIG["barge_in"].get("leak_multiplier", 1.5),
+            leak_floor=CONFIG["barge_in"].get("leak_floor", 0.03),
         )
         bc = CONFIG.get("backchannel", {})
         self.backchannel = BackchannelPlayer(
