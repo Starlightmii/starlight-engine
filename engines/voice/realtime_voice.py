@@ -74,12 +74,17 @@ PERSONA_VOICES = {
 
 
 def get_mode():
-    """Get current LLM mode: both, local, omni."""
+    """Get current LLM mode: both, local, omni.
+
+    Default is 'omni' (cloud-primary, zero VRAM) — the local LLM is an
+    on-demand offline fallback only, never resident. This default survives
+    reboots because MODE_FILE lives in /tmp (wiped on boot).
+    """
     try:
         with open(MODE_FILE) as f:
-            return f.read().strip() or "both"
+            return f.read().strip() or "omni"
     except:
-        return "both"
+        return "omni"
 
 
 def set_mode(mode):
@@ -297,8 +302,22 @@ def llm_call_omni(user_text, persona, max_tokens=200):
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=8) as resp:  # 8s timeout — fast fallback to local
-        result = json.loads(resp.read())
+    # 20s timeout + one retry on transient 503/429 (router pool can briefly
+    # report ALL_ACCOUNTS_INACTIVE). Only then fall back to local.
+    result = None
+    for _attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                result = json.loads(resp.read())
+            break
+        except urllib.error.HTTPError as _he:
+            if _he.code in (503, 429) and _attempt == 0:
+                logger.warning(f"[LLM] omni {_he.code} — retrying once")
+                time.sleep(1.0)
+                continue
+            raise
+    if result is None:
+        raise RuntimeError("omni LLM: no response after retry")
     text = result["choices"][0]["message"]["content"].strip()
     
     # Strip Hindi/Devanagari if leaked — English only

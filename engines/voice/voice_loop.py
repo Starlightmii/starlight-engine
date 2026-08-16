@@ -540,9 +540,12 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         "max_tokens": 300,  # Higher — reasoning tokens eat budget, need room for actual response
         "temperature": 0.7,
         "stream": True,
-        # Tell llama.cpp to disable reasoning mode for MiniCPM5
-        "chat_template_kwargs": {"enable_thinking": False},
     }
+    # chat_template_kwargs is llama.cpp-specific (disables MiniCPM5 reasoning).
+    # The cloud router (mistral/codestral) rejects unknown fields with 422, so
+    # only send it when targeting the local llama.cpp server.
+    if mode == "local":
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
@@ -551,9 +554,30 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    
+
+    # Cloud streaming: 20s first-byte timeout (router can be slow under load);
+    # retry once on transient 503/429 before falling back. Local: 60s.
+    _cloud_timeout = 20 if mode != "local" else 60
+    _attempts = 1 if mode == "local" else 2
+    resp = None
+    for _attempt in range(_attempts):
+        try:
+            resp = urllib.request.urlopen(req, timeout=_cloud_timeout)
+            break
+        except urllib.error.HTTPError as _he:
+            if _he.code in (503, 429) and _attempt < _attempts - 1:
+                logger.warning(f"[LLM] cloud {_he.code} — retrying once")
+                time.sleep(1.0)
+                continue
+            raise
+        except Exception:
+            raise
+
+    if resp is None:
+        raise RuntimeError("cloud LLM: no response after retries")
+
     try:
-        with urllib.request.urlopen(req, timeout=8 if mode != "local" else 60) as resp:
+        with resp:
             import re as _re
             buffer = ""
             for line in resp:
