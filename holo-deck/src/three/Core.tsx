@@ -96,6 +96,9 @@ export default function Core() {
       uColorA: { value: COLOR_A.clone() },
       uColorB: { value: COLOR_B.clone() },
       uMorph: { value: 0 },
+      // P5 emotion
+      uHueShift: { value: 0 },
+      uGlow: { value: 0 },
     }),
     []
   );
@@ -245,12 +248,26 @@ export default function Core() {
     uniforms.uThink.value = THREE.MathUtils.lerp(uniforms.uThink.value, thinkTarget, 0.08);
 
     // mode spin: idle .2 / listening .6 / thinking 1.6 / talking 1.0 (§2)
+    // P5: emotion.energy modulates speed (calm 0.7× … excited 1.3×)
+    const emo = s.avatar.emotion;
+    const energyScale = 0.7 + 0.6 * THREE.MathUtils.clamp(emo.energy, 0, 1);
     const modeSpin = { idle: 0.2, listening: 0.6, thinking: 1.6, talking: 1.0 }[s.mode];
     uniforms.uSpin.value = THREE.MathUtils.lerp(
       uniforms.uSpin.value,
-      modeSpin * tok.motionScale,
+      modeSpin * tok.motionScale * energyScale,
       0.08
     );
+
+    // P5: emotion → hue + glow (smoothed, ±~50° hue, no jumps)
+    //   warm/humorous → shift toward red/orange (+), serious/curious → cool (−)
+    const hueTarget = THREE.MathUtils.clamp(
+      (emo.warmth + emo.humor - emo.seriousness - emo.curiosity) * 0.45,
+      -0.9,
+      0.9
+    );
+    uniforms.uHueShift.value = THREE.MathUtils.lerp(uniforms.uHueShift.value, hueTarget, 0.05);
+    const glowTarget = THREE.MathUtils.clamp(emo.energy * 0.6 + emo.confidence * 0.4, 0, 1);
+    uniforms.uGlow.value = THREE.MathUtils.lerp(uniforms.uGlow.value, glowTarget, 0.05);
 
     // listening = contract (§1)
     const contractTarget = s.mode === "listening" ? 0.9 : 1;

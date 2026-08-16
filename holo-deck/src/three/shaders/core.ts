@@ -113,11 +113,20 @@ uniform vec3 uColorA;     // P1 morph endpoint A (violet)
 uniform vec3 uColorB;     // P1 morph endpoint B (pink)
 uniform float uMorph;     // P1 persona morph blend 0-1
 uniform vec3 uRippleColor;// P1 ripple tint
+uniform float uHueShift;  // P5 emotion hue rotation (radians, ±~2.2)
+uniform float uGlow;      // P5 emotion brightness boost (0-1)
 uniform float uAudio;
 uniform float uDim;
 varying float vFres;
 varying float vSeed;
 varying float vRipple;
+
+// Rodrigues hue rotation around the grey axis — cheap, no HSV round-trip
+vec3 hueShift(vec3 color, float a) {
+  const vec3 k = vec3(0.57735);
+  float c = cos(a), s = sin(a);
+  return color * c + cross(k, color) * s + k * dot(k, color) * (1.0 - c);
+}
 
 void main() {
   vec2 c = gl_PointCoord - 0.5;
@@ -127,10 +136,13 @@ void main() {
 
   // P1: persona morph drives the base colour (violet ↔ pink)
   vec3 base = mix(uColorA, uColorB, uMorph);
+  // P5: emotion rotates the hue around the persona base
+  base = hueShift(base, uHueShift);
 
   // fresnel rim = fake glow (no bloom pass)
   vec3 col = mix(base * 0.4, uColorHi, vFres);
   col += base * uAudio * 0.5;
+  col += base * uGlow * 0.35;          // P5: emotion brightness
   col += uRippleColor * vRipple;   // click / barge-in shockwave tint
 
   float alpha = soft * (0.22 + 0.78 * vFres) * uDim;
