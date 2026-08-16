@@ -213,23 +213,24 @@ _start_llm_idle_watchdog()
 
 
 def llm_call_local(user_text, persona, max_tokens=200):
-    """Call local MiniCPM5-1B on :8081 (non-streaming).
+    """Call local Qwen3.5-0.8B on :8081 (non-streaming).
 
-    T5: loads MiniCPM5 on demand if not already running (offline fallback).
+    T5: loads Qwen3.5-0.8B on demand if not already running (offline fallback).
     """
     if not _ensure_local_llm_running():
-        raise RuntimeError("Local MiniCPM5 unavailable")
+        raise RuntimeError("Local Qwen3.5-0.8B unavailable")
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
     payload = json.dumps({
-        "model": "MiniCPM5-1B",
+        "model": "moonlight-qwen35-0.8b",
         "stream": False,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_text},
         ],
         "max_tokens": max_tokens,
-        "temperature": 0.3,
-        "chat_template_kwargs": {"enable_thinking": False},
+        "temperature": 0.7,
+        "top_k": 20,
+        "top_p": 0.8,
     }).encode()
     req = urllib.request.Request(
         LLM_LOCAL_URL,

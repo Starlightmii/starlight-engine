@@ -307,7 +307,10 @@ def tool_ping(args=""):
 
 
 def tool_weather(args=""):
-    city = re.sub(r"^(in |for |at |the weather in |weather in |whats the weather in |what's the weather in )", "", args.strip(), flags=re.I).strip() or "Jaipur"
+    city = re.sub(r"^(in |for |at |the weather in |weather in |whats the weather in |what's the weather in )", "", args.strip(), flags=re.I).strip()
+    # Generic weather questions with no city → default to Jaipur
+    if not city or re.fullmatch(r"(what'?s |whats |how'?s |how is )?(the )?(weather|forecast|temp|temperature)( like)?( today| now| tomorrow)?[?.!]?", city, flags=re.I):
+        city = "Jaipur"
     rc, out = _run(f"curl -sf --max-time 8 'https://wttr.in/{urllib.parse.quote(city)}?format=%C,+%t,+humidity+%h,+wind+%w'")
     if out:
         return _speakable(f"In {city}: {out}")
