@@ -87,13 +87,30 @@ if __name__ == "__main__":
         "logs", "fix", "watch",
         "test", "diagnose",
         "voice",
+        # Hyphenated test aliases (starlight test-latency == starlight test latency)
+        "test-gpu", "test-audio", "test-asr", "test-tts",
+        "test-llm", "test-pipeline", "test-latency",
+        "engine",
         "--help", "-h", "help",
     )
-    if len(sys.argv) > 1 and (sys.argv[1] in CLI_COMMANDS or sys.argv[1] == "switchboard"):
+    if len(sys.argv) > 1 and sys.argv[1] in CLI_COMMANDS:
         import os
         # Ensure project root is in sys.path
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from cli.switchboard import main as cli_main
         cli_main()
+    elif len(sys.argv) > 1 and sys.argv[1] == "engine":
+        # Boot the REAL engine (engines/core/engine.py) — the legacy in-file
+        # main() below referenced modules that no longer exist (ToggleManager,
+        # api/server.py). Delegate to the live entrypoint instead.
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from engines.core.engine import main as engine_main
+        engine_main()
     else:
-        asyncio.run(main())
+        # No/unknown command → show usage instead of crashing on the dead
+        # legacy engine boot path.
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from cli.switchboard import show_usage
+        show_usage()

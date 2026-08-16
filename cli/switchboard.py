@@ -1534,22 +1534,36 @@ WantedBy=default.target
         )
         results.append(("TTS fast synth 'hi'", _time.monotonic() - t0))
 
+        # TTS quality CACHE HIT (2026-08-16): a pre-warmed fixed reply should
+        # return near-instantly. This is the number that matters for commands.
+        t0 = _time.monotonic()
+        subprocess.run(
+            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9880/say",
+             "-H", "Content-Type: application/json",
+             "-d", json.dumps({"text": "Opening file manager, darling~!",
+                              "voice": "mi", "play": False, "file": False}),
+             "--max-time", "20"],
+            capture_output=True, text=True, timeout=25
+        )
+        results.append(("TTS quality cache-hit (fixed reply)", _time.monotonic() - t0))
+
         print(f"  {'Service':<40} {'Latency':>10}")
         print(f"  {'-'*40} {'-'*10}")
         for name, lat in results:
             color = self.COLOR_HEALTHY if lat < 0.1 else self.COLOR_WAITING if lat < 1.0 else self.COLOR_FAILED
             print(f"  {name:<40} {color}{lat*1000:>8.1f}ms{self.COLOR_RESET}")
 
-        # Wake→speak estimate
+        # Wake→speak estimate (2026-08-16: reflects live ASR streaming + synth cache)
         print(f"\n  Estimated wake→speak (warm, 1 sentence):")
-        print(f"    Wake detect:        ~5ms     (CPU)")
-        print(f"    ASR streaming:      ~300ms   (GPU FP16)")
-        print(f"    LLM TTFT:           ~50ms    (GPU MiniCPM5)")
-        print(f"    LLM 1 sentence:     ~150ms   (GPU MiniCPM5)")
-        print(f"    TTS 1 sentence:     ~700ms   (Kokoro fast) or ~1000ms (quality)")
+        print(f"    Wake detect:        ~5ms     (CPU ONNX)")
+        print(f"    ASR (live-streamed): ~0ms extra — transcript ready at pause")
+        print(f"    ASR final fast-path: ~260ms  (GPU FP16, en fast-path)")
+        print(f"    LLM TTFT:           ~240ms   (GPU MiniCPM5 local)")
+        print(f"    TTS fixed reply:    ~30ms    (synth cache hit)")
+        print(f"    TTS novel reply:    ~700ms   (GPT-SoVITS stream)")
         print(f"    ────────────────────────────────────")
-        print(f"    Total (fast mode):  ~1.2s")
-        print(f"    Total (quality):    ~1.5s")
+        print(f"    Command (cached):   ~0.3s   ← 'open the file manager'")
+        print(f"    Chat (novel):       ~1.0s")
         print()
 
     def diagnose(self):
@@ -1579,6 +1593,14 @@ WantedBy=default.target
 
 
 def show_usage():
+    # Reflect the ACTUAL current LLM mode so the help never goes stale.
+    try:
+        from engines.voice.realtime_voice import get_mode
+        _mode = get_mode()
+    except Exception:
+        _mode = "both"
+    def _mark(m):
+        return "  ← current" if m == _mode else ""
     print(f"""
 {'='*80}
   🌙 STARLIGHT — Moonlight Voice Runtime Engine
@@ -1611,14 +1633,29 @@ def show_usage():
     test pipeline       Full e2e: synthetic wake → ASR → LLM → TTS
     test latency        Round-trip latency for all 8 services
     diagnose            Run all tests in sequence (interactive)
+    (hyphen aliases work too: test-gpu, test-latency, test-pipeline, ...)
+
+  ── TURN-TAKING (ChatGPT Advanced Voice style) ──────────────────
+    Live ASR streaming   Mic chunks stream to ASR while you speak —
+                         final transcript ready the instant you pause
+    Backchannels         Persona says "mm-hmm / yeah" during your pauses
+                         (per-voice WAVs, mic muted during ack)
+    Barge-in             Speak over her → TTS cuts, listens immediately,
+                         no re-wake; old LLM stream aborts via GET /turn
+    Full-utterance VAD   0.9s silence endpointing — waits for your whole
+                         sentence, not the first pause
+    Synth cache          Fixed replies pre-synthesized → ~0.03s playback
+                         (prewarm_cache.py rebuilds; never caches time/date)
+    Turn gating          /begin_turn + /stop invalidate stale TTS turns
+                         (kills trailing-laugh leak after interruption)
 
   ── VOICE CONTROL (Jarvis Mode) ─────────────────────────────────
     voice start         Start background voice loop (always listening)
     voice stop          Stop voice loop
     voice status        Show full pipeline state + GPU/CPU services
-    voice mode both     Cloud OmniRouter (primary) + Local (fallback)
-    voice mode local    Local MiniCPM5-1B only (200 tok/s, zero cloud)
-    voice mode omni     Cloud OmniRouter only (smart, zero VRAM)
+    voice mode local    Local MiniCPM5-1B primary (fast, ~0.24s){_mark("local")}
+    voice mode both     Local primary + Cloud OmniRouter fallback{_mark("both")}
+    voice mode omni     Cloud OmniRouter only (smart, zero VRAM){_mark("omni")}
     voice gpu on        Load all GPU models (ASR+TTS+LLM)
     voice gpu off       Unload all GPU models (free ~5GB VRAM)
     voice ui            Launch beautiful live terminal dashboard
@@ -1747,6 +1784,11 @@ def main():
             print("  Usage: starlight test <target> [args]")
             print("  Targets: gpu | audio | asr | tts | llm | pipeline | latency")
             sys.exit(1)
+        sb.test(target, *args)
+    elif cmd.startswith("test-"):
+        # Hyphenated alias: starlight test-latency == starlight test latency
+        target = cmd[len("test-"):]
+        args = sys.argv[2:]
         sb.test(target, *args)
     elif cmd == "diagnose":
         sb.diagnose()
