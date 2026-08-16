@@ -226,39 +226,61 @@ def _intent_agents_status(text: str, persona: str) -> "IntentResult | None":
     return IntentResult("local", summary, intent="agents_status")
 
 
-# ── Agent delegation (complex tasks) ─────────────────────
+# ── Agent delegation (complex tasks + general-task fallback) ──
+#
+# Precise tools run first (_intent_tools). Anything that still looks like an
+# ACTIONABLE TASK — and isn't a question — is handed to tool_engine.tool_agent,
+# which picks the best agent (Hermes/Pi/Prime), runs it in the background over
+# the omni router, saves artifacts to ~/Projects/agent-output/, and speaks up
+# when it's done. Pure questions / small talk return None → LLM.
 
-_AGENT_TRIGGERS = re.compile(
-    r"\b(write|create|make|build|fix|debug|refactor|review|explain|analyze|analyse|"
-    r"search for|find out|research|summarize|summarise|read the file|check the|"
-    r"run the|execute|install|update the code|write a script|write code)\b",
+# Explicit "ask <agent>" / "hand this to" requests.
+_AGENT_EXPLICIT = re.compile(
+    r"\b(ask|use|tell)\s+(hermes|pi|prime)\b|\bhand this to\b|\bdelegate\b|"
+    r"\bgive this to (hermes|pi|prime)\b",
+    re.IGNORECASE,
+)
+
+# Actionable task verbs. Anchored near the start (with optional polite prefix)
+# so conversational sentences that merely *contain* a verb don't get hijacked.
+_TASK_VERB = re.compile(
+    r"^(?:please\s+|kindly\s+|hey\s+|hi\s+|just\s+|go\s+|and\s+|now\s+|ooh\s+)*"
+    r"(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|please\s+|"
+    r"you\s+need\s+to\s+|i\s+need\s+you\s+to\s+|i\s+want\s+you\s+to\s+|"
+    r"i\s+want\s+to\s+|help\s+me\s+|let'?s\s+)?"
+    r"(make|create|build|write|code|develop|implement|generate|design|draw|paint|"
+    r"fix|debug|repair|install|setup|set\s+up|configure|download|convert|transform|"
+    r"research|analyze|analyse|summarize|summarise|compare|review|refactor|"
+    r"optimize|optimise|improve|deploy|run|execute|automate|scrape|translate|"
+    r"compose|draft|plan|fetch|add|remove|update|change|modify|edit|resize|crop|"
+    r"compress|zip|unzip|encrypt|decrypt|backup|restore|migrate|integrate|connect|"
+    r"merge|split|combine|sort|filter|format|test|verify|find|get|search\s+for|"
+    r"look\s+up|look\s+for|locate|render|export|compile|package|bundle|publish)\b",
     re.IGNORECASE,
 )
 
 
 def _intent_agent(text: str, persona: str) -> "IntentResult | None":
-    """Delegate complex coding/research tasks to the pi agent (background)."""
-    if not _AGENT_TRIGGERS.search(text):
+    """Delegate complex / general tasks to the best agent (Hermes/Pi/Prime).
+
+    This is the catch-all: it fires for explicit "ask pi to ..." requests and
+    for any task-verb request that the precise tools didn't handle. Returns
+    None for questions / small talk so those still go to the LLM.
+    """
+    t = text.strip()
+    low = t.lower()
+    if not _AGENT_EXPLICIT.search(low) and not _TASK_VERB.match(low):
         return None
-    if not os.path.isfile(PI_BIN):
-        return None
-    # Fire pi in the background with the task; don't block the voice loop
     try:
-        log_path = f"/tmp/starlight_agent_task_{os.getpid()}.log"
-        with open(log_path, "w") as lf:
-            subprocess.Popen(
-                [PI_BIN, "--print", text],
-                stdout=lf, stderr=subprocess.STDOUT,
-                cwd=os.path.expanduser("~"),
-            )
-        return IntentResult("agent",
-            _ack(persona,
-                 "On it. I've handed that to my agent — I'll have an answer soon.",
-                 "Ooh, a real task! I've sent it to my agent, darling~ Give me a moment."),
-            detail=log_path, intent="agent_task")
+        from tool_engine import tool_agent
+        reply = tool_agent(t)
     except Exception as e:
         logger.warning(f"[INTENT] agent delegation failed: {e}")
         return None
+    if not reply:
+        return None
+    logger.info(f"[INTENT] agent fallback -> {reply[:60]!r}")
+    return IntentResult("agent", reply, intent="agent_task")
 
 
 # ── Router ───────────────────────────────────────────────
