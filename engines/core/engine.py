@@ -332,6 +332,7 @@ _avatar = {
 }
 _avatar_mode_ts = time.time()
 _last_audio_level = 0.0
+_audio_capture_thread_started = False
 
 
 def _avatar_apply_event(ev):
@@ -407,7 +408,11 @@ async def audio_level_emitter():
                 time.sleep(1.0)
 
     import threading
-    threading.Thread(target=_capture_loop, daemon=True, name="audio-level").start()
+    # supervisor may restart this coroutine — never spawn a second capture thread
+    global _audio_capture_thread_started
+    if not _audio_capture_thread_started:
+        _audio_capture_thread_started = True
+        threading.Thread(target=_capture_loop, daemon=True, name="audio-level").start()
     playing = False
     check_every = 0  # re-check playing state at 4Hz, publish at 20Hz
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=0.5)) as s:
@@ -632,15 +637,32 @@ async def cors_middleware(request, handler):
 @asynccontextmanager
 async def holo_lifespan(app):
     """HOLO-DECK additive background emitters (§2.3 a/b) + voice-loop bridge.
-    Separate ctx so the original (unregistered) lifespan stays untouched."""
-    audio_task = asyncio.create_task(audio_level_emitter())
-    avatar_task = asyncio.create_task(avatar_state_emitter())
-    bridge_task = asyncio.create_task(voice_loop_bridge())
-    log.info("HOLO-DECK emitters started (audio_level 20Hz, avatar_state 10Hz, voice bridge 2Hz)")
+    Separate ctx so the original (unregistered) lifespan stays untouched.
+
+    Self-healing: each emitter runs under a supervisor that restarts it on
+    crash (the original create_task() let a single exception kill the emitter
+    silently — observed: avatar_state/audio_level stopped after ~9h uptime).
+    """
+    async def _supervised(name, coro_fn):
+        while True:
+            try:
+                await coro_fn()
+                log.warning(f"holo emitter {name} exited cleanly — restarting")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.error(f"holo emitter {name} crashed ({type(e).__name__}: {e}) — restarting in 2s")
+            await asyncio.sleep(2)
+
+    tasks = [
+        asyncio.create_task(_supervised("audio_level", audio_level_emitter)),
+        asyncio.create_task(_supervised("avatar_state", avatar_state_emitter)),
+        asyncio.create_task(_supervised("voice_bridge", voice_loop_bridge)),
+    ]
+    log.info("HOLO-DECK emitters started (audio_level 20Hz, avatar_state 10Hz, voice bridge 2Hz) [supervised]")
     yield
-    audio_task.cancel()
-    avatar_task.cancel()
-    bridge_task.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 def build_app():
