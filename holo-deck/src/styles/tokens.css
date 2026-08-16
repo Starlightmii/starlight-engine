@@ -1,60 +1,57 @@
-/* HOLO-DECK design tokens v2 — cinematic JARVIS redesign.
- * Philosophy: ONE dominant hologram, electric-cyan light, big confident
- * readouts, thin luminous lines, breathing room. Not a dashboard — a presence.
+/* HOLO-DECK design tokens v3 — 2026 trending redesign.
+ * Research consensus (midrocket / lucky.graphics / orbix.studio):
+ *   Bento grid + evolved glassmorphism + minimal-premium (Linear/Vercel/visionOS).
+ * Rounded glass tiles, gradient borders, generous spacing, clean Inter type,
+ * desaturated accents, soft depth. NO clip-path, NO corner brackets, NO CRT.
  */
 :root {
-  /* deep space base with blue atmosphere */
-  --bg: #030612;
-  --bg-deep: #01030a;
-  --atmo: radial-gradient(ellipse 120% 90% at 50% 110%, rgba(20, 60, 120, 0.22), transparent 60%),
-          radial-gradient(ellipse 80% 60% at 50% -10%, rgba(30, 80, 160, 0.10), transparent 55%);
-  --bg-grid: rgba(80, 170, 255, 0.045);
+  /* near-black base with a soft cool tint */
+  --bg: #05060a;
+  --bg-deep: #030408;
+  --atmo: radial-gradient(ellipse 90% 70% at 50% 115%, rgba(56, 90, 160, 0.16), transparent 62%),
+          radial-gradient(ellipse 70% 50% at 50% -12%, rgba(70, 110, 190, 0.08), transparent 55%);
 
-  /* glass panels — lighter, less boxy */
-  --panel: rgba(8, 16, 32, 0.42);
-  --panel-border: rgba(90, 190, 255, 0.16);
-  --panel-glow: rgba(80, 200, 255, 0.06);
+  /* glass tiles — subtle translucency + gradient border + soft shadow */
+  --panel: rgba(14, 17, 26, 0.55);
+  --panel-border: rgba(255, 255, 255, 0.08);
+  --panel-border-strong: rgba(255, 255, 255, 0.14);
+  --panel-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+  --radius: 18px;
+  --radius-sm: 12px;
 
-  /* text scale — bigger, more confident */
-  --text: #cfe6ff;
-  --text-dim: #7d9cc4;
-  --text-faint: #5a7396;
+  /* text — clean, high contrast, desaturated */
+  --text: #e7ecf3;
+  --text-dim: #9aa4b5;
+  --text-faint: #5b6473;
 
-  /* semantic */
-  --ok: #3ee6a8;
-  --warn: #ffc44d;
-  --alert: #ff5d5d;
+  /* semantic — desaturated, premium */
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --alert: #f87171;
 
-  /* persona: MOONLIGHT = electric cyan (the JARVIS signature) */
-  --primary: #54d8ff;
-  --secondary: #2196e8;
-  --highlight: #b8f1ff;
-  --core-glow: rgba(84, 216, 255, 0.5);
+  /* persona: MOONLIGHT = cool electric blue (desaturated, not neon) */
+  --primary: #6ea8ff;
+  --secondary: #4c7fd6;
+  --highlight: #cfe2ff;
+  --core-glow: rgba(110, 168, 255, 0.35);
+  --accent-grad: linear-gradient(135deg, #6ea8ff, #9d7bff);
 
-  --font-head: "Orbitron", "Rajdhani", sans-serif;
-  --font-body: "Rajdhani", sans-serif;
-  --font-mono: "Share Tech Mono", monospace;
-
-  --clip-corner: polygon(
-    0 0,
-    calc(100% - 16px) 0,
-    100% 16px,
-    100% 100%,
-    16px 100%,
-    0 calc(100% - 16px)
-  );
+  --font-head: "Inter", system-ui, sans-serif;
+  --font-body: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
 
   /* signal tiers */
   --t1: 1;
-  --t2: 0.78;
-  --t3: 0.5;
+  --t2: 0.72;
+  --t3: 0.45;
 }
 
 html[data-persona="zero_two"] {
-  --primary: #ff5c9e;
-  --secondary: #e8367f;
-  --highlight: #ffc4dd;
-  --core-glow: rgba(255, 92, 158, 0.5);
+  --primary: #ff7eb0;
+  --secondary: #e0559a;
+  --highlight: #ffd6e6;
+  --core-glow: rgba(255, 126, 176, 0.35);
+  --accent-grad: linear-gradient(135deg, #ff7eb0, #ff9d7e);
 }
 
 * {
@@ -72,9 +69,11 @@ body,
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
-/* deep-space atmosphere layer */
+/* soft atmosphere layer */
 body::before {
   content: "";
   position: fixed;
@@ -84,41 +83,39 @@ body::before {
   z-index: 0;
 }
 
-/* technical grid — fainter, fades toward center so the hologram owns it */
+/* faint dot grid — modern, fades toward center so the hologram owns it */
 .holo-grid-bg {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 0;
-  background-image:
-    linear-gradient(var(--bg-grid) 1px, transparent 1px),
-    linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
-  background-size: 56px 56px;
-  mask-image: radial-gradient(ellipse at center, transparent 38%, #000 85%);
+  background-image: radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+  background-size: 26px 26px;
+  mask-image: radial-gradient(ellipse at center, transparent 34%, #000 88%);
 }
 
-/* ambient core glow — stronger, persona-tinted, breathing */
+/* ambient core glow — soft, persona-tinted, breathing */
 @keyframes core-ambient {
-  0%, 100% { opacity: 0.55; transform: translate(-50%, -50%) scale(1); }
-  50% { opacity: 0.9; transform: translate(-50%, -50%) scale(1.08); }
+  0%, 100% { opacity: 0.5; transform: translate(-50%, -50%) scale(1); }
+  50% { opacity: 0.85; transform: translate(-50%, -50%) scale(1.06); }
 }
 .holo-core-glow {
   position: fixed;
   left: 50%;
   top: 50%;
-  width: 52vmin;
-  height: 52vmin;
+  width: 54vmin;
+  height: 54vmin;
   pointer-events: none;
   z-index: 1;
   border-radius: 50%;
   background: radial-gradient(
     circle,
     var(--core-glow) 0%,
-    color-mix(in srgb, var(--primary) 12%, transparent) 40%,
-    transparent 72%
+    color-mix(in srgb, var(--primary) 10%, transparent) 42%,
+    transparent 74%
   );
-  filter: blur(2px);
-  animation: core-ambient 4.5s ease-in-out infinite;
+  filter: blur(6px);
+  animation: core-ambient 5s ease-in-out infinite;
 }
 
 /* ── signal tiers ─────────────────────────────────────────────── */
@@ -126,13 +123,14 @@ body::before {
 .t2 { opacity: var(--t2); }
 .t3 { opacity: var(--t3); }
 
-/* micro-labels */
+/* micro-labels — clean uppercase, tight tracking */
 .mlabel {
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: 10px;
-  letter-spacing: 0.24em;
+  font-weight: 600;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--text-dim);
+  color: var(--text-faint);
 }
 
 /* ── tabular numerals ─────────────────────────────────────────── */
@@ -143,115 +141,107 @@ body::before {
   font-feature-settings: "tnum" 1;
 }
 
-/* data readouts — bigger */
+/* data readouts */
 .data {
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text);
 }
 .data-big {
   font-family: var(--font-mono);
-  font-size: 20px;
+  font-size: 22px;
+  font-weight: 600;
   color: var(--highlight);
-  text-shadow: 0 0 12px color-mix(in srgb, var(--primary) 45%, transparent);
 }
 
-/* ── panels: thin luminous glass, brackets only where they earn it ── */
+/* ── panels: rounded glass tile + gradient border + soft shadow ── */
 .holo-panel {
   background: var(--panel);
   border: 1px solid var(--panel-border);
-  clip-path: var(--clip-corner);
-  padding: 12px 14px;
-  backdrop-filter: blur(10px);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
   position: relative;
-  box-shadow: inset 0 0 24px var(--panel-glow);
+  box-shadow: var(--panel-shadow);
+  overflow: hidden;
 }
-/* persona hairline */
+/* gradient top-edge highlight (the "lit glass" cue) */
 .holo-panel::before {
   content: "";
   position: absolute;
-  inset: 0;
-  clip-path: var(--clip-corner);
-  border: 1px solid color-mix(in srgb, var(--primary) 14%, transparent);
+  top: 0;
+  left: 12%;
+  right: 12%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.22), transparent);
   pointer-events: none;
-}
-/* corner brackets — brighter, cleaner */
-.holo-panel::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background:
-    linear-gradient(var(--primary), var(--primary)) 0 0 / 18px 1px,
-    linear-gradient(var(--primary), var(--primary)) 0 0 / 1px 18px,
-    linear-gradient(var(--primary), var(--primary)) 100% 100% / 18px 1px,
-    linear-gradient(var(--primary), var(--primary)) 100% 100% / 1px 18px;
-  background-repeat: no-repeat;
-  opacity: 0.9;
-  filter: drop-shadow(0 0 3px var(--core-glow));
 }
 
-/* glow border utility */
+/* glow border utility (soft, not neon) */
 .glow-border {
   box-shadow:
-    0 0 14px color-mix(in srgb, var(--primary) 22%, transparent),
-    inset 0 0 16px rgba(0, 0, 0, 0.45);
+    0 0 0 1px color-mix(in srgb, var(--primary) 25%, transparent),
+    0 8px 32px rgba(0, 0, 0, 0.45);
 }
 
-/* ── segmented gauge bars ─────────────────────────────────────── */
+/* ── gauge bars: rounded, smooth ──────────────────────────────── */
 .bar-track {
-  height: 7px;
-  background: rgba(120, 200, 255, 0.07);
-  clip-path: polygon(0 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+  height: 6px;
+  background: rgba(255, 255, 255, 0.07);
+  border-radius: 999px;
   overflow: hidden;
   position: relative;
 }
 .bar-fill {
   height: 100%;
-  background: linear-gradient(90deg, var(--secondary), var(--primary));
-  box-shadow: 0 0 8px var(--core-glow);
-  transition: width 140ms cubic-bezier(0.22, 1, 0.36, 1);
-  -webkit-mask-image: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 8px);
-  mask-image: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 8px);
+  background: var(--accent-grad);
+  border-radius: 999px;
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* ── buttons ──────────────────────────────────────────────────── */
+/* ── buttons: rounded glass pill ──────────────────────────────── */
 .holo-btn {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: var(--text);
-  background: rgba(80, 180, 255, 0.05);
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--panel-border);
-  clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
-  padding: 7px 14px;
+  border-radius: 10px;
+  padding: 8px 14px;
   cursor: pointer;
-  transition: all 130ms ease;
+  transition: all 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .holo-btn:hover {
-  border-color: var(--primary);
-  color: var(--highlight);
-  background: color-mix(in srgb, var(--primary) 12%, transparent);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--primary) 25%, transparent);
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--panel-border-strong);
+  transform: translateY(-1px);
 }
 .holo-btn.active {
-  border-color: var(--primary);
   color: var(--highlight);
-  background: color-mix(in srgb, var(--primary) 20%, transparent);
-  box-shadow: 0 0 14px color-mix(in srgb, var(--primary) 35%, transparent);
+  background: color-mix(in srgb, var(--primary) 16%, transparent);
+  border-color: color-mix(in srgb, var(--primary) 45%, transparent);
+  box-shadow: 0 0 16px color-mix(in srgb, var(--primary) 18%, transparent);
 }
 .holo-btn:focus-visible {
-  outline: 1px solid var(--highlight);
+  outline: 2px solid color-mix(in srgb, var(--primary) 60%, transparent);
   outline-offset: 2px;
 }
 
 /* ── scrollbars ───────────────────────────────────────────────── */
 ::-webkit-scrollbar {
-  width: 4px;
+  width: 5px;
 }
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--primary) 35%, transparent);
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
 }
 
 /* ── reduced motion ───────────────────────────────────────────── */

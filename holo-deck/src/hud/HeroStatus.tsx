@@ -35,12 +35,12 @@ export default function HeroStatus() {
         className={active ? "mode-pulse" : undefined}
         style={{
           fontFamily: "var(--font-head)",
-          fontSize: "clamp(28px, 4.2vmin, 46px)",
-          fontWeight: 700,
-          letterSpacing: "0.42em",
-          textIndent: "0.42em",
+          fontSize: "clamp(26px, 4vmin, 42px)",
+          fontWeight: 600,
+          letterSpacing: "0.28em",
+          textIndent: "0.28em",
           color: h.color,
-          textShadow: `0 0 18px ${h.color}, 0 0 46px color-mix(in srgb, ${h.color} 55%, transparent)`,
+          textShadow: `0 0 24px color-mix(in srgb, ${h.color} 40%, transparent)`,
           lineHeight: 1,
           whiteSpace: "nowrap",
         }}
@@ -50,34 +50,37 @@ export default function HeroStatus() {
       <div
         style={{
           marginTop: 10,
-          fontFamily: "var(--font-mono)",
+          fontFamily: "var(--font-body)",
           fontSize: 12,
-          letterSpacing: "0.3em",
-          textIndent: "0.3em",
+          fontWeight: 500,
+          letterSpacing: "0.18em",
+          textIndent: "0.18em",
           textTransform: "uppercase",
           color: "var(--text-dim)",
         }}
       >
         {h.sub}
       </div>
-      {/* luminous underline */}
+      {/* soft underline */}
       <div
         style={{
-          margin: "12px auto 0",
+          margin: "14px auto 0",
           height: 2,
-          width: active ? "70%" : "38%",
+          borderRadius: 999,
+          width: active ? "64%" : "34%",
           background: `linear-gradient(90deg, transparent, ${h.color}, transparent)`,
-          boxShadow: `0 0 12px ${h.color}`,
-          transition: "width 300ms cubic-bezier(0.22,1,0.36,1)",
+          opacity: 0.8,
+          transition: "width 320ms cubic-bezier(0.22,1,0.36,1)",
         }}
       />
       <div
         style={{
-          marginTop: 8,
-          fontFamily: "var(--font-mono)",
+          marginTop: 10,
+          fontFamily: "var(--font-body)",
           fontSize: 10,
-          letterSpacing: "0.5em",
-          textIndent: "0.5em",
+          fontWeight: 600,
+          letterSpacing: "0.32em",
+          textIndent: "0.32em",
           color: "var(--text-faint)",
         }}
       >

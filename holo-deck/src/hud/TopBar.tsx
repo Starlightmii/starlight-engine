@@ -49,21 +49,22 @@ export default function TopBar() {
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
-        padding: "8px 16px",
+        padding: "12px 20px",
         borderBottom: "1px solid var(--panel-border)",
-        background: "linear-gradient(180deg, rgba(8,12,22,0.9), rgba(8,12,22,0.4))",
+        background: "rgba(10, 12, 18, 0.5)",
+        backdropFilter: "blur(16px)",
         zIndex: 20,
       }}
     >
-      {/* left: OS + hash + link (tier 2/3 — context, not mission-critical) */}
-      <div style={{ display: "flex", alignItems: "baseline", gap: 12, minWidth: 260 }}>
+      {/* left: OS + hash + link */}
+      <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 260 }}>
         <span
-          className="text-glow"
           style={{
             fontFamily: "var(--font-head)",
-            fontSize: 15,
-            letterSpacing: "0.3em",
-            color: "var(--highlight)",
+            fontSize: 14,
+            fontWeight: 700,
+            letterSpacing: "0.14em",
+            color: "var(--text)",
           }}
         >
           MOONLIGHT OS
@@ -72,18 +73,31 @@ export default function TopBar() {
           v0.4 · {BOOT_HASH}
         </span>
         <span
-          className="data"
           style={{
-            fontSize: 9,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            fontSize: 10,
+            fontWeight: 600,
+            letterSpacing: "0.08em",
             color: conn === "ws" ? "var(--ok)" : conn === "sse" ? "var(--warn)" : "var(--alert)",
-            letterSpacing: "0.15em",
           }}
         >
-          ● {conn.toUpperCase()}
+          <span
+            className="dot-breathe"
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: "50%",
+              background: "currentColor",
+              boxShadow: "0 0 6px currentColor",
+            }}
+          />
+          {conn.toUpperCase()}
         </span>
         <span
           className="data tabular t3"
-          style={{ fontSize: 9, color: engineUp ? undefined : "var(--alert)" }}
+          style={{ fontSize: 10, color: engineUp ? undefined : "var(--alert)" }}
           title="engine uptime"
         >
           {engineUp && engineUptimeS != null
@@ -94,45 +108,46 @@ export default function TopBar() {
         </span>
       </div>
 
-      {/* center: clock + LLM chip (mode moved to HeroStatus — one dominant signal) */}
-      <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
+      {/* center: clock + LLM chip */}
+      <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
         <span className="data t3" style={{ fontSize: 11 }}>
           {dd}
         </span>
-        <span className="data-big tabular" style={{ fontSize: 17, letterSpacing: "0.12em" }}>
+        <span className="data-big tabular" style={{ fontSize: 18, letterSpacing: "0.06em", color: "var(--text)" }}>
           {hh}
         </span>
         <span
           className="holo-btn active"
-          style={{ padding: "3px 10px", fontSize: 9, cursor: "default" }}
+          style={{ padding: "4px 12px", fontSize: 10, cursor: "default" }}
         >
           {modeChip}
         </span>
       </div>
 
-      {/* right: persona nameplate (tier 1 — identity) */}
+      {/* right: persona nameplate */}
       <div style={{ textAlign: "right", minWidth: 260 }}>
         <div
-          className="text-glow"
           style={{
             fontFamily: "var(--font-head)",
             fontSize: 14,
-            letterSpacing: "0.25em",
+            fontWeight: 700,
+            letterSpacing: "0.12em",
             color: tok.primary,
           }}
         >
           {tok.name}
         </div>
-        <div className="mlabel t2" style={{ marginTop: 2 }}>
+        <div className="mlabel t2" style={{ marginTop: 3 }}>
           WAKE: {tok.wakePhrase}
         </div>
         <div
           style={{
             height: 2,
+            borderRadius: 999,
             width: "100%",
-            marginTop: 4,
+            marginTop: 6,
             background: `linear-gradient(90deg, transparent, ${tok.primary}, transparent)`,
-            boxShadow: `0 0 8px ${tok.primary}`,
+            opacity: 0.7,
           }}
         />
       </div>

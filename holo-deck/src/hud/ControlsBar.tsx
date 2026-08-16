@@ -27,9 +27,10 @@ export default function ControlsBar({
         alignItems: "center",
         justifyContent: "center",
         gap: 8,
-        padding: "8px 16px",
+        padding: "12px 20px",
         borderTop: "1px solid var(--panel-border)",
-        background: "linear-gradient(0deg, rgba(8,12,22,0.9), rgba(8,12,22,0.4))",
+        background: "rgba(10, 12, 18, 0.5)",
+        backdropFilter: "blur(16px)",
         zIndex: 20,
         flexWrap: "wrap",
       }}
@@ -50,7 +51,7 @@ export default function ControlsBar({
 
       {/* stop TTS */}
       <button className="holo-btn" style={{ color: "var(--alert)" }} onClick={() => sendWsCommand({ type: "stop_tts" })}>
-        ■ STOP
+        STOP
       </button>
 
       {/* force persona */}
@@ -61,7 +62,7 @@ export default function ControlsBar({
           className={`holo-btn ${persona === p ? "active" : ""}`}
           onClick={() => sendWsCommand({ type: "force_persona", persona: p })}
         >
-          {p === "moonlight" ? "☾ MOON" : "♡ ZT"}
+          {p === "moonlight" ? "MOON" : "ZERO TWO"}
         </button>
       ))}
 
@@ -70,7 +71,7 @@ export default function ControlsBar({
         className="holo-btn"
         onClick={() => sendWsCommand({ type: "synthetic_wake", persona, text: "mic test" })}
       >
-        ◉ MIC TEST
+        MIC TEST
       </button>
 
       <span style={{ width: 12 }} />
@@ -82,13 +83,13 @@ export default function ControlsBar({
           {m}
         </button>
       ))}
-      <span className="mlabel" style={{ fontSize: 8, color: "var(--text-dim)" }}>V/A/D</span>
+      <span className="mlabel" style={{ fontSize: 9, color: "var(--text-faint)" }}>V/A/D</span>
 
       <span style={{ width: 12 }} />
-      <button className="holo-btn" onClick={onHelp} title="Help (?)">? HELP</button>
+      <button className="holo-btn" onClick={onHelp} title="Help (?)">HELP</button>
       <span style={{ width: 6 }} />
-      <button className="holo-btn" onClick={onMemory}>◈ MEMORY</button>
-      <button className="holo-btn" onClick={onSettings}>⚙ SETTINGS</button>
+      <button className="holo-btn" onClick={onMemory}>MEMORY</button>
+      <button className="holo-btn" onClick={onSettings}>SETTINGS</button>
     </div>
   );
 }

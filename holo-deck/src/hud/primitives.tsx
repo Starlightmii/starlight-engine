@@ -39,14 +39,14 @@ export function Panel({
       <div
         className="mlabel"
         style={{
-          color: "var(--primary)",
-          marginBottom: 8,
+          color: "var(--text-faint)",
+          marginBottom: 12,
           display: "flex",
           justifyContent: "space-between",
           alignItems: "center",
         }}
       >
-        <span>▸ {title}</span>
+        <span>{title}</span>
         {right}
       </div>
       {children}

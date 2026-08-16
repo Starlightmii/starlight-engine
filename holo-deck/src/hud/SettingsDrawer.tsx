@@ -43,7 +43,7 @@ export default function SettingsDrawer({ open, onClose }: { open: boolean; onClo
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-        <span className="mlabel" style={{ color: "var(--primary)", fontSize: 11 }}>▸ SETTINGS — master.yaml</span>
+        <span className="mlabel" style={{ fontSize: 11 }}>SETTINGS — master.yaml</span>
         <button className="holo-btn" onClick={onClose}>✕</button>
       </div>
 

@@ -1,72 +1,68 @@
-/* Fake glow utilities — additive-blend / CSS only, NO bloom pass (§0.2)
- * + event-tied motion: scan sweeps, data ticks, mode pulse (FUI motion rules)
+/* Soft glow + micro-interaction utilities — 2026 minimal-premium.
+ * Subtle, event-tied, no heavy neon. All CSS-only, zero GPU postprocessing.
  */
 .text-glow {
-  text-shadow:
-    0 0 6px color-mix(in srgb, var(--primary) 60%, transparent),
-    0 0 18px color-mix(in srgb, var(--primary) 30%, transparent);
+  text-shadow: 0 0 14px color-mix(in srgb, var(--primary) 35%, transparent);
 }
 
 .text-glow-alert {
-  text-shadow:
-    0 0 6px rgba(239, 68, 68, 0.7),
-    0 0 18px rgba(239, 68, 68, 0.35);
+  text-shadow: 0 0 12px rgba(248, 113, 113, 0.45);
 }
 
 .dot-glow-ok {
-  box-shadow: 0 0 6px var(--ok), 0 0 12px rgba(52, 211, 153, 0.4);
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.6);
 }
 .dot-glow-alert {
-  box-shadow: 0 0 6px var(--alert), 0 0 12px rgba(239, 68, 68, 0.4);
+  box-shadow: 0 0 6px rgba(248, 113, 113, 0.6);
 }
 
-/* ── scan sweep: a light band crossing a panel on data refresh ── */
+/* ── scan sweep: soft light band on data refresh (kept subtle) ── */
 @keyframes scan-sweep {
-  0% { transform: translateX(-110%); }
-  100% { transform: translateX(210%); }
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(220%); }
 }
 .scan-sweep {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 45%;
+  width: 40%;
   pointer-events: none;
   background: linear-gradient(
     100deg,
     transparent 0%,
-    color-mix(in srgb, var(--primary) 7%, transparent) 45%,
-    color-mix(in srgb, var(--primary) 14%, transparent) 50%,
-    color-mix(in srgb, var(--primary) 7%, transparent) 55%,
+    rgba(255, 255, 255, 0.03) 45%,
+    rgba(255, 255, 255, 0.06) 50%,
+    rgba(255, 255, 255, 0.03) 55%,
     transparent 100%
   );
-  animation: scan-sweep 2.4s linear infinite;
+  animation: scan-sweep 3.2s linear infinite;
 }
 
-/* ── data tick: brief flash when a value updates ──────────────── */
+/* ── data tick: brief highlight when a value updates ──────────── */
 @keyframes data-tick {
-  0% { color: var(--highlight); text-shadow: 0 0 8px color-mix(in srgb, var(--primary) 70%, transparent); }
-  100% { color: inherit; text-shadow: none; }
+  0% { color: var(--highlight); }
+  100% { color: inherit; }
 }
 .data-tick {
-  animation: data-tick 450ms ease-out;
+  animation: data-tick 420ms ease-out;
 }
 
-/* ── mode pulse: breathing ring for the active state chip ─────── */
+/* ── mode pulse: soft breathing glow for active state ─────────── */
 @keyframes mode-pulse {
-  0%, 100% { box-shadow: 0 0 6px color-mix(in srgb, var(--primary) 35%, transparent); }
-  50% { box-shadow: 0 0 16px color-mix(in srgb, var(--primary) 65%, transparent); }
+  0%, 100% { box-shadow: 0 0 8px color-mix(in srgb, var(--primary) 20%, transparent); }
+  50% { box-shadow: 0 0 20px color-mix(in srgb, var(--primary) 40%, transparent); }
 }
 .mode-pulse {
-  animation: mode-pulse 2.2s ease-in-out infinite;
+  animation: mode-pulse 2.6s ease-in-out infinite;
 }
 
-/* ── ticker row entry: slide + fade (event-tied, not ambient) ─── */
+/* ── ticker row entry: gentle slide + fade ────────────────────── */
 @keyframes row-in {
-  0% { opacity: 0; transform: translateX(-6px); }
-  100% { opacity: 1; transform: translateX(0); }
+  0% { opacity: 0; transform: translateY(4px); }
+  100% { opacity: 1; transform: translateY(0); }
 }
 .row-in {
-  animation: row-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: row-in 300ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* ── blinking cursor for live streams ─────────────────────────── */
@@ -78,19 +74,19 @@
   animation: cursor-blink 1.1s steps(1) infinite;
 }
 
-/* ── status dot breathing (alive, not static) ─────────────────── */
+/* ── status dot breathing ─────────────────────────────────────── */
 @keyframes dot-breathe {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.55; }
+  50% { opacity: 0.5; }
 }
 .dot-breathe {
-  animation: dot-breathe 2.6s ease-in-out infinite;
+  animation: dot-breathe 2.8s ease-in-out infinite;
 }
 
-/* wake flash overlay — fullscreen radial in persona color (§4) */
+/* wake flash overlay — soft radial in persona color */
 @keyframes wake-flash {
-  0% { opacity: 0.85; transform: scale(0.6); }
-  100% { opacity: 0; transform: scale(2.2); }
+  0% { opacity: 0.7; transform: scale(0.7); }
+  100% { opacity: 0; transform: scale(2); }
 }
 .wake-flash {
   position: fixed;
@@ -101,17 +97,17 @@
   place-items: center;
 }
 .wake-flash .ring {
-  width: 60vmin;
-  height: 60vmin;
+  width: 58vmin;
+  height: 58vmin;
   border-radius: 50%;
-  border: 2px solid var(--primary);
+  border: 1.5px solid var(--primary);
   box-shadow:
-    0 0 40px var(--primary),
-    inset 0 0 60px color-mix(in srgb, var(--primary) 40%, transparent);
-  animation: wake-flash 700ms ease-out forwards;
+    0 0 48px color-mix(in srgb, var(--primary) 55%, transparent),
+    inset 0 0 64px color-mix(in srgb, var(--primary) 25%, transparent);
+  animation: wake-flash 750ms ease-out forwards;
 }
 
-/* reject hex-lock flash */
+/* reject flash */
 @keyframes reject-flash {
   0%, 100% { opacity: 0; }
   15%, 60% { opacity: 1; }
@@ -127,15 +123,16 @@
 }
 .reject-flash .hex {
   font-family: var(--font-head);
-  font-size: 42px;
+  font-size: 34px;
+  font-weight: 700;
   color: var(--alert);
-  letter-spacing: 0.3em;
-  text-shadow: 0 0 20px rgba(239, 68, 68, 0.8);
+  letter-spacing: 0.2em;
+  text-shadow: 0 0 24px rgba(248, 113, 113, 0.5);
 }
 
-/* persona theme crossfade — everything keyed to CSS vars transitions */
+/* persona theme crossfade */
 body {
-  transition: background 280ms ease;
+  transition: background 320ms ease;
 }
 
 /* reticle lock-ring rotation (thinking mode) */

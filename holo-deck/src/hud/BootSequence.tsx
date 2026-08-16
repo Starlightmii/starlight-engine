@@ -56,9 +56,9 @@ export default function BootSequence() {
       <div style={{ width: "min(640px, 86vw)" }}>
         <div
           className="mlabel"
-          style={{ marginBottom: 18, color: "var(--primary)", fontSize: 11 }}
+          style={{ marginBottom: 18, fontSize: 11 }}
         >
-          ▸ BOOT SEQUENCE
+          BOOT SEQUENCE
         </div>
         {lines.map((l, idx) => (
           <div

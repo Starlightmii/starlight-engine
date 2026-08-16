@@ -19,8 +19,6 @@ import SettingsDrawer from "./hud/SettingsDrawer";
 import MemoryPanel from "./hud/MemoryPanel";
 import StageRail from "./hud/StageRail";
 import EmotionPanel from "./hud/EmotionPanel";
-import ViewportFrame from "./hud/ViewportFrame";
-import Reticle from "./hud/Reticle";
 import HelpOverlay from "./hud/HelpOverlay";
 import OfflineBanner from "./hud/OfflineBanner";
 import HeroStatus from "./hud/HeroStatus";
@@ -133,8 +131,6 @@ export default function App() {
         {showAscii && <AsciiAvatar />}
         <WakeFlash />
         {!showAscii && <StageRail />}
-        {!showAscii && <ViewportFrame />}
-        {!showAscii && <Reticle />}
         {!showAscii && <HeroStatus />}
 
         {/* left column: Vitals + WakeMeter */}

@@ -44,13 +44,12 @@ export default function OfflineBanner() {
         display: "flex",
         alignItems: "center",
         gap: 14,
-        padding: "10px 22px",
+        padding: "12px 24px",
         background: "rgba(40, 8, 10, 0.92)",
-        border: "1px solid var(--alert)",
-        clipPath:
-          "polygon(14px 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 14px 100%, 0 50%)",
-        boxShadow: "0 0 24px rgba(239, 68, 68, 0.35)",
-        backdropFilter: "blur(8px)",
+        border: "1px solid color-mix(in srgb, var(--alert) 60%, transparent)",
+        borderRadius: 14,
+        boxShadow: "0 8px 32px rgba(239, 68, 68, 0.25)",
+        backdropFilter: "blur(14px)",
       }}
     >
       <span

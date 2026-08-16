@@ -39,7 +39,7 @@ export default function MemoryPanel({ open, onClose }: { open: boolean; onClose:
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-        <span className="mlabel" style={{ color: "var(--primary)", fontSize: 11 }}>▸ MEMORY VAULT SEARCH</span>
+        <span className="mlabel" style={{ fontSize: 11 }}>MEMORY VAULT SEARCH</span>
         <button className="holo-btn" onClick={onClose}>✕</button>
       </div>
 

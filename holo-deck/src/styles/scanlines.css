@@ -1,5 +1,6 @@
-/* CSS scanlines + vignette — zero GPU postprocessing (§3, §8)
- * v2: barely-there texture, not heavy CRT lines — modern cinematic look */
+/* Scanlines + vignette — 2026: near-invisible texture, not CRT.
+ * Kept only as the faintest depth cue. Zero GPU postprocessing.
+ */
 .scanlines {
   position: fixed;
   inset: 0;
@@ -7,31 +8,22 @@
   z-index: 90;
   background: repeating-linear-gradient(
     0deg,
-    rgba(0, 0, 0, 0) 0px,
-    rgba(0, 0, 0, 0) 3px,
-    rgba(0, 0, 0, 0.045) 4px,
-    rgba(0, 0, 0, 0) 5px
+    rgba(255, 255, 255, 0.012) 0px,
+    rgba(255, 255, 255, 0.012) 1px,
+    transparent 1px,
+    transparent 3px
   );
-  mix-blend-mode: multiply;
+  opacity: 0.5;
 }
 
 .vignette {
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 91;
+  z-index: 89;
   background: radial-gradient(
     ellipse at center,
-    rgba(0, 0, 0, 0) 55%,
-    rgba(2, 4, 10, 0.55) 100%
+    transparent 62%,
+    rgba(0, 0, 0, 0.32) 100%
   );
-}
-
-/* subtle CRT flicker — opacity only, compositor-cheap */
-@keyframes crt-flicker {
-  0%, 100% { opacity: 0.97; }
-  50% { opacity: 1; }
-}
-.scanlines {
-  animation: crt-flicker 4.2s infinite;
 }

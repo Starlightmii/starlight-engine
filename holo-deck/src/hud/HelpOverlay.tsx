@@ -14,11 +14,11 @@ const KEYS: { key: string; desc: string }[] = [
 ];
 
 const BUTTONS: { icon: string; desc: string }[] = [
-  { icon: "◉ WAKE TEST", desc: "Fire a synthetic wake to see the pipeline light up" },
-  { icon: "⏹ STOP", desc: "Stop current TTS playback (barge-in)" },
-  { icon: "⬡ PERSONA", desc: "Force-switch active persona" },
-  { icon: "◈ MEMORY", desc: "Search the Starlight memory vault" },
-  { icon: "⚙ SETTINGS", desc: "Hot-reload engine toggles (master.yaml)" },
+  { icon: "MIC TEST", desc: "Fire a synthetic wake to see the pipeline light up" },
+  { icon: "STOP", desc: "Stop current TTS playback (barge-in)" },
+  { icon: "PERSONA", desc: "Force-switch active persona" },
+  { icon: "MEMORY", desc: "Search the Starlight memory vault" },
+  { icon: "SETTINGS", desc: "Hot-reload engine toggles (master.yaml)" },
 ];
 
 export default function HelpOverlay({ onClose }: { onClose: () => void }) {
@@ -52,61 +52,62 @@ export default function HelpOverlay({ onClose }: { onClose: () => void }) {
           }}
         >
           <span
-            className="text-glow"
             style={{
               fontFamily: "var(--font-head)",
               fontSize: 14,
-              letterSpacing: "0.28em",
-              color: "var(--highlight)",
+              fontWeight: 700,
+              letterSpacing: "0.12em",
+              color: "var(--text)",
             }}
           >
             HOLO-DECK CONTROLS
           </span>
-          <button className="holo-btn" onClick={onClose} style={{ padding: "3px 10px" }}>
+          <button className="holo-btn" onClick={onClose} style={{ padding: "4px 12px" }}>
             ✕
           </button>
         </div>
 
-        <div className="mlabel" style={{ color: "var(--primary)", marginBottom: 8 }}>
-          ▸ KEYBOARD
+        <div className="mlabel" style={{ marginBottom: 10 }}>
+          KEYBOARD
         </div>
         {KEYS.map((k) => (
           <div
             key={k.key}
-            style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6 }}
+            style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 7 }}
           >
             <span
               className="data tabular"
               style={{
-                width: 40,
+                width: 44,
                 textAlign: "center",
-                padding: "2px 0",
-                border: "1px solid var(--panel-border)",
-                clipPath: "polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px)",
-                color: "var(--highlight)",
+                padding: "3px 0",
+                border: "1px solid var(--panel-border-strong)",
+                borderRadius: 7,
+                background: "rgba(255,255,255,0.04)",
+                color: "var(--text)",
                 fontSize: 11,
               }}
             >
               {k.key}
             </span>
-            <span className="data t2" style={{ fontSize: 11 }}>
+            <span className="data t2" style={{ fontSize: 11, fontFamily: "var(--font-body)" }}>
               {k.desc}
             </span>
           </div>
         ))}
 
-        <div className="mlabel" style={{ color: "var(--primary)", margin: "16px 0 8px" }}>
-          ▸ COMMAND STRIP
+        <div className="mlabel" style={{ margin: "18px 0 10px" }}>
+          COMMAND STRIP
         </div>
         {BUTTONS.map((b) => (
           <div
             key={b.icon}
-            style={{ display: "flex", alignItems: "baseline", gap: 12, marginBottom: 6 }}
+            style={{ display: "flex", alignItems: "baseline", gap: 12, marginBottom: 7 }}
           >
-            <span className="data" style={{ width: 110, color: "var(--primary)", fontSize: 10 }}>
+            <span className="data" style={{ width: 110, color: "var(--primary)", fontSize: 10, fontWeight: 600 }}>
               {b.icon}
             </span>
-            <span className="data t2" style={{ fontSize: 11 }}>
+            <span className="data t2" style={{ fontSize: 11, fontFamily: "var(--font-body)" }}>
               {b.desc}
             </span>
           </div>

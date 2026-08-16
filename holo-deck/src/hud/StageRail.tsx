@@ -8,12 +8,12 @@ import { useEngine } from "../store/useEngine";
 
 type StageId = "wake" | "asr" | "verify" | "llm" | "tts";
 
-const STAGES: { id: StageId; icon: string; label: string }[] = [
-  { id: "wake", icon: "◉", label: "WAKE" },
-  { id: "asr", icon: "≋", label: "ASR" },
-  { id: "verify", icon: "⬡", label: "VERIFY" },
-  { id: "llm", icon: "◈", label: "LLM" },
-  { id: "tts", icon: "◢", label: "TTS" },
+const STAGES: { id: StageId; label: string }[] = [
+  { id: "wake", label: "WAKE" },
+  { id: "asr", label: "ASR" },
+  { id: "verify", label: "VERIFY" },
+  { id: "llm", label: "LLM" },
+  { id: "tts", label: "TTS" },
 ];
 
 export default function StageRail() {
@@ -53,13 +53,13 @@ export default function StageRail() {
         display: "flex",
         alignItems: "center",
         gap: 0,
-        padding: "6px 18px",
-        background: "rgba(8, 12, 22, 0.55)",
+        padding: "8px 20px",
+        background: "rgba(14, 17, 26, 0.55)",
         border: "1px solid var(--panel-border)",
-        clipPath:
-          "polygon(12px 0, calc(100% - 12px) 0, 100% 50%, calc(100% - 12px) 100%, 12px 100%, 0 50%)",
-        backdropFilter: "blur(6px)",
-        opacity: anyActive || t.turnActive ? 1 : 0.55,
+        borderRadius: 999,
+        backdropFilter: "blur(14px)",
+        boxShadow: "0 8px 24px rgba(0,0,0,0.35)",
+        opacity: anyActive || t.turnActive ? 1 : 0.6,
         transition: "opacity 240ms ease-in-out",
         pointerEvents: "none",
       }}
@@ -77,12 +77,13 @@ export default function StageRail() {
             {i > 0 && (
               <div
                 style={{
-                  width: 26,
-                  height: 1,
-                  margin: "0 6px",
+                  width: 24,
+                  height: 1.5,
+                  margin: "0 8px",
+                  borderRadius: 999,
                   background: isDone || isActive
                     ? "color-mix(in srgb, var(--primary) 55%, transparent)"
-                    : "rgba(255,255,255,0.12)",
+                    : "rgba(255,255,255,0.1)",
                   transition: "background 240ms ease-in-out",
                 }}
               />
@@ -92,29 +93,28 @@ export default function StageRail() {
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
-                gap: 2,
-                minWidth: 44,
+                gap: 3,
+                minWidth: 46,
               }}
             >
               <span
                 className={isActive ? "mode-pulse" : undefined}
                 style={{
-                  fontSize: 13,
-                  color,
-                  textShadow: isActive
-                    ? "0 0 10px color-mix(in srgb, var(--primary) 80%, transparent)"
-                    : "none",
-                  transition: "color 240ms ease-in-out",
+                  width: 8,
+                  height: 8,
+                  borderRadius: "50%",
+                  background: isActive || isDone ? color : "transparent",
+                  border: `1.5px solid ${color}`,
+                  transition: "all 240ms ease-in-out",
                 }}
-              >
-                {isDone ? "✓" : s.icon}
-              </span>
+              />
               <span
                 className="mlabel"
                 style={{
-                  fontSize: 7,
+                  fontSize: 8,
+                  fontWeight: isActive ? 700 : 600,
                   color,
-                  letterSpacing: "0.18em",
+                  letterSpacing: "0.14em",
                   transition: "color 240ms ease-in-out",
                 }}
               >
