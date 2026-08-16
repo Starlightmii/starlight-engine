@@ -122,7 +122,12 @@ class BargeInController:
         if now - self._play_start_time < self.startup_delay:
             # P2: learn the leak baseline during the startup delay too — the
             # first second of playback IS the cleanest echo reference.
-            self._learn_baseline(clean_rms)
+            # force=True: barge-in is disabled in this window, so EVERY sample
+            # here is echo/ambient (never the user). Learning unconditionally is
+            # what lets the baseline rise to match a noisy room — otherwise
+            # ambient above the floor is never learned, the threshold stays at
+            # the floor, and room noise false-triggers a cut mid-speech.
+            self._learn_baseline(clean_rms, force=True)
             return False
 
         # P2: learn from below-threshold samples (echo), never from speech.
@@ -147,12 +152,18 @@ class BargeInController:
 
         return False
 
-    def _learn_baseline(self, rms: float):
+    def _learn_baseline(self, rms: float, force: bool = False):
         """Slow EMA of the echo level. Only samples BELOW the current effective
         trigger are learned — anything above it is (potentially) the user's
         voice and must never drag the baseline up. This is self-consistent:
-        echo sits under the trigger by construction, speech sits over it."""
-        if rms >= self.effective_threshold():
+        echo sits under the trigger by construction, speech sits over it.
+
+        force=True (startup-delay window only): barge-in is disabled there, so
+        every sample is echo/ambient, never the user. Learning unconditionally
+        lets the baseline rise to match a noisy room — without it, ambient above
+        the floor is never learned and room noise false-triggers a cut.
+        """
+        if not force and rms >= self.effective_threshold():
             return
         if self._baseline_samples == 0 and self.leak_baseline <= 0:
             # first sample of a fresh playback: seed directly

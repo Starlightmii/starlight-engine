@@ -91,7 +91,12 @@ CONFIG = {
         "rms_threshold": 0.06,          # soft floor (adaptive guard dominates)
         "rms_duration": 0.3,            # spec: sustained 300ms
         "leak_multiplier": 1.5,         # spec: trigger at 1.5x leak baseline
-        "leak_floor": 0.03,             # minimum effective threshold
+        # leak_floor raised 0.03 -> 0.06 (2026-08-16): this room's ambient noise
+        # peaks at clean-RMS ~0.049, which exceeded the old 0.03 floor and
+        # false-triggered barge-in, cutting her speech mid-sentence. 0.06 sits
+        # above ambient but well below real speech, so genuine interrupts still
+        # work. The startup-window force-learning also adapts the baseline up.
+        "leak_floor": 0.06,             # minimum effective threshold
     },
     "command_buffer": {
         "max_duration": 30.0,

@@ -14,9 +14,19 @@ LLM_UNIT="starlight-llm"
 SERVER="/home/starlight/.hermes/moonlight-tts/moonlight_server.py"
 PY="/run/media/starlight/Data Storage/MOONLIGHT V2/.venv/bin/python"
 HEALTH_URL="http://127.0.0.1:9880/health"
+LLM_MODE_FILE="$HOME/.hermes/moonlight-voice/llm_mode"
+
+# Cloud-primary guard (2026-08-16): when LLM mode is "omni" the cloud Fastest
+# model is primary and the local LLM is an ON-DEMAND offline fallback only.
+# It must NOT be kept resident — it squeezes VRAM and evicts a TTS voice.
+# So we only pause/resume the local LLM when it's actually the primary brain.
+llm_is_primary=1
+if [ "$(cat "$LLM_MODE_FILE" 2>/dev/null)" = "omni" ]; then
+    llm_is_primary=0
+fi
 
 llm_was_active=0
-if systemctl --user is-active --quiet "$LLM_UNIT" 2>/dev/null; then
+if [ "$llm_is_primary" = "1" ] && systemctl --user is-active --quiet "$LLM_UNIT" 2>/dev/null; then
     llm_was_active=1
 fi
 
@@ -34,6 +44,13 @@ if [ "$llm_was_active" = "1" ]; then
     echo "[run_moonlight_tts] Pausing $LLM_UNIT to free VRAM for voice load"
     systemctl --user stop "$LLM_UNIT" 2>/dev/null || true
     sleep 3
+elif [ "$llm_is_primary" = "0" ]; then
+    # Cloud-primary: make sure the local LLM is NOT resident during/after load.
+    if systemctl --user is-active --quiet "$LLM_UNIT" 2>/dev/null; then
+        echo "[run_moonlight_tts] mode=omni — stopping resident $LLM_UNIT (on-demand fallback only)"
+        systemctl --user stop "$LLM_UNIT" 2>/dev/null || true
+        sleep 3
+    fi
 fi
 
 # 2. Start the TTS server (it does its own startup preload of qiqi).

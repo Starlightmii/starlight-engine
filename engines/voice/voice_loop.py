@@ -609,15 +609,18 @@ def tts_turn_aborted(turn_id: int) -> bool:
         return False
 
 
-def tts_speak(text: str, voice: str, turn_id: "int | None" = None) -> dict:
+def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
+              seq: "int | None" = None) -> dict:
     """Send text to TTS /say endpoint — plays directly to speakers.
 
     Primary: GPT-SoVITS :9880 (qiqi/mi). On HTTPError: qiqi fallback.
     On connection failure (:9880 down): T6 Kokoro emergency-only fallback.
     turn_id: gates this sentence to the current turn (stale → discarded).
+    seq: sentence index within the turn — the TTS server's reorder buffer uses
+         it to play parallel-synthesized sentences in the right order.
     """
     payload = json.dumps({"text": text, "voice": voice, "streaming_mode": False,
-                          "play": True, "turn_id": turn_id}).encode()
+                          "play": True, "turn_id": turn_id, "seq": seq}).encode()
     req = urllib.request.Request(
         f"{TTS_BASE}/say",
         data=payload,
@@ -632,7 +635,7 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None) -> dict:
         # Voice swap OOM on 6GB GPU — fallback to qiqi
         if voice != "qiqi":
             payload_fb = json.dumps({"text": text, "voice": "qiqi", "streaming_mode": False,
-                                     "play": True, "turn_id": turn_id}).encode()
+                                     "play": True, "turn_id": turn_id, "seq": seq}).encode()
             req_fb = urllib.request.Request(
                 f"{TTS_BASE}/say",
                 data=payload_fb,
@@ -1074,7 +1077,7 @@ class VoiceLoop:
                             def _speak(s, idx):
                                 self._timeline(f"tts_say_{idx}", {"text": s[:60]})
                                 try:
-                                    tts_result = tts_speak(s, voice, turn_id=turn_id)
+                                    tts_result = tts_speak(s, voice, turn_id=turn_id, seq=idx)
                                     self._timeline(f"tts_done_{idx}", tts_result)
                                 except Exception as e:
                                     logger.error(f"[TTS] sentence {idx} failed: {e}")
@@ -1096,7 +1099,7 @@ class VoiceLoop:
                             def _speak_last(s, idx):
                                 self._timeline(f"tts_say_{idx}", {"text": s[:60]})
                                 try:
-                                    tts_result = tts_speak(s, voice, turn_id=turn_id)
+                                    tts_result = tts_speak(s, voice, turn_id=turn_id, seq=idx)
                                     self._timeline(f"tts_done_{idx}", tts_result)
                                 except Exception as e:
                                     logger.error(f"[TTS] last sentence failed: {e}")
@@ -1133,7 +1136,7 @@ class VoiceLoop:
                             continue
                         self._timeline(f"tts_say_{i}", {"text": sentence[:60]})
                         try:
-                            tts_result = tts_speak(sentence, voice, turn_id=turn_id)
+                            tts_result = tts_speak(sentence, voice, turn_id=turn_id, seq=i)
                             self._timeline(f"tts_done_{i}", tts_result)
                         except Exception as e:
                             logger.error(f"[TTS] sentence {i} failed: {e}")
