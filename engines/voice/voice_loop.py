@@ -168,7 +168,8 @@ def recall_memories(query: str, max_results: int = 3, max_chars: int = 500) -> s
         return ""
     block = "; ".join(hits)[:max_chars]
     return (
-        "\nRelevant memories from Starlight's vault (use naturally if helpful): "
+        "\nRelevant memories from past conversations (these are FACTS Starlight "
+        "told you — answer from them directly and confidently, do not hedge): "
         + block
     )
 
@@ -190,10 +191,16 @@ def _recall_convo_log(query: str, max_results: int = 3) -> "list[str]":
                 if len(w) > 2 and w not in stop]
     if not keywords:
         return []
+    # Patterns that mark an explicit FACT the user stated (ground truth).
+    # These outrank Q&A exchanges so a stated fact ("my favorite color is
+    # teal") always wins over a stale/failed answer to the same question.
+    fact_pat = _re.compile(
+        r"\bremember\b|\bmy (favorite|favourite)\b|\bi (like|love|hate|am|'m)\b|"
+        r"\bmy name is\b|\bi live in\b|\bmy \w+ is\b", _re.I)
     scored = []
     try:
         with open(CONVO_LOG_PATH, "r", encoding="utf-8") as f:
-            for line in f:
+            for idx, line in enumerate(f):
                 line = line.strip()
                 if not line:
                     continue
@@ -205,13 +212,26 @@ def _recall_convo_log(query: str, max_results: int = 3) -> "list[str]":
                 a = (e.get("assistant") or "").lower()
                 hay = u + " " + a
                 score = sum(1 for k in keywords if k in hay)
-                if score:
-                    scored.append((score, e))
+                if not score:
+                    continue
+                # Boost explicit fact statements — they're authoritative.
+                if fact_pat.search(e.get("user") or ""):
+                    score += 10
+                scored.append((score, idx, e))
     except Exception:
         return []
-    scored.sort(key=lambda x: -x[0])
+    # Dedupe by user text, keeping the MOST RECENT exchange per question.
+    # Repeated questions ("what is my favorite color?") otherwise flood the
+    # recall with contradictory old answers (incl. pre-fix failures) and the
+    # LLM can't tell which is current. Latest occurrence = current knowledge.
+    best_by_user = {}
+    for score, idx, e in scored:
+        ukey = (e.get("user") or "").strip().lower()
+        if ukey not in best_by_user or idx > best_by_user[ukey][1]:
+            best_by_user[ukey] = (score, idx, e)
+    deduped = sorted(best_by_user.values(), key=lambda x: -x[0])
     out = []
-    for score, e in scored[:max_results]:
+    for score, idx, e in deduped[:max_results]:
         u = (e.get("user") or "")[:90]
         a = (e.get("assistant") or "")[:90]
         out.append(f"earlier Starlight said \"{u}\" and you replied \"{a}\"")

@@ -493,7 +493,7 @@ def tool_random(args=""):
 
 TOOLS = {
     # name: (handler, description, [trigger phrases])
-    "time":       (tool_time, "current time", ["what time", "the time", "time is it", "time now"]),
+    "time":       (tool_time, "current time", ["what time", "the time", "time is it", "time now", "what is time", "tell me the time"]),
     "date":       (tool_date, "today's date", ["what date", "today's date", "what day is", "the date"]),
     "countdown":  (tool_countdown, "days until a date", ["countdown", "days until", "days till", "how long until"]),
     "timezone":   (tool_timezone, "time in another city", ["time in ", "what time in"]),

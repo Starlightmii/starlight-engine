@@ -24,6 +24,7 @@ import time
 import re
 import logging
 import subprocess
+import threading
 import urllib.request
 
 logger = logging.getLogger("moonlight.realtime")
@@ -131,6 +132,8 @@ def _ensure_local_llm_running():
 
     Returns True if the local LLM endpoint is reachable (after possibly starting it).
     """
+    global _last_local_llm_use
+    _last_local_llm_use = time.time()
     # Fast path: already running?
     try:
         with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as resp:
@@ -157,6 +160,51 @@ def _ensure_local_llm_running():
         except Exception:
             continue
     return False
+
+
+# ── Local-LLM idle auto-shutdown ─────────────────────────
+# The local LLM is an OFFLINE FALLBACK, not a resident service. Once started it
+# hogs ~1.1GB VRAM and squeezes TTS into CUDA OOM (the "what is time not
+# spoken" bug). So after it's been idle for a while, stop it to free VRAM.
+_last_local_llm_use = 0.0
+_LLM_IDLE_STOP_S = 90        # stop after 90s with no local-LLM call
+_llm_idle_thread = None
+
+
+def _llm_idle_watchdog():
+    """Background: stop starlight-llm if idle > _LLM_IDLE_STOP_S (and not in
+    explicit 'local' mode, where the user WANTS it resident)."""
+    while True:
+        time.sleep(20)
+        try:
+            if get_mode() == "local":
+                continue  # user explicitly wants local resident
+            if _last_local_llm_use <= 0:
+                continue  # never used this session
+            if time.time() - _last_local_llm_use < _LLM_IDLE_STOP_S:
+                continue  # still warm
+            # Idle long enough — is it actually running?
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as resp:
+                    if resp.status != 200:
+                        continue
+            except Exception:
+                continue  # already down
+            logger.info("[LLM] Local LLM idle >%ds — stopping to free VRAM", _LLM_IDLE_STOP_S)
+            subprocess.run(["systemctl", "--user", "stop", "starlight-llm"],
+                           capture_output=True, text=True, timeout=20)
+        except Exception as e:
+            logger.warning(f"[LLM] idle-watchdog error: {e}")
+
+
+def _start_llm_idle_watchdog():
+    global _llm_idle_thread
+    if _llm_idle_thread is None or not _llm_idle_thread.is_alive():
+        _llm_idle_thread = threading.Thread(target=_llm_idle_watchdog, daemon=True)
+        _llm_idle_thread.start()
+
+
+_start_llm_idle_watchdog()
 
 
 def llm_call_local(user_text, persona, max_tokens=200):

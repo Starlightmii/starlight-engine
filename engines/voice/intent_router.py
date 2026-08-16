@@ -163,7 +163,7 @@ def _intent_volume(text: str, persona: str) -> "IntentResult | None":
 
 
 def _intent_time(text: str, persona: str) -> "IntentResult | None":
-    if re.search(r"\bwhat time is it\b|\bwhat('s| is) the time\b|\bcurrent time\b", text):
+    if re.search(r"\bwhat time is it\b|\bwhat('s| is) the time\b|\bwhat is time\b|\btell me the time\b|\bcurrent time\b|\btime now\b", text):
         from datetime import datetime
         now = datetime.now().strftime("%I:%M %p")
         return IntentResult("local",
@@ -203,7 +203,10 @@ _AGENTS_STATUS_TRIGGERS = re.compile(
     r"\bwhat('s| is) going on\b|\bagent status\b|\bagents? status\b|"
     r"\bshow (me )?(the )?(running )?sessions?\b|\bwhat sessions\b|\bany live sessions\b|"
     r"\bwho('s| is) working\b|\bwhat('s| is) (currently |right )?running\b|"
-    r"\bcurrent(ly)? running\b|\brunning sessions\b|\bwhat are (you|they) working on\b",
+    r"\bcurrent(ly)? running\b|\brunning sessions\b|\bwhat are (you|they) working on\b|"
+    r"\bwhich agent(s)? (is|are) running\b|\bwhich agent\b|\bwhat agent(s)? (is|are) running\b|"
+    r"\bwho('s| is) running\b|\bwhich (bot|assistant|ai) is running\b|"
+    r"\bwhat('s| is) running\b|\btell me what('s| is) running\b",
     re.IGNORECASE,
 )
 
