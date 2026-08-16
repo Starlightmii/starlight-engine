@@ -285,11 +285,25 @@ def _intent_agent(text: str, persona: str) -> "IntentResult | None":
 
 # ── Router ───────────────────────────────────────────────
 
+def _intent_mood(text: str, persona: str) -> "IntentResult | None":
+    """Mood-switch commands: 'be angry', 'romantic mode', 'act funny', 'calm down'."""
+    try:
+        from persona_moods import detect_mood_command, set_mood, mood_ack, tick_mood
+    except Exception:
+        return None
+    mood = detect_mood_command(text)
+    if not mood:
+        return None
+    set_mood(persona, mood)
+    tick_mood(persona)  # the command turn itself counts
+    return IntentResult("local", mood_ack(persona, mood), intent="mood")
+
+
 def route_intent(transcript: str, persona: str) -> "IntentResult | None":
     """Route a transcript to a local action, an agent, or None (→ LLM).
 
-    Order matters: playback/open/volume/time are precise imperative patterns;
-    agent delegation is broader and only fires for clear task verbs.
+    Order matters: mood commands first (never delegate 'be funny' to an agent),
+    then playback/open/volume/time precise patterns, then broader agent delegation.
     """
     if not transcript:
         return None
@@ -302,7 +316,7 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
     if not text:
         return None
 
-    for handler in (_intent_playback, _intent_open, _intent_volume, _intent_time,
+    for handler in (_intent_mood, _intent_playback, _intent_open, _intent_volume, _intent_time,
                     _intent_agents_status, _intent_tools):
         try:
             res = handler(text, persona)
