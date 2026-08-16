@@ -21,6 +21,9 @@ class VADEngine:
         silence_threshold: float = 0.7,
         speech_confidence: float = 0.5,
         sample_rate: int = 16000,
+        semantic_enabled: bool = False,
+        semantic_min_silence: float = 0.3,
+        semantic_max_hold: float = 1.2,
     ):
         self.model = None
         self.silence_threshold = silence_threshold  # seconds of silence to fire
@@ -31,6 +34,16 @@ class VADEngine:
         self.last_speech_time = 0
         self._last_confidence = 0.0
         self._silence_duration = 0.0
+
+        # P3 (Phase 8): semantic VAD gating.
+        # When enabled, the silence-fire threshold becomes dynamic:
+        #   complete thought   → fire after semantic_min_silence (0.3s)
+        #   incomplete thought → hold the mic up to semantic_max_hold (1.2s)
+        # Requires ASR partials during recording (LiveASR streaming provides
+        # them — the original 2026-08-16 blocker no longer applies).
+        self.semantic_enabled = semantic_enabled
+        self.semantic_min_silence = semantic_min_silence
+        self.semantic_max_hold = semantic_max_hold
 
         # Callbacks (event bus)
         self.on_speech_detected: Optional[Callable] = None
@@ -104,16 +117,31 @@ class VADEngine:
         else:
             if self.is_speaking:
                 self._silence_duration = now - self.last_speech_time
-                if self._silence_duration >= self.silence_threshold:
+                # P3 (Phase 8): dynamic silence threshold via semantic VAD.
+                #   complete   → fire after semantic_min_silence (0.3s)
+                #   incomplete → hold up to semantic_max_hold (1.2s)
+                #   disabled   → fixed silence_threshold (legacy)
+                if self.semantic_enabled and self.semantic_vad is not None:
+                    if self.semantic_vad.is_complete():
+                        fire_after = self.semantic_min_silence
+                    else:
+                        fire_after = self.semantic_max_hold
+                else:
+                    fire_after = self.silence_threshold
+                if self._silence_duration >= fire_after:
                     self.is_speaking = False
-                    # Semantic VAD disabled — it blocks silence detection forever
-                    # because ASR partials are not available during recording
                     logger.info(
-                        f"[VAD] Silence detected after {self._silence_duration:.2f}s"
+                        f"[VAD] Silence detected after {self._silence_duration:.2f}s "
+                        f"(semantic={'on' if self.semantic_enabled else 'off'}, "
+                        f"complete={self.semantic_vad.is_complete() if self.semantic_vad else 'n/a'}, "
+                        f"fire_after={fire_after:.2f}s)"
                     )
                     if self.on_silence_detected:
                         self.on_silence_detected({
                             "duration": self._silence_duration,
+                            "semantic_complete": bool(
+                                self.semantic_vad.is_complete()
+                            ) if self.semantic_vad else None,
                         })
 
         return {

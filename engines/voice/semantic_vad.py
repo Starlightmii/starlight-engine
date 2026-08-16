@@ -13,12 +13,20 @@ logger = logging.getLogger("moonlight.semantic_vad")
 
 
 class SemanticVAD:
-    """Grammatical completeness detector for ASR partial transcripts."""
+    """Grammatical completeness detector for ASR partial transcripts.
 
-    def __init__(self, min_silence_after_complete: float = 0.3):
+    P3 (Phase 8) completeness heuristic (spec):
+      - ends with sentence-final punctuation (. ? ! ।)  → complete
+      - ends with a trailing connector (and/the/to/ki/ka/ke/hai …) → incomplete
+      - >= min_words (3) words and no trailing connector → complete
+      - otherwise → incomplete (hold the mic)
+    """
+
+    def __init__(self, min_silence_after_complete: float = 0.3, min_words: int = 3):
         self.current_transcript = ""
         self._is_complete = False
         self.min_silence = min_silence_after_complete
+        self.min_words = min_words
 
         # Sentence-ending punctuation
         self.sentence_enders = {".", "?", "!", "\u0964"}  # includes Hindi danda
@@ -44,6 +52,18 @@ class SemanticVAD:
             r"\b\u0928\u0947\s*$",  # ne (ergative)
             r"\b\u0915\u094b\s*$",  # ko (to)
             r"\b\u0938\u0947\s*$",  # se (from)
+            # P3 (Phase 8): Hindi postpositions/copula as trailing connectors
+            r"\b\u0915\u0940\s*$",   # की (ki — of)
+            r"\b\u0915\u093e\s*$",   # का (ka — of)
+            r"\b\u0915\u0947\s*$",   # के (ke — of)
+            r"\b\u0939\u0948\s*$",   # है (hai — is)
+            r"\b\u0939\u0948\u0902\s*$",  # हैं (hain — are)
+            r"\b\u0925\u093e\s*$",   # था (tha — was)
+            r"\b\u0925\u0940\s*$",   # थी (thi — was)
+            # romanized Hindi connectors (ASR may emit these)
+            r"\bki\s*$", r"\bka\s*$", r"\bke\s*$",
+            r"\bhai\s*$", r"\bhain\s*$", r"\btha\s*$", r"\bthi\s*$",
+            r"\baur\s*$", r"\bko\s*$", r"\bse\s*$", r"\bne\s*$",
         ]
         self._compiled = [re.compile(p, re.IGNORECASE) for p in self.incomplete_patterns]
 
@@ -61,28 +81,25 @@ class SemanticVAD:
         )
 
     def _check_completeness(self) -> bool:
-        """Check if transcript looks like a complete thought."""
+        """Check if transcript looks like a complete thought (P3 spec)."""
         if not self.current_transcript:
             return False
 
-        # 1. Ends with sentence punctuation → complete
+        # 1. Ends with sentence-final punctuation → complete
         if self.current_transcript[-1] in self.sentence_enders:
             return True
 
-        # 2. Ends with incomplete pattern → incomplete
+        # 2. Ends with a trailing connector → incomplete (hold the mic)
         for pattern in self._compiled:
             if pattern.search(self.current_transcript.lower()):
                 return False
 
-        # 3. Word count heuristic: >3 words and no trailer → likely complete
+        # 3. >= min_words (3) words and no trailing connector → complete
         words = self.current_transcript.split()
-        if len(words) >= 4:
+        if len(words) >= self.min_words:
             return True
 
-        # 4. 2-3 words: check if ends with a noun-like ending (heuristic)
-        if len(words) >= 2:
-            return True
-
+        # 4. < min_words → incomplete (hold for more speech)
         return False
 
     def is_complete(self) -> bool:

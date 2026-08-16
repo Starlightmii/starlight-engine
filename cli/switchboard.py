@@ -116,9 +116,9 @@ SERVICES = {
         "critical": False,
     },
 
-    # ─── LLM Server (MiniCPM5-1B) ───
+    # ─── LLM Server (Qwen2.5-3B) ───
     "starlight-llm": {
-        "description": "MiniCPM5-1B LLM Server (llama.cpp :8081, 20 layers GPU)",
+        "description": "Qwen2.5-3B-Instruct LLM Server (llama.cpp :8081, full GPU)",
         "type": "service",
         "enabled": True,
         "deps": [],
@@ -409,7 +409,7 @@ class Switchboard:
         else:
             print(f"  OmniRouter (:20128):   {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
 
-        # Check Local LLM (MiniCPM5-1B on llama.cpp :8081)
+        # Check Local LLM (Qwen2.5-3B on llama.cpp :8081)
         out3b, _, _ = self._run("curl -sf http://127.0.0.1:8081/health 2>/dev/null", timeout=3)
         if out3b:
             print(f"  Local LLM (:8081):     {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
@@ -686,14 +686,14 @@ WantedBy=default.target
                     print(f"    Fix: starlight start moonlight-tts")
 
     def llm_chat(self, message):
-        """Chat with local LLM (MiniCPM5-1B on :8081, GPU)."""
+        """Chat with local LLM (Qwen2.5-3B on :8081, full GPU)."""
         import time as _time
         t0 = _time.monotonic()
         payload = json.dumps({
-            "model": "MiniCPM5-1B",
+            "model": "Qwen2.5-3B",
             "stream": False,
             "messages": [{"role": "user", "content": message}],
-            "max_tokens": 128,
+            "max_tokens": 256,
             "temperature": 0.3
         })
         r = subprocess.run(
@@ -713,7 +713,7 @@ WantedBy=default.target
                 reasoning = choice.get("reasoning_content", "").strip()
                 usage = data.get("usage", {})
                 tt = usage.get("total_tokens", "?")
-                print(f"  {self.COLOR_HEALTHY}⭐ MiniCPM5-1B{self.COLOR_RESET} ({elapsed:.1f}s, {tt} tokens)")
+                print(f"  {self.COLOR_HEALTHY}⭐ Qwen2.5-3B{self.COLOR_RESET} ({elapsed:.1f}s, {tt} tokens)")
                 if reply:
                     print(f"  {reply}")
                 elif reasoning:
@@ -726,6 +726,75 @@ WantedBy=default.target
         else:
             print(f"  {self.COLOR_FAILED}✗ LLM failed (rc={r.returncode}): {r.stderr or 'check if starlight-llm is running'}{self.COLOR_RESET}")
             print(f"    Fix: starlight start starlight-llm")
+
+    def chat(self, text=None, persona="moonlight", speak=True):
+        """Text-box chat: send typed text through the full persona pipeline.
+
+        Goes through the voice loop's /chat endpoint — same fast-reply →
+        intent → LLM path as voice, with persistent memory. Replies are
+        spoken aloud unless --mute is passed.
+        """
+        if not text:
+            print(f"  Usage: starlight chat <message> [--zero] [--mute]")
+            print(f"  Example: starlight chat what is gnome")
+            return
+        payload = json.dumps({"text": text, "persona": persona,
+                              "speak": speak, "wait": True})
+        r = subprocess.run(
+            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8760/chat",
+             "-H", "Content-Type: application/json",
+             "-d", payload, "--max-time", "90"],
+            capture_output=True, text=True, timeout=95
+        )
+        if r.returncode == 0 and r.stdout:
+            try:
+                data = json.loads(r.stdout)
+                who = data.get("persona", persona)
+                reply = (data.get("response") or "").strip()
+                lat = data.get("latency", 0)
+                pcolor = self.COLOR_RUNNING if who == "moonlight" else self.COLOR_WAITING
+                print(f"  {pcolor}🌙 {who}{self.COLOR_RESET} ({lat:.1f}s){'  🔇' if not speak else ''}")
+                print(f"  {reply or '(no reply)'}")
+            except Exception:
+                print(f"  {r.stdout[:300]}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Chat failed — is the voice loop running?{self.COLOR_RESET}")
+            print(f"    Fix: starlight voice start")
+
+    def chat_repl(self, persona="moonlight", speak=True):
+        """Interactive text-chat REPL — a terminal text box for the personas."""
+        print(f"\n{'='*60}")
+        print(f"  💬 STARLIGHT TEXT CHAT — type to talk (Ctrl+C or 'exit' to quit)")
+        print(f"  Persona: {persona} · Voice: {'ON' if speak else 'MUTED'}")
+        print(f"  Commands: /m moonlight · /z zero two · /q mute · exit")
+        print(f"{'='*60}\n")
+        try:
+            while True:
+                try:
+                    text = input(f"  [{persona}] > ").strip()
+                except EOFError:
+                    break
+                if not text:
+                    continue
+                if text.lower() in ("exit", "quit", "/exit", "/quit"):
+                    break
+                if text in ("/m", "/moonlight"):
+                    persona = "moonlight"
+                    print(f"  → persona: moonlight")
+                    continue
+                if text in ("/z", "/zero", "/zerotwo"):
+                    persona = "zero_two"
+                    print(f"  → persona: zero_two")
+                    continue
+                if text in ("/q", "/mute"):
+                    speak = not speak
+                    print(f"  → voice {'ON' if speak else 'MUTED'}")
+                    continue
+                self.chat(text, persona=persona, speak=speak)
+                print()
+        except KeyboardInterrupt:
+            pass
+        print(f"\n  🌙 Chat closed.")
 
     def metrics(self):
         """Show service uptime, restart counts, and resource usage."""
@@ -911,10 +980,10 @@ WantedBy=default.target
         print(f"  Pipeline budget (Moonlight doc):")
         tts_ok = 2500 <= tts_vram_mb <= 3300
         asr_ok = 1100 <= asr_vram_mb <= 2500
-        llm_ok = 700 <= llm_vram_mb <= 1200
+        llm_ok = 1800 <= llm_vram_mb <= 2600
         print(f"    TTS (Qiqi+Mi FP16): measured={tts_vram_mb}MB  expected ~2,889MB  {'✓' if tts_ok else '✗'}")
         print(f"    ASR (Nemotron FP16): measured={asr_vram_mb}MB  expected ~1,236MB  {'✓' if asr_ok else '✗'}")
-        print(f"    LLM (MiniCPM5 GPU): measured={llm_vram_mb}MB  expected ~780MB  {'✓' if llm_ok else '✗'}")
+        print(f"    LLM (Qwen2.5-3B GPU): measured={llm_vram_mb}MB  expected ~2,100MB  {'✓' if llm_ok else '✗'}")
         print(f"    Total GPU used: {used}MB / {total}MB")
         print(f"    Headroom: {free} MB for spikes")
 
@@ -1296,8 +1365,8 @@ WantedBy=default.target
         print(f"{'='*80}\n")
         print(f"  Prompt: \"{prompt}\"")
 
-        # 1. Local MiniCPM5 (:8081)
-        print(f"\n  ── Local MiniCPM5-1B (:8081, GPU) ──")
+        # 1. Local Qwen2.5-3B (:8081)
+        print(f"\n  ── Local Qwen2.5-3B (:8081, full GPU) ──")
         out, _, rc = self._run("curl -sf http://127.0.0.1:8081/health --max-time 3", timeout=5)
         if rc != 0:
             print(f"  {self.COLOR_FAILED}✗ Local LLM down{self.COLOR_RESET}")
@@ -1308,7 +1377,7 @@ WantedBy=default.target
                 ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8081/v1/chat/completions",
                  "-H", "Content-Type: application/json",
                  "-H", "Accept: application/json",
-                 "-d", json.dumps({"model": "MiniCPM5-1B", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 100, "temperature": 0.3}),
+                 "-d", json.dumps({"model": "Qwen2.5-3B", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 100, "temperature": 0.3}),
                  "--max-time", "60"],
                 capture_output=True, text=True, timeout=70
             )
@@ -1318,7 +1387,6 @@ WantedBy=default.target
                     data = json.loads(r.stdout)
                     reply = data["choices"][0]["message"]["content"].strip()
                     if not reply:
-                        # MiniCPM5 may put everything in reasoning_content; show both
                         rc_field = data["choices"][0]["message"].get("reasoning_content", "")
                         if rc_field:
                             reply = f"[reasoning] {rc_field}"
@@ -1558,7 +1626,7 @@ WantedBy=default.target
         print(f"    Wake detect:        ~5ms     (CPU ONNX)")
         print(f"    ASR (live-streamed): ~0ms extra — transcript ready at pause")
         print(f"    ASR final fast-path: ~260ms  (GPU FP16, en fast-path)")
-        print(f"    LLM TTFT:           ~240ms   (GPU MiniCPM5 local)")
+        print(f"    LLM TTFT:           ~300ms   (GPU Qwen2.5-3B local)")
         print(f"    TTS fixed reply:    ~30ms    (synth cache hit)")
         print(f"    TTS novel reply:    ~700ms   (GPT-SoVITS stream)")
         print(f"    ────────────────────────────────────")
@@ -1629,7 +1697,7 @@ def show_usage():
     test audio          Mic capture + RMS probe + voice-loop activity
     test asr [lang]     Stream test audio → Nemotron ASR (latency + WER)
     test tts [voice] [text]  Synthesize in quality + fast modes
-    test llm [prompt]   Local MiniCPM5-1B + Cloud OmniRouter speed test
+    test llm [prompt]   Local Qwen2.5-3B + Cloud OmniRouter speed test
     test pipeline       Full e2e: synthetic wake → ASR → LLM → TTS
     test latency        Round-trip latency for all 8 services
     diagnose            Run all tests in sequence (interactive)
@@ -1653,7 +1721,7 @@ def show_usage():
     voice start         Start background voice loop (always listening)
     voice stop          Stop voice loop
     voice status        Show full pipeline state + GPU/CPU services
-    voice mode local    Local MiniCPM5-1B primary (fast, ~0.24s){_mark("local")}
+    voice mode local    Local Qwen2.5-3B primary (fast, ~0.3s){_mark("local")}
     voice mode both     Local primary + Cloud OmniRouter fallback{_mark("both")}
     voice mode omni     Cloud OmniRouter only (smart, zero VRAM){_mark("omni")}
     voice gpu on        Load all GPU models (ASR+TTS+LLM)
@@ -1662,8 +1730,11 @@ def show_usage():
     voice test-wake     Fire synthetic wake events (test both personas)
 
   ── INTERACTIVE ─────────────────────────────────────────────────
+    chat                💬 Text box: interactive chat REPL (type to talk)
+    chat <msg>          One-shot text chat through the full persona pipeline
+    chat --zero <msg>   Chat as Zero Two (Mi voice) · --mute = no TTS
     tts-say <voice> <text>  Speak text via Qiqi or Mi
-    llm-chat <msg>      Chat with local MiniCPM5-1B LLM (GPU, :8081)
+    llm-chat <msg>      Raw chat with local Qwen2.5-3B LLM (GPU, :8081)
 
   ── VOICES ──────────────────────────────────────────────────────
     qiqi                Moonlight persona (calm, warm)
@@ -1674,7 +1745,7 @@ def show_usage():
     starlight-asr           ASR Nemotron GPU (:8765/:8766)
     moonlight-tts           TTS GPT-SoVITS (:9880)
     kokoro-tts              TTS Kokoro Fast (:9881)
-    starlight-llm           LLM MiniCPM5 GPU (:8081)
+    starlight-llm           LLM Qwen2.5-3B GPU (:8081)
     omniroute              LLM Router (:20128)
     starlight-voice-loop    Wake → ASR → LLM → TTS pipeline
     starlight-discovery-beacon  UDP discovery (:8773)
@@ -1740,6 +1811,19 @@ def main():
             sys.exit(1)
         msg = " ".join(sys.argv[2:])
         sb.llm_chat(msg)
+    elif cmd == "chat":
+        # Text-box chat: one-shot or interactive REPL
+        # starlight chat                 → interactive REPL
+        # starlight chat <message>       → one-shot
+        # flags: --zero (zero_two persona), --mute (no TTS playback)
+        args = sys.argv[2:]
+        persona = "zero_two" if "--zero" in args else "moonlight"
+        speak = "--mute" not in args
+        words = [a for a in args if a not in ("--zero", "--mute")]
+        if words:
+            sb.chat(" ".join(words), persona=persona, speak=speak)
+        else:
+            sb.chat_repl(persona=persona, speak=speak)
     elif cmd == "metrics":
         sb.metrics()
     elif cmd == "enable":

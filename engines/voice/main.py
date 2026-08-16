@@ -17,6 +17,7 @@ import logging
 import threading
 import numpy as np
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
 
 # Add this dir to path
@@ -48,11 +49,14 @@ CONFIG = {
     },
     "aec": {"enabled": True},
     "vad": {
-        "silence_threshold": 0.9,  # 0.9s of silence → end of utterance (was 0.5s).
-                                   # ChatGPT-style: wait for the FULL thought; 0.5s
-                                   # cut users off mid-sentence at natural pauses.
+        "silence_threshold": 0.9,  # legacy fixed threshold (used when semantic off)
         "speech_confidence": 0.35,  # Lowered from 0.5 — noisy room, detect more speech
-        "semantic_vad_enabled": False,  # Disabled — blocks silence detection forever (no ASR partials during recording)
+        # P3 (Phase 8): semantic VAD — complete thought fires after 0.3s silence,
+        # incomplete thought holds the mic up to 1.2s. Requires ASR partials
+        # during recording (LiveASR streaming provides them).
+        "semantic_enabled": True,
+        "semantic_min_silence": 0.3,   # complete → fire after this much silence
+        "semantic_max_hold": 1.2,      # incomplete → hold mic up to this long
     },
     "backchannel": {
         # ChatGPT Advanced Voice style: while the user speaks, she stays quiet
@@ -122,6 +126,9 @@ class VoicePipeline:
         self.vad = VADEngine(
             silence_threshold=CONFIG["vad"]["silence_threshold"],
             speech_confidence=CONFIG["vad"]["speech_confidence"],
+            semantic_enabled=CONFIG["vad"].get("semantic_enabled", False),
+            semantic_min_silence=CONFIG["vad"].get("semantic_min_silence", 0.3),
+            semantic_max_hold=CONFIG["vad"].get("semantic_max_hold", 1.2),
         )
         self.wake = WakeWordDetector(
             threshold=CONFIG["wake"]["threshold"],
@@ -905,6 +912,62 @@ class DebugHandler(BaseHTTPRequestHandler):
             PIPELINE._on_wake({"persona": persona, "confidence": 1.0})
             self._send_json(200, {"status": "ok", "persona": persona})
 
+        elif path == "/chat":
+            # TEXT BOX (2026-08-16): type to talk — full persona pipeline
+            # (fast-reply → intent → LLM → TTS) with a typed transcript.
+            # Body: {"text": str, "persona": "moonlight"|"zero_two",
+            #        "speak": bool (default true), "wait": bool (default true)}
+            text = (body.get("text") or "").strip()
+            persona = body.get("persona") or PIPELINE.last_wake_persona or "moonlight"
+            if persona not in ("moonlight", "zero_two"):
+                persona = "moonlight"
+            speak = bool(body.get("speak", True))
+            wait = bool(body.get("wait", True))
+            if not text:
+                self._send_json(400, {"error": "empty text"})
+                return
+
+            log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak})
+
+            def _run_chat():
+                try:
+                    from voice_loop import VoiceLoop
+                    loop = VoiceLoop()
+                    result = loop.process_command(
+                        np.zeros(1600, dtype=np.int16),  # no audio — typed text
+                        persona,
+                        pipeline=PIPELINE,
+                        pre_transcript=text,
+                        text_input=True,
+                        speak=speak,
+                    )
+                    log_event("VoiceLoopComplete", {
+                        "transcript": result.get("transcript", "")[:80],
+                        "response": result.get("response", "")[:80],
+                        "latency": result.get("total_latency", 0),
+                        "stage_ms": result.get("stage_ms", {}),
+                        "text_input": True,
+                    })
+                    return result
+                except Exception as e:
+                    logger.error(f"Chat turn failed: {e}", exc_info=True)
+                    log_event("VoiceLoopError", {"error": str(e)})
+                    return {"error": str(e)}
+
+            if wait:
+                result = _run_chat()
+                self._send_json(200, {
+                    "status": "ok",
+                    "persona": result.get("persona", persona),
+                    "response": result.get("response", ""),
+                    "intent": result.get("intent"),
+                    "fast_reply": bool(result.get("fast_reply")),
+                    "latency": result.get("total_latency", 0),
+                })
+            else:
+                threading.Thread(target=_run_chat, daemon=True).start()
+                self._send_json(202, {"status": "accepted", "persona": persona})
+
         else:
             self._send_json(404, {"error": f"unknown path: {path}"})
 
@@ -977,12 +1040,17 @@ def main():
     # Full pipeline
     PIPELINE.start()
 
-    # Start HTTP debug server
+    # Start HTTP debug server (threaded: a blocking /chat turn must not
+    # freeze the TUI's /stats polling)
     port = 8760
-    server = HTTPServer(("0.0.0.0", port), DebugHandler)
+
+    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), DebugHandler)
     logger.info(f"Debug server on http://0.0.0.0:{port}")
     logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing")
-    logger.info("POST: /tts/playing /transcript /wake/test")
+    logger.info("POST: /tts/playing /transcript /wake/test /chat")
 
     try:
         server.serve_forever()

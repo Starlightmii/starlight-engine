@@ -81,7 +81,7 @@ if __name__ == "__main__":
     # CLI entry: support subcommands via cli/ module
     CLI_COMMANDS = (
         "switchboard", "status", "health",
-        "tts-say", "llm-chat", "metrics",
+        "tts-say", "llm-chat", "chat", "metrics",
         "start", "stop", "restart", "restart-failed",
         "enable", "disable",
         "logs", "fix", "watch",

@@ -744,7 +744,8 @@ class VoiceLoop:
         return result
     
     def process_command(self, audio_int16: np.ndarray, persona: str, 
-                        pipeline=None, pre_transcript: str = "") -> dict:
+                        pipeline=None, pre_transcript: str = "",
+                        text_input: bool = False, speak: bool = True) -> dict:
         """Full voice loop: audio → ASR → LLM → TTS.
         
         Args:
@@ -753,6 +754,11 @@ class VoiceLoop:
             pipeline: VoicePipeline instance (for barge-in/AEC integration)
             pre_transcript: If provided (live ASR streaming), skip re-transcription
                             and use this transcript directly (2026-08-16).
+            text_input: True when the message was TYPED (text box / CLI chat).
+                        Skips ASR, noise filter and attention gate — typed text
+                        is always intentional and always addressed (2026-08-16).
+            speak: False to generate the response WITHOUT playing TTS
+                   (silent text-chat mode).
         
         Returns:
             dict with transcript, response, timeline, latency breakdown
@@ -826,10 +832,11 @@ class VoiceLoop:
             return result
 
         # ── Filter: reject tiny/noise transcripts ────────
+        # (Skipped for typed text — a typed "huh" is intentional, not mic noise.)
         transcript_clean = transcript.strip().lower()
         NOISE_WORDS = {"huh", "uh", "ah", "oh", "um", "hmm", "hm", "heh", "eh", "huh.", "uh.", "ah.", "oh.", "um.", "hmm.", "hm.", "the ahi", "sam and jhk", "simon hk", "saman jk"}
         # Reject if transcript is 1-2 characters or a known noise word
-        if len(transcript_clean) <= 2 or transcript_clean in NOISE_WORDS:
+        if not text_input and (len(transcript_clean) <= 2 or transcript_clean in NOISE_WORDS):
             logger.info(f"[ASR] Rejecting noise transcript: '{transcript}'")
             self._timeline("asr_noise", {"transcript": transcript})
             return result
@@ -862,7 +869,8 @@ class VoiceLoop:
         # after TTS). An explicit wake-word command ALWAYS gets a reply, because
         # the user deliberately called her by name.
         _is_conversation = bool(getattr(pipeline, "_last_wake_was_conversation", False)) if pipeline else False
-        if _is_conversation and not is_addressed(transcript, persona):
+        # Typed text (text box / CLI chat) is always addressed — never gated.
+        if _is_conversation and not text_input and not is_addressed(transcript, persona):
             logger.info(f"[ATTENTION] not addressed → staying quiet (recorded): '{transcript[:60]}'")
             self._timeline("attention_not_addressed", {"transcript": transcript})
             # Record to persistent memory so she knows about it, but don't reply.
@@ -891,18 +899,19 @@ class VoiceLoop:
             self._timeline("fast_reply", {"response": fast})
             result["response"] = fast
             result["fast_reply"] = True
-            turn_id = tts_begin_turn()
-            if pipeline:
-                pipeline.set_tts_playing(True)
-            try:
-                tts_speak(fast, voice, turn_id=turn_id)
-            except Exception as e:
-                logger.error(f"[TTS] fast-reply speak failed: {e}")
-            # Wait for REAL playback end before re-opening the mic — otherwise
-            # she hears her own voice (sd.play is non-blocking).
-            tts_wait_done(timeout=30)
-            if pipeline:
-                pipeline.set_tts_playing(False)
+            if speak:
+                turn_id = tts_begin_turn()
+                if pipeline:
+                    pipeline.set_tts_playing(True)
+                try:
+                    tts_speak(fast, voice, turn_id=turn_id)
+                except Exception as e:
+                    logger.error(f"[TTS] fast-reply speak failed: {e}")
+                # Wait for REAL playback end before re-opening the mic — otherwise
+                # she hears her own voice (sd.play is non-blocking).
+                tts_wait_done(timeout=30)
+                if pipeline:
+                    pipeline.set_tts_playing(False)
             history = self.conversation_history.get(persona, [])
             history.append({"role": "user", "content": transcript})
             history.append({"role": "assistant", "content": fast})
@@ -927,17 +936,18 @@ class VoiceLoop:
             self._timeline("intent", {"intent": intent_res.intent, "action": intent_res.action})
             result["response"] = intent_res.reply
             result["intent"] = intent_res.intent
-            turn_id = tts_begin_turn()
-            if pipeline:
-                pipeline.set_tts_playing(True)
-            try:
-                tts_speak(intent_res.reply, voice, turn_id=turn_id)
-            except Exception as e:
-                logger.error(f"[TTS] intent-reply speak failed: {e}")
-            # Wait for REAL playback end before re-opening the mic.
-            tts_wait_done(timeout=30)
-            if pipeline:
-                pipeline.set_tts_playing(False)
+            if speak:
+                turn_id = tts_begin_turn()
+                if pipeline:
+                    pipeline.set_tts_playing(True)
+                try:
+                    tts_speak(intent_res.reply, voice, turn_id=turn_id)
+                except Exception as e:
+                    logger.error(f"[TTS] intent-reply speak failed: {e}")
+                # Wait for REAL playback end before re-opening the mic.
+                tts_wait_done(timeout=30)
+                if pipeline:
+                    pipeline.set_tts_playing(False)
             history = self.conversation_history.get(persona, [])
             history.append({"role": "user", "content": transcript})
             history.append({"role": "assistant", "content": intent_res.reply})
@@ -954,16 +964,21 @@ class VoiceLoop:
         # TTS is always resident — no juggler wake needed
         
         # Preload TTS voice IN PARALLEL with LLM (saves ~3s on cold voice swap)
+        # Silent text-chat mode: no audio is produced, so skip the preload
+        # entirely (it can also 500 and waste the 10s wait).
         import threading
         preload_done = threading.Event()
-        def _preload_tts():
-            try:
-                tts_preload(voice)
-            except Exception as e:
-                logger.warning(f"[TTS] preload failed: {e}")
-            finally:
-                preload_done.set()
-        threading.Thread(target=_preload_tts, daemon=True).start()
+        if speak:
+            def _preload_tts():
+                try:
+                    tts_preload(voice)
+                except Exception as e:
+                    logger.warning(f"[TTS] preload failed: {e}")
+                finally:
+                    preload_done.set()
+            threading.Thread(target=_preload_tts, daemon=True).start()
+        else:
+            preload_done.set()
         
         history = self.conversation_history.get(persona, [])
         
@@ -979,12 +994,15 @@ class VoiceLoop:
         # Turn gating: flush any leftover audio from a previous turn and claim
         # a turn id. Stale sentences from a barged-in turn get discarded by the
         # server, so they can't repeat before this reply.
-        turn_id = tts_begin_turn()
-        self._timeline("tts_turn_begin", {"turn_id": turn_id})
+        # (Skipped entirely in silent text-chat mode — no audio is produced.)
+        turn_id = None
+        if speak:
+            turn_id = tts_begin_turn()
+            self._timeline("tts_turn_begin", {"turn_id": turn_id})
 
-        # Tell pipeline TTS is playing (for barge-in + AEC)
-        if pipeline:
-            pipeline.set_tts_playing(True)
+            # Tell pipeline TTS is playing (for barge-in + AEC)
+            if pipeline:
+                pipeline.set_tts_playing(True)
         
         try:
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1011,9 +1029,9 @@ class VoiceLoop:
                     # don't waste GPU or leak tail sentences into the next reply.
                     # Throttled to ~2 checks/sec to avoid HTTP spam.
                     _now = time.time()
-                    if _now - _last_abort_check > 0.5:
+                    if speak and _now - _last_abort_check > 0.5:
                         _last_abort_check = _now
-                        if tts_turn_aborted(turn_id):
+                        if turn_id is not None and tts_turn_aborted(turn_id):
                             logger.info(f"[LLM] Turn {turn_id} aborted (barge-in), stopping stream")
                             self._timeline("llm_aborted", {"turn_id": turn_id})
                             break
@@ -1032,17 +1050,19 @@ class VoiceLoop:
                             continue
                         sentences.append(sentence)
                         # Send to TTS immediately in a background thread
-                        def _speak(s, idx):
-                            self._timeline(f"tts_say_{idx}", {"text": s[:60]})
-                            try:
-                                tts_result = tts_speak(s, voice, turn_id=turn_id)
-                                self._timeline(f"tts_done_{idx}", tts_result)
-                            except Exception as e:
-                                logger.error(f"[TTS] sentence {idx} failed: {e}")
-                                self._timeline(f"tts_error_{idx}", {"error": str(e)})
-                        t = threading.Thread(target=_speak, args=(sentence, len(sentences)-1), daemon=True)
-                        t.start()
-                        tts_threads.append(t)
+                        # (silent text-chat mode: collect text only, no audio)
+                        if speak:
+                            def _speak(s, idx):
+                                self._timeline(f"tts_say_{idx}", {"text": s[:60]})
+                                try:
+                                    tts_result = tts_speak(s, voice, turn_id=turn_id)
+                                    self._timeline(f"tts_done_{idx}", tts_result)
+                                except Exception as e:
+                                    logger.error(f"[TTS] sentence {idx} failed: {e}")
+                                    self._timeline(f"tts_error_{idx}", {"error": str(e)})
+                            t = threading.Thread(target=_speak, args=(sentence, len(sentences)-1), daemon=True)
+                            t.start()
+                            tts_threads.append(t)
                 
                 # Handle any remaining text as a final sentence
                 if sentence_buffer.strip():
@@ -1053,16 +1073,17 @@ class VoiceLoop:
                         pass  # Skip emoji-only
                     else:
                         sentences.append(sentence)
-                        def _speak_last(s, idx):
-                            self._timeline(f"tts_say_{idx}", {"text": s[:60]})
-                            try:
-                                tts_result = tts_speak(s, voice, turn_id=turn_id)
-                                self._timeline(f"tts_done_{idx}", tts_result)
-                            except Exception as e:
-                                logger.error(f"[TTS] last sentence failed: {e}")
-                        t = threading.Thread(target=_speak_last, args=(sentence, len(sentences)-1), daemon=True)
-                        t.start()
-                        tts_threads.append(t)
+                        if speak:
+                            def _speak_last(s, idx):
+                                self._timeline(f"tts_say_{idx}", {"text": s[:60]})
+                                try:
+                                    tts_result = tts_speak(s, voice, turn_id=turn_id)
+                                    self._timeline(f"tts_done_{idx}", tts_result)
+                                except Exception as e:
+                                    logger.error(f"[TTS] last sentence failed: {e}")
+                            t = threading.Thread(target=_speak_last, args=(sentence, len(sentences)-1), daemon=True)
+                            t.start()
+                            tts_threads.append(t)
                 
                 self._timeline("llm_done", {"response": all_text[:100], "sentences": len(sentences)})
                 response = " ".join(sentences)
@@ -1083,17 +1104,18 @@ class VoiceLoop:
                 self._timeline("llm_done", {"response": response[:100], "sentences": len(sentences)})
                 self._timeline("tts_start", {"voice": voice, "sentences": len(sentences)})
                 
-                # Speak each sentence sequentially
-                for i, sentence in enumerate(sentences):
-                    if not sentence.strip():
-                        continue
-                    self._timeline(f"tts_say_{i}", {"text": sentence[:60]})
-                    try:
-                        tts_result = tts_speak(sentence, voice, turn_id=turn_id)
-                        self._timeline(f"tts_done_{i}", tts_result)
-                    except Exception as e:
-                        logger.error(f"[TTS] sentence {i} failed: {e}")
-                        self._timeline(f"tts_error_{i}", {"error": str(e)})
+                # Speak each sentence sequentially (silent mode: skip audio)
+                if speak:
+                    for i, sentence in enumerate(sentences):
+                        if not sentence.strip():
+                            continue
+                        self._timeline(f"tts_say_{i}", {"text": sentence[:60]})
+                        try:
+                            tts_result = tts_speak(sentence, voice, turn_id=turn_id)
+                            self._timeline(f"tts_done_{i}", tts_result)
+                        except Exception as e:
+                            logger.error(f"[TTS] sentence {i} failed: {e}")
+                            self._timeline(f"tts_error_{i}", {"error": str(e)})
             
             if not response:
                 response = "I'm sorry, I couldn't generate a response right now."
@@ -1114,15 +1136,17 @@ class VoiceLoop:
         history.append({"role": "user", "content": transcript})
         history.append({"role": "assistant", "content": stored_response})
         self.conversation_history[persona] = history
-        _log_turn(persona, transcript, stored_response, {"path": "llm"})
+        _log_turn(persona, transcript, stored_response,
+                  {"path": "llm", "text_input": text_input, "spoken": speak})
         
         # Wait for REAL playback end before re-opening the mic — otherwise she
         # hears her own voice (sd.play is non-blocking; /say returned long ago).
-        tts_wait_done(timeout=60)
-        
-        # Tell pipeline TTS stopped
-        if pipeline:
-            pipeline.set_tts_playing(False)
+        if speak:
+            tts_wait_done(timeout=60)
+
+            # Tell pipeline TTS stopped
+            if pipeline:
+                pipeline.set_tts_playing(False)
         
         self._timeline("loop_complete")
         result["timeline"] = self.timeline

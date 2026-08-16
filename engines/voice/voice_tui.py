@@ -21,6 +21,10 @@ import json
 import subprocess
 import urllib.request
 import shutil
+import threading
+import termios
+import tty
+from collections import deque
 from datetime import datetime
 
 # ── Rich TUI ─────────────────────────────────────────────
@@ -208,7 +212,7 @@ def make_vram_bar():
             if ".hermes/moonlight-tts" in name_lower or "moonlight-tts" in name_lower:
                 label = "TTS (Qiqi+Mi FP16)"
             elif "llama-server" in name_lower or "llama_server" in name_lower:
-                label = "LLM (MiniCPM5 GPU)"
+                label = "LLM (Qwen2.5-3B GPU)"
             elif "moonlight v2" in name_lower:
                 # Both ASR and TTS use MOONLIGHT V2 venv — check actual cmdline
                 cmdline = run(f"ps -p {pid} -o args= 2>/dev/null")
@@ -241,15 +245,14 @@ def make_services():
         ("starlight-asr", "ASR Nemotron", "8765"),
         ("moonlight-tts", "TTS Qiqi+Mi FP16", "9880"),
         ("kokoro-tts", "TTS Kokoro (emerg)", "9881"),
-        ("starlight-llm", "LLM MiniCPM5 (fb)", "8081"),
+        ("starlight-llm", "LLM Qwen2.5-3B", "8081"),
         ("starlight-engine", "Engine", "8771"),
     ]
 
     for svc, label, port in services:
         active = is_active(svc)
         if svc == "starlight-llm" and not active:
-            # T5: MiniCPM5 is offline-fallback-only — unloaded by design
-            status = Text("◌ FALLBACK", style=C_DIM)
+            status = Text("◌ OFFLINE", style=C_DIM)
         else:
             status = Text("● RUNNING", style=f"bold {C_HEALTHY}") if active else Text("○ STOPPED", style=C_DIM)
         vram = ""
@@ -258,7 +261,7 @@ def make_services():
         elif active and svc == "moonlight-tts":
             vram = "~2900 MB"
         elif active and "llm" in svc:
-            vram = "~780 MB"
+            vram = "~2100 MB"
         table.add_row(label, status, port, vram)
 
     # OmniRouter (check by port, not systemd)
@@ -447,7 +450,7 @@ def make_pipeline_flow():
     tts_f = is_active("kokoro-tts")
 
     mode = get_mode()
-    # Which LLM is active? (T5: cloud Fastest primary, MiniCPM5 offline fallback)
+    # Which LLM is active? (Qwen2.5-3B local primary, cloud fallback)
     if mode == "local":
         llm_active = llm_local
         llm_label = "LLM LOCAL"
@@ -455,8 +458,8 @@ def make_pipeline_flow():
         llm_active = omni_ok
         llm_label = "LLM CLOUD"
     else:
-        llm_active = omni_ok or llm_local
-        llm_label = "LLM CLOUD" if omni_ok else "LLM LOCAL-FB"
+        llm_active = llm_local or omni_ok
+        llm_label = "LLM LOCAL" if llm_local else "LLM CLOUD-FB"
 
     stages = [
         ("MIC", mic_ok, C_MOONLIGHT),
@@ -491,13 +494,13 @@ def make_pipeline_flow():
 
 
 def make_llm_mode():
-    """Current LLM mode panel — T5: cloud Fastest primary, MiniCPM5 offline fallback."""
+    """Current LLM mode panel — Qwen2.5-3B local primary, cloud fallback."""
     mode = get_mode()
     content = Text()
 
     mode_info = {
-        "both": ("CLOUD PRIMARY", C_MOONLIGHT, "OmniRouter 'Fastest' (0 VRAM) → MiniCPM5 offline fallback"),
-        "local": ("LOCAL ONLY", C_HEALTHY, "MiniCPM5-1B GPU, 200 tok/s, zero cloud"),
+        "both": ("LOCAL PRIMARY", C_MOONLIGHT, "Qwen2.5-3B GPU (:8081) → OmniRouter cloud fallback"),
+        "local": ("LOCAL ONLY", C_HEALTHY, "Qwen2.5-3B-Instruct Q4_K_M, full GPU, ~42 tok/s, zero cloud"),
         "omni": ("CLOUD ONLY", C_ACCENT, "OmniRouter 'Fastest', zero VRAM"),
     }
     label, color, desc = mode_info.get(mode, ("???", C_WAITING, "unknown"))
@@ -508,13 +511,13 @@ def make_llm_mode():
     # Live status of each backend
     llm_local = is_active("starlight-llm")
     omni_ok = curl_json("http://127.0.0.1:20128/v1/models") is not None
-    content.append(f"\n  Cloud Fastest: ", style=C_DIM)
-    content.append("● up\n" if omni_ok else "○ down\n", style=f"bold {C_HEALTHY}" if omni_ok else C_FAILED)
-    content.append(f"  MiniCPM5:    ", style=C_DIM)
+    content.append(f"\n  Qwen2.5-3B:  ", style=C_DIM)
     if llm_local:
-        content.append("● loaded (fallback active)\n", style=f"bold {C_WAITING}")
+        content.append("● loaded (primary)\n", style=f"bold {C_HEALTHY}")
     else:
-        content.append("◌ unloaded (frees 780MB)\n", style=C_DIM)
+        content.append("○ down\n", style=C_FAILED)
+    content.append(f"  Cloud Fastest: ", style=C_DIM)
+    content.append("● up (fallback)\n" if omni_ok else "○ down\n", style=f"bold {C_HEALTHY}" if omni_ok else C_FAILED)
 
     # Quick switch hint
     content.append(f"\n  Switch: ", style=C_DIM)
@@ -575,17 +578,159 @@ def make_last_result():
     return Panel(content, title="[bold]LAST TURN[/]", border_style=C_ACCENT, box=box.ROUNDED)
 
 
+# ── Text-box chat state ─────────────────────────────────
+# Shared mutable state between the raw-mode input thread and the render loop.
+CHAT = {
+    "buffer": "",            # current typed text
+    "persona": "moonlight",  # active persona for typed messages
+    "speak": True,           # /q toggles: speak reply aloud vs silent
+    "busy": False,           # a chat turn is in flight
+    "log": deque(maxlen=40), # (who, text) — rendered in the CHAT panel
+    "status": "",            # one-line status under the input box
+}
+
+
+def send_chat(text: str):
+    """POST typed text to the voice loop /chat endpoint (full persona pipeline)."""
+    CHAT["busy"] = True
+    CHAT["status"] = "thinking…"
+    CHAT["log"].append(("you", text))
+    persona = CHAT["persona"]
+    speak = CHAT["speak"]
+
+    def _worker():
+        try:
+            body = json.dumps({"text": text, "persona": persona,
+                               "speak": speak, "wait": True}).encode()
+            req = urllib.request.Request(
+                "http://127.0.0.1:8760/chat", data=body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read())
+            reply = (data.get("response") or "").strip()
+            who = data.get("persona", persona)
+            if reply:
+                CHAT["log"].append((who, reply))
+                CHAT["status"] = f"replied in {data.get('latency', 0):.1f}s"
+            else:
+                CHAT["log"].append((who, "(no reply)"))
+                CHAT["status"] = "no reply"
+        except Exception as e:
+            CHAT["log"].append(("!", f"chat failed: {e}"))
+            CHAT["status"] = "error — is the voice loop running?"
+        finally:
+            CHAT["busy"] = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _input_thread():
+    """Raw-mode stdin reader: type to fill the text box, Enter to send.
+
+    Keys: printable chars append; Backspace deletes; Tab toggles persona;
+    Enter sends; Ctrl+C raises KeyboardInterrupt (caught by main loop).
+    """
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        while True:
+            ch = sys.stdin.read(1)
+            if not ch:
+                time.sleep(0.05)
+                continue
+            if ch == "\r" or ch == "\n":
+                text = CHAT["buffer"].strip()
+                CHAT["buffer"] = ""
+                if text:
+                    if text in ("/q", "/mute"):
+                        CHAT["speak"] = not CHAT["speak"]
+                        CHAT["status"] = "voice ON" if CHAT["speak"] else "voice MUTED (text only)"
+                    elif text in ("/m", "/moonlight"):
+                        CHAT["persona"] = "moonlight"
+                        CHAT["status"] = "persona → moonlight"
+                    elif text in ("/z", "/zero", "/zerotwo"):
+                        CHAT["persona"] = "zero_two"
+                        CHAT["status"] = "persona → zero_two"
+                    elif CHAT["busy"]:
+                        CHAT["status"] = "still thinking — one moment"
+                        CHAT["buffer"] = text  # keep their text
+                    else:
+                        send_chat(text)
+            elif ch == "\t":
+                CHAT["persona"] = "zero_two" if CHAT["persona"] == "moonlight" else "moonlight"
+                CHAT["status"] = f"persona → {CHAT['persona']}"
+            elif ch in ("\x7f", "\x08"):  # backspace
+                CHAT["buffer"] = CHAT["buffer"][:-1]
+            elif ch == "\x03":  # Ctrl+C
+                raise KeyboardInterrupt
+            elif ch >= " " or ord(ch) > 127:
+                CHAT["buffer"] += ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def make_chat_panel():
+    """Scrolling chat log of typed messages + replies."""
+    content = Text()
+    if not CHAT["log"]:
+        content.append("  Type below to talk — she replies here", style=C_DIM)
+        content.append("\n  (and speaks aloud unless muted with /q)", style=C_DIM)
+    else:
+        for who, text in list(CHAT["log"])[-14:]:
+            if who == "you":
+                content.append("  you  ", style=f"bold {C_ACCENT}")
+            elif who == "!":
+                content.append("  err  ", style=f"bold {C_FAILED}")
+            else:
+                pcolor = C_MOONLIGHT if who == "moonlight" else C_ZERO_TWO
+                content.append(f"  {who[:6]:6} ", style=f"bold {pcolor}")
+            content.append(f"{text}\n", style="white" if who != "!" else C_FAILED)
+    return Panel(content, title="[bold]CHAT[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
+def make_textbox():
+    """The text box: live input buffer + persona/mute indicators."""
+    persona = CHAT["persona"]
+    pcolor = C_MOONLIGHT if persona == "moonlight" else C_ZERO_TWO
+    prompt = "002" if persona == "zero_two" else "🌙"
+
+    line = Text()
+    line.append(f" {prompt} ", style=f"bold {pcolor}")
+    line.append("│ ", style=C_DIM)
+    if CHAT["busy"]:
+        line.append("⠋ ", style=C_WAITING)
+    line.append(CHAT["buffer"], style="bold white")
+    line.append("▌", style=C_ACCENT)  # cursor
+
+    status = Text()
+    status.append(" ", style=C_DIM)
+    if CHAT["status"]:
+        status.append(CHAT["status"], style=C_DIM)
+    mute = "" if CHAT["speak"] else "  🔇 muted"
+    status.append(mute, style=C_WAITING)
+
+    content = Text()
+    content.append_text(line)
+    content.append("\n")
+    content.append_text(status)
+    border = C_WAITING if CHAT["busy"] else pcolor
+    return Panel(content, title="[bold]TYPE TO TALK[/]", border_style=border, box=box.ROUNDED)
+
+
 def make_footer():
     """Footer with controls."""
     footer = Text()
     footer.append("  ", style=C_DIM)
+    footer.append("type + Enter", style="bold white")
+    footer.append(" send  │  ", style=C_DIM)
+    footer.append("Tab", style="bold white")
+    footer.append(" persona  │  ", style=C_DIM)
+    footer.append("/q", style="bold white")
+    footer.append(" mute  │  ", style=C_DIM)
     footer.append("Ctrl+C", style="bold white")
     footer.append(" exit  │  ", style=C_DIM)
     footer.append("starlight voice mode <local|omni|both>", style=C_ACCENT)
-    footer.append("  │  ", style=C_DIM)
-    footer.append("starlight voice gpu <on|off>", style=C_HEALTHY)
-    footer.append("  │  ", style=C_DIM)
-    footer.append("starlight voice stop", style=C_FAILED)
     return Align.center(footer)
 
 
@@ -621,9 +766,11 @@ def build_dashboard():
         Layout(make_llm_mode(), name="llm_mode"),
     )
 
-    # Right: EventBus + Last turn
+    # Right: EventBus + Chat log + Text box + Last turn
     layout["right"].split_column(
         Layout(make_events(), name="events"),
+        Layout(make_chat_panel(), name="chat"),
+        Layout(make_textbox(), name="textbox", size=5),
         Layout(make_last_result(), name="last_result"),
     )
 
@@ -634,19 +781,25 @@ def build_dashboard():
 
 
 def main():
-    """Run the live dashboard."""
+    """Run the live dashboard with a type-to-talk text box."""
     console.clear()
 
     # Check voice loop is running
     if not is_active("starlight-voice-loop"):
         console.print(f"\n  [bold {C_FAILED}]⚠ Voice loop is not running![/]")
         console.print(f"  [{C_DIM}]Start it with: [white]starlight voice start[/]")
-        console.print(f"  [{C_DIM}]Or run UI anyway? Press Ctrl+C to exit.[/]\n")
+        console.print(f"  [{C_DIM}]Text chat needs it. Press Ctrl+C to exit.[/]\n")
         time.sleep(2)
 
     console.print(f"  [{C_MOONLIGHT}]🌙 Launching Starlight Voice Live Dashboard...[/{C_MOONLIGHT}]")
-    console.print(f"  [{C_DIM}]Press Ctrl+C to exit[/]")
+    console.print(f"  [{C_DIM}]Type to talk · Tab = persona · /q = mute · Ctrl+C = exit[/]")
     time.sleep(1)
+
+    # Start the raw-mode input thread only on a real TTY (so piped/CI runs
+    # don't crash on termios).
+    interactive = sys.stdin.isatty()
+    if interactive:
+        threading.Thread(target=_input_thread, daemon=True).start()
 
     try:
         with Live(build_dashboard(), console=console, refresh_per_second=7, screen=True) as live:
