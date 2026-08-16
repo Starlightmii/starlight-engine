@@ -943,6 +943,63 @@ def make_footer():
     return Align.center(footer)
 
 
+def make_perf_panel():
+    """Performance states: per-stage latency + rolling averages + system load."""
+    perf = curl_json("http://127.0.0.1:8760/perf")
+    content = Text()
+    if not perf:
+        content.append("  (offline)", style=C_DIM)
+        return Panel(content, title="[bold]PERF[/]", border_style=C_DIM, box=box.ROUNDED)
+
+    avg = perf.get("avg_stage_ms", {})
+    n = perf.get("turn_count", 0)
+
+    def ms(v, warn=1500, bad=3000):
+        if v is None:
+            return "—", C_DIM
+        c = C_HEALTHY if v < warn else (C_WAITING if v < bad else C_FAILED)
+        return f"{v}ms", c
+
+    content.append("  stages (avg of last ", style=C_DIM)
+    content.append(f"{min(n,20)}", style="bold white")
+    content.append(" turns)\n", style=C_DIM)
+
+    rows = [
+        ("ASR", avg.get("asr_ms")),
+        ("LLM ttft", avg.get("llm_ttft_ms")),
+        ("TTS 1st sent", avg.get("tts_first_sentence_ms")),
+        ("1st audio out", avg.get("first_audio_out_ms")),
+    ]
+    for label, v in rows:
+        txt, col = ms(v)
+        content.append(f"  {label:14}", style=C_DIM)
+        content.append(f"{txt}\n", style=f"bold {col}")
+
+    tot = perf.get("avg_total_ms", 0)
+    best = perf.get("best_total_ms", 0)
+    worst = perf.get("worst_total_ms", 0)
+    tcol = C_HEALTHY if tot < 4000 else (C_WAITING if tot < 8000 else C_FAILED)
+    content.append("  total avg ", style=C_DIM)
+    content.append(f"{tot}ms", style=f"bold {tcol}")
+    content.append(f"  best {best}  worst {worst}\n", style=C_DIM)
+
+    sysinfo = perf.get("system", {})
+    if sysinfo:
+        vu = sysinfo.get("vram_used_mb", 0)
+        vf = sysinfo.get("vram_free_mb", 0)
+        vt = sysinfo.get("vram_total_mb", 1)
+        util = sysinfo.get("gpu_util_pct", 0)
+        vcol = C_HEALTHY if vf > 800 else (C_WAITING if vf > 300 else C_FAILED)
+        content.append(f"  GPU {util}% util  ", style=C_DIM)
+        content.append(f"VRAM {vu}/{vt}", style=C_DIM)
+        content.append(f"  free {vf}", style=f"bold {vcol}")
+        content.append(f"\n  RAM {sysinfo.get('ram_used_gb','?')}/{sysinfo.get('ram_total_gb','?')}GB", style=C_DIM)
+        content.append(f"  load {sysinfo.get('load_1m','?')}", style=C_DIM)
+        content.append(f"  disk {sysinfo.get('disk_free_gb','?')}GB free", style=C_DIM)
+
+    return Panel(content, title="[bold]PERF[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
 def build_dashboard():
     """Build the full dashboard layout.
 
@@ -976,12 +1033,13 @@ def build_dashboard():
     )
 
     # Center: live audio — LIVE ASR transcript is the star, then mic/wake,
-    # pipeline flow, and barge-in state.
+    # pipeline flow, barge-in state, and performance states.
     layout["center"].split_column(
         Layout(make_live_asr(), name="live_asr", size=7),
         Layout(make_mic_meter(), name="mic"),
         Layout(make_pipeline_flow(), name="flow", size=6),
         Layout(make_bargein_panel(), name="bargein"),
+        Layout(make_perf_panel(), name="perf", size=12),
     )
 
     # Right: conversation — live activity log, chat, text box, last turn.

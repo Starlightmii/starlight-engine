@@ -15,6 +15,7 @@ import time
 import json
 import logging
 import threading
+import subprocess
 import numpy as np
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -901,6 +902,78 @@ class DebugHandler(BaseHTTPRequestHandler):
                 "transcript": last_transcript,
                 "response": last_response,
                 "persona": last_persona,
+            })
+
+        elif path == "/perf":
+            # Performance states: per-stage latency from recent turns +
+            # rolling averages + system resource snapshot.
+            with EVENT_LOCK:
+                events = list(EVENT_LOG)
+            turns = []
+            for ev in events:
+                if ev.get("event") == "VoiceLoopComplete":
+                    d = ev.get("data", {})
+                    turns.append({
+                        "ts": ev.get("ts", 0),
+                        "transcript": d.get("transcript", "")[:60],
+                        "total_ms": round(d.get("latency", 0) * 1000),
+                        "stage_ms": d.get("stage_ms", {}),
+                    })
+            recent = turns[-20:]
+            # Rolling averages per stage
+            stages = ("asr_ms", "llm_ttft_ms", "tts_first_sentence_ms",
+                      "first_audio_out_ms")
+            avg = {}
+            for s in stages:
+                vals = [t["stage_ms"][s] for t in recent if s in t.get("stage_ms", {})]
+                if vals:
+                    avg[s] = round(sum(vals) / len(vals))
+            totals = [t["total_ms"] for t in recent if t["total_ms"]]
+            # System snapshot
+            sysinfo = {}
+            try:
+                import shutil
+                du = shutil.disk_usage("/")
+                sysinfo["disk_free_gb"] = round(du.free / 1024**3, 1)
+            except Exception:
+                pass
+            try:
+                with open("/proc/loadavg") as f:
+                    sysinfo["load_1m"] = float(f.read().split()[0])
+            except Exception:
+                pass
+            try:
+                with open("/proc/meminfo") as f:
+                    mi = {}
+                    for line in f:
+                        k, _, v = line.partition(":")
+                        mi[k.strip()] = int(v.strip().split()[0])
+                    sysinfo["ram_used_gb"] = round(
+                        (mi.get("MemTotal", 0) - mi.get("MemAvailable", 0)) / 1024**2, 1)
+                    sysinfo["ram_total_gb"] = round(mi.get("MemTotal", 0) / 1024**2, 1)
+            except Exception:
+                pass
+            try:
+                out = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total,utilization.gpu",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=3)
+                if out.returncode == 0:
+                    u, fr, tot, util = out.stdout.strip().split(",")
+                    sysinfo["vram_used_mb"] = int(u)
+                    sysinfo["vram_free_mb"] = int(fr)
+                    sysinfo["vram_total_mb"] = int(tot)
+                    sysinfo["gpu_util_pct"] = int(util)
+            except Exception:
+                pass
+            self._send_json(200, {
+                "turns": recent[-10:],
+                "turn_count": len(turns),
+                "avg_stage_ms": avg,
+                "avg_total_ms": round(sum(totals) / len(totals)) if totals else 0,
+                "best_total_ms": min(totals) if totals else 0,
+                "worst_total_ms": max(totals) if totals else 0,
+                "system": sysinfo,
             })
 
         else:
