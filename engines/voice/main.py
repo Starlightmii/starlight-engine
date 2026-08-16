@@ -160,6 +160,12 @@ class VoicePipeline:
         self._heard_speech = False      # set when VAD hears speech during recording
         self._presence_acked = False    # presence ack played at wake
         self._attention_lapsed = False  # attention window closed with no speech
+        # P0 (Phase 8): per-utterance ASR liveness guard. If VAD hears speech
+        # but no ASR partial arrives within 5s, the ASR stream is dead/hung →
+        # fire ASRTimeout, restart the service, and retry the turn (batch)
+        # once the service is green again.
+        self._speech_start_ts = 0.0     # when VAD first heard speech this turn
+        self._asr_timed_out = False     # guard fired → batch-retry when green
 
         # N3/pre-roll: rolling buffer of recent audio chunks so speech spoken
         # during/right-after the wake word is not lost. The wake word uses a
@@ -188,6 +194,13 @@ class VoicePipeline:
         self.vad.load()
         self.wake.load_models()
         self.verifier.load()
+
+        # P0 (Phase 8): ASR self-healing watchdog — pings :8766/health every
+        # 10s; 3 consecutive misses → systemctl restart starlight-asr.service.
+        from asr_watchdog import ASRServiceWatchdog
+        self.asr_watchdog = ASRServiceWatchdog(interval=10.0, max_misses=3,
+                                               on_event=log_event)
+        self.asr_watchdog.start()
 
         # Start mic capture
         self.capture.start()
@@ -244,7 +257,29 @@ class VoicePipeline:
                     # Track that we heard real speech (for attention window:
                     # only close-on-silence if the user actually spoke).
                     if vad_state:
+                        if not self._heard_speech:
+                            self._speech_start_ts = time.time()  # P0 guard anchor
                         self._heard_speech = True
+                        # P0 (Phase 8): ASR liveness guard — speech is flowing
+                        # but no partial has arrived within 5s → the live ASR
+                        # stream is dead/hung. Fire ASRTimeout, restart the
+                        # service, and mark for batch retry when green.
+                        if (not self._asr_timed_out
+                                and not self.live_asr.last_partial
+                                and self._speech_start_ts > 0
+                                and time.time() - self._speech_start_ts > 5.0):
+                            self._asr_timed_out = True
+                            log_event("ASRTimeout", {
+                                "speech_s": round(time.time() - self._speech_start_ts, 1),
+                                "had_partial": False,
+                            })
+                            logger.error("[PIPELINE] ASR partial timeout (5s) — restarting ASR, will batch-retry")
+                            try:
+                                self.live_asr.cancel()
+                            except Exception:
+                                pass
+                            from asr_watchdog import restart_asr_service
+                            restart_asr_service()
                     # ChatGPT-style backchannels: track user speech/pauses and
                     # drop short engagement acks ("mm-hmm") into their pauses.
                     chunk_dt = len(clean_chunk) / 16000.0
@@ -283,6 +318,8 @@ class VoicePipeline:
         self._last_wake_was_conversation = bool(data.get("conversation"))
         self._heard_speech = False      # fresh attention window
         self._attention_lapsed = False
+        self._speech_start_ts = 0.0     # P0: fresh per-utterance guard
+        self._asr_timed_out = False
         log_event("WakeDetected", {"persona": persona, "confidence": confidence})
 
         # Start command buffer with pre-roll (speech spoken during/right-after
@@ -444,12 +481,25 @@ class VoicePipeline:
                     # thread) — never in the audio loop, or mic capture stalls.
                     # Near-instant when the server already computed partials.
                     live_transcript = ""
-                    try:
-                        t_fin = time.time()
-                        live_transcript = self.live_asr.finish(timeout=6.0)
-                        logger.info(f"[PIPELINE] live ASR final in {time.time()-t_fin:.3f}s: '{live_transcript[:60]}'")
-                    except Exception as e:
-                        logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
+                    if self._asr_timed_out:
+                        # P0 (Phase 8): the live stream died mid-utterance and
+                        # we restarted the ASR service. Wait for it to come
+                        # back green, then let the voice loop batch-retry the
+                        # full buffered audio (pre_transcript="" forces the
+                        # batch transcribe path).
+                        from asr_watchdog import wait_asr_green
+                        log_event("ASRRetry", {"waiting_for_green": True})
+                        if wait_asr_green(timeout=20.0):
+                            logger.info("[PIPELINE] ASR green — batch-retrying turn")
+                        else:
+                            logger.error("[PIPELINE] ASR still down after 20s — turn will use fallback ack")
+                    else:
+                        try:
+                            t_fin = time.time()
+                            live_transcript = self.live_asr.finish(timeout=6.0)
+                            logger.info(f"[PIPELINE] live ASR final in {time.time()-t_fin:.3f}s: '{live_transcript[:60]}'")
+                        except Exception as e:
+                            logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
 
                     from voice_loop import VoiceLoop
                     loop = VoiceLoop()
