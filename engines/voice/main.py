@@ -358,28 +358,36 @@ class VoicePipeline:
         # wasted work — detect it here and skip the voice loop entirely. The
         # fallback-ack logic below still answers a REAL wake with a short ack.
         #
-        # Robust detector: count 100ms windows whose RMS exceeds the speech
-        # threshold. Real speech produces MANY consecutive above-threshold
-        # windows; ambient noise only produces isolated spikes. Require at least
-        # 5 above-threshold windows (>=0.5s of genuine speech energy).
-        # Room-calibrated: ambient floor 0.029-0.041 (56% gain), speech ~0.15,
-        # so 0.06 (1.5x ambient p90) cleanly separates them.
-        speech_windows = 0
-        if len(audio):
-            audio_f = audio.astype(np.float32) / 32768.0
-            win = 1600  # 100ms at 16kHz
-            n_win = max(1, len(audio_f) // win)
-            wins = audio_f[: n_win * win].reshape(n_win, win)
-            win_rms = np.sqrt(np.mean(wins ** 2, axis=1))
-            speech_windows = int((win_rms > 0.06).sum())
-        if speech_windows < 5:
-            logger.info(f"[PIPELINE] Quiet audio ({speech_windows} speech-windows < 5), skipping transcription")
-            self.live_asr.cancel()
-            # Real wake (not a speculative conversation auto-trigger) → ack
-            if not self._last_wake_was_conversation:
-                self._speak_fallback_ack()
-            self.post_wake = False
-            return
+        # CRITICAL GUARD (2026-08-16, phone-audio bug): if live ASR already
+        # produced ANY partial transcript, real speech is present — NEVER drop
+        # it. Phone/speaker audio is quieter than direct voice and was being
+        # killed by the energy threshold even though ASR heard it fine.
+        # The energy check is now a LAST-RESORT filter for truly silent buffers.
+        live_partial = (self.live_asr.last_partial or "").strip()
+        if live_partial:
+            logger.info(f"[PIPELINE] Live ASR heard speech ('{live_partial[:40]}'), transcribing")
+        else:
+            # Robust detector: count 100ms windows whose RMS exceeds the speech
+            # threshold. Real speech produces MANY consecutive above-threshold
+            # windows; ambient noise only produces isolated spikes. Require at
+            # least 3 above-threshold windows (>=0.3s of genuine speech energy).
+            # Threshold lowered to 0.04 (ambient p90) so quiet/phone audio passes.
+            speech_windows = 0
+            if len(audio):
+                audio_f = audio.astype(np.float32) / 32768.0
+                win = 1600  # 100ms at 16kHz
+                n_win = max(1, len(audio_f) // win)
+                wins = audio_f[: n_win * win].reshape(n_win, win)
+                win_rms = np.sqrt(np.mean(wins ** 2, axis=1))
+                speech_windows = int((win_rms > 0.04).sum())
+            if speech_windows < 3:
+                logger.info(f"[PIPELINE] Quiet audio ({speech_windows} speech-windows < 3), skipping transcription")
+                self.live_asr.cancel()
+                # Real wake (not a speculative conversation auto-trigger) → ack
+                if not self._last_wake_was_conversation:
+                    self._speak_fallback_ack()
+                self.post_wake = False
+                return
 
         # Speaker verification gate — but don't block on bad scores
         # In noisy environments, verify scores can be low. Skip rejection
