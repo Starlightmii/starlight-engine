@@ -20,6 +20,7 @@ import numpy as np
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
+import urllib.request
 
 # Add this dir to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -330,6 +331,48 @@ class VoicePipeline:
                 logger.error(f"Pipeline error: {e}", exc_info=True)
                 time.sleep(0.01)
 
+    def _predictive_preload_voice(self, persona: str):
+        """PERF FIX (2026-08-17): preload the persona's TTS voice the instant
+        the wake word fires, in a background thread.
+
+        Root cause of the ~12s turns: when the user said the wake word for a
+        persona whose voice was NOT resident in VRAM, the loop had to evict the
+        current voice + load the new one (~6-10s) AFTER ASR+LLM finished —
+        right in the critical path. LLM was fast (1.2s), TTS synth fast (0.75s);
+        the entire ~10s was the voice swap.
+
+        Fix: start the swap NOW, while ASR is still listening (ASR+LLM take
+        ~2-3s). By the time the reply is ready to speak, the voice is loaded.
+        Runs in a daemon thread so it never blocks wake handling / ASR start.
+        """
+        try:
+            from voice_loop import tts_preload, PERSONA_VOICES
+        except Exception:
+            return
+        voice = PERSONA_VOICES.get(persona)
+        if not voice:
+            return
+
+        def _worker():
+            try:
+                # Skip if already resident (cheap health check first).
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:9880/health", timeout=3) as r:
+                        h = json.loads(r.read())
+                    if voice in (h.get("voices_loaded") or []):
+                        return  # already hot — nothing to do
+                except Exception:
+                    pass  # health check failed — preload anyway
+                t0 = time.time()
+                res = tts_preload(voice)
+                logger.info(f"[PERF] predictive preload '{voice}' for persona "
+                            f"'{persona}' done in {time.time()-t0:.1f}s: {res}")
+            except Exception as e:
+                logger.warning(f"[PERF] predictive preload '{voice}' failed: {e}")
+
+        threading.Thread(target=_worker, daemon=True,
+                         name=f"preload-{voice}").start()
+
     def _on_wake(self, data: dict):
         """Handle wake word detection."""
         persona = data.get("persona", "unknown")
@@ -342,6 +385,10 @@ class VoicePipeline:
         self._speech_start_ts = 0.0     # P0: fresh per-utterance guard
         self._asr_timed_out = False
         log_event("WakeDetected", {"persona": persona, "confidence": confidence})
+
+        # PERF FIX: start loading this persona's voice NOW (background), so the
+        # VRAM voice-swap overlaps with ASR listening instead of blocking the reply.
+        self._predictive_preload_voice(persona)
 
         # Start command buffer with pre-roll (speech spoken during/right-after
         # the wake word is preserved instead of lost to the 2s detection window)
@@ -1078,6 +1125,15 @@ class DebugHandler(BaseHTTPRequestHandler):
                 return
 
             log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak})
+
+            # PERF FIX (2026-08-17): text-chat turns also block on the VRAM
+            # voice-swap if the persona's voice isn't resident. Kick off the
+            # preload NOW so it overlaps LLM generation instead of the reply.
+            if speak:
+                try:
+                    PIPELINE._predictive_preload_voice(persona)
+                except Exception as e:
+                    logger.warning(f"[PERF] chat preload failed: {e}")
 
             def _run_chat():
                 try:
