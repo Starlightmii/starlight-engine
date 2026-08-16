@@ -627,12 +627,12 @@ async def handle_resources(request):
 
 
 # ── HOLO-DECK H1: VRAM watchdog ─────────────────────────────────────────────
-# The 6GB card runs ASR (~1.6GB) + LLM (~0.8GB) + TTS voices (~1.3-1.4GB each)
-# resident. With BOTH voices loaded the total hits ~5.4GB (98% of the 5500
-# budget). When total VRAM exceeds VRAM_WATCHDOG_LIMIT, unload the
-# least-recently-used TTS voice (never the active persona's voice, never the
-# last resident voice) and publish a VramWatchdog event so the UI can warn.
-VRAM_WATCHDOG_LIMIT = 5200  # MiB — spec H1.3
+# The 6GB card runs ASR (~1.6GB) + TTS voices (~1.3-1.4GB each) resident.
+# With BOTH voices loaded the total hits ~5.2-5.4GB. Cloud LLM is now primary
+# (mode=omni, zero VRAM), so the local LLM no longer competes — raise the limit
+# so BOTH voices stay resident (fixes Zero Two's voice being evicted every 60s).
+# Local LLM only loads on-demand as offline fallback (auto-starts if cloud fails).
+VRAM_WATCHDOG_LIMIT = 5800  # MiB — both voices + ASR + synth peaks fit
 VRAM_WATCHDOG_INTERVAL = 10  # s
 _vram_watchdog_state = {"last_evict_ts": 0.0, "last_evicted": None, "events": [],
                         "last_check_mb": None, "last_check_ts": 0.0}
