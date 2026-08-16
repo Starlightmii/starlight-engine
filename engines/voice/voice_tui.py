@@ -769,11 +769,50 @@ def send_chat(text: str):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _drain_escape(fd):
+    """Consume a full escape sequence so mouse-wheel/arrow keys don't leak
+    garbage chars into the text box.
+
+    Terminals encode wheel/arrow/key events as ESC followed by a short byte
+    sequence (e.g. '\\x1b[A', '\\x1b[<64;10;5M', '\\x1b[M bXY'). We read the
+    continuation bytes non-blocking and discard the whole thing.
+    """
+    import select
+    seq = ["\x1b"]
+    # Give the terminal a moment to deliver the rest of the sequence.
+    for _ in range(6):
+        r, _, _ = select.select([fd], [], [], 0.02)
+        if not r:
+            if len(seq) > 1:
+                break  # sequence complete (nothing more arriving)
+            continue
+        try:
+            ch = os.read(fd, 1)
+        except OSError:
+            break
+        if not ch:
+            break
+        seq.append(ch.decode("utf-8", "ignore"))
+        last = seq[-1]
+        # CSI (ESC [ ...) terminates on a final byte 0x40–0x7E.
+        if len(seq) >= 2 and seq[1] == "[" and "@" <= last <= "~":
+            break
+        # SS3 (ESC O X) is exactly 3 bytes.
+        if len(seq) >= 2 and seq[1] == "O" and len(seq) == 3:
+            break
+        # Mouse X10 (ESC [ M) is exactly 6 bytes.
+        if len(seq) >= 3 and seq[1] == "[" and seq[2] == "M" and len(seq) == 6:
+            break
+    return "".join(seq)
+
+
 def _input_thread():
     """Raw-mode stdin reader: type to fill the text box, Enter to send.
 
     Keys: printable chars append; Backspace deletes; Tab toggles persona;
     Enter sends; Ctrl+C raises KeyboardInterrupt (caught by main loop).
+    Mouse-wheel / arrow-key escape sequences are consumed and ignored so they
+    never appear as junk characters in the input buffer.
     """
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
@@ -783,6 +822,10 @@ def _input_thread():
             ch = sys.stdin.read(1)
             if not ch:
                 time.sleep(0.05)
+                continue
+            if ch == "\x1b":
+                # Escape sequence (mouse wheel, arrows, fn keys) — eat it whole.
+                _drain_escape(fd)
                 continue
             if ch == "\r" or ch == "\n":
                 text = CHAT["buffer"].strip()
@@ -815,14 +858,35 @@ def _input_thread():
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+def _chat_fit_count():
+    """How many chat messages fit in the CHAT panel given the terminal height.
+
+    The right column is split: events (variable) / chat (variable) /
+    textbox (5) / last_result (8). We estimate the chat panel's inner height
+    and cap the message count so the NEWEST messages are always visible.
+    (Rich crops overflow from the BOTTOM, so showing too many would hide the
+    latest replies — the exact bug we're fixing.)
+    """
+    try:
+        height = console.size.height
+    except Exception:
+        height = 30
+    # header(3) + footer(1) + textbox(5) + last_result(8) are fixed.
+    # events takes ~12 lines; the rest goes to chat. Subtract 2 for the panel
+    # border, and assume ~1 line per message (long ones wrap, so keep a margin).
+    available = height - 3 - 1 - 5 - 8 - 12 - 2
+    return max(3, min(available, 14))
+
+
 def make_chat_panel():
-    """Scrolling chat log of typed messages + replies."""
+    """Scrolling chat log of typed messages + replies (newest always visible)."""
     content = Text()
     if not CHAT["log"]:
         content.append("  Type below to talk — she replies here", style=C_DIM)
         content.append("\n  (and speaks aloud unless muted with /q)", style=C_DIM)
     else:
-        for who, text in list(CHAT["log"])[-14:]:
+        n = _chat_fit_count()
+        for who, text in list(CHAT["log"])[-n:]:
             if who == "you":
                 content.append("  you  ", style=f"bold {C_ACCENT}")
             elif who == "!":

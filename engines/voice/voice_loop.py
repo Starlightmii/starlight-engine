@@ -701,19 +701,27 @@ def _kokoro_emergency(text: str, voice: str) -> dict:
         return {"status": "error", "voice": voice, "error": f"both engines down: {e}"}
 
 
-def tts_begin_turn() -> int:
+def tts_begin_turn() -> "int | None":
     """Start a new TTS turn: flush queued audio from any previous turn and get
     a turn id. All /say calls this turn carry the id; if a newer turn begins
-    (barge-in), the server discards this turn's remaining sentences."""
+    (barge-in), the server discards this turn's remaining sentences.
+
+    Returns None on failure — NOT 0. A turn_id of 0 would fail the server's
+    stale-turn gate (current turn is always >= 1 after the first reply) and
+    silently discard EVERY sentence of the reply. None bypasses the gate
+    entirely (ungated playback), so a /begin_turn hiccup degrades gracefully
+    instead of muting the whole response.
+    """
     try:
         req = urllib.request.Request(
             f"{TTS_BASE}/begin_turn", data=b"{}",
             headers={"Content-Type": "application/json"}, method="POST",
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
-            return int(json.loads(resp.read()).get("turn_id", 0))
+            tid = json.loads(resp.read()).get("turn_id")
+            return int(tid) if tid is not None else None
     except Exception:
-        return 0  # server without turn support → ungated (backward compatible)
+        return None  # ungated (backward compatible) — never return 0
 
 
 def tts_wait_done(timeout: float = 60.0) -> bool:
@@ -739,12 +747,16 @@ def tts_wait_done(timeout: float = 60.0) -> bool:
     return False
 
 
-def tts_turn_aborted(turn_id: int) -> bool:
+def tts_turn_aborted(turn_id: "int | None") -> bool:
     """Check whether our turn was invalidated (user barged in → /stop bumped it).
 
     Streaming threads poll this between sentences so an interrupted reply stops
     generating/sending immediately instead of wasting GPU and leaking tail audio.
-    Returns False on any error (fail-open: keep speaking if we can't tell)."""
+    Returns False on any error (fail-open: keep speaking if we can't tell).
+    turn_id=None means the turn is ungated — never aborted.
+    """
+    if turn_id is None:
+        return False
     try:
         req = urllib.request.Request(f"{TTS_BASE}/turn", method="GET")
         with urllib.request.urlopen(req, timeout=2) as resp:
@@ -763,40 +775,53 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
     turn_id: gates this sentence to the current turn (stale → discarded).
     seq: sentence index within the turn — the TTS server's reorder buffer uses
          it to play parallel-synthesized sentences in the right order.
+
+    Retries transient failures (HTTP 5xx, timeouts, connection resets) up to
+    3× with short backoff so a momentary GPU/VRAM hiccup doesn't silently drop
+    a sentence (the "sometimes misses speech" bug).
     """
-    payload = json.dumps({"text": text, "voice": voice, "streaming_mode": False,
-                          "play": True, "turn_id": turn_id, "seq": seq}).encode()
-    req = urllib.request.Request(
-        f"{TTS_BASE}/say",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+    def _post(payload_bytes: bytes, timeout: float = 30):
+        req = urllib.request.Request(
+            f"{TTS_BASE}/say",
+            data=payload_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        logger.warning(f"[TTS] /say {voice} failed (HTTP {e.code}), trying qiqi fallback")
-        # Voice swap OOM on 6GB GPU — fallback to qiqi
-        if voice != "qiqi":
-            payload_fb = json.dumps({"text": text, "voice": "qiqi", "streaming_mode": False,
-                                     "play": True, "turn_id": turn_id, "seq": seq}).encode()
-            req_fb = urllib.request.Request(
-                f"{TTS_BASE}/say",
-                data=payload_fb,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req_fb, timeout=30) as resp:
-                    return json.loads(resp.read())
-            except Exception:
-                pass
-        return {"status": "error", "voice": voice, "error": str(e)}
-    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
-        # T6: :9880 unreachable (server down/crashed) — Kokoro emergency only
-        logger.warning(f"[TTS] GPT-SoVITS :9880 unreachable ({e}) — Kokoro emergency fallback")
-        return _kokoro_emergency(text, voice)
+
+    def _payload(v: str) -> bytes:
+        return json.dumps({"text": text, "voice": v, "streaming_mode": False,
+                           "play": True, "turn_id": turn_id, "seq": seq}).encode()
+
+    last_err = None
+    for attempt in range(3):
+        try:
+            return _post(_payload(voice))
+        except urllib.error.HTTPError as e:
+            last_err = e
+            # 5xx = transient server-side hiccup → retry. 4xx = bad request → don't.
+            if 500 <= e.code < 600 and attempt < 2:
+                logger.warning(f"[TTS] /say {voice} HTTP {e.code} (attempt {attempt+1}/3), retrying")
+                time.sleep(0.3 * (attempt + 1))
+                continue
+            logger.warning(f"[TTS] /say {voice} failed (HTTP {e.code}), trying qiqi fallback")
+            if voice != "qiqi":
+                try:
+                    return _post(_payload("qiqi"))
+                except Exception:
+                    pass
+            return {"status": "error", "voice": voice, "error": str(e)}
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            last_err = e
+            if attempt < 2:
+                logger.warning(f"[TTS] /say {voice} transient error ({e}), retry {attempt+1}/3")
+                time.sleep(0.3 * (attempt + 1))
+                continue
+            # :9880 unreachable after retries — Kokoro emergency only
+            logger.warning(f"[TTS] GPT-SoVITS :9880 unreachable ({e}) — Kokoro emergency fallback")
+            return _kokoro_emergency(text, voice)
+    return {"status": "error", "voice": voice, "error": str(last_err)}
 
 
 def tts_preload(voice: str) -> dict:
