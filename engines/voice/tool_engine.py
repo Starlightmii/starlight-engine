@@ -26,6 +26,7 @@ import shutil
 import socket
 import random
 import logging
+import threading
 import subprocess
 import urllib.request
 import urllib.parse
@@ -306,7 +307,7 @@ def tool_ping(args=""):
 
 
 def tool_weather(args=""):
-    city = args.strip() or "Jaipur"
+    city = re.sub(r"^(in |for |at |the weather in |weather in |whats the weather in |what's the weather in )", "", args.strip(), flags=re.I).strip() or "Jaipur"
     rc, out = _run(f"curl -sf --max-time 8 'https://wttr.in/{urllib.parse.quote(city)}?format=%C,+%t,+humidity+%h,+wind+%w'")
     if out:
         return _speakable(f"In {city}: {out}")
@@ -489,6 +490,464 @@ def tool_random(args=""):
     return f"Your number is {random.randint(1, 100)}."
 
 
+# ── LOCATION ─────────────────────────────────────────────────────────────────
+
+def tool_location(args=""):
+    """Where am I — IP geolocation + wifi SSID."""
+    rc, out = _run("curl -sf --max-time 6 'http://ip-api.com/json/?fields=city,regionName,country,isp,lat,lon'", timeout=8)
+    parts = []
+    if rc == 0 and out:
+        try:
+            d = json.loads(out)
+            loc = ", ".join(x for x in [d.get("city"), d.get("regionName"), d.get("country")] if x)
+            if loc:
+                parts.append(f"You appear to be in {loc}")
+            if d.get("isp"):
+                parts.append(f"on {d['isp']}")
+        except Exception:
+            pass
+    rc2, ssid = _run("nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1==\"yes\"{print $2; exit}'")
+    if ssid:
+        parts.append(f"connected to wifi {ssid}")
+    return ". ".join(parts) + "." if parts else "Couldn't determine your location right now."
+
+
+# ── SPOTIFY / MUSIC CONTROL ──────────────────────────────────────────────────
+
+SPOTIFY_TOGGLE = os.path.expanduser("~/user_scripts/spotify/spotify_toggle.sh")
+
+
+def _spotify_running():
+    rc, out = _run("playerctl --player=spotify status 2>/dev/null")
+    return rc == 0 and out in ("Playing", "Paused")
+
+
+def tool_spotify_open(args=""):
+    """Open/launch Spotify."""
+    if _spotify_running():
+        return "Spotify is already open."
+    if os.path.exists(SPOTIFY_TOGGLE):
+        _run(f"bash {SPOTIFY_TOGGLE}", timeout=6)
+    else:
+        _run("spotify >/dev/null 2>&1 &", timeout=3)
+    return "Opening Spotify for you."
+
+
+def tool_spotify_play(args=""):
+    """Play a song/artist/playlist by search query."""
+    q = re.sub(r"^(play me |play song |play music |play |put on |play some )", "", args.strip(), flags=re.I).strip()
+    if not q:
+        # No query — just resume playback
+        _run("playerctl --player=spotify play 2>/dev/null")
+        return "Playing."
+    if not _spotify_running():
+        if os.path.exists(SPOTIFY_TOGGLE):
+            _run(f"bash {SPOTIFY_TOGGLE}", timeout=6)
+            time.sleep(5)
+    uri = "spotify:search:" + urllib.parse.quote(q.replace(" ", "+"))
+    _run(f"playerctl --player=spotify open '{uri}' 2>/dev/null", timeout=8)
+    time.sleep(2)
+    _run("playerctl --player=spotify play 2>/dev/null")
+    return f"Playing {q} on Spotify."
+
+
+def tool_spotify_pause(args=""):
+    _run("playerctl --player=spotify pause 2>/dev/null")
+    return "Paused."
+
+
+def tool_spotify_resume(args=""):
+    _run("playerctl --player=spotify play 2>/dev/null")
+    return "Resuming playback."
+
+
+def tool_spotify_next(args=""):
+    _run("playerctl --player=spotify next 2>/dev/null")
+    return "Next track."
+
+
+def tool_spotify_prev(args=""):
+    _run("playerctl --player=spotify previous 2>/dev/null")
+    return "Previous track."
+
+
+def tool_spotify_shuffle(args=""):
+    a = args.lower()
+    state = "off" if ("off" in a or "disable" in a) else "on"
+    _run(f"playerctl --player=spotify shuffle {state} 2>/dev/null")
+    return f"Shuffle turned {state}."
+
+
+# ── FILE TASKS ───────────────────────────────────────────────────────────────
+
+def _expand(p):
+    return os.path.expanduser(p.strip().strip("'\""))
+
+
+def tool_open_path(args=""):
+    """Open a file/folder/URL with the default app (xdg-open)."""
+    p = _expand(args)
+    if not p:
+        return "Which file should I open?"
+    if not re.match(r"^https?://", p) and not os.path.exists(p):
+        return f"I can't find {p}."
+    subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return f"Opening {os.path.basename(p) or p}."
+
+
+def _parse_src_dst(args):
+    m = re.match(r"(.+?)\s+(?:to|into|in)\s+(.+)", args.strip(), flags=re.I)
+    if not m:
+        return None, None
+    return _expand(m.group(1)), _expand(m.group(2))
+
+
+def tool_copy_file(args=""):
+    src, dst = _parse_src_dst(args)
+    if not src or not dst:
+        return "Tell me what to copy where, like: copy a.txt to backup folder."
+    if not os.path.exists(src):
+        return f"I can't find {src}."
+    try:
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+        return f"Copied {os.path.basename(src)} to {dst}."
+    except Exception as e:
+        return f"Copy failed: {e}"
+
+
+def tool_move_file(args=""):
+    src, dst = _parse_src_dst(args)
+    if not src or not dst:
+        return "Tell me what to move where."
+    if not os.path.exists(src):
+        return f"I can't find {src}."
+    try:
+        shutil.move(src, dst)
+        return f"Moved {os.path.basename(src)} to {dst}."
+    except Exception as e:
+        return f"Move failed: {e}"
+
+
+def tool_rename_file(args=""):
+    src, dst = _parse_src_dst(args)
+    if not src or not dst:
+        return "Tell me what to rename and the new name."
+    if not os.path.exists(src):
+        return f"I can't find {src}."
+    try:
+        os.rename(src, dst if os.sep in dst else os.path.join(os.path.dirname(src) or ".", dst))
+        return f"Renamed to {os.path.basename(dst)}."
+    except Exception as e:
+        return f"Rename failed: {e}"
+
+
+def tool_delete_file(args=""):
+    """Delete a file — moves to TRASH (recoverable), never hard-deletes."""
+    p = _expand(args)
+    if not p:
+        return "Which file should I send to the trash?"
+    if not os.path.exists(p):
+        return f"I can't find {p}."
+    rc, out = _run(f"gio trash '{p}' 2>&1", timeout=10)
+    if rc == 0:
+        return f"Sent {os.path.basename(p)} to the trash. You can restore it if you change your mind."
+    return f"Couldn't trash it: {out[:80]}"
+
+
+def tool_make_dir(args=""):
+    p = _expand(args)
+    if not p:
+        return "What should I name the folder?"
+    try:
+        os.makedirs(p, exist_ok=True)
+        return f"Folder created: {p}."
+    except Exception as e:
+        return f"Couldn't create it: {e}"
+
+
+# ── SYSTEM TASKS ─────────────────────────────────────────────────────────────
+
+def tool_volume(args=""):
+    """Get/set system volume. 'volume', 'volume 40', 'turn it up/down', 'mute'."""
+    a = args.strip().lower()
+    if "mute" in a:
+        _run("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle")
+        return "Toggled mute."
+    m = re.search(r"(\d{1,3})", a)
+    if m:
+        pct = max(0, min(100, int(m.group(1))))
+        _run(f"wpctl set-volume @DEFAULT_AUDIO_SINK@ {pct}%")
+        return f"Volume set to {pct} percent."
+    if "up" in a or "louder" in a or "increase" in a:
+        _run("wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%+")
+        return "Volume up."
+    if "down" in a or "quieter" in a or "lower" in a or "decrease" in a:
+        _run("wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%-")
+        return "Volume down."
+    rc, out = _run("wpctl get-volume @DEFAULT_AUDIO_SINK@")
+    m = re.search(r"([\d.]+)", out or "")
+    if m:
+        return f"Volume is at {round(float(m.group(1)) * 100)} percent."
+    return "Couldn't read the volume."
+
+
+def tool_brightness(args=""):
+    a = args.strip().lower()
+    m = re.search(r"(\d{1,3})", a)
+    if m:
+        pct = max(5, min(100, int(m.group(1))))
+        _run(f"brightnessctl set {pct}%")
+        return f"Brightness set to {pct} percent."
+    if "up" in a or "brighter" in a or "increase" in a:
+        _run("brightnessctl set +10%")
+        return "Brightness up."
+    if "down" in a or "dimmer" in a or "darker" in a or "lower" in a or "decrease" in a:
+        _run("brightnessctl set 10%-")
+        return "Brightness down."
+    rc, out = _run("brightnessctl get")
+    rc2, mx = _run("brightnessctl max")
+    try:
+        return f"Brightness is at {round(int(out) / int(mx) * 100)} percent."
+    except Exception:
+        return "Couldn't read brightness."
+
+
+def tool_screenshot(args=""):
+    shot_dir = os.path.expanduser("~/Pictures/Screenshots")
+    os.makedirs(shot_dir, exist_ok=True)
+    path = os.path.join(shot_dir, f"screenshot-{datetime.now():%Y%m%d_%H%M%S}.png")
+    rc, out = _run(f"grim '{path}' 2>&1", timeout=10)
+    if rc == 0 and os.path.exists(path):
+        return f"Screenshot saved to {path}."
+    return f"Screenshot failed: {out[:80]}"
+
+
+def tool_lock(args=""):
+    subprocess.Popen(["hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return "Locking the screen."
+
+
+def tool_shutdown(args=""):
+    """Shutdown/restart — requires the word 'confirm' to actually do it."""
+    a = args.lower()
+    restart = any(w in a for w in ("restart", "reboot"))
+    action = "restart" if restart else "shut down"
+    if "confirm" not in a:
+        return f"If you're sure you want to {action}, say it again with the word confirm."
+    if restart:
+        _run("shutdown -r +1 'Starlight is restarting the PC in one minute'", timeout=5)
+        return "Restarting in one minute. Say cancel shutdown to abort."
+    _run("shutdown -h +1 'Starlight is shutting down in one minute'", timeout=5)
+    return "Shutting down in one minute. Say cancel shutdown to abort."
+
+
+def tool_cancel_shutdown(args=""):
+    rc, out = _run("shutdown -c 2>&1", timeout=5)
+    return "Shutdown cancelled." if rc == 0 else f"Nothing to cancel: {out[:60]}"
+
+
+def tool_wifi(args=""):
+    rc, out = _run("nmcli -t -f active,ssid,signal dev wifi 2>/dev/null | awk -F: '$1==\"yes\"{print $2\" at \"$3\"%\"; exit}'")
+    if out:
+        return f"You're on wifi: {out}."
+    rc2, out2 = _run("nmcli -t -f GENERAL.STATE device show 2>/dev/null | head -1")
+    return "You don't seem to be on wifi right now."
+
+
+# ── WEB: OPEN / SEARCH ───────────────────────────────────────────────────────
+
+_KNOWN_SITES = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "twitter": "https://twitter.com",
+    "x": "https://x.com",
+    "reddit": "https://www.reddit.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "chatgpt": "https://chatgpt.com",
+    "claude": "https://claude.ai",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+    "linkedin": "https://www.linkedin.com",
+    "amazon": "https://www.amazon.in",
+    "flipkart": "https://www.flipkart.com",
+    "netflix": "https://www.netflix.com",
+    "spotify web": "https://open.spotify.com",
+    "hacker news": "https://news.ycombinator.com",
+    "stack overflow": "https://stackoverflow.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "maps": "https://maps.google.com",
+}
+
+_SITE_SEARCH_URL = {
+    "youtube": "https://www.youtube.com/results?search_query={q}",
+    "google": "https://www.google.com/search?q={q}",
+    "wikipedia": "https://en.wikipedia.org/w/index.php?search={q}",
+    "github": "https://github.com/search?q={q}",
+    "reddit": "https://www.reddit.com/search/?q={q}",
+    "amazon": "https://www.amazon.in/s?k={q}",
+    "flipkart": "https://www.flipkart.com/search?q={q}",
+    "twitter": "https://twitter.com/search?q={q}",
+    "x": "https://x.com/search?q={q}",
+}
+
+
+def tool_open_website(args=""):
+    """Open a website by name or URL in the browser."""
+    a = args.strip().lower().rstrip(".")
+    a = re.sub(r"^(open |the |website |site |go to |take me to )+", "", a).strip()
+    if not a:
+        return "Which website should I open?"
+    if re.match(r"^https?://", a):
+        url = a
+    elif re.match(r"^[\w-]+(\.[\w-]+)+", a):
+        url = "https://" + a
+    elif a in _KNOWN_SITES:
+        url = _KNOWN_SITES[a]
+    else:
+        for name, url_ in _KNOWN_SITES.items():
+            if name in a or a in name:
+                url = url_
+                break
+        else:
+            url = "https://www.google.com/search?q=" + urllib.parse.quote(a)
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return f"Opening {a} in your browser."
+
+
+def tool_search_on_site(args=""):
+    """'search X on youtube' — opens the site's own search page."""
+    a = args.strip()
+    m = re.search(r"(?:search |look up |find )?(.+?)\s+on\s+(youtube|google|wikipedia|github|reddit|amazon|flipkart|twitter|x)(?:\s|$|\.|\?)", a, flags=re.I)
+    if not m:
+        return None
+    q, site = m.group(1).strip(), m.group(2).lower()
+    q = re.sub(r"^(search for |search |for )", "", q, flags=re.I).strip()
+    if not q:
+        return f"What should I search on {site}?"
+    url = _SITE_SEARCH_URL[site].format(q=urllib.parse.quote(q))
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return f"Searching {q} on {site} — opened in your browser."
+
+
+def tool_web_search(args=""):
+    """Web search via DuckDuckGo lite — speaks top results."""
+    q = re.sub(r"^(search for |search the web for |web search |look up |search )", "", args.strip(), flags=re.I).strip()
+    if not q:
+        return "What should I search for?"
+    rc, html = _run(f"curl -s --max-time 8 'https://lite.duckduckgo.com/lite/?q={urllib.parse.quote(q)}' -H 'User-Agent: Mozilla/5.0'", timeout=12)
+    titles = re.findall(r"class='result-link'>([^<]+)", html or "")
+    titles = [re.sub(r"&#x27;", "'", t).strip() for t in titles if t.strip()][:3]
+    if not titles:
+        return f"I couldn't find results for {q}."
+    extra = f" Also: {titles[1]}." if len(titles) > 1 else ""
+    return _speakable(f"Here's what I found for {q}. {titles[0]}.{extra}")
+
+
+# ── AGENT DELEGATION (Hermes / Pi / Prime) ───────────────────────────────────
+# Complex or creative tasks ("make a webpage of love", "write a script", ...)
+# get handed to a real coding agent running one-shot in the background.
+# The reply comes back INSTANTLY ("on it…") and Starlight speaks up when the
+# agent finishes.
+
+AGENT_OUTPUT_DIR = os.path.expanduser("~/Projects/agent-output")
+AGENT_BINS = {
+    "hermes": os.path.expanduser("~/.hermes/hermes-agent/venv/bin/hermes"),
+    "pi": os.path.expanduser("~/.npm-global/bin/pi"),
+    "prime": os.path.expanduser("~/.npm-global/bin/prime-agent"),
+}
+
+
+def _pick_agent(text):
+    low = text.lower()
+    if re.search(r"\b(?:ask|use|tell)\s+pi\b|\bpi agent\b", low):
+        return "pi"
+    if "prime" in low:
+        return "prime"
+    return "hermes"
+
+
+def _agent_announce(text):
+    """Speak an agent-completion notice via TTS (fire-and-forget)."""
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:9880/say",
+            data=json.dumps({"text": text, "play": True}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=15)
+    except Exception as e:
+        logger.warning(f"[AGENT] announce failed: {e}")
+
+
+def _agent_watch(agent, task, proc, outfile):
+    """Background watcher: wait for the agent, save output, speak the result."""
+    try:
+        out, _ = proc.communicate(timeout=15 * 60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _agent_announce(f"Starlight, the {agent} task timed out after fifteen minutes.")
+        return
+    out = (out or "").strip()
+    try:
+        with open(outfile, "w") as f:
+            f.write(f"# Agent task ({agent})\n# Requested: {task}\n# Finished: {datetime.now():%Y-%m-%d %H:%M}\n\n{out}\n")
+    except Exception:
+        pass
+    if proc.returncode == 0 and out:
+        tail = out[-300:].strip().split("\n")
+        summary = next((ln.strip() for ln in reversed(tail) if ln.strip()), "")[:160]
+        _agent_announce(f"Starlight, {agent} finished your task. {summary} The full output is saved to {outfile}")
+        logger.info(f"[AGENT] {agent} done -> {outfile}")
+    else:
+        _agent_announce(f"Starlight, {agent} couldn't finish that task. Check {outfile} for details.")
+        logger.warning(f"[AGENT] {agent} failed rc={proc.returncode}")
+
+
+def tool_agent(args=""):
+    """Delegate a complex/creative task to Hermes, Pi, or Prime Agent."""
+    task = args.strip()
+    task = re.sub(r"^(ask hermes to |ask pi to |ask prime to |ask prime agent to |"
+                  r"use hermes to |use pi to |use prime to |delegate |hand this to \w+ ?[:,-]? ?)",
+                  "", task, flags=re.I).strip()
+    if not task:
+        return "What task should I hand to the agents?"
+    agent = _pick_agent(args)
+    binpath = AGENT_BINS[agent]
+    if not os.path.exists(binpath):
+        return f"The {agent} agent isn't installed."
+    os.makedirs(AGENT_OUTPUT_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    outfile = os.path.join(AGENT_OUTPUT_DIR, f"{agent}_{stamp}.md")
+    full_task = (f"Task from Starlight (voice request): {task}\n"
+                 f"Save any final artifacts (files, pages, scripts) under {AGENT_OUTPUT_DIR}/ "
+                 f"with clear filenames. When done, summarize in one short paragraph.")
+    if agent == "hermes":
+        # Use the omni-router custom provider (the config default is a local
+        # llama.cpp server that may not be running → connection errors).
+        cmd = [binpath, "-z", full_task,
+               "--provider", "custom:Local (localhost:20128)",
+               "-m", "auto/best-coding",
+               "-t", "terminal,file,web",
+               "--accept-hooks", "--yolo", "--in", AGENT_OUTPUT_DIR]
+    elif agent == "pi":
+        cmd = [binpath, "-p", full_task]
+    else:
+        cmd = [binpath, "-p", full_task, "--cwd", AGENT_OUTPUT_DIR]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, cwd=AGENT_OUTPUT_DIR)
+    except Exception as e:
+        return f"Couldn't start {agent}: {e}"
+    threading.Thread(target=_agent_watch, args=(agent, task, proc, outfile), daemon=True).start()
+    logger.info(f"[AGENT] delegated to {agent}: {task[:80]} -> {outfile}")
+    return (f"On it. I've handed this to {agent}. It may take a few minutes — "
+            f"I'll speak up when it's done, and save everything to the agent output folder.")
+
+
 # ── REGISTRY ─────────────────────────────────────────────────────────────────
 
 TOOLS = {
@@ -519,6 +978,32 @@ TOOLS = {
     "reminder":   (tool_reminder, "set/list reminders", ["remind me", "reminder", "set a timer", "timer for"]),
     "playing":    (tool_now_playing, "what's playing on Spotify", ["what's playing", "whats playing", "what song", "now playing"]),
     "random":     (tool_random, "dice/coin/random number", ["roll a", "flip a coin", "random number", "pick a number"]),
+    # ── NEW (2026-08-17): location, spotify control, files, system, web, agents ──
+    "location":   (tool_location, "where am I (IP + wifi)", ["where am i", "my location", "where are we", "what's my location", "whats my location"]),
+    "spotify_open":   (tool_spotify_open, "open Spotify", ["open spotify", "launch spotify", "start spotify"]),
+    "spotify_play":   (tool_spotify_play, "play a song on Spotify", ["play ", "put on ", "play some ", "play me ", "play song ", "play music "]),
+    "spotify_pause":  (tool_spotify_pause, "pause music", ["pause the music", "pause music", "pause it", "pause the song"]),
+    "spotify_resume": (tool_spotify_resume, "resume music", ["resume the music", "resume music", "resume playing", "continue the music", "unpause"]),
+    "spotify_next":   (tool_spotify_next, "next song", ["next song", "next track", "skip this", "skip the song", "play next"]),
+    "spotify_prev":   (tool_spotify_prev, "previous song", ["previous song", "previous track", "last song", "go back a song", "play previous"]),
+    "spotify_shuffle":(tool_spotify_shuffle, "toggle shuffle", ["shuffle on", "shuffle off", "turn on shuffle", "turn off shuffle", "enable shuffle", "disable shuffle"]),
+    "open_path":  (tool_open_path, "open a file/folder", ["open the file", "open the folder", "open this file", "open this folder"]),
+    "copy_file":  (tool_copy_file, "copy a file", ["copy ", "copy the file", "copy this"]),
+    "move_file":  (tool_move_file, "move a file", ["move ", "move the file", "move this"]),
+    "rename_file":(tool_rename_file, "rename a file", ["rename ", "rename the file", "rename this"]),
+    "delete_file":(tool_delete_file, "trash a file (recoverable)", ["delete ", "trash ", "remove the file", "delete the file", "delete this file"]),
+    "make_dir":   (tool_make_dir, "create a folder", ["create folder", "make folder", "new folder", "create a folder", "make a folder", "create directory"]),
+    "volume":     (tool_volume, "get/set volume", ["volume", "turn it up", "turn it down", "louder", "quieter", "mute", "unmute", "sound up", "sound down"]),
+    "brightness": (tool_brightness, "get/set brightness", ["brightness", "brighter", "dimmer", "darker", "screen brighter", "screen dimmer"]),
+    "screenshot": (tool_screenshot, "take a screenshot", ["screenshot", "take a screenshot", "screen shot", "capture the screen"]),
+    "lock":       (tool_lock, "lock the screen", ["lock the screen", "lock screen", "lock my screen", "lock the pc", "lock computer"]),
+    "shutdown":   (tool_shutdown, "shutdown/restart (needs 'confirm')", ["shut down", "shutdown", "restart the pc", "restart the computer", "reboot", "turn off the pc", "power off"]),
+    "cancel_shutdown": (tool_cancel_shutdown, "cancel a pending shutdown", ["cancel shutdown", "cancel the shutdown", "abort shutdown", "don't shut down", "dont shut down"]),
+    "wifi":       (tool_wifi, "wifi status", ["wifi", "wi fi", "what wifi", "which wifi", "am i connected", "wifi status", "network status"]),
+    "open_website": (tool_open_website, "open a website", ["open youtube", "open google", "open github", "open gmail", "open twitter", "open reddit", "open wikipedia", "open instagram", "open facebook", "open linkedin", "open amazon", "open flipkart", "open netflix", "open whatsapp", "open maps", "open hacker news", "open stack overflow", "open chatgpt", "open claude", "open the website", "open website", "go to youtube", "go to google", "take me to"]),
+    "search_on_site": (tool_search_on_site, "search X on a site", [" on youtube", " on google", " on wikipedia", " on github", " on reddit", " on amazon", " on flipkart", " on twitter"]),
+    "web_search": (tool_web_search, "search the web", ["search for ", "search the web", "web search", "look up ", "google ", "search online"]),
+    "agent":      (tool_agent, "delegate a task to Hermes/Pi/Prime", ["ask hermes", "ask pi", "ask prime", "use hermes", "use pi", "use prime", "make a webpage", "make a web page", "create a webpage", "create a web page", "build a webpage", "build a web page", "make a website", "create a website", "build a website", "write a script", "write a program", "write code", "make an app", "create an app", "build an app", "make a game", "create a game", "write a python", "make a html", "create a html", "delegate this", "hand this to"]),
 }
 
 
@@ -534,30 +1019,37 @@ def run_tool(text):
         return None
     low = text.lower()
 
-    # 1) Trigger-phrase matching first (longest trigger wins) — so "time in
-    #    tokyo" hits timezone, not the bare "time" tool.
-    best = None
-    best_len = 0
+    # 1) Trigger-phrase matching (longest trigger wins). If the matched handler
+    #    DECLINES (returns None — e.g. calc on a non-math phrase), fall through
+    #    to the next-best trigger instead of giving up entirely.
+    candidates = []  # (trigger_len, name, handler, trig)
     for name, (handler, _, triggers) in TOOLS.items():
         for trig in triggers:
-            if trig in low and len(trig) > best_len:
-                best, best_len = (name, handler, trig), len(trig)
-    if best:
-        name, handler, trig = best
-        # Args = text after the trigger (for tools that take them). If the
-        # trigger consumed the whole phrase (e.g. "flip a coin"), fall back to
-        # the full text so handlers still see the keywords they need.
-        idx = low.find(trig)
-        args = text[idx + len(trig):].strip() or text
+            if trig in low:
+                candidates.append((len(trig), name, handler, trig))
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    seen = set()
+    # Tools whose trigger phrase is PART OF the task and must be kept in args
+    # (e.g. "make a webpage of love" — the agent needs the whole sentence).
+    FULL_TEXT_TOOLS = {"agent"}
+    for _, name, handler, trig in candidates:
+        if name in seen:
+            continue
+        seen.add(name)
+        if name in FULL_TEXT_TOOLS:
+            args = text
+        else:
+            idx = low.find(trig)
+            args = text[idx + len(trig):].strip() or text
         try:
             reply = handler(args)
-            if reply is None:  # handler declined (e.g. calc pass-through)
-                return None
+            if reply is None:  # handler declined — try the next candidate
+                continue
             logger.info(f"[TOOLS] {name} -> {reply[:60]!r}")
             return _speakable(reply)
         except Exception as e:
             logger.warning(f"[TOOLS] {name} failed: {e}")
-            return None
+            continue
 
     # 2) Direct tool-name invocation: "time", "weather jaipur", "read ~/x.md"
     first = low.split()[0] if low.split() else ""
