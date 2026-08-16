@@ -22,6 +22,7 @@ import EmotionPanel from "./hud/EmotionPanel";
 import ViewportFrame from "./hud/ViewportFrame";
 import Reticle from "./hud/Reticle";
 import HelpOverlay from "./hud/HelpOverlay";
+import OfflineBanner from "./hud/OfflineBanner";
 import HoloCanvas from "./three/HoloCanvas";
 import WakeFlash from "./three/WakeFlash";
 import AsciiAvatar from "./ascii/AsciiAvatar";
@@ -189,6 +190,7 @@ export default function App() {
       <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <MemoryPanel open={memoryOpen} onClose={() => setMemoryOpen(false)} />
       {helpOpen && <HelpOverlay onClose={() => setHelpOpen(false)} />}
+      <OfflineBanner />
       <div className="scanlines" />
       <div className="vignette" />
     </div>
