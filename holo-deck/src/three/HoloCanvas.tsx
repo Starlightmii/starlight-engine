@@ -145,6 +145,50 @@ function FrameloopGovernor() {
   return null;
 }
 
+/**
+ * DPR governor (§0.3 "degrade automatically if over budget").
+ * The auto-ASCII switch is the last resort (GPU>85% for 10s); this is the
+ * middle gear: under sustained load (util>70% for 5s) drop pixel ratio
+ * 1.5→1.0 (~55% fewer fragments), recover when cool (<50% for 5s).
+ */
+function DprGovernor() {
+  const setDpr = useThree((s) => s.setDpr);
+  const hotSince = useRef<number | null>(null);
+  const coolSince = useRef<number | null>(null);
+  const low = useRef(false);
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__holoDpr = "1.5";
+    const iv = setInterval(() => {
+      const util = useEngine.getState().resources?.gpu?.util ?? 0;
+      const now = Date.now();
+      if (util > 70) {
+        hotSince.current ??= now;
+        coolSince.current = null;
+        if (!low.current && now - hotSince.current > 5000) {
+          low.current = true;
+          setDpr(1);
+          (window as unknown as Record<string, unknown>).__holoDpr = "1.0";
+        }
+      } else if (util < 50) {
+        coolSince.current ??= now;
+        hotSince.current = null;
+        if (low.current && now - coolSince.current > 5000) {
+          low.current = false;
+          setDpr(1.5);
+          (window as unknown as Record<string, unknown>).__holoDpr = "1.5";
+        }
+      } else {
+        hotSince.current = null;
+        coolSince.current = null;
+      }
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [setDpr]);
+
+  return null;
+}
+
 export default function HoloCanvas({ dimmed = false }: { dimmed?: boolean }) {
   return (
     <Canvas
@@ -165,6 +209,7 @@ export default function HoloCanvas({ dimmed = false }: { dimmed?: boolean }) {
     >
       <Suspense fallback={null}>
         <FrameloopGovernor />
+        <DprGovernor />
         <CameraRig />
         <Core />
         <WireShell />
