@@ -55,12 +55,10 @@ function HexGrid() {
   );
 }
 
-/** Camera rig: mouse parallax + thinking dolly-in + idle frameloop switch. */
+/** Camera rig: mouse parallax + thinking dolly-in. */
 function CameraRig() {
-  const { camera, invalidate } = useThree();
+  const { camera } = useThree();
   const mouse = useRef({ x: 0, y: 0 });
-  const lastActivity = useRef(Date.now());
-  const idleFrameloop = useRef(false);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -73,7 +71,6 @@ function CameraRig() {
 
   useFrame(() => {
     const s = useEngine.getState();
-    if (s.mode !== "idle") lastActivity.current = Date.now();
 
     // subtle parallax
     const tx = mouse.current.x * 0.35;
@@ -85,16 +82,65 @@ function CameraRig() {
     const targetZ = s.mode === "thinking" ? 5.7 * 0.95 : 5.7;
     camera.position.z = THREE.MathUtils.lerp(camera.position.z, targetZ, 0.05);
     camera.lookAt(0, 0, 0);
-
-    // idle >30s → demand frameloop (GPU §8). Re-enable on activity.
-    const idleFor = Date.now() - lastActivity.current;
-    if (idleFor > 30000 && !idleFrameloop.current) {
-      idleFrameloop.current = true;
-    } else if (idleFor < 30000 && idleFrameloop.current) {
-      idleFrameloop.current = false;
-      invalidate();
-    }
   });
+
+  return null;
+}
+
+/**
+ * Idle frameloop governor (§0.3 GPU budget).
+ * Canvas runs frameloop="demand" permanently; this component (inside Canvas)
+ * drives rendering: while active it invalidates every frame (≈60fps), and
+ * after IDLE_MS without voice activity or mouse motion it drops to a 2s
+ * heartbeat (≈0.5fps) that keeps idle breathing alive. Any activity restores
+ * full rate instantly.
+ * (Previous version tracked a ref but never changed anything — the GPU
+ * saving never actually happened.)
+ */
+const IDLE_MS = 30000;
+
+function FrameloopGovernor() {
+  const invalidate = useThree((s) => s.invalidate);
+  const lastActivity = useRef(Date.now());
+  const idle = useRef(false);
+
+  useEffect(() => {
+    const bump = () => {
+      lastActivity.current = Date.now();
+    };
+    const onMove = () => bump();
+    window.addEventListener("mousemove", onMove);
+    // voice-pipeline activity: mode changes + audio level updates
+    const unsub = useEngine.subscribe((s, prev) => {
+      if (s.mode !== "idle" || s.audioLevel !== prev.audioLevel) bump();
+    });
+    const iv = setInterval(() => {
+      const nowIdle = Date.now() - lastActivity.current > IDLE_MS;
+      if (nowIdle !== idle.current) {
+        idle.current = nowIdle;
+        (window as unknown as Record<string, unknown>).__holoFrameloop = nowIdle
+          ? "demand"
+          : "always";
+      }
+    }, 1000);
+    (window as unknown as Record<string, unknown>).__holoFrameloop = "always";
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      unsub();
+      clearInterval(iv);
+    };
+  }, []);
+
+  // active: invalidate every frame. idle: heartbeat at 0.5fps.
+  useFrame(() => {
+    if (!idle.current) invalidate();
+  });
+  useEffect(() => {
+    const iv = setInterval(() => {
+      if (idle.current) invalidate();
+    }, 2000);
+    return () => clearInterval(iv);
+  }, [invalidate]);
 
   return null;
 }
@@ -115,9 +161,10 @@ export default function HoloCanvas({ dimmed = false }: { dimmed?: boolean }) {
         opacity: dimmed ? 0.25 : 1,
         transition: "opacity 400ms ease",
       }}
-      frameloop="always"
+      frameloop="demand"
     >
       <Suspense fallback={null}>
+        <FrameloopGovernor />
         <CameraRig />
         <Core />
         <WireShell />
