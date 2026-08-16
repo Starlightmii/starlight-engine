@@ -14,11 +14,16 @@ const KEYS: { key: string; desc: string }[] = [
 ];
 
 const BUTTONS: { icon: string; desc: string }[] = [
-  { icon: "MIC TEST", desc: "Fire a synthetic wake to see the pipeline light up" },
+  { icon: "MIC TEST", desc: "Live RMS ring for 3s — watch your real mic level" },
   { icon: "STOP", desc: "Stop current TTS playback (barge-in)" },
-  { icon: "PERSONA", desc: "Force-switch active persona" },
-  { icon: "MEMORY", desc: "Search the Starlight memory vault" },
-  { icon: "SETTINGS", desc: "Hot-reload engine toggles (master.yaml)" },
+  { icon: "PERSONA", desc: "Switch voice + core color (qiqi violet ↔ mi pink)" },
+  { icon: "MEMORY", desc: "Last 10 Starlight Memories entries + vault search" },
+  { icon: "SETTINGS", desc: "tts.mode, toggles, VAD silence, wake/barge-in thresholds" },
+];
+
+const WAKE_WORDS: { word: string; persona: string; th: string }[] = [
+  { word: "\u201CMoonlight\u201D", persona: "MOONLIGHT · qiqi voice", th: "0.30" },
+  { word: "\u201CZero Two\u201D", persona: "ZERO TWO · mi voice", th: "0.15" },
 ];
 
 export default function HelpOverlay({ onClose }: { onClose: () => void }) {
@@ -112,6 +117,27 @@ export default function HelpOverlay({ onClose }: { onClose: () => void }) {
             </span>
           </div>
         ))}
+
+        <div className="mlabel" style={{ margin: "18px 0 10px" }}>
+          WAKE WORDS
+        </div>
+        {WAKE_WORDS.map((w) => (
+          <div
+            key={w.word}
+            style={{ display: "flex", alignItems: "baseline", gap: 12, marginBottom: 7 }}
+          >
+            <span style={{ width: 110, color: "var(--highlight)", fontSize: 12, fontFamily: "var(--font-head)", fontWeight: 600 }}>
+              {w.word}
+            </span>
+            <span className="data t2" style={{ fontSize: 10, fontFamily: "var(--font-body)", flex: 1 }}>
+              {w.persona}
+            </span>
+            <span className="data" style={{ fontSize: 9, color: "var(--text-faint)" }}>th {w.th}</span>
+          </div>
+        ))}
+        <div className="data t2" style={{ fontSize: 9, fontFamily: "var(--font-body)", color: "var(--text-dim)", marginTop: 4 }}>
+          Say a wake word, wait for the flash, then speak. Interrupt her anytime while she talks (barge-in).
+        </div>
 
         <div
           className="mlabel t3"

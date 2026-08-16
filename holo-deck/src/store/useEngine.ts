@@ -73,6 +73,14 @@ export interface LatencyStats {
   count: number;
 }
 
+/** HOLO-DECK H2 — per-stage latency from the latest VoiceLoopComplete. */
+export interface StageMs {
+  asr_ms?: number;
+  llm_ttft_ms?: number;
+  tts_first_sentence_ms?: number;
+  first_audio_out_ms?: number;
+}
+
 export interface TranscriptState {
   asrPartial: string;
   asrFinal: string;
@@ -153,6 +161,10 @@ interface EngineStore {
   setMicRms: (r: number) => void;
   setListening: (b: boolean) => void;
 
+  // HOLO-DECK H3 — MIC TEST: live RMS ring overlay for 3s
+  micTestUntil: number;
+  startMicTest: () => void;
+
   // wake meter
   wake: WakeInfo;
   setWakeScores: (scores: Record<string, number>, thresholds: Record<string, number>, rms: number) => void;
@@ -178,6 +190,10 @@ interface EngineStore {
   // latency
   latency: LatencyStats;
   setLatency: (l: LatencyStats) => void;
+
+  // HOLO-DECK H2 — per-stage latency (first_audio_out_ms = FIRST AUDIO readout)
+  stageMs: StageMs;
+  setStageMs: (s: StageMs) => void;
 
   // interrupt / reject one-shots (scene reads + clears via ts)
   interruptTs: number;
@@ -252,6 +268,9 @@ export const useEngine = create<EngineStore>((set, get) => ({
   setMicRms: (r) => set({ micRms: r }),
   setListening: (b) => set({ listening: b }),
 
+  micTestUntil: 0,
+  startMicTest: () => set({ micTestUntil: Date.now() + 3000 }),
+
   wake: {
     scores: { moonlight: 0, zero_two: 0 },
     thresholds: { moonlight: 0.3, zero_two: 0.15 },
@@ -299,6 +318,9 @@ export const useEngine = create<EngineStore>((set, get) => ({
 
   latency: { last_ms: null, p95_ms: null, count: 0 },
   setLatency: (l) => set({ latency: l }),
+
+  stageMs: {},
+  setStageMs: (s) => set({ stageMs: s }),
 
   interruptTs: 0,
   rejectTs: 0,

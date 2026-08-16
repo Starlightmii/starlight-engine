@@ -17,6 +17,7 @@ import ClockMode from "./ClockMode";
 import VramArc from "./VramArc";
 import LatencyReadout from "./LatencyReadout";
 import EventStream from "./EventStream";
+import MicTestRing from "./MicTestRing";
 import SettingsDrawer from "../hud/SettingsDrawer";
 import MemoryPanel from "../hud/MemoryPanel";
 import HelpOverlay from "../hud/HelpOverlay";
@@ -64,7 +65,7 @@ function ControlCluster({
       </button>
       <button
         className="holo-btn"
-        onClick={() => sendWsCommand({ type: "synthetic_wake", persona, text: "mic test" })}
+        onClick={() => useEngine.getState().startMicTest()}
       >
         MIC TEST
       </button>
@@ -136,6 +137,7 @@ export default function JarvisApp() {
           <VramArc />
           <LatencyReadout />
           <EventStream />
+          <MicTestRing />
           <ControlCluster
             onSettings={() => setSettingsOpen((v) => !v)}
             onMemory={() => setMemoryOpen((v) => !v)}

@@ -246,9 +246,22 @@ async def handle_ws(request):
                         except Exception:
                             pass
                     elif req.get("type") == "force_persona":
-                        # HOLO-DECK: persona swap without a full turn
+                        # HOLO-DECK H3: persona swap → actually switch the TTS
+                        # voice via /admin/switch_voice (non-evicting, <50ms when
+                        # resident), THEN publish so the UI morphs color.
                         p = req.get("persona", "moonlight")
                         if p in PERSONAS:
+                            voice_id = PERSONAS[p]["voice_id"]
+                            try:
+                                async with aiohttp.ClientSession(
+                                    timeout=aiohttp.ClientTimeout(total=15)) as s:
+                                    async with s.post(
+                                        f"{TTS_QUALITY_URL}/admin/switch_voice",
+                                        json={"voice": voice_id}) as r:
+                                        d = await r.json()
+                                    log.info(f"[PERSONA] switch_voice -> {voice_id}: {d.get('status')}")
+                            except Exception as e:
+                                log.warning(f"[PERSONA] switch_voice failed: {e}")
                             bus.publish("WakeDetected", {"persona": p,
                                           "confidence": 1.0, "src": "ui_force"})
                 except Exception:
@@ -333,6 +346,10 @@ _avatar = {
 _avatar_mode_ts = time.time()
 _last_audio_level = 0.0
 _audio_capture_thread_started = False
+# HOLO-DECK H4: live TTS playback flag, refreshed by audio_level_emitter's
+# 4Hz poll of :8760/tts/playing. avatar_state_emitter uses it to hold
+# "talking" mode during REAL playback (the 2Hz event bridge can miss it).
+_tts_playing_live = False
 
 
 def _avatar_apply_event(ev):
@@ -385,26 +402,44 @@ async def audio_level_emitter():
         except Exception as e:
             log.warning(f"audio_level_emitter: sounddevice unavailable: {e}")
             return
-        sr = 44100
-        chunk = int(sr * 0.05)  # 50ms → 20Hz
+        sr = 48000
         dev = None
         try:
+            # HOLO-DECK H4 FIX: pick the PipeWire aggregate monitor = the
+            # input device with the MOST channels (128). Name-substring
+            # matching is fragile because PipeWire re-indexes devices on
+            # every restart (a bare "pipewire" match once grabbed Firefox).
             devs = sd.query_devices()
+            best_ch = 0
             for i, d in enumerate(devs):
-                if d["max_input_channels"] > 0 and "pipewire" in d["name"].lower():
+                if d["max_input_channels"] > best_ch:
+                    best_ch = d["max_input_channels"]
                     dev = i
-                    break
         except Exception:
             pass
         log.info(f"audio_level_emitter: monitor device={dev}")
-        while True:
+
+        # HOLO-DECK H4 FIX: the PipeWire aggregate monitor only delivers real
+        # audio via a 2-channel InputStream callback. sd.rec(channels=1)
+        # returned RMS=0 (the old bug that kept audio_level stuck at 0).
+        def _cb(indata, frames, tinfo, status):
+            global _last_audio_level
             try:
-                rec = sd.rec(chunk, samplerate=sr, channels=1, device=dev, dtype="float32")
-                sd.wait()
-                rms = float(np.sqrt(np.mean(np.square(rec))))
+                rms = float(np.sqrt(np.mean(np.square(indata))))
                 # scale: RMS 0.3 ≈ full voice → clamp to 1.0
                 _last_audio_level = max(0.0, min(1.0, rms / 0.3))
             except Exception:
+                pass
+
+        while True:
+            try:
+                with sd.InputStream(samplerate=sr, channels=2, device=dev,
+                                    dtype="float32", callback=_cb,
+                                    blocksize=int(sr * 0.05)):
+                    while True:
+                        time.sleep(0.5)  # stream runs; callback updates level
+            except Exception as e:
+                log.warning(f"audio_level_emitter: stream error {e}, retry in 1s")
                 time.sleep(1.0)
 
     import threading
@@ -425,6 +460,8 @@ async def audio_level_emitter():
                         playing = bool((await r.json()).get("tts_playing"))
                 except Exception:
                     playing = False
+                global _tts_playing_live
+                _tts_playing_live = playing
             if playing:
                 bus.publish("audio_level", {"level": round(_last_audio_level, 3)})
             await asyncio.sleep(0.05)
@@ -437,8 +474,14 @@ async def avatar_state_emitter():
     next_blink = time.time() + random.uniform(2, 5)
     while True:
         now = time.time()
-        # auto-decay to idle if no events for 8s
-        if now - _avatar_mode_ts > 8 and _avatar["mode"] != "idle":
+        # HOLO-DECK H4: hold "talking" while TTS is REALLY playing (live flag
+        # from the 4Hz /tts/playing poll). The 2Hz event bridge can miss
+        # TTSStarted, which left the core stuck in STANDBY during real speech.
+        if _tts_playing_live and _avatar["mode"] != "talking":
+            _avatar["mode"] = "talking"
+            _avatar_mode_ts = now
+        # auto-decay to idle if no events for 8s (and not actively playing)
+        if now - _avatar_mode_ts > 8 and _avatar["mode"] != "idle" and not _tts_playing_live:
             _avatar["mode"] = "idle"
         # blink scheduling
         if now >= next_blink:
@@ -500,7 +543,8 @@ async def handle_post_toggles(request):
             cfg = yaml.safe_load(f) or {}
         if key.startswith("providers."):
             sub = key.split(".", 1)[1]
-            if sub not in ("llm",):
+            # HOLO-DECK H3: allow tts mode switching too (gpt_sovits_opt etc.)
+            if sub not in ("llm", "tts"):
                 return web.json_response({"error": f"providers.{sub} not writable"}, status=400)
             cfg.setdefault("providers", {})[sub] = value
         else:
@@ -514,7 +558,10 @@ async def handle_post_toggles(request):
 
 
 async def handle_resources(request):
-    """/resources — GPU util/VRAM/temp + per-engine VRAM (1Hz poll target)."""
+    """ /resources — GPU util/VRAM/temp + per-engine VRAM (1Hz poll target).
+    HOLO-DECK H1: per-engine breakdown now comes from nvidia-smi per-PID
+    (ASR/TTS/LLM are separate processes), plus TTS /admin/vram for the
+    per-voice detail (voices_loaded, is_half, LRU order)."""
     out = {"gpu": {"util": None, "temp": None, "vram_used_mb": None,
                    "vram_total_mb": None, "vram_budget_mb": 5500},
            "engines": {}, "ts": time.time()}
@@ -530,20 +577,120 @@ async def handle_resources(request):
                           "vram_budget_mb": 5500}
     except Exception:
         pass
-    # per-engine VRAM from their own /health endpoints
+    # per-engine VRAM from nvidia-smi per-PID (real process attribution)
+    try:
+        p = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2)
+        if p.returncode == 0:
+            for line in p.stdout.strip().splitlines():
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) != 2:
+                    continue
+                pid, mb = parts[0], int(parts[1])
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        cmd = f.read().decode(errors="replace")
+                except Exception:
+                    cmd = ""
+                if "starlight_asr_gpu" in cmd:
+                    out["engines"]["asr"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
+                elif "moonlight_server" in cmd:
+                    out["engines"]["tts"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
+                elif "llama-server" in cmd:
+                    out["engines"]["llm"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
+    except Exception:
+        pass
+    # TTS per-voice detail (voices_loaded, is_half, LRU) from /admin/vram
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5)) as s:
-        for name, url in (("tts", "http://127.0.0.1:9880/health"),
-                          ("asr", "http://127.0.0.1:8766/health")):
-            try:
-                async with s.get(url) as r:
-                    d = await r.json()
-                    out["engines"][name] = {"vram_mb": d.get("vram_mb"),
-                                            "status": d.get("status", "ok")}
-            except Exception:
-                out["engines"][name] = {"vram_mb": None, "status": "down"}
-    out["engines"]["llm"] = {"vram_mb": None, "status": "unknown"}
+        try:
+            async with s.get(f"{TTS_QUALITY_URL}/admin/vram") as r:
+                d = await r.json()
+                tts = out["engines"].setdefault("tts", {"vram_mb": None, "status": "ok"})
+                tts["voices_loaded"] = d.get("voices_loaded", [])
+                tts["is_half"] = d.get("is_half")
+                tts["voice_lru"] = d.get("voice_lru", [])
+                tts["torch_allocated_mb"] = d.get("torch_allocated_mb")
+        except Exception:
+            out["engines"].setdefault("tts", {"vram_mb": None, "status": "down"})
+        try:
+            async with s.get("http://127.0.0.1:8766/health") as r:
+                d = await r.json()
+                asr = out["engines"].setdefault("asr", {"vram_mb": None, "status": "ok"})
+                asr["status"] = d.get("status", "ok")
+        except Exception:
+            out["engines"].setdefault("asr", {"vram_mb": None, "status": "down"})
+    out["engines"].setdefault("llm", {"vram_mb": None, "status": "unknown"})
     out["engines"]["rvc"] = {"vram_mb": None, "status": "off"}
     return web.json_response(out)
+
+
+# ── HOLO-DECK H1: VRAM watchdog ─────────────────────────────────────────────
+# The 6GB card runs ASR (~1.6GB) + LLM (~0.8GB) + TTS voices (~1.3-1.4GB each)
+# resident. With BOTH voices loaded the total hits ~5.4GB (98% of the 5500
+# budget). When total VRAM exceeds VRAM_WATCHDOG_LIMIT, unload the
+# least-recently-used TTS voice (never the active persona's voice, never the
+# last resident voice) and publish a VramWatchdog event so the UI can warn.
+VRAM_WATCHDOG_LIMIT = 5200  # MiB — spec H1.3
+VRAM_WATCHDOG_INTERVAL = 10  # s
+_vram_watchdog_state = {"last_evict_ts": 0.0, "last_evicted": None, "events": [],
+                        "last_check_mb": None, "last_check_ts": 0.0}
+
+
+async def vram_watchdog():
+    """Poll total VRAM every 10s; over limit → evict LRU TTS voice + warn."""
+    while True:
+        await asyncio.sleep(VRAM_WATCHDOG_INTERVAL)
+        try:
+            p = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2)
+            if p.returncode != 0:
+                continue
+            used = int(p.stdout.strip().split("\n")[0])
+        except Exception:
+            continue
+        _vram_watchdog_state["last_check_mb"] = used
+        _vram_watchdog_state["last_check_ts"] = time.time()
+        if used <= VRAM_WATCHDOG_LIMIT:
+            continue
+        # Over limit. Don't thrash: at most one eviction per 60s.
+        if time.time() - _vram_watchdog_state["last_evict_ts"] < 60:
+            continue
+        # Keep the ACTIVE persona's voice resident.
+        active_voice = PERSONAS.get(_avatar["persona"], {}).get("voice_id", "qiqi")
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+                async with s.get(f"{TTS_QUALITY_URL}/admin/evict_lru?keep={active_voice}") as r:
+                    d = await r.json()
+            evicted = d.get("evicted")
+            if evicted:
+                _vram_watchdog_state["last_evict_ts"] = time.time()
+                _vram_watchdog_state["last_evicted"] = evicted
+                msg = (f"VRAM {used}MB > {VRAM_WATCHDOG_LIMIT}MB — "
+                       f"auto-unloaded voice '{evicted}' (kept '{active_voice}')")
+                log.warning(f"[VRAM-WATCHDOG] {msg}")
+                _vram_watchdog_state["events"].append(
+                    {"ts": time.time(), "used_mb": used, "evicted": evicted, "msg": msg})
+                _vram_watchdog_state["events"] = _vram_watchdog_state["events"][-10:]
+                bus.publish("VramWatchdog", {"used_mb": used, "limit_mb": VRAM_WATCHDOG_LIMIT,
+                                             "evicted": evicted, "kept": active_voice})
+        except Exception as e:
+            log.warning(f"[VRAM-WATCHDOG] evict call failed: {e}")
+
+
+async def handle_vram_watchdog_status(request):
+    """/vram/watchdog — watchdog config + recent eviction events (UI display)."""
+    return web.json_response({
+        "limit_mb": VRAM_WATCHDOG_LIMIT,
+        "interval_s": VRAM_WATCHDOG_INTERVAL,
+        "last_check_mb": _vram_watchdog_state["last_check_mb"],
+        "last_check_ts": _vram_watchdog_state["last_check_ts"],
+        "last_evicted": _vram_watchdog_state["last_evicted"],
+        "last_evict_ts": _vram_watchdog_state["last_evict_ts"],
+        "events": _vram_watchdog_state["events"],
+    })
 
 
 async def handle_timeline(request):
@@ -563,7 +710,15 @@ async def handle_timeline(request):
             stats = {"last_ms": round(latencies[-1]),
                      "p95_ms": round(latencies[int(len(latencies) * 0.95) - 1] if len(latencies) > 1 else latencies[-1]),
                      "count": len(latencies)}
+        # HOLO-DECK H2: surface the latest per-stage breakdown (first_audio_out_ms
+        # is the number the UI shows as FIRST AUDIO).
+        stage_ms = {}
+        for e in reversed(events):
+            if e.get("event") == "VoiceLoopComplete" and e.get("data", {}).get("stage_ms"):
+                stage_ms = e["data"]["stage_ms"]
+                break
         return web.json_response({"timeline": events[-50:], "latency": stats,
+                                  "stage_ms": stage_ms,
                                   "count": len(events)})
     except Exception as e:
         return web.json_response({"timeline": [], "latency": {}, "error": str(e)})
@@ -612,6 +767,32 @@ async def handle_memory_search(request):
         return web.json_response({"error": str(e)}, status=500)
 
 
+async def handle_memory_recent(request):
+    """/memory/recent — HOLO-DECK H3: last 10 Starlight Memories log entries.
+    Parses Wiki/log.md (read-only). Each entry: '## [YYYY-MM-DD HH:MM] title'
+    followed by a description line."""
+    vault = os.path.expanduser("~/Documents/Starlight Memories")
+    log_path = os.path.join(vault, "Wiki", "log.md")
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except Exception as e:
+        return web.json_response({"error": f"cannot read log.md: {e}"}, status=500)
+    import re
+    entries = []
+    # split on '## [ts] title' headers
+    blocks = re.split(r"^## ", text, flags=re.M)
+    for b in blocks:
+        m = re.match(r"\[([^\]]+)\]\s*(.+)", b.strip())
+        if not m:
+            continue
+        ts, title = m.group(1), m.group(2).strip()
+        desc = b[m.end():].strip().split("\n")[0].strip()
+        entries.append({"ts": ts, "title": title, "desc": desc[:200]})
+    entries = entries[-10:][::-1]  # newest first, last 10
+    return web.json_response({"entries": entries, "count": len(entries)})
+
+
 # ── App setup ────────────────────────────────────────────────────────────────
 @web.middleware
 async def cors_middleware(request, handler):
@@ -658,8 +839,9 @@ async def holo_lifespan(app):
         asyncio.create_task(_supervised("audio_level", audio_level_emitter)),
         asyncio.create_task(_supervised("avatar_state", avatar_state_emitter)),
         asyncio.create_task(_supervised("voice_bridge", voice_loop_bridge)),
+        asyncio.create_task(_supervised("vram_watchdog", vram_watchdog)),
     ]
-    log.info("HOLO-DECK emitters started (audio_level 20Hz, avatar_state 10Hz, voice bridge 2Hz) [supervised]")
+    log.info("HOLO-DECK emitters started (audio_level 20Hz, avatar_state 10Hz, voice bridge 2Hz, vram watchdog 0.1Hz) [supervised]")
     yield
     for t in tasks:
         t.cancel()
@@ -681,9 +863,11 @@ def build_app():
     app.router.add_get("/toggles", handle_get_toggles)
     app.router.add_post("/toggles", handle_post_toggles)
     app.router.add_get("/resources", handle_resources)
+    app.router.add_get("/vram/watchdog", handle_vram_watchdog_status)
     app.router.add_get("/timeline", handle_timeline)
     app.router.add_get("/capabilities", handle_capabilities)
     app.router.add_get("/memory/search", handle_memory_search)
+    app.router.add_get("/memory/recent", handle_memory_recent)
 
     async def _options_noop(request):
         return web.Response(status=204)

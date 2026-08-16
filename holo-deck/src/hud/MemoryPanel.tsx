@@ -1,14 +1,28 @@
 /**
- * MemoryPanel — /memory/search on demand (§6/P6). Slide-in from the left,
- * read-only vault catalog search via the engine.
+ * MemoryPanel — HOLO-DECK H3: slide-in from the left.
+ * Shows the last 10 Starlight Memories entries (/memory/recent) on open,
+ * plus read-only vault catalog search (/memory/search).
  */
-import { useState } from "react";
-import { memorySearch } from "../net/engineSocket";
+import { useEffect, useState } from "react";
+import { memorySearch, jget } from "../net/engineSocket";
+import { ENGINE } from "../net/engineSocket";
+
+interface RecentEntry { ts: string; title: string; desc: string }
 
 export default function MemoryPanel({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [q, setQ] = useState("");
   const [result, setResult] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [recent, setRecent] = useState<RecentEntry[]>([]);
+
+  // load last-10 entries whenever the panel opens
+  useEffect(() => {
+    if (!open) return;
+    (async () => {
+      const d = (await jget(`${ENGINE}/memory/recent`, 4000)) as { entries?: RecentEntry[] } | null;
+      if (d?.entries) setRecent(d.entries);
+    })();
+  }, [open]);
 
   const run = async () => {
     if (!q.trim() || busy) return;
@@ -39,7 +53,7 @@ export default function MemoryPanel({ open, onClose }: { open: boolean; onClose:
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-        <span className="mlabel" style={{ fontSize: 11 }}>MEMORY VAULT SEARCH</span>
+        <span className="mlabel" style={{ fontSize: 11 }}>STARLIGHT MEMORIES</span>
         <button className="holo-btn" onClick={onClose}>✕</button>
       </div>
 
@@ -65,21 +79,41 @@ export default function MemoryPanel({ open, onClose }: { open: boolean; onClose:
         </button>
       </div>
 
-      <pre
-        className="data"
-        style={{
-          flex: 1,
-          marginTop: 12,
-          overflow: "auto",
-          fontSize: 10,
-          lineHeight: 1.6,
-          whiteSpace: "pre-wrap",
-          wordBreak: "break-word",
-          color: result ? "var(--text)" : "var(--text-dim)",
-        }}
-      >
-        {busy ? "searching starlight memories…" : result ?? "read-only search over ~/Documents/Starlight Memories"}
-      </pre>
+      {result !== null ? (
+        <pre
+          className="data"
+          style={{
+            flex: 1,
+            marginTop: 12,
+            overflow: "auto",
+            fontSize: 10,
+            lineHeight: 1.6,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            color: "var(--text)",
+          }}
+        >
+          {result || "no results"}
+        </pre>
+      ) : (
+        <div style={{ flex: 1, marginTop: 12, overflow: "auto" }}>
+          <div className="mlabel" style={{ fontSize: 9, marginBottom: 8, color: "var(--text-faint)" }}>
+            LAST 10 ENTRIES
+          </div>
+          {recent.length === 0 && (
+            <div className="data" style={{ fontSize: 10, color: "var(--text-dim)" }}>loading…</div>
+          )}
+          {recent.map((e, i) => (
+            <div key={i} style={{ marginBottom: 10, paddingBottom: 8, borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+                <span className="data" style={{ fontSize: 9, color: "var(--primary)", whiteSpace: "nowrap" }}>{e.ts}</span>
+                <span style={{ fontSize: 11, color: "var(--text)", fontWeight: 600 }}>{e.title}</span>
+              </div>
+              {e.desc && <div style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 2, lineHeight: 1.5 }}>{e.desc}</div>}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

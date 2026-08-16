@@ -587,6 +587,30 @@ class VoiceLoop:
         self.conversation_history = {}  # persona → list of {role, content}
         self.timeline = []  # event timeline for reporting
         self._loop_t0 = 0
+        self._first_llm_sentence_t = None  # HOLO-DECK H2: first LLM content (TTFT proxy)
+
+    def _compute_stage_ms(self) -> dict:
+        """HOLO-DECK H2: derive per-stage latency from the timeline.
+
+        asr_ms               asr_start → asr_done
+        llm_ttft_ms          llm_start → first LLM sentence (first content)
+        tts_first_sentence_ms tts_say_0 → tts_done_0 (first-sentence synth)
+        first_audio_out_ms   loop start → first audio queued/playing (tts_done_0).
+                             /say returns only after sd.play queues, so this is
+                             the moment sound actually starts — the number the
+                             UI shows as FIRST AUDIO.
+        """
+        t = {e["event"]: e["t"] for e in self.timeline}
+        out = {}
+        if "asr_start" in t and "asr_done" in t:
+            out["asr_ms"] = round((t["asr_done"] - t["asr_start"]) * 1000)
+        if "llm_start" in t and self._first_llm_sentence_t is not None:
+            out["llm_ttft_ms"] = round((self._first_llm_sentence_t - t["llm_start"]) * 1000)
+        if "tts_say_0" in t and "tts_done_0" in t:
+            out["tts_first_sentence_ms"] = round((t["tts_done_0"] - t["tts_say_0"]) * 1000)
+        if "tts_done_0" in t:
+            out["first_audio_out_ms"] = round(t["tts_done_0"] * 1000)
+        return out
     
     def _timeline(self, event: str, data: dict = None):
         """Record a timeline event."""
@@ -758,6 +782,7 @@ class VoiceLoop:
             self._timeline("loop_complete")
             result["timeline"] = self.timeline
             result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            result["stage_ms"] = self._compute_stage_ms()
             return result
 
         # ── Phase 1d: Intent router (local actions + agent delegation) ──
@@ -791,6 +816,7 @@ class VoiceLoop:
             self._timeline("loop_complete")
             result["timeline"] = self.timeline
             result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            result["stage_ms"] = self._compute_stage_ms()
             return result
 
         # ── Phase 2: LLM ─────────────────────────────────
@@ -847,6 +873,9 @@ class VoiceLoop:
                 
                 _last_abort_check = 0.0
                 for chunk in llm_stream(transcript, persona, conversation_history=history):
+                    # HOLO-DECK H2: first yielded chunk = first LLM sentence → TTFT
+                    if self._first_llm_sentence_t is None:
+                        self._first_llm_sentence_t = time.time() - self._loop_t0
                     # Barge-in abort (2026-08-16): if the user interrupted this
                     # turn, /stop bumped the turn id — stop generating so we
                     # don't waste GPU or leak tail sentences into the next reply.
@@ -967,6 +996,7 @@ class VoiceLoop:
         self._timeline("loop_complete")
         result["timeline"] = self.timeline
         result["total_latency"] = round(time.time() - self._loop_t0, 3)
+        result["stage_ms"] = self._compute_stage_ms()
         
         return result
     

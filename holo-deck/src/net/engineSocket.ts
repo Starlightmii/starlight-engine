@@ -7,7 +7,7 @@
  */
 import { useEngine, type EngineEvent, type ServiceDot } from "../store/useEngine";
 
-const ENGINE = "http://127.0.0.1:8771";
+export const ENGINE = "http://127.0.0.1:8771";
 const ENGINE_WS = "ws://127.0.0.1:8771/ws";
 const ENGINE_SSE = "http://127.0.0.1:8771/events";
 const VOICE_LOOP = "http://127.0.0.1:8760";
@@ -18,7 +18,7 @@ let stopped = false;
 let wsRetries = 0;
 const timers: ReturnType<typeof setInterval>[] = [];
 
-async function jget(url: string, timeoutMs = 2500): Promise<unknown | null> {
+export async function jget(url: string, timeoutMs = 2500): Promise<unknown | null> {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -168,11 +168,12 @@ function startPollers() {
     }, 5000)
   );
 
-  // /timeline @ 2s — latency stats
+  // /timeline @ 2s — latency stats + per-stage breakdown (HOLO-DECK H2)
   timers.push(
     setInterval(async () => {
       const d = (await jget(`${ENGINE}/timeline`, 2500)) as {
         latency?: { last_ms?: number; p95_ms?: number; count?: number };
+        stage_ms?: Record<string, number>;
       } | null;
       if (d?.latency) {
         useEngine.getState().setLatency({
@@ -180,6 +181,9 @@ function startPollers() {
           p95_ms: d.latency.p95_ms ?? null,
           count: d.latency.count ?? 0,
         });
+      }
+      if (d?.stage_ms) {
+        useEngine.getState().setStageMs(d.stage_ms);
       }
     }, 2000)
   );
@@ -274,4 +278,28 @@ export async function memorySearch(q: string): Promise<string> {
     error?: string;
   } | null;
   return d?.results ?? d?.error ?? "no result";
+}
+
+// ── HOLO-DECK H3: voice-loop live config (:8760) ────────────────────────────
+export interface VoiceConfig {
+  vad?: { silence_threshold?: number; speech_confidence?: number };
+  wake?: { threshold?: { moonlight?: number; zero_two?: number } };
+  barge_in?: { rms_threshold?: number; rms_duration?: number };
+}
+
+export async function fetchVoiceConfig(): Promise<VoiceConfig | null> {
+  return (await jget(`${VOICE_LOOP}/config`, 2500)) as VoiceConfig | null;
+}
+
+export async function postVoiceConfig(cfg: VoiceConfig): Promise<boolean> {
+  try {
+    const r = await fetch(`${VOICE_LOOP}/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
 }

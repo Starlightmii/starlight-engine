@@ -435,6 +435,7 @@ class VoicePipeline:
                         "transcript": result.get("transcript", "")[:80],
                         "response": result.get("response", "")[:80],
                         "latency": result.get("total_latency", 0),
+                        "stage_ms": result.get("stage_ms", {}),
                     })
                 except Exception as e:
                     logger.error(f"Voice loop failed: {e}", exc_info=True)
@@ -668,6 +669,20 @@ class DebugHandler(BaseHTTPRequestHandler):
         elif path == "/tts/playing":
             self._send_json(200, {"tts_playing": PIPELINE.barge_in.is_playing})
 
+        elif path == "/config":
+            # HOLO-DECK H3: expose live-tunable voice-pipeline config.
+            self._send_json(200, {
+                "vad": {
+                    "silence_threshold": CONFIG["vad"]["silence_threshold"],
+                    "speech_confidence": CONFIG["vad"]["speech_confidence"],
+                },
+                "wake": {"threshold": CONFIG["wake"]["threshold"]},
+                "barge_in": {
+                    "rms_threshold": CONFIG["barge_in"]["rms_threshold"],
+                    "rms_duration": CONFIG["barge_in"]["rms_duration"],
+                },
+            })
+
         elif path in ("/jarvis", "/ui", "/"):
             # Jarvis visualizer UI (same-origin → no CORS, polls /debug/wake etc.)
             ui = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jarvis_ui.html")
@@ -723,14 +738,63 @@ class DebugHandler(BaseHTTPRequestHandler):
             PIPELINE.set_tts_playing(playing)
             self._send_json(200, {"status": "ok", "playing": playing})
         elif path == "/config":
-            # Toggle wake detection on/off
-            wake_enabled = body.get("wake_enabled", True)
-            if wake_enabled:
-                CONFIG["wake"]["threshold"] = {"moonlight": 0.3, "zero_two": 0.3}
-            else:
-                CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
-            PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
-            self._send_json(200, {"status": "ok", "wake_enabled": wake_enabled, "threshold": CONFIG["wake"]["threshold"]})
+            # HOLO-DECK H3: live-tunable voice-pipeline config.
+            # Accepts: wake_enabled (legacy), vad.silence_threshold,
+            # vad.speech_confidence, wake.threshold.{moonlight,zero_two},
+            # barge_in.rms_threshold, barge_in.rms_duration.
+            changed = {}
+
+            if "wake_enabled" in body:
+                wake_enabled = body.get("wake_enabled", True)
+                if wake_enabled:
+                    CONFIG["wake"]["threshold"] = {"moonlight": 0.3, "zero_two": 0.3}
+                else:
+                    CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
+                PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+                changed["wake_enabled"] = wake_enabled
+
+            vad = body.get("vad") or {}
+            if "silence_threshold" in vad:
+                v = float(vad["silence_threshold"])
+                if 0.1 <= v <= 5.0:
+                    CONFIG["vad"]["silence_threshold"] = v
+                    PIPELINE.vad.silence_threshold = v
+                    changed["vad.silence_threshold"] = v
+            if "speech_confidence" in vad:
+                v = float(vad["speech_confidence"])
+                if 0.05 <= v <= 0.95:
+                    CONFIG["vad"]["speech_confidence"] = v
+                    if hasattr(PIPELINE.vad, "speech_confidence"):
+                        PIPELINE.vad.speech_confidence = v
+                    changed["vad.speech_confidence"] = v
+
+            wake = body.get("wake") or {}
+            thr = wake.get("threshold") or {}
+            if thr:
+                for k in ("moonlight", "zero_two"):
+                    if k in thr:
+                        v = float(thr[k])
+                        if 0.01 <= v <= 1.0:
+                            CONFIG["wake"]["threshold"][k] = v
+                            changed[f"wake.threshold.{k}"] = v
+                PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+
+            bi = body.get("barge_in") or {}
+            if "rms_threshold" in bi:
+                v = float(bi["rms_threshold"])
+                if 0.01 <= v <= 1.0:
+                    CONFIG["barge_in"]["rms_threshold"] = v
+                    PIPELINE.barge_in.rms_threshold = v
+                    changed["barge_in.rms_threshold"] = v
+            if "rms_duration" in bi:
+                v = float(bi["rms_duration"])
+                if 0.05 <= v <= 3.0:
+                    CONFIG["barge_in"]["rms_duration"] = v
+                    PIPELINE.barge_in.rms_duration = v
+                    changed["barge_in.rms_duration"] = v
+
+            log_event("ConfigChanged", changed)
+            self._send_json(200, {"status": "ok", "changed": changed})
 
         elif path == "/transcript":
             partial = body.get("text", "")
