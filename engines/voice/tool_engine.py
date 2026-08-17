@@ -1079,6 +1079,60 @@ def tool_close_app(args=""):
     return f"I don't see a window matching {kw}."
 
 
+def tool_notify(args=""):
+    """Send a desktop notification to Starlight (agentic OS reach)."""
+    msg = args.strip() or "I'm here."
+    # escape shell metacharacters safely
+    safe = msg.replace('"', '\\"')
+    _run(f'notify-send -a "Moonlight" -u normal "Moonlight" "{safe}" 2>/dev/null')
+    return f"Sent you a notification: {msg}"
+
+
+def _mpris_players() -> list[str]:
+    """List active MPRIS players (Firefox video, Spotify, etc.)."""
+    rc, out = _run("playerctl -l 2>/dev/null")
+    return [p.strip() for p in (out or "").splitlines() if p.strip()]
+
+
+def tool_media(args=""):
+    """Control ANY playing media via MPRIS — not just Spotify (Firefox video too)."""
+    a = args.strip().lower()
+    players = _mpris_players()
+    if not players:
+        return "Nothing is playing right now."
+    # prefer spotify, else first active player
+    target = next((p for p in players if "spotify" in p.lower()), players[0])
+    if "next" in a or "skip" in a:
+        _run(f"playerctl --player={target} next 2>/dev/null")
+        return f"Skipped ahead on {target}."
+    if "previous" in a or "back" in a:
+        _run(f"playerctl --player={target} previous 2>/dev/null")
+        return f"Went back on {target}."
+    if "pause" in a or "stop" in a:
+        _run(f"playerctl --player={target} pause 2>/dev/null")
+        return f"Paused {target}."
+    if "play" in a or "resume" in a:
+        _run(f"playerctl --player={target} play 2>/dev/null")
+        return f"Resumed {target}."
+    # status
+    rc, out = _run(f"playerctl --player={target} metadata --format '{{{{title}}}} — {{{{artist}}}}' 2>/dev/null")
+    rc2, st = _run(f"playerctl --player={target} status 2>/dev/null")
+    title = (out or "").strip() or "something"
+    status = (st or "").strip().lower() or "unknown"
+    return f"{target} is {status}: {title}."
+
+
+def tool_dbus(args=""):
+    """What's connected on the session bus — agentic OS visibility."""
+    rc, out = _run("busctl --user list 2>/dev/null | awk '{print $1}' | grep -vE '^:|^NAME' | sort -u | head -20")
+    if not out:
+        return "I couldn't read the session bus."
+    names = [n.strip() for n in out.splitlines() if n.strip()]
+    if not names:
+        return "No named services on the session bus right now."
+    return "Connected services: " + ", ".join(names[:12]) + "."
+
+
 # ── WEB: OPEN / SEARCH ───────────────────────────────────────────────────────
 
 _KNOWN_SITES = {
@@ -1342,7 +1396,10 @@ TOOLS = {
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
-    "close_app":  (tool_close_app, "close a window", ["close the window", "close this window", "close the app", "close firefox", "close kitty", "close the terminal", "close the browser"]),
+    "close_app":  (tool_close_app, "close a window", ["close the window", "close this window", "close the app", "close firefox", "close the tab", "close the terminal", "close discord", "close telegram", "close obsidian", "close code", "close the editor"]),
+    "notify":     (tool_notify, "send a desktop notification", ["notify me", "send me a notification", "ping me", "alert me", "send a notification", "pop up a message", "show me a notification"]),
+    "media":      (tool_media, "control any playing media (MPRIS)", ["what's playing", "whats playing", "what media", "pause the video", "play the video", "next video", "control the media", "media status", "what's on", "pause this", "resume this"]),
+    "dbus":       (tool_dbus, "what's connected on the session bus", ["what's connected", "whats connected", "dbus services", "what services", "session bus", "what's on the bus", "connected services", "what apps are connected"]),
     "open_website": (tool_open_website, "open a website", ["open youtube", "open google", "open github", "open gmail", "open twitter", "open reddit", "open wikipedia", "open instagram", "open facebook", "open linkedin", "open amazon", "open flipkart", "open netflix", "open whatsapp", "open maps", "open hacker news", "open stack overflow", "open chatgpt", "open claude", "open the website", "open website", "go to youtube", "go to google", "take me to"]),
     "search_on_site": (tool_search_on_site, "search X on a site", [" on youtube", " on google", " on wikipedia", " on github", " on reddit", " on amazon", " on flipkart", " on twitter"]),
     "web_search": (tool_web_search, "search the web", ["search for ", "search the web", "web search", "look up ", "google ", "search online"]),
