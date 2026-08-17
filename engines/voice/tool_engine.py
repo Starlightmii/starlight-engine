@@ -862,10 +862,11 @@ def tool_cancel_shutdown(args=""):
 
 
 def tool_wifi(args=""):
-    rc, out = _run("nmcli -t -f active,ssid,signal dev wifi 2>/dev/null | awk -F: '$1==\"yes\"{print $2\" at \"$3\"%\"; exit}'")
-    if out:
-        return f"You're on wifi: {out}."
-    rc2, out2 = _run("nmcli -t -f GENERAL.STATE device show 2>/dev/null | head -1")
+    # FAST PATH (2026-08-18): use the low-level script (single nmcli call).
+    rc, out = _run("~/user_scripts/starlight_sys/wifi status", timeout=6)
+    if rc == 0 and out and out.startswith("connected:"):
+        body = out.split("connected:", 1)[1].strip()
+        return f"You're on wifi: {body.replace('signal:', 'signal ').replace('ip:', 'ip ')}."
     return "You don't seem to be on wifi right now."
 
 
@@ -888,30 +889,44 @@ def tool_bluetooth(args=""):
     """Bluetooth status + paired/connected devices."""
     a = args.strip().lower()
     if "on" in a or "enable" in a:
-        _run("bluetoothctl power on")
+        _run("~/user_scripts/starlight_sys/bt on", timeout=6)
         return "Bluetooth turned on."
     if "off" in a or "disable" in a:
-        _run("bluetoothctl power off")
+        _run("~/user_scripts/starlight_sys/bt off", timeout=6)
         return "Bluetooth turned off."
-    rc, power = _run("bluetoothctl show 2>/dev/null | grep -oP 'Powered: \\K\\w+'")
-    if (power or "").strip().lower() != "yes":
-        return "Bluetooth is off."
-    rc, devs = _run("bluetoothctl devices 2>/dev/null | head -6")
-    if not devs:
-        return "Bluetooth is on, no devices paired."
-    names = [d.split(" ", 2)[-1] for d in devs.strip().splitlines() if d.strip()]
-    return "Bluetooth is on. Devices: " + ", ".join(names[:5]) + "."
+    # FAST PATH (2026-08-18): low-level script, single bluetoothctl call.
+    rc, out = _run("~/user_scripts/starlight_sys/bt status", timeout=6)
+    if rc == 0 and out:
+        return out.strip()
+    return "Couldn't read bluetooth status."
 
 
 def tool_network_scan(args=""):
     """Scan the local network for devices (ARP table — fast, no nmap needed)."""
-    rc, out = _run("ip neigh show 2>/dev/null | grep -v FAILED | awk '{print $1}' | head -12")
-    if not out:
-        return "Couldn't scan the network."
-    ips = [ip for ip in out.strip().splitlines() if ip.count(".") == 3]
-    if not ips:
-        return "No devices found on the local network."
-    return f"Found {len(ips)} devices on the network: " + ", ".join(ips[:8]) + "."
+    # FAST PATH (2026-08-18): low-level script.
+    rc, out = _run("~/user_scripts/starlight_sys/net devices", timeout=6)
+    if rc == 0 and out:
+        return out.strip()
+    return "No devices found on the local network."
+
+
+def tool_sys(args=""):
+    """Fast low-level system control — routes to ~/user_scripts/starlight_sys/.
+
+    Subcommands: wifi|bt|audio|net|sysinfo [sub-args...]
+    These are pure bash reading /proc + /sys directly — no heavy tool chains.
+    """
+    a = args.strip().split()
+    if not a:
+        return "sys needs a target: wifi, bt, audio, net, or sysinfo."
+    script = a[0].lower()
+    if script not in ("wifi", "bt", "audio", "net", "sysinfo"):
+        return f"Unknown sys target '{script}'. Use wifi, bt, audio, net, or sysinfo."
+    rest = " ".join(a[1:]) if len(a) > 1 else ""
+    rc, out = _run(f"~/user_scripts/starlight_sys/{script} {rest}".strip(), timeout=8)
+    if rc == 0 and out:
+        return out.strip()
+    return f"{script} returned nothing (rc={rc})."
 
 
 def tool_charger(args=""):
@@ -1545,6 +1560,7 @@ TOOLS = {
     "wifi_scan":  (tool_wifi_scan, "scan nearby wifi networks", ["scan wifi", "scan for wifi", "wifi scan", "nearby wifi", "available wifi", "wifi networks", "scan networks"]),
     "bluetooth":  (tool_bluetooth, "bluetooth status/control", ["bluetooth", "blue tooth", "bluetooth status", "bluetooth devices", "turn on bluetooth", "turn off bluetooth"]),
     "network_scan": (tool_network_scan, "scan local network devices", ["scan the network", "scan network", "devices on the network", "who is on the network", "network devices", "scan for devices", "local network"]),
+    "sys":        (tool_sys, "fast low-level system control (wifi/bt/audio/net/sysinfo)", ["sys ", "system control", "low level", "fast system"]),
     "charger":    (tool_charger, "charger/power status", ["charger", "charging", "am i charging", "is it charging", "plugged in", "power status", "time to full", "battery time"]),
     "see":        (tool_see, "look through the camera", ["what do you see", "what can you see", "look at me", "look at the", "can you see me", "do you see me", "take a look", "see me", "look around", "what's in front", "whats in front", "describe what you see"]),
     "trends":     (tool_trends, "what's trending in tech", ["what's trending", "whats trending", "trending now", "tech news", "what's new in tech", "whats new in tech", "latest tech", "news in tech", "hacker news"]),
