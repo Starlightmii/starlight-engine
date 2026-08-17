@@ -900,6 +900,17 @@ class DebugHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        elif path == "/predict":
+            # Prediction engine — what Starlight likely wants next (GOAL.md E)
+            try:
+                from predict_engine import predict, suggest
+                self._send_json(200, {
+                    "predictions": predict(),
+                    "suggestion": suggest(),
+                })
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
         elif path == "/memory":
             # Conversation-memory state for the TUI: how many turns are loaded
             # per persona + total log size.

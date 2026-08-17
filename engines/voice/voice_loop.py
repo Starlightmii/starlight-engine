@@ -473,6 +473,14 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
         system_prompt += "\n\n" + profile_prompt()
     except Exception:
         pass
+    # Prediction (GOAL.md E): anticipate what he'll ask next.
+    try:
+        from predict_engine import predict_for_prompt
+        pred = predict_for_prompt()
+        if pred:
+            system_prompt += "\n\n" + pred
+    except Exception:
+        pass
     # Emotion lexicon: match the user's tone, allow real vocalizations
     try:
         from emotion_lexicon import emotion_prompt_addendum
@@ -566,6 +574,14 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     try:
         from starlight_profile import profile_prompt
         system_prompt += "\n\n" + profile_prompt()
+    except Exception:
+        pass
+    # Prediction (GOAL.md E): anticipate what he'll ask next.
+    try:
+        from predict_engine import predict_for_prompt
+        pred = predict_for_prompt()
+        if pred:
+            system_prompt += "\n\n" + pred
     except Exception:
         pass
     # Emotion lexicon: match the user's tone, allow real vocalizations
