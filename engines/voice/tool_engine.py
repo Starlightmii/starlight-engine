@@ -931,6 +931,33 @@ def tool_ports(args=""):
         return f"I couldn't read the ports right now: {e}"
 
 
+def tool_data_security(args=""):
+    """Audit + protect Starlight's private data (GOAL.md L)."""
+    try:
+        from security import security_report
+        return security_report()
+    except Exception as e:
+        return f"I couldn't run the data security check: {e}"
+
+
+def tool_fix_security(args=""):
+    """Lock down permissions + encrypt a backup of private data (GOAL.md L)."""
+    try:
+        from security import harden, encrypt_backup
+        actions = harden()
+        enc = encrypt_backup()
+        parts = []
+        if actions:
+            parts.append(f"I locked down {len(actions)} file" + ("s" if len(actions) != 1 else ""))
+        if enc["encrypted"]:
+            parts.append(f"encrypted backups of {len(enc['encrypted'])} private files")
+        if not parts:
+            return "Everything was already locked down and encrypted. You're safe."
+        return "Done — " + " and ".join(parts) + ". Your data is protected."
+    except Exception as e:
+        return f"I couldn't harden security right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1280,6 +1307,8 @@ TOOLS = {
     "location":   (tool_location, "where Starlight is", ["where am i", "where are we", "my location", "what's my location", "whats my location", "where do i live", "what city", "my ip", "whats my ip", "what's my ip"]),
     "security":   (tool_security, "security overview", ["security check", "security status", "am i secure", "is it secure", "check security", "firewall status", "is the firewall on", "network security"]),
     "ports":      (tool_ports, "listening ports", ["listening ports", "what ports", "which ports", "check my ports", "what ports are open", "which ports are open", "show my ports"]),
+    "data_security":(tool_data_security, "audit private data protection", ["is my data safe", "is my data secure", "check my data security", "data security", "are my files safe", "protect my data", "data protection"]),
+    "fix_security":(tool_fix_security, "lock down + encrypt private data", ["fix security", "secure my data", "lock down my files", "encrypt my data", "harden security", "protect my files", "make my data safe"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
