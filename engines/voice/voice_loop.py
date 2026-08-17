@@ -707,19 +707,31 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         method="POST",
     )
 
-    # Cloud streaming: 20s first-byte timeout (router can be slow under load);
-    # retry once on transient 503/429 before falling back. Local: 60s.
+    # Cloud streaming: 20s first-byte timeout (router can be slow under load).
+    # GOAL: "if model server error... keep retry, it will run definitely."
+    # Persistent retry with exponential backoff on transient errors (5xx/429/
+    # connection hiccups) — free router pools drop briefly but always recover.
+    # Bounded total (~45s) so a voice turn never hangs forever. Local: 60s, 1 try.
     _cloud_timeout = 20 if mode != "local" else 60
-    _attempts = 1 if mode == "local" else 2
+    _attempts = 1 if mode == "local" else 6
+    _backoffs = [1.0, 2.0, 4.0, 8.0, 12.0]
     resp = None
     for _attempt in range(_attempts):
         try:
             resp = urllib.request.urlopen(req, timeout=_cloud_timeout)
             break
         except urllib.error.HTTPError as _he:
-            if _he.code in (503, 429) and _attempt < _attempts - 1:
-                logger.warning(f"[LLM] cloud {_he.code} — retrying once")
-                time.sleep(1.0)
+            if _he.code in (503, 429, 500, 502, 504) and _attempt < _attempts - 1:
+                _wait = _backoffs[min(_attempt, len(_backoffs) - 1)]
+                logger.warning(f"[LLM] cloud {_he.code} — retry {_attempt+1}/{_attempts-1} in {_wait}s")
+                time.sleep(_wait)
+                continue
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as _ue:
+            if _attempt < _attempts - 1:
+                _wait = _backoffs[min(_attempt, len(_backoffs) - 1)]
+                logger.warning(f"[LLM] cloud unreachable ({_ue}) — retry {_attempt+1}/{_attempts-1} in {_wait}s")
+                time.sleep(_wait)
                 continue
             raise
         except Exception:

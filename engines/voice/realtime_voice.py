@@ -303,22 +303,32 @@ def llm_call_omni(user_text, persona, max_tokens=200):
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
-    # 20s timeout + one retry on transient 503/429 (router pool can briefly
-    # report ALL_ACCOUNTS_INACTIVE). Only then fall back to local.
+    # GOAL: "if model server error... keep retry, it will run definitely."
+    # Persistent retry with exponential backoff on transient errors (router
+    # pool can briefly report ALL_ACCOUNTS_INACTIVE). Bounded ~45s total.
+    _backoffs = [1.0, 2.0, 4.0, 8.0, 12.0]
     result = None
-    for _attempt in range(2):
+    for _attempt in range(6):
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 result = json.loads(resp.read())
             break
         except urllib.error.HTTPError as _he:
-            if _he.code in (503, 429) and _attempt == 0:
-                logger.warning(f"[LLM] omni {_he.code} — retrying once")
-                time.sleep(1.0)
+            if _he.code in (503, 429, 500, 502, 504) and _attempt < 5:
+                _wait = _backoffs[min(_attempt, len(_backoffs) - 1)]
+                logger.warning(f"[LLM] omni {_he.code} — retry {_attempt+1}/5 in {_wait}s")
+                time.sleep(_wait)
+                continue
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as _ue:
+            if _attempt < 5:
+                _wait = _backoffs[min(_attempt, len(_backoffs) - 1)]
+                logger.warning(f"[LLM] omni unreachable ({_ue}) — retry {_attempt+1}/5 in {_wait}s")
+                time.sleep(_wait)
                 continue
             raise
     if result is None:
-        raise RuntimeError("omni LLM: no response after retry")
+        raise RuntimeError("omni LLM: no response after retries")
     text = result["choices"][0]["message"]["content"].strip()
     
     # Strip Hindi/Devanagari if leaked — English only
