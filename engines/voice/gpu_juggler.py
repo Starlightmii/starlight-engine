@@ -14,7 +14,7 @@ import urllib.request
 
 logger = logging.getLogger("moonlight.juggler")
 
-ASR_BASE = "http://127.0.0.1:8765"
+ASR_BASE = "http://127.0.0.1:8766"
 TTS_BASE = "http://127.0.0.1:9880"
 
 
