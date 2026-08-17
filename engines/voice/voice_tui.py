@@ -592,7 +592,8 @@ def make_live_asr():
 
     svad = stats.get("semantic_vad", {})
     vad = stats.get("vad", {})
-    partial = (svad.get("transcript") or "").strip()
+    lasr = stats.get("live_asr", {})
+    partial = (svad.get("transcript") or lasr.get("last_partial") or "").strip()
     is_complete = svad.get("is_complete", False)
     speaking = vad.get("is_speaking", False)
     conf = vad.get("confidence", 0.0)
@@ -610,6 +611,26 @@ def make_live_asr():
         content.append("  ·  quiet ", style=C_DIM)
         content.append(f"conf={conf:.3f}", style=C_DIM)
     content.append(f"   silence {silence:.1f}s\n", style=C_DIM)
+
+    # Stream health line (2026-08-18): prove live ASR is alive + its latency
+    if lasr:
+        act = lasr.get("active", False)
+        pc = lasr.get("partial_count", 0)
+        fp = lasr.get("first_partial_ms")
+        fin = lasr.get("finish_latency_ms")
+        if act:
+            content.append("  ⚡ STREAMING ", style=f"bold {C_HEALTHY}")
+        elif pc:
+            content.append("  ✓ stream idle ", style=C_DIM)
+        else:
+            content.append("  · stream idle ", style=C_DIM)
+        content.append(f"partials={pc}", style=C_DIM)
+        if fp is not None:
+            content.append(f"  1st {fp}ms", style=C_DIM)
+        if fin is not None:
+            fcol = C_HEALTHY if fin < 800 else (C_WAITING if fin < 2000 else C_FAILED)
+            content.append(f"  final {fin}ms", style=f"bold {fcol}")
+        content.append("\n")
 
     # Live partial transcript (the thing that was missing)
     content.append("\n")

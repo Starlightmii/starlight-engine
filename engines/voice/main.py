@@ -609,10 +609,16 @@ class VoicePipeline:
 
                     from voice_loop import VoiceLoop
                     loop = VoiceLoop()
+                    # Real ASR stage latency (silence → final) measured by the
+                    # live stream — attribute it to the turn so PERF is honest.
+                    _asr_ms = None
+                    if self.live_asr.finish_latency_s is not None:
+                        _asr_ms = self.live_asr.finish_latency_s * 1000
                     result = loop.process_command(
                         audio, self.last_wake_persona or "moonlight",
                         pipeline=self,
                         pre_transcript=live_transcript,
+                        pre_asr_ms=_asr_ms,
                     )
                     # Guaranteed answer (2026-08-16): after a REAL wake word,
                     # never leave Starlight in silence. If ASR heard nothing
@@ -834,6 +840,7 @@ class VoicePipeline:
             "wake": self.wake.stats(),
             "command_buffer": self.cmd_buf.stats(),
             "semantic_vad": self.semantic_vad.stats(),
+            "live_asr": self.live_asr.stats(),
             "verifier": self.verifier.stats(),
             "barge_in": self.barge_in.stats(),
             "post_wake": self.post_wake,

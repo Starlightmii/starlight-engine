@@ -1043,6 +1043,11 @@ class VoiceLoop:
         out = {}
         if "asr_start" in t and "asr_done" in t:
             out["asr_ms"] = round((t["asr_done"] - t["asr_start"]) * 1000)
+        # Live-stream path: the real ASR work happened in the pipeline BEFORE
+        # this loop started (partials computed while the user spoke). Attribute
+        # the measured silence→final latency so PERF shows truth, not 0.
+        if getattr(self, "_pre_asr_ms", None) is not None:
+            out["asr_ms"] = round(self._pre_asr_ms)
         if "llm_start" in t and self._first_llm_sentence_t is not None:
             out["llm_ttft_ms"] = round((self._first_llm_sentence_t - t["llm_start"]) * 1000)
         if "tts_say_0" in t and "tts_done_0" in t:
@@ -1084,7 +1089,8 @@ class VoiceLoop:
     def process_command(self, audio_int16: np.ndarray, persona: str,
                         pipeline=None, pre_transcript: str = "",
                         text_input: bool = False, speak: bool = True,
-                        wait_for_playback: bool = True) -> dict:
+                        wait_for_playback: bool = True,
+                        pre_asr_ms: float = None) -> dict:
         """Full voice loop: audio → ASR → LLM → TTS.
         
         Args:
@@ -1093,6 +1099,9 @@ class VoiceLoop:
             pipeline: VoicePipeline instance (for barge-in/AEC integration)
             pre_transcript: If provided (live ASR streaming), skip re-transcription
                             and use this transcript directly (2026-08-16).
+            pre_asr_ms: Real ASR stage latency measured by the pipeline's live
+                        stream (silence → final). Attributed to this turn's
+                        timeline so PERF shows the truth, not 0 (2026-08-18).
             text_input: True when the message was TYPED (text box / CLI chat).
                         Skips ASR, noise filter and attention gate — typed text
                         is always intentional and always addressed (2026-08-16).
@@ -1112,6 +1121,7 @@ class VoiceLoop:
         
         # ── Phase 1: ASR ──────────────────────────────────
         self._timeline("asr_start")
+        self._pre_asr_ms = pre_asr_ms  # real latency from the live stream (2026-08-18)
         
         # ASR is always resident on GPU — no juggling needed
         # (both ASR ~1.5GB + TTS ~2.9GB + LLM ~0.8GB = 5.2GB < 6GB budget)
