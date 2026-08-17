@@ -39,7 +39,7 @@ ENGINE_PORT = int(os.environ.get("ENGINE_PORT", "8771"))
 LLM_ROUTER_URL = os.environ.get("LLM_ROUTER_URL", "http://127.0.0.1:20128/v1")
 LOCAL_LLM_URL = os.environ.get("LOCAL_LLM_URL", "http://127.0.0.1:8081/v1")
 ASR_URL = os.environ.get("ASR_URL", "ws://127.0.0.1:8765/ws")
-ASR_HTTP = os.environ.get("ASR_HTTP", "http://127.0.0.1:8765")
+ASR_HTTP = os.environ.get("ASR_HTTP", "http://127.0.0.1:8766")
 TTS_QUALITY_URL = os.environ.get("TTS_QUALITY_URL", "http://127.0.0.1:9880")
 TTS_FAST_URL = os.environ.get("TTS_FAST_URL", "http://127.0.0.1:9881")
 
@@ -127,7 +127,10 @@ async def handle_status(request):
     """Aggregate health check across all known ports/services."""
     services = {
         "engine":        {"url": f"http://127.0.0.1:{ENGINE_PORT}", "critical": True},
-        "asr_ws":        {"url": ASR_URL, "critical": True},
+        # ASR health via the HTTP admin port (:8766) — a raw TCP probe of the
+        # WS port (:8765) makes the websockets server log "opening handshake
+        # failed" on every poll. (fixed 2026-08-17)
+        "asr_ws":        {"url": f"{ASR_HTTP}/health", "critical": True},
         "tts_quality":   {"url": TTS_QUALITY_URL, "critical": False},
         "tts_fast":      {"url": TTS_FAST_URL, "critical": False},
         "llm_router":    {"url": LLM_ROUTER_URL, "critical": False},

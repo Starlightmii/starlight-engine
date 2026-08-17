@@ -23,6 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import soundfile as sf
 import websockets
+from websockets.http11 import Response as _WSResponse
+from websockets.datastructures import Headers as _WSHeaders
 
 warnings.filterwarnings('ignore')
 os.environ['NEMO_LOG_LEVEL'] = 'ERROR'
@@ -421,6 +423,35 @@ async def handle_websocket(websocket):
     print("[WS] Client disconnected", flush=True)
 
 
+def _process_request(connection, request):
+    """Gracefully answer plain-HTTP probes on the WS port.
+
+    Some health pollers send a plain HTTP GET (Connection: close) to :8765
+    instead of upgrading to WebSocket. Without this hook the websockets server
+    logs a full "opening handshake failed" traceback on every poll. Answer
+    /health with a clean 200 JSON so pollers stay happy and the log stays clean.
+    (added 2026-08-17)
+    """
+    try:
+        path = request.path.split("?")[0]
+        # Only intercept non-upgrade (plain HTTP) requests.
+        upgrade = (request.headers.get("Upgrade") or "").lower()
+        if upgrade == "websocket":
+            return None  # real WS client — proceed with handshake
+        if path == "/health":
+            body = json.dumps({"status": "ok", "service": "starlight-asr-ws"}).encode()
+            headers = _WSHeaders([("Content-Type", "application/json"),
+                                  ("Content-Length", str(len(body)))])
+            return _WSResponse(200, "OK", headers, body)
+        # Any other plain-HTTP path: 404, no traceback.
+        body = b'{"error":"not found"}'
+        headers = _WSHeaders([("Content-Type", "application/json"),
+                              ("Content-Length", str(len(body)))])
+        return _WSResponse(404, "Not Found", headers, body)
+    except Exception:
+        return None  # fall through to default handling
+
+
 async def main():
     await asyncio.get_event_loop().run_in_executor(None, load_model)
     t = threading.Thread(target=http_server_thread, daemon=True)
@@ -429,6 +460,7 @@ async def main():
     async with websockets.serve(
         handle_websocket, "127.0.0.1", WS_PORT,
         ping_interval=20, ping_timeout=20,
+        process_request=_process_request,
     ):
         await asyncio.Future()
 
