@@ -232,6 +232,12 @@ class VoicePipeline:
                                                on_event=log_event)
         self.asr_watchdog.start()
 
+        # System monitor (GOAL.md K/L): watches disk/VRAM/RAM/services,
+        # auto-heals dead services, speaks warnings to Starlight when idle.
+        from system_monitor import SystemMonitor
+        self.sysmon = SystemMonitor(speak_fn=self._sysmon_speak)
+        self.sysmon.start()
+
         # Start mic capture
         self.capture.start()
 
@@ -776,6 +782,25 @@ class VoicePipeline:
             logger.warning(f"[PIPELINE] fallback ack failed: {ack_err}")
             return ""
 
+    def _sysmon_speak(self, text: str) -> None:
+        """Voice a system-monitor alert — ONLY when idle (never interrupts
+        an active conversation or TTS playback). Drops the alert otherwise;
+        it stays in /sysmon history."""
+        try:
+            if self.post_wake or self.barge_in.is_playing or self.cmd_buf.is_recording:
+                logger.info(f"[SYSMON] busy — alert held: {text[:60]}")
+                return
+            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
+            persona = self.last_wake_persona or "moonlight"
+            turn_id = tts_begin_turn()
+            self.set_tts_playing(True)
+            tts_speak(text, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
+            tts_wait_done(timeout=15)
+            self.set_tts_playing(False)
+            log_event("SysmonAlert", {"text": text[:120]})
+        except Exception as e:
+            logger.warning(f"[SYSMON] speak failed: {e}")
+
     def stop(self):
         """Stop the pipeline."""
         self.running = False
@@ -831,6 +856,24 @@ class DebugHandler(BaseHTTPRequestHandler):
 
         elif path == "/stats":
             self._send_json(200, PIPELINE.stats())
+
+        elif path == "/sysmon":
+            # System monitor snapshot + alert history (GOAL.md K)
+            try:
+                mon = getattr(PIPELINE, "sysmon", None)
+                if mon:
+                    self._send_json(200, {
+                        "snapshot": mon.snapshot(),
+                        "alerts": [
+                            {"level": a.level, "key": a.key, "message": a.message,
+                             "ts": round(a.ts, 1)}
+                            for a in mon.alerts[-20:]
+                        ],
+                    })
+                else:
+                    self._send_json(200, {"snapshot": {}, "alerts": [], "note": "monitor not started"})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
 
         elif path == "/memory":
             # Conversation-memory state for the TUI: how many turns are loaded
