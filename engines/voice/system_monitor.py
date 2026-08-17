@@ -183,6 +183,28 @@ class SystemMonitor:
                     alerts.append(Alert("crit", f"svc:{svc}",
                         f"My {svc} service is down and I couldn't restart it."))
 
+        # Crash prediction (GOAL.md L): trend-based forecast + auto-action
+        try:
+            from crash_predict import get_predictor
+            cp = get_predictor()
+            cp.sample()
+            for p in cp.predict():
+                if p.risk in ("critical", "high"):
+                    action = ""
+                    if p.resource == "disk":
+                        action = cp.auto_clean_disk()
+                        p.action_taken = action
+                    alerts.append(Alert("warn", f"predict:{p.resource}",
+                        f"Crash prediction: {p.resource} at {p.current:.0f}"
+                        f"{'%' if p.resource != 'vram' else ' MiB'}, rising "
+                        f"{p.rate_per_hour:.1f}/hour — exhausted in about "
+                        f"{p.hours_to_limit:.0f} hours."
+                        + (f" I already {action}." if action else "")))
+            for loop_msg in cp.check_crash_loops(list(CRITICAL_SERVICES)):
+                alerts.append(Alert("warn", "crashloop", loop_msg))
+        except Exception as e:
+            logger.debug("crash_predict skipped: %s", e)
+
         self.last_snapshot = {
             "ts": time.time(),
             "disk_pct": round(used_pct, 1), "disk_free_gb": round(free_gb, 1),
