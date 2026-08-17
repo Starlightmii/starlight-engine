@@ -760,6 +760,70 @@ def tool_wifi(args=""):
     return "You don't seem to be on wifi right now."
 
 
+def tool_wifi_scan(args=""):
+    """List nearby wifi networks with signal strength."""
+    _run("nmcli dev wifi rescan 2>/dev/null")
+    rc, out = _run("nmcli -t -f ssid,signal,security dev wifi 2>/dev/null | head -8")
+    if not out:
+        return "Couldn't scan for wifi networks."
+    nets = []
+    for line in out.strip().splitlines():
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[0]:
+            sec = parts[2] if len(parts) > 2 and parts[2] else "open"
+            nets.append(f"{parts[0]} at {parts[1]} percent, {sec}")
+    return "Nearby networks: " + "; ".join(nets[:6]) + "."
+
+
+def tool_bluetooth(args=""):
+    """Bluetooth status + paired/connected devices."""
+    a = args.strip().lower()
+    if "on" in a or "enable" in a:
+        _run("bluetoothctl power on")
+        return "Bluetooth turned on."
+    if "off" in a or "disable" in a:
+        _run("bluetoothctl power off")
+        return "Bluetooth turned off."
+    rc, power = _run("bluetoothctl show 2>/dev/null | grep -oP 'Powered: \\K\\w+'")
+    if (power or "").strip().lower() != "yes":
+        return "Bluetooth is off."
+    rc, devs = _run("bluetoothctl devices 2>/dev/null | head -6")
+    if not devs:
+        return "Bluetooth is on, no devices paired."
+    names = [d.split(" ", 2)[-1] for d in devs.strip().splitlines() if d.strip()]
+    return "Bluetooth is on. Devices: " + ", ".join(names[:5]) + "."
+
+
+def tool_network_scan(args=""):
+    """Scan the local network for devices (ARP table — fast, no nmap needed)."""
+    rc, out = _run("ip neigh show 2>/dev/null | grep -v FAILED | awk '{print $1}' | head -12")
+    if not out:
+        return "Couldn't scan the network."
+    ips = [ip for ip in out.strip().splitlines() if ip.count(".") == 3]
+    if not ips:
+        return "No devices found on the local network."
+    return f"Found {len(ips)} devices on the network: " + ", ".join(ips[:8]) + "."
+
+
+def tool_charger(args=""):
+    """Charger / power state: charging, battery %, time to full/empty."""
+    rc, out = _run("upower -i $(upower -e 2>/dev/null | grep BAT) 2>/dev/null | grep -E 'state|percentage|time to'")
+    if not out:
+        return "Couldn't read power status."
+    info = {}
+    for line in out.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            info[k.strip()] = v.strip()
+    state = info.get("state", "unknown")
+    pct = info.get("percentage", "?")
+    t = info.get("time to full", info.get("time to empty", ""))
+    msg = f"Battery at {pct}, {state.replace('-', ' ')}"
+    if t:
+        msg += f", {t} remaining"
+    return msg + "."
+
+
 # ── WEB: OPEN / SEARCH ───────────────────────────────────────────────────────
 
 _KNOWN_SITES = {
@@ -1003,6 +1067,10 @@ TOOLS = {
     "shutdown":   (tool_shutdown, "shutdown/restart (needs 'confirm')", ["shut down", "shutdown", "restart the pc", "restart the computer", "reboot", "turn off the pc", "power off"]),
     "cancel_shutdown": (tool_cancel_shutdown, "cancel a pending shutdown", ["cancel shutdown", "cancel the shutdown", "abort shutdown", "don't shut down", "dont shut down"]),
     "wifi":       (tool_wifi, "wifi status", ["wifi", "wi fi", "what wifi", "which wifi", "am i connected", "wifi status", "network status"]),
+    "wifi_scan":  (tool_wifi_scan, "scan nearby wifi networks", ["scan wifi", "scan for wifi", "wifi scan", "nearby wifi", "available wifi", "wifi networks", "scan networks"]),
+    "bluetooth":  (tool_bluetooth, "bluetooth status/control", ["bluetooth", "blue tooth", "bluetooth status", "bluetooth devices", "turn on bluetooth", "turn off bluetooth"]),
+    "network_scan": (tool_network_scan, "scan local network devices", ["scan the network", "scan network", "devices on the network", "who is on the network", "network devices", "scan for devices", "local network"]),
+    "charger":    (tool_charger, "charger/power status", ["charger", "charging", "am i charging", "is it charging", "plugged in", "power status", "time to full", "battery time"]),
     "open_website": (tool_open_website, "open a website", ["open youtube", "open google", "open github", "open gmail", "open twitter", "open reddit", "open wikipedia", "open instagram", "open facebook", "open linkedin", "open amazon", "open flipkart", "open netflix", "open whatsapp", "open maps", "open hacker news", "open stack overflow", "open chatgpt", "open claude", "open the website", "open website", "go to youtube", "go to google", "take me to"]),
     "search_on_site": (tool_search_on_site, "search X on a site", [" on youtube", " on google", " on wikipedia", " on github", " on reddit", " on amazon", " on flipkart", " on twitter"]),
     "web_search": (tool_web_search, "search the web", ["search for ", "search the web", "web search", "look up ", "google ", "search online"]),
