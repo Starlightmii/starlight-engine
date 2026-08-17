@@ -931,6 +931,21 @@ class DebugHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        elif path == "/whoami":
+            # Identity — who is speaking (GOAL.md E)
+            try:
+                from identity import identify, is_starlight, whoami
+                src = self._query_param("source") or "local"
+                uid = self._query_param("uid") or ""
+                who = identify(src, uid)
+                self._send_json(200, {
+                    "speaker": who,
+                    "is_starlight": is_starlight(src, uid),
+                    "whoami": whoami(),
+                })
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
         elif path == "/memory":
             # Conversation-memory state for the TUI: how many turns are loaded
             # per persona + total log size.
@@ -1237,13 +1252,21 @@ class DebugHandler(BaseHTTPRequestHandler):
             if not text:
                 self._send_json(400, {"error": "empty text"})
                 return
+            # Identity (GOAL.md E): resolve who is speaking. Local text box =
+            # Starlight's own machine; remote callers may pass source/uid.
+            speaker = "starlight"
+            try:
+                from identity import identify
+                speaker = identify(body.get("source", "local"), body.get("uid", ""))
+            except Exception:
+                pass
             # Heartbeat: any interaction resets her idle clock (GOAL.md M)
             try:
                 PIPELINE.heartbeat.note_activity()
             except Exception:
                 pass
 
-            log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak})
+            log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak, "speaker": speaker})
 
             # PERF FIX (2026-08-17): text-chat turns also block on the VRAM
             # voice-swap if the persona's voice isn't resident. Kick off the

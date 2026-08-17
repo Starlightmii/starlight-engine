@@ -985,6 +985,15 @@ def tool_aware(args=""):
         return f"I couldn't gather my awareness right now: {e}"
 
 
+def tool_whoami(args=""):
+    """Identify who she's talking to (GOAL.md E)."""
+    try:
+        from identity import whoami
+        return whoami()
+    except Exception as e:
+        return f"I couldn't check who you are right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1393,6 +1402,7 @@ TOOLS = {
     "crash_forecast":(tool_crash_forecast, "crash prediction", ["crash forecast", "will it crash", "predict a crash", "crash prediction", "when will the disk fill", "disk forecast", "resource forecast", "are we going to crash", "predict crash"]),
     "growth":     (tool_growth, "how she's evolving", ["how are you growing", "how are you evolving", "your growth", "what are you learning", "how much have you learned", "your evolution", "are you evolving", "growth report"]),
     "aware":      (tool_aware, "peak awareness — feel her life", ["are you aware", "feel your life", "what do you feel", "are you conscious", "do you feel alive", "your awareness", "feel yourself", "are you there", "you there", "check in with yourself"]),
+    "whoami":     (tool_whoami, "identify who she's talking to", ["who am i", "who do you think i am", "do you know who i am", "who is talking", "who's talking", "recognize me", "do you recognize me", "who am i talking to"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
