@@ -467,6 +467,12 @@ def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000) -> str:
 def llm_complete(user_text: str, persona: str, conversation_history: list = None) -> str:
     """Send transcript to LLM, get response text."""
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
+    # Starlight profile (GOAL.md E): she knows her creator deeply.
+    try:
+        from starlight_profile import profile_prompt
+        system_prompt += "\n\n" + profile_prompt()
+    except Exception:
+        pass
     # Emotion lexicon: match the user's tone, allow real vocalizations
     try:
         from emotion_lexicon import emotion_prompt_addendum
@@ -556,6 +562,12 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         model = "Fastest"
     
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
+    # Starlight profile (GOAL.md E): she knows her creator deeply.
+    try:
+        from starlight_profile import profile_prompt
+        system_prompt += "\n\n" + profile_prompt()
+    except Exception:
+        pass
     # Emotion lexicon: match the user's tone, allow real vocalizations
     try:
         from emotion_lexicon import emotion_prompt_addendum
