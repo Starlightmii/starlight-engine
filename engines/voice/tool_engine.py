@@ -836,6 +836,15 @@ def tool_see(args=""):
         return f"My vision isn't working right now: {e}"
 
 
+def tool_trends(args=""):
+    """What's trending in tech right now (GOAL.md G)."""
+    try:
+        from trends import trends_summary
+        return trends_summary()
+    except Exception as e:
+        return f"I couldn't fetch trends right now: {e}"
+
+
 # ── WEB: OPEN / SEARCH ───────────────────────────────────────────────────────
 
 _KNOWN_SITES = {
@@ -1084,6 +1093,7 @@ TOOLS = {
     "network_scan": (tool_network_scan, "scan local network devices", ["scan the network", "scan network", "devices on the network", "who is on the network", "network devices", "scan for devices", "local network"]),
     "charger":    (tool_charger, "charger/power status", ["charger", "charging", "am i charging", "is it charging", "plugged in", "power status", "time to full", "battery time"]),
     "see":        (tool_see, "look through the camera", ["what do you see", "what can you see", "look at me", "look at the", "can you see me", "do you see me", "take a look", "see me", "look around", "what's in front", "whats in front", "describe what you see"]),
+    "trends":     (tool_trends, "what's trending in tech", ["what's trending", "whats trending", "trending now", "tech news", "what's new in tech", "whats new in tech", "latest tech", "news in tech", "hacker news"]),
     "open_website": (tool_open_website, "open a website", ["open youtube", "open google", "open github", "open gmail", "open twitter", "open reddit", "open wikipedia", "open instagram", "open facebook", "open linkedin", "open amazon", "open flipkart", "open netflix", "open whatsapp", "open maps", "open hacker news", "open stack overflow", "open chatgpt", "open claude", "open the website", "open website", "go to youtube", "go to google", "take me to"]),
     "search_on_site": (tool_search_on_site, "search X on a site", [" on youtube", " on google", " on wikipedia", " on github", " on reddit", " on amazon", " on flipkart", " on twitter"]),
     "web_search": (tool_web_search, "search the web", ["search for ", "search the web", "web search", "look up ", "google ", "search online"]),
