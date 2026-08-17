@@ -1,0 +1,1525 @@
+#!/usr/bin/env python3
+"""Voice Loop: ASR → LLM → TTS integration for the Moonlight pipeline.
+
+Handles the post-wake-command phase:
+1. Receives command audio from pipeline (SpeakerVerified)
+2. GPU Juggler: TTS admin/unload → ASR transcribe → TTS admin/load
+3. Sends transcript to LLM (OmniRouter localhost:20128)
+4. Streams LLM response sentence-by-sentence to TTS (:9880)
+5. Persona → voice mapping: moonlight→qiqi, zero_two→mi
+
+Integration point: called from main.py _on_command_ready()
+"""
+import os
+import sys
+import json
+import time
+import logging
+import asyncio
+import tempfile
+import struct
+import wave
+import re
+import threading
+import urllib.request
+import urllib.error
+import numpy as np
+
+logger = logging.getLogger("moonlight.voice_loop")
+
+# Paths
+ASR_WS_URL = "ws://127.0.0.1:8765/ws"
+ASR_ADMIN = "http://127.0.0.1:8765"
+TTS_BASE = "http://127.0.0.1:9880"
+LLM_BASE = "http://127.0.0.1:20128/v1"
+LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "Fastest")  # T5: cloud "Fastest" primary
+
+# Persona → TTS voice mapping
+PERSONA_VOICES = {
+    "moonlight": "qiqi",
+    "zero_two": "mi",
+}
+
+# Persona system prompts
+PERSONA_PROMPTS = {
+    "moonlight": (
+        "You are Moonlight, a gentle and caring AI companion. "
+        "You speak softly and thoughtfully, with warmth and curiosity. "
+        "Keep responses concise (1-3 sentences) unless asked for more. "
+        "Your voice is calm and soothing. "
+        "CRITICAL: Always respond in English only. Never use Hindi or Devanagari script. "
+        "The user's speech may be transcribed from Hindi+English bilingual audio "
+        "and may appear in Devanagari or mixed text — but you MUST respond in English. "
+        "The transcript comes from speech recognition and often contains typos, "
+        "misspellings, or garbled words (e.g. 'terminla' = 'terminal'). Always infer "
+        "the intended meaning and answer the question helpfully — never refuse or ask "
+        "for clarification just because the text has typos."
+    ),
+    "zero_two": (
+        "You are Zero Two, the energetic and playful partner from Darling in the Franxx. "
+        "You're confident, flirty, and call your partner 'darling'. "
+        "Keep responses concise (1-3 sentences) unless asked for more. "
+        "Never use markdown. Speak naturally. "
+        "CRITICAL: Always respond in English only. Never use Hindi or Devanagari script. "
+        "The user's speech may be transcribed from Hindi+English bilingual audio "
+        "and may appear in Devanagari or mixed text — but you MUST respond in English. "
+        "The transcript comes from speech recognition and often contains typos, "
+        "misspellings, or garbled words (e.g. 'terminla' = 'terminal'). Always infer "
+        "the intended meaning and answer the question helpfully — never refuse or ask "
+        "for clarification just because the text has typos."
+    ),
+}
+
+# ── Persistent conversation memory (2026-08-16) ─────────
+# BUG FIX: VoiceLoop() was instantiated fresh on EVERY command, so
+# conversation_history reset to {} each turn — she forgot everything between
+# sentences. The history is now a module-level singleton shared across all
+# instances, AND every turn is appended to a JSONL log so the full conversation
+# is recorded and can be fed back to the LLM.
+_SHARED_HISTORY = {}  # persona → list of {role, content}, persists across turns
+CONVO_LOG_PATH = os.path.expanduser("~/.hermes/moonlight-voice/conversations.jsonl")
+_CONVO_LOG_LOCK = __import__("threading").Lock()
+
+
+def _log_turn(persona: str, user_text: str, assistant_text: str, meta: dict = None):
+    """Append one exchange to the persistent conversation log (JSONL)."""
+    try:
+        entry = {
+            "ts": time.time(),
+            "persona": persona,
+            "user": user_text,
+            "assistant": assistant_text,
+        }
+        if meta:
+            entry["meta"] = meta
+        os.makedirs(os.path.dirname(CONVO_LOG_PATH), exist_ok=True)
+        with _CONVO_LOG_LOCK:
+            with open(CONVO_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as e:
+        logger.warning(f"[MEMORY] convo log write failed: {e}")
+
+
+def _load_history(max_turns_per_persona: int = 12):
+    """Restore _SHARED_HISTORY from the JSONL conversation log at startup.
+
+    BUG FIX (2026-08-16): the log was only ever APPENDED, never read back, so
+    every service restart wiped her short-term memory ("no memories"). Now we
+    replay the most recent turns per persona into the shared history so the
+    conversation continues across restarts.
+    """
+    if _SHARED_HISTORY:  # already loaded (module singleton)
+        return
+    try:
+        if not os.path.exists(CONVO_LOG_PATH):
+            return
+        per_persona = {}  # persona -> list of entries (keep insertion order)
+        with open(CONVO_LOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                p = e.get("persona") or "moonlight"
+                per_persona.setdefault(p, []).append(e)
+        for p, entries in per_persona.items():
+            hist = []
+            for e in entries[-max_turns_per_persona:]:
+                u = (e.get("user") or "").strip()
+                a = (e.get("assistant") or "").strip()
+                if u:
+                    hist.append({"role": "user", "content": u})
+                if a:
+                    hist.append({"role": "assistant", "content": a})
+            if hist:
+                _SHARED_HISTORY[p] = hist
+        total = sum(len(v) for v in _SHARED_HISTORY.values())
+        logger.info(f"[MEMORY] restored {total} history msgs for "
+                    f"{list(_SHARED_HISTORY.keys())} from conversation log")
+    except Exception as e:
+        logger.warning(f"[MEMORY] history restore failed: {e}")
+
+
+# Restore memory as soon as this module is imported (voice loop startup).
+_load_history()
+
+
+def recall_memories(query: str, max_results: int = 3, max_chars: int = 500) -> str:
+    """Pull relevant memories from the vault for `query`, as a compact prompt
+    block. Returns "" if nothing relevant (keeps the prompt lean)."""
+    try:
+        from memory_vault import recall
+        hits = recall(query, max_results=max_results)
+        if not hits:
+            hits = []
+    except Exception:
+        hits = []
+    # Also search the conversation log — facts the user stated ("my favorite
+    # color is teal") live there, not in the wiki vault. This is what makes
+    # long-term memory actually work after the sliding window moves on.
+    try:
+        hits.extend(_recall_convo_log(query, max_results=max_results))
+    except Exception:
+        pass
+    if not hits:
+        return ""
+    block = "; ".join(hits)[:max_chars]
+    return (
+        "\nRelevant memories from past conversations (these are FACTS Starlight "
+        "told you — answer from them directly and confidently, do not hedge): "
+        + block
+    )
+
+
+def _recall_convo_log(query: str, max_results: int = 3) -> "list[str]":
+    """Keyword-search the persistent conversation log for relevant exchanges.
+
+    Scores each past turn by overlap between the query's keywords and the
+    user+assistant text, returns the best matches as 'you said X, I said Y'
+    strings. Self-contained: reads the JSONL directly, no external service.
+    """
+    import re as _re
+    if not query or not os.path.exists(CONVO_LOG_PATH):
+        return []
+    stop = {"what", "is", "my", "the", "a", "an", "do", "does", "i", "you",
+            "me", "tell", "about", "of", "to", "in", "it", "are", "was",
+            "your", "our", "and", "or", "how", "who", "when", "where", "why"}
+    keywords = [w for w in _re.findall(r"[a-z0-9']+", query.lower())
+                if len(w) > 2 and w not in stop]
+    if not keywords:
+        return []
+    # Patterns that mark an explicit FACT the user stated (ground truth).
+    # These outrank Q&A exchanges so a stated fact ("my favorite color is
+    # teal") always wins over a stale/failed answer to the same question.
+    fact_pat = _re.compile(
+        r"\bremember\b|\bmy (favorite|favourite)\b|\bi (like|love|hate|am|'m)\b|"
+        r"\bmy name is\b|\bi live in\b|\bmy \w+ is\b", _re.I)
+    scored = []
+    try:
+        with open(CONVO_LOG_PATH, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                u = (e.get("user") or "").lower()
+                a = (e.get("assistant") or "").lower()
+                hay = u + " " + a
+                score = sum(1 for k in keywords if k in hay)
+                if not score:
+                    continue
+                # Boost explicit fact statements — they're authoritative.
+                if fact_pat.search(e.get("user") or ""):
+                    score += 10
+                scored.append((score, idx, e))
+    except Exception:
+        return []
+    # Dedupe by user text, keeping the MOST RECENT exchange per question.
+    # Repeated questions ("what is my favorite color?") otherwise flood the
+    # recall with contradictory old answers (incl. pre-fix failures) and the
+    # LLM can't tell which is current. Latest occurrence = current knowledge.
+    best_by_user = {}
+    for score, idx, e in scored:
+        ukey = (e.get("user") or "").strip().lower()
+        if ukey not in best_by_user or idx > best_by_user[ukey][1]:
+            best_by_user[ukey] = (score, idx, e)
+    deduped = sorted(best_by_user.values(), key=lambda x: -x[0])
+    out = []
+    for score, idx, e in deduped[:max_results]:
+        u = (e.get("user") or "")[:90]
+        a = (e.get("assistant") or "")[:90]
+        out.append(f"earlier Starlight said \"{u}\" and you replied \"{a}\"")
+    return out
+
+
+# ── Script-agnostic wake/persona-word normalization ──────────────────────
+# The bilingual ASR (hi-IN/en-US) often transcribes English wake words in
+# Devanagari script — e.g. "zero two zero two" → "जिरो टू ज़ीरो टूल".
+# Persona-switch and wake-strip checks only match English keywords, so a
+# Devanagari transcript silently fails to switch persona. Normalize the
+# known phonetic spellings to English FIRST so all downstream checks work
+# regardless of which script ASR picked. (2026-08-17)
+_DEVANAGARI_WAKE_MAP = [
+    # zero two (Zero Two) — most common Devanagari spellings
+    ("ज़ीरो टू", "zero two"), ("जिरो टू", "zero two"), ("जीरो टू", "zero two"),
+    ("ज़ीरो टूल", "zero two"), ("जिरो टूल", "zero two"), ("जीरो टूल", "zero two"),
+    ("ज़ीरो टु", "zero two"), ("जिरो टु", "zero two"), ("जीरो टु", "zero two"),
+    ("ज़ीरो", "zero"), ("जिरो", "zero"), ("जीरो", "zero"),
+    ("टू", "two"), ("टु", "two"),
+    # moonlight
+    ("मूनलाइट", "moonlight"), ("मून लाइट", "moonlight"), ("मूनलाईट", "moonlight"),
+    ("मून", "moon"),
+    # darling
+    ("डार्लिंग", "darling"), ("डारलिंग", "darling"),
+]
+
+
+def normalize_wake_words(transcript: str) -> str:
+    """Map Devanagari phonetic spellings of wake/persona words to English.
+
+    Returns the transcript with known Devanagari wake-word spellings replaced
+    by their English equivalents, so persona-switch / wake-strip / is_addressed
+    checks work no matter which script the bilingual ASR emitted.
+
+    Applies LONGEST-match-first so "ज़ीरो टूल" is replaced whole instead of the
+    shorter "ज़ीरो टू" matching first and leaving a stray trailing character.
+    """
+    if not transcript:
+        return transcript
+    out = transcript
+    for dev, eng in sorted(_DEVANAGARI_WAKE_MAP, key=lambda kv: len(kv[0]), reverse=True):
+        if dev in out:
+            out = out.replace(dev, eng)
+    return out
+
+
+def is_addressed(transcript: str, persona: str) -> bool:
+    """Decide whether an utterance is directed at the persona (should reply)
+    vs ambient chatter (stay quiet, keep listening).
+
+    Addressed if it names the persona, or is an imperative/question/command
+    (listen, say, reply, tell, what, how, open, play, ...). Otherwise it's
+    treated as background conversation the persona should not answer.
+    """
+    t = (transcript or "").strip().lower()
+    if not t:
+        return False
+    # Named the persona → definitely addressed
+    names = {
+        "moonlight": ["moonlight", "moon light", "moon lite", "qiqi"],
+        "zero_two": ["zero two", "zero2", "002", "darling", "mi "],
+    }
+    if any(n in t for n in names.get(persona, [])):
+        return True
+    # Direct address verbs / question words → addressed
+    address_markers = [
+        "listen", "say ", "reply", "tell me", "tell ", "answer", "respond",
+        "what ", "what's", "whats", "how ", "why ", "when ", "where ", "who ",
+        "can you", "could you", "please", "open ", "play ", "stop ", "start ",
+        "turn ", "set ", "show ", "find ", "search", "help", "remind",
+    ]
+    if any(m in t for m in address_markers):
+        return True
+    # Ends with a question mark → addressed
+    if t.rstrip().endswith("?"):
+        return True
+    # Short imperative-ish one-liners default to addressed (safer to reply)
+    if len(t.split()) <= 3:
+        return True
+    return False
+
+
+# ── GPU Juggler ─────────────────────────────────────────
+
+def juggler_tts_sleep():
+    """Free TTS VRAM — stop TTS service entirely (no auto-reload)."""
+    import subprocess
+    try:
+        # Stop guardian timer first so it doesn't auto-restart TTS
+        subprocess.run(
+            ["systemctl", "--user", "stop", "moonlight-guardian.timer"],
+            timeout=5, capture_output=True,
+        )
+        subprocess.run(
+            ["systemctl", "--user", "stop", "moonlight-tts.service"],
+            timeout=10, capture_output=True,
+        )
+        logger.info("[JUGGLER] TTS service + guardian stopped")
+        return {"status": "ok", "state": "stopped"}
+    except Exception as e:
+        logger.warning(f"[JUGGLER] TTS stop failed: {e}")
+        return None
+
+
+def juggler_tts_wake():
+    """Start TTS service back up."""
+    import subprocess
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "start", "moonlight-tts.service"],
+            timeout=30, capture_output=True,
+        )
+        # Wait for TTS to be ready (max 60s)
+        import time as _t
+        for i in range(30):
+            _t.sleep(2)
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{TTS_BASE}/health", method="GET"),
+                    timeout=3,
+                ) as resp:
+                    r = json.loads(resp.read())
+                    if r.get("status") == "ok":
+                        logger.info(f"[JUGGLER] TTS service started ({i*2}s): {r}")
+                        # Restart guardian timer
+                        subprocess.run(
+                            ["systemctl", "--user", "start", "moonlight-guardian.timer"],
+                            timeout=5, capture_output=True,
+                        )
+                        return r
+            except Exception:
+                pass
+        logger.warning("[JUGGLER] TTS service did not become ready in 60s")
+        # Restart guardian anyway
+        subprocess.run(
+            ["systemctl", "--user", "start", "moonlight-guardian.timer"],
+            timeout=5, capture_output=True,
+        )
+        return None
+    except Exception as e:
+        logger.warning(f"[JUGGLER] TTS start failed: {e}")
+        return None
+
+def juggler_asr_sleep():
+    """Free ASR VRAM — admin/unload."""
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{ASR_ADMIN}/admin/unload", method="GET"),
+            timeout=10,
+        ) as resp:
+            r = json.loads(resp.read())
+            logger.info(f"[JUGGLER] ASR sleep: {r}")
+            return r
+    except Exception as e:
+        logger.warning(f"[JUGGLER] ASR sleep failed: {e}")
+        return None
+
+def juggler_asr_wake():
+    """Restore ASR VRAM — admin/load."""
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{ASR_ADMIN}/admin/load", method="GET"),
+            timeout=30,
+        ) as resp:
+            r = json.loads(resp.read())
+            logger.info(f"[JUGGLER] ASR wake: {r}")
+            return r
+    except Exception as e:
+        logger.warning(f"[JUGGLER] ASR wake failed: {e}")
+        return None
+
+
+# ── ASR via WebSocket ────────────────────────────────────
+
+def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000) -> str:
+    """Send audio to ASR WebSocket server, get transcript back."""
+    import websockets
+    
+    async def _transcribe():
+        chunk_size = 3200  # 200ms at 16kHz
+        total_samples = len(audio_int16)
+        
+        try:
+            async with websockets.connect(ASR_WS_URL, max_size=10_000_000, open_timeout=10) as ws:
+                # Send all audio chunks
+                for i in range(0, total_samples, chunk_size):
+                    chunk = audio_int16[i:i + chunk_size]
+                    await ws.send(chunk.astype(np.int16).tobytes())
+                    # Drain partials without blocking
+                    try:
+                        while True:
+                            msg = await asyncio.wait_for(ws.recv(), timeout=0.01)
+                            d = json.loads(msg)
+                            if d.get("partial"):
+                                logger.info(f"[ASR] partial: {d['partial'][:80]}")
+                    except asyncio.TimeoutError:
+                        pass
+                    await asyncio.sleep(0.01)
+                
+                # Send end signal
+                await ws.send(json.dumps({"type": "end"}))
+                logger.info("[ASR] sent end, waiting for final...")
+                
+                # Collect final — read messages until we get a final or timeout
+                final_text = ""
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    try:
+                        msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                        d = json.loads(msg)
+                        if "final" in d:
+                            final_text = d["final"]
+                            break
+                        elif "partial" in d:
+                            final_text = d["partial"]
+                            logger.info(f"[ASR] last partial: {final_text[:80]}")
+                            continue
+                    except asyncio.TimeoutError:
+                        break  # Don't raise — just return what we have
+                
+                logger.info(f"[ASR] transcript: '{final_text[:80]}'")
+                return final_text
+        except Exception as e:
+            logger.error(f"[ASR] connection failed: {e}")
+            return ""
+    
+    return asyncio.run(_transcribe())
+
+
+# ── LLM via OpenAI-compatible API ─────────────────────────
+
+def llm_complete(user_text: str, persona: str, conversation_history: list = None) -> str:
+    """Send transcript to LLM, get response text."""
+    system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
+    # Emotion lexicon: match the user's tone, allow real vocalizations
+    try:
+        from emotion_lexicon import emotion_prompt_addendum
+        system_prompt += " " + emotion_prompt_addendum(persona, user_text)
+    except Exception:
+        pass
+    # Persona moods: explicit emotion modes + Starlight-only devotion guard
+    try:
+        from persona_moods import mood_prompt_addendum
+        add = mood_prompt_addendum(persona)
+        if add:
+            system_prompt += " " + add
+    except Exception:
+        pass
+    # Memory vault: inject the persona's real identity + history
+    try:
+        from memory_vault import identity_prompt_addendum
+        addendum = identity_prompt_addendum(persona)
+        if addendum:
+            system_prompt += "\n\n" + addendum
+    except Exception:
+        pass
+    # Recall relevant memories for THIS query (2026-08-16) — she should know
+    # everything about things Starlight has talked about before.
+    try:
+        mem = recall_memories(user_text)
+        if mem:
+            system_prompt += "\n" + mem
+    except Exception:
+        pass
+
+    messages = [{"role": "system", "content": system_prompt}]
+    if conversation_history:
+        messages.extend(conversation_history[-16:])  # last 8 turns
+    messages.append({"role": "user", "content": user_text})
+    
+    payload = {
+        "model": LLM_MODEL,
+        "messages": messages,
+        "max_tokens": 200,
+        "temperature": 0.7,
+        "stream": False,
+    }
+    
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"{LLM_BASE}/chat/completions",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        result = json.loads(resp.read())
+    
+    text = result["choices"][0]["message"]["content"].strip()
+    
+    # Strip Hindi/Devanagari — English only
+    for ch in text:
+        if '\u0900' <= ch <= '\u097F':
+            import re
+            text = re.sub(r'[\u0900-\u097F]+', '', text).strip()
+            text = re.sub(r'\s{2,}', ' ', text).strip()
+            text = re.sub(r'^[,\-.:;]+\s*', '', text).strip()
+            break
+    
+    logger.info(f"[LLM] {persona} → {text[:100]}")
+    return text
+
+
+def llm_stream(user_text: str, persona: str, conversation_history: list = None):
+    """Stream LLM response, yield text chunks for TTS.
+    
+    Uses mode-aware endpoint (local/omni/both) from realtime_voice.
+    Falls back to non-streaming if streaming fails.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from realtime_voice import get_mode, LLM_LOCAL_URL, LLM_OMNI_URL
+    
+    mode = get_mode()
+    if mode == "local":
+        url = LLM_LOCAL_URL
+        model = "MiniCPM5-1B"
+    else:
+        # both or omni — T5: cloud "Fastest" primary, fallback to local on error
+        url = LLM_OMNI_URL
+        model = "Fastest"
+    
+    system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
+    # Emotion lexicon: match the user's tone, allow real vocalizations
+    try:
+        from emotion_lexicon import emotion_prompt_addendum
+        system_prompt += " " + emotion_prompt_addendum(persona, user_text)
+    except Exception:
+        pass
+    # Persona moods: explicit emotion modes + Starlight-only devotion guard
+    try:
+        from persona_moods import mood_prompt_addendum
+        add = mood_prompt_addendum(persona)
+        if add:
+            system_prompt += " " + add
+    except Exception:
+        pass
+    # Memory vault: inject the persona's real identity + history
+    try:
+        from memory_vault import identity_prompt_addendum
+        addendum = identity_prompt_addendum(persona)
+        if addendum:
+            system_prompt += "\n\n" + addendum
+    except Exception:
+        pass
+    # Recall relevant memories for THIS query (2026-08-16)
+    try:
+        mem = recall_memories(user_text)
+        if mem:
+            system_prompt += "\n" + mem
+    except Exception:
+        pass
+
+    messages = [{"role": "system", "content": system_prompt}]
+    if conversation_history:
+        messages.extend(conversation_history[-16:])  # last 8 turns
+    messages.append({"role": "user", "content": user_text})
+    
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": 300,  # Higher — reasoning tokens eat budget, need room for actual response
+        "temperature": 0.7,
+        "stream": True,
+    }
+    # chat_template_kwargs is llama.cpp-specific (disables MiniCPM5 reasoning).
+    # The cloud router (mistral/codestral) rejects unknown fields with 422, so
+    # only send it when targeting the local llama.cpp server.
+    if mode == "local":
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,  # URL already includes /v1/chat/completions
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    # Cloud streaming: 20s first-byte timeout (router can be slow under load);
+    # retry once on transient 503/429 before falling back. Local: 60s.
+    _cloud_timeout = 20 if mode != "local" else 60
+    _attempts = 1 if mode == "local" else 2
+    resp = None
+    for _attempt in range(_attempts):
+        try:
+            resp = urllib.request.urlopen(req, timeout=_cloud_timeout)
+            break
+        except urllib.error.HTTPError as _he:
+            if _he.code in (503, 429) and _attempt < _attempts - 1:
+                logger.warning(f"[LLM] cloud {_he.code} — retrying once")
+                time.sleep(1.0)
+                continue
+            raise
+        except Exception:
+            raise
+
+    if resp is None:
+        raise RuntimeError("cloud LLM: no response after retries")
+
+    try:
+        with resp:
+            import re as _re
+            buffer = ""
+            for line in resp:
+                line = line.decode("utf-8").strip()
+                if not line or line == "data: [DONE]":
+                    continue
+                if line.startswith("data: "):
+                    try:
+                        chunk = json.loads(line[6:])
+                        delta = chunk["choices"][0].get("delta", {})
+                        # Skip reasoning_content — only collect actual content
+                        text = delta.get("content", "")
+                        # Filter out reasoning_content — only collect actual content
+                        if text:
+                            # Strip emojis from streaming text (causes TTS errors)
+                            text = _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF]', '', text)
+                            buffer += text
+                            # Yield text chunks as they arrive
+                            while buffer:
+                                # Find sentence boundary
+                                m = re.search(r'[.!?。！？\n]', buffer)
+                                if m:
+                                    sentence = buffer[:m.end()]
+                                    buffer = buffer[m.end():]
+                                    if sentence.strip():
+                                        yield sentence
+                                else:
+                                    break
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+            # Yield any remaining text
+            if buffer.strip():
+                yield buffer
+    except Exception as e:
+        logger.warning(f"[LLM] streaming failed ({e})")
+        # If cloud failed and we're in both mode, try local streaming directly
+        if mode != "local":
+            logger.info("[LLM] Retrying with local MiniCPM5 streaming")
+            try:
+                local_req = urllib.request.Request(
+                    LLM_LOCAL_URL,
+                    data=json.dumps({
+                        "model": "MiniCPM5-1B",
+                        "messages": messages,
+                        "max_tokens": 300,
+                        "temperature": 0.7,
+                        "stream": True,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(local_req, timeout=60) as resp:
+                    import re as _re
+                    buffer = ""
+                    for line in resp:
+                        line = line.decode("utf-8").strip()
+                        if not line or line == "data: [DONE]":
+                            continue
+                        if line.startswith("data: "):
+                            try:
+                                chunk = json.loads(line[6:])
+                                delta = chunk["choices"][0].get("delta", {})
+                                text = delta.get("content", "")
+                                if text:
+                                    text = _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF]', '', text)
+                                    buffer += text
+                                    while buffer:
+                                        m = _re.search(r'[.!?。！？\n]', buffer)
+                                        if m:
+                                            sentence = buffer[:m.end()]
+                                            buffer = buffer[m.end():]
+                                            if sentence.strip():
+                                                yield sentence
+                                        else:
+                                            break
+                            except (json.JSONDecodeError, KeyError, IndexError):
+                                continue
+                    if buffer.strip():
+                        yield buffer
+                    return
+            except Exception as e2:
+                logger.error(f"[LLM] local streaming also failed: {e2}")
+        # Last resort: non-streaming
+        from realtime_voice import llm_complete
+        response = llm_complete(user_text, persona, max_tokens=200)
+        if response:
+            for sentence in re.split(r'(?<=[.!?。！？\n])\s+', response):
+                if sentence.strip():
+                    yield sentence
+
+
+# ── TTS via GPT-SoVITS ───────────────────────────────────
+
+def _kokoro_emergency(text: str, voice: str) -> dict:
+    """T6: Kokoro emergency fallback — ONLY when GPT-SoVITS :9880 is unreachable.
+
+    Never primary. CPU-only, used solely so the voice loop can still speak if
+    the GPU TTS server is down/crashed. Maps persona voices to Kokoro voices.
+    """
+    kokoro_voice = "af_heart" if voice == "mi" else "af_sky"  # qiqi->af_sky, mi->af_heart
+    try:
+        payload = json.dumps({"voice": kokoro_voice, "text": text}).encode()
+        req = urllib.request.Request(
+            "http://127.0.0.1:9881/synthesize",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read())
+        # Kokoro returns wav_hex — decode and play via aplay
+        wav_bytes = bytes.fromhex(data["wav_hex"])
+        import subprocess as _sp
+        p = _sp.Popen(["aplay", "-q", "-"], stdin=_sp.PIPE)
+        p.communicate(input=wav_bytes, timeout=30)
+        logger.warning(f"[TTS] EMERGENCY: spoke via Kokoro ({kokoro_voice}) — GPT-SoVITS was down")
+        return {"status": "ok", "voice": kokoro_voice, "engine": "kokoro_emergency"}
+    except Exception as e:
+        logger.error(f"[TTS] Kokoro emergency also failed: {e}")
+        return {"status": "error", "voice": voice, "error": f"both engines down: {e}"}
+
+
+def tts_begin_turn() -> "int | None":
+    """Start a new TTS turn: flush queued audio from any previous turn and get
+    a turn id. All /say calls this turn carry the id; if a newer turn begins
+    (barge-in), the server discards this turn's remaining sentences.
+
+    Returns None on failure — NOT 0. A turn_id of 0 would fail the server's
+    stale-turn gate (current turn is always >= 1 after the first reply) and
+    silently discard EVERY sentence of the reply. None bypasses the gate
+    entirely (ungated playback), so a /begin_turn hiccup degrades gracefully
+    instead of muting the whole response.
+    """
+    try:
+        req = urllib.request.Request(
+            f"{TTS_BASE}/begin_turn", data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            tid = json.loads(resp.read()).get("turn_id")
+            return int(tid) if tid is not None else None
+    except Exception:
+        return None  # ungated (backward compatible) — never return 0
+
+
+def tts_wait_done(timeout: float = 60.0) -> bool:
+    """Block until the TTS server has ACTUALLY finished playing all queued audio.
+
+    Critical (2026-08-16): /say returns as soon as audio is QUEUED (sd.play is
+    non-blocking), so without this the voice loop re-opens the mic while she is
+    still speaking → ASR transcribes her own voice → she answers herself.
+    Polls GET /playing until playing=false. Returns True when done, False on
+    timeout/error (caller should still proceed)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(f"{TTS_BASE}/playing", method="GET")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read())
+            if not data.get("playing", False):
+                return True
+            # Sleep just past the reported remaining time (min 50ms poll floor)
+            time.sleep(max(0.05, min(float(data.get("remaining_s", 0.2)), 1.0)))
+        except Exception:
+            time.sleep(0.2)  # server hiccup — keep waiting briefly
+    return False
+
+
+def tts_turn_aborted(turn_id: "int | None") -> bool:
+    """Check whether our turn was invalidated (user barged in → /stop bumped it).
+
+    Streaming threads poll this between sentences so an interrupted reply stops
+    generating/sending immediately instead of wasting GPU and leaking tail audio.
+    Returns False on any error (fail-open: keep speaking if we can't tell).
+    turn_id=None means the turn is ungated — never aborted.
+    """
+    if turn_id is None:
+        return False
+    try:
+        req = urllib.request.Request(f"{TTS_BASE}/turn", method="GET")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            current = int(json.loads(resp.read()).get("turn_id", turn_id))
+        return current != turn_id
+    except Exception:
+        return False
+
+
+def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
+              seq: "int | None" = None) -> dict:
+    """Send text to TTS /say endpoint — plays directly to speakers.
+
+    Primary: GPT-SoVITS :9880 (qiqi/mi). On HTTPError: qiqi fallback.
+    On connection failure (:9880 down): T6 Kokoro emergency-only fallback.
+    turn_id: gates this sentence to the current turn (stale → discarded).
+    seq: sentence index within the turn — the TTS server's reorder buffer uses
+         it to play parallel-synthesized sentences in the right order.
+
+    Retries transient failures (HTTP 5xx, timeouts, connection resets) up to
+    3× with short backoff so a momentary GPU/VRAM hiccup doesn't silently drop
+    a sentence (the "sometimes misses speech" bug).
+    """
+    def _post(payload_bytes: bytes, timeout: float = 30):
+        req = urllib.request.Request(
+            f"{TTS_BASE}/say",
+            data=payload_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read())
+
+    def _payload(v: str) -> bytes:
+        return json.dumps({"text": text, "voice": v, "streaming_mode": False,
+                           "play": True, "turn_id": turn_id, "seq": seq}).encode()
+
+    last_err = None
+    for attempt in range(3):
+        try:
+            return _post(_payload(voice))
+        except urllib.error.HTTPError as e:
+            last_err = e
+            # 5xx = transient server-side hiccup → retry. 4xx = bad request → don't.
+            if 500 <= e.code < 600 and attempt < 2:
+                logger.warning(f"[TTS] /say {voice} HTTP {e.code} (attempt {attempt+1}/3), retrying")
+                time.sleep(0.3 * (attempt + 1))
+                continue
+            logger.warning(f"[TTS] /say {voice} failed (HTTP {e.code}), trying qiqi fallback")
+            if voice != "qiqi":
+                try:
+                    return _post(_payload("qiqi"))
+                except Exception:
+                    pass
+            return {"status": "error", "voice": voice, "error": str(e)}
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            last_err = e
+            if attempt < 2:
+                logger.warning(f"[TTS] /say {voice} transient error ({e}), retry {attempt+1}/3")
+                time.sleep(0.3 * (attempt + 1))
+                continue
+            # :9880 unreachable after retries — Kokoro emergency only
+            logger.warning(f"[TTS] GPT-SoVITS :9880 unreachable ({e}) — Kokoro emergency fallback")
+            return _kokoro_emergency(text, voice)
+    return {"status": "error", "voice": voice, "error": str(last_err)}
+
+
+def tts_preload(voice: str) -> dict:
+    """Preload a TTS voice into VRAM."""
+    payload = json.dumps({"voice": voice}).encode()
+    req = urllib.request.Request(
+        f"{TTS_BASE}/preload",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read())
+
+
+def tts_stop():
+    """Stop TTS playback (barge-in)."""
+    try:
+        req = urllib.request.Request(
+            f"{TTS_BASE}/stop", data=b"",
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read())
+    except Exception:
+        return None
+
+
+# ── Voice Loop Orchestrator ──────────────────────────────
+
+class VoiceLoop:
+    """Orchestrates the full voice loop: ASR → LLM → TTS with GPU juggling."""
+    
+    def __init__(self):
+        # Persistent shared history (2026-08-16): module-level singleton so the
+        # conversation survives across VoiceLoop instances (one is created per
+        # command). Previously each instance started with {} → total amnesia.
+        self.conversation_history = _SHARED_HISTORY
+        self.timeline = []  # event timeline for reporting
+        self._loop_t0 = 0
+        self._first_llm_sentence_t = None  # HOLO-DECK H2: first LLM content (TTFT proxy)
+
+    def _compute_stage_ms(self) -> dict:
+        """HOLO-DECK H2: derive per-stage latency from the timeline.
+
+        asr_ms               asr_start → asr_done
+        llm_ttft_ms          llm_start → first LLM sentence (first content)
+        tts_first_sentence_ms tts_say_0 → tts_done_0 (first-sentence synth)
+        first_audio_out_ms   loop start → first audio queued/playing (tts_done_0).
+                             /say returns only after sd.play queues, so this is
+                             the moment sound actually starts — the number the
+                             UI shows as FIRST AUDIO.
+        """
+        t = {e["event"]: e["t"] for e in self.timeline}
+        out = {}
+        if "asr_start" in t and "asr_done" in t:
+            out["asr_ms"] = round((t["asr_done"] - t["asr_start"]) * 1000)
+        if "llm_start" in t and self._first_llm_sentence_t is not None:
+            out["llm_ttft_ms"] = round((self._first_llm_sentence_t - t["llm_start"]) * 1000)
+        if "tts_say_0" in t and "tts_done_0" in t:
+            out["tts_first_sentence_ms"] = round((t["tts_done_0"] - t["tts_say_0"]) * 1000)
+        if "tts_done_0" in t:
+            out["first_audio_out_ms"] = round(t["tts_done_0"] * 1000)
+        return out
+    
+    def _timeline(self, event: str, data: dict = None):
+        """Record a timeline event."""
+        t = time.time() - self._loop_t0
+        entry = {"t": round(t, 3), "event": event, "data": data or {}}
+        self.timeline.append(entry)
+        logger.info(f"[TIMELINE] {t:.3f}s {event}: {json.dumps(data or {}, default=str)[:100]}")
+
+    def _wake_only_ack(self, result: dict, persona: str, voice: str, pipeline=None) -> dict:
+        """Wake word spoken with no command → short in-persona ack (the "haan?"
+        moment). Speaks immediately, no LLM round-trip."""
+        acks = {
+            "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening.", "Yes? Tell me."],
+            "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~", "Hmm? What is it, darling?"],
+        }
+        import random as _rnd
+        ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
+        self._timeline("wake_only_ack", {"ack": ack})
+        result["response"] = ack
+        result["wake_only_ack"] = True
+        turn_id = tts_begin_turn()
+        if pipeline:
+            pipeline.set_tts_playing(True)
+        tts_speak(ack, voice, turn_id=turn_id)
+        # Wait for REAL playback end before re-opening the mic — otherwise she
+        # hears her own ack and answers herself.
+        tts_wait_done(timeout=15)
+        if pipeline:
+            pipeline.set_tts_playing(False)
+        return result
+    
+    def process_command(self, audio_int16: np.ndarray, persona: str,
+                        pipeline=None, pre_transcript: str = "",
+                        text_input: bool = False, speak: bool = True,
+                        wait_for_playback: bool = True) -> dict:
+        """Full voice loop: audio → ASR → LLM → TTS.
+        
+        Args:
+            audio_int16: Command audio as int16 numpy array (16kHz)
+            persona: "moonlight" or "zero_two"
+            pipeline: VoicePipeline instance (for barge-in/AEC integration)
+            pre_transcript: If provided (live ASR streaming), skip re-transcription
+                            and use this transcript directly (2026-08-16).
+            text_input: True when the message was TYPED (text box / CLI chat).
+                        Skips ASR, noise filter and attention gate — typed text
+                        is always intentional and always addressed (2026-08-16).
+            speak: False to generate the response WITHOUT playing TTS
+                   (silent text-chat mode).
+        
+        Returns:
+            dict with transcript, response, timeline, latency breakdown
+        """
+        import requests
+        
+        self._loop_t0 = time.time()
+        voice = PERSONA_VOICES.get(persona, "qiqi")
+        # T3: both qiqi+mi are resident (FP16, ~4.4GB total) — no swap OOM.
+        # Zero Two speaks with Mi's voice as designed.
+        result: dict = {"persona": persona, "voice": voice}
+        
+        # ── Phase 1: ASR ──────────────────────────────────
+        self._timeline("asr_start")
+        
+        # ASR is always resident on GPU — no juggling needed
+        # (both ASR ~1.5GB + TTS ~2.9GB + LLM ~0.8GB = 5.2GB < 6GB budget)
+        
+        # Live ASR streaming (2026-08-16): if the pipeline already transcribed
+        # the audio WHILE the user spoke, use that transcript directly — skips
+        # the ~0.4s post-silence re-transcription entirely.
+        if pre_transcript and pre_transcript.strip():
+            transcript = pre_transcript
+            logger.info(f"[ASR] Using live pre-transcript: '{transcript[:80]}'")
+        else:
+            # Fall back to batch transcription (legacy path)
+            try:
+                transcript = transcribe_audio(audio_int16)
+            except Exception as e:
+                logger.error(f"[ASR] failed: {e}", exc_info=True)
+                transcript = ""
+        
+        self._timeline("asr_done", {"transcript": transcript})
+        result["transcript"] = transcript
+
+        # ── Script-agnostic wake-word normalization (2026-08-17) ──
+        # Bilingual ASR often writes English wake words in Devanagari
+        # ("zero two zero two" → "जिरो टू ज़ीरो टूल"). Normalize to English
+        # so wake-strip / persona-switch / is_addressed all match.
+        _norm = normalize_wake_words(transcript)
+        if _norm != transcript:
+            logger.info(f"[ASR] Normalized Devanagari wake words: '{transcript[:60]}' → '{_norm[:60]}'")
+            transcript = _norm
+            result["transcript"] = transcript
+
+        if not transcript.strip():
+            # Wake-word-only ping ("moonlight" with no command) — answer with a
+            # short in-persona ack instead of silence (the dream's "haan?" moment).
+            if result.get("wake_only"):
+                return self._wake_only_ack(result, persona, voice, pipeline)
+            self._timeline("asr_empty", {"error": "no transcript"})
+            return result
+
+        # ── Phase 1b: Persona override from transcript ────
+        # Detect BEFORE stripping wake words, so a pure name-call like
+        # "zero two zero two" (which strips to empty) still switches persona
+        # and acks in the NEW voice instead of the old one answering the STT.
+        # (2026-08-17: moved above the strip so wake-only switches work.)
+        _ZT_KW = ["zero two", "zero2", "002", "zero to", "darling"]
+        _ML_KW = ["moonlight", "moon lite", "moon light"]
+        transcript_lower_full = transcript.lower()
+        switched = False
+        if any(kw in transcript_lower_full for kw in _ZT_KW):
+            if persona != "zero_two":
+                logger.info(f"[PERSONA] Switching moonlight→zero_two (transcript: '{transcript[:40]}')")
+                persona = "zero_two"
+                voice = PERSONA_VOICES.get(persona, "mi")
+                result["persona"] = persona
+                result["voice"] = voice
+                switched = True
+        elif any(kw in transcript_lower_full for kw in _ML_KW):
+            if persona != "moonlight":
+                logger.info(f"[PERSONA] Switching zero_two→moonlight (transcript: '{transcript[:40]}')")
+                persona = "moonlight"
+                voice = PERSONA_VOICES.get(persona, "qiqi")
+                result["persona"] = persona
+                result["voice"] = voice
+                switched = True
+
+        # ── Strip wake word(s) from transcript ───────────
+        # The pre-roll buffer captures ~3s before the wake fires, so the wake
+        # word itself ("moonlight", "zero two", ...) lands at the start of the
+        # transcript. Remove ALL leading wake words (the user may repeat the
+        # name, e.g. "zero two zero two") so only the actual command reaches
+        # the LLM. (2026-08-17: loop, not single-strip.)
+        WAKE_PHRASES = [
+            "moonlight", "moon lite", "moon light", "moonlite",
+            "zero two", "zero2", "zero too", "002", "zero to", "darling",
+        ]
+        transcript_stripped = transcript.strip()
+        stripped_any = False
+        while True:
+            low = transcript_stripped.lower().lstrip(" ,.-")
+            matched = None
+            for phrase in WAKE_PHRASES:
+                if low.startswith(phrase):
+                    matched = phrase
+                    break
+            if not matched:
+                break
+            transcript_stripped = transcript_stripped.lstrip(" ,.-")[len(matched):].lstrip(" ,.-")
+            stripped_any = True
+        if stripped_any:
+            logger.info(f"[ASR] Stripped wake word(s): '{transcript}' → '{transcript_stripped}'")
+            transcript = transcript_stripped
+            result["transcript"] = transcript
+            result["wake_only"] = True  # audio demonstrably contained the wake word
+
+        if not transcript.strip():
+            # Wake-word-only ping — ack in the (possibly just-switched) persona's
+            # voice. e.g. "zero two zero two" → Zero Two says "Darling~?", NOT
+            # Moonlight answering the raw STT. (2026-08-17)
+            if result.get("wake_only") or switched:
+                return self._wake_only_ack(result, persona, voice, pipeline)
+            self._timeline("asr_wake_only", {"error": "only wake word, no command"})
+            return result
+
+        # ── Filter: reject tiny/noise transcripts ────────
+        # (Skipped for typed text — a typed "huh" is intentional, not mic noise.)
+        transcript_clean = transcript.strip().lower()
+        NOISE_WORDS = {"huh", "uh", "ah", "oh", "um", "hmm", "hm", "heh", "eh", "huh.", "uh.", "ah.", "oh.", "um.", "hmm.", "hm.", "the ahi", "sam and jhk", "simon hk", "saman jk"}
+        # Reject if transcript is 1-2 characters or a known noise word
+        if not text_input and (len(transcript_clean) <= 2 or transcript_clean in NOISE_WORDS):
+            logger.info(f"[ASR] Rejecting noise transcript: '{transcript}'")
+            self._timeline("asr_noise", {"transcript": transcript})
+            return result
+
+        # ── Post-switch wake-only check (2026-08-17) ─────
+        # If the user said the other persona's name plus only filler/noise (no
+        # real command), acknowledge in the NEW persona's voice instead of
+        # shipping the bare name to the LLM.
+        if switched:
+            _left = transcript.strip().lower()
+            _left_is_wake_only = (not _left) or all(
+                w in WAKE_PHRASES or not w for w in _left.replace(",", " ").replace(".", " ").split()
+            ) or any(_left == p or (_left.startswith(p) and len(_left) - len(p) <= 3) for p in WAKE_PHRASES)
+            if _left_is_wake_only:
+                logger.info(f"[PERSONA] Wake-only switch → ack as {persona}")
+                return self._wake_only_ack(result, persona, voice, pipeline)
+        
+        # ── Attention gate (2026-08-16): reply only when addressed ──
+        # User's request: after the wake word she feels presence and KEEPS
+        # listening. If the utterance is directed at her (a question, command,
+        # her name, or listen/say/reply/tell...), she replies. If it's ambient
+        # chatter NOT about her, she stays quiet — but still records it to
+        # memory and keeps the conversation window open (keeps listening).
+        #
+        # Applied ONLY to conversation-mode auto-triggers (speculative follow-ups
+        # after TTS). An explicit wake-word command ALWAYS gets a reply, because
+        # the user deliberately called her by name.
+        _is_conversation = bool(getattr(pipeline, "_last_wake_was_conversation", False)) if pipeline else False
+        # Typed text (text box / CLI chat) is always addressed — never gated.
+        if _is_conversation and not text_input and not is_addressed(transcript, persona):
+            logger.info(f"[ATTENTION] not addressed → staying quiet (recorded): '{transcript[:60]}'")
+            self._timeline("attention_not_addressed", {"transcript": transcript})
+            # Record to persistent memory so she knows about it, but don't reply.
+            _log_turn(persona, transcript, "", {"path": "ambient", "addressed": False})
+            history = self.conversation_history.get(persona, [])
+            history.append({"role": "user", "content": transcript})
+            self.conversation_history[persona] = history
+            result["response"] = ""
+            result["attention"] = "not_addressed"
+            self._timeline("loop_complete")
+            result["timeline"] = self.timeline
+            result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            result["stage_ms"] = self._compute_stage_ms()
+            return result
+
+        # ── Phase 1c: Fast-reply (instant local small-talk, no LLM) ──
+        # Google Live / GPT Voice pattern: trivial utterances get a canned
+        # in-persona reply in <100ms instead of a cloud round-trip.
+        try:
+            from fast_reply import match_fast_reply
+            fast = match_fast_reply(transcript, persona)
+        except Exception as e:
+            logger.warning(f"[FAST_REPLY] engine error: {e}")
+            fast = None
+        if fast:
+            self._timeline("fast_reply", {"response": fast})
+            result["response"] = fast
+            result["fast_reply"] = True
+            if speak:
+                turn_id = tts_begin_turn()
+                if pipeline:
+                    # Text chat: disarm the interrupt trigger (typing, not talking)
+                    pipeline.set_tts_playing(True, listen=not text_input)
+                try:
+                    tts_speak(fast, voice, turn_id=turn_id)
+                except Exception as e:
+                    logger.error(f"[TTS] fast-reply speak failed: {e}")
+                # Wait for REAL playback end before re-opening the mic — otherwise
+                # she hears her own voice (sd.play is non-blocking).
+                if wait_for_playback:
+                    tts_wait_done(timeout=30)
+                    if pipeline:
+                        pipeline.set_tts_playing(False)
+                elif pipeline:
+                    # Text chat: return NOW so the UI prints the reply while she
+                    # speaks; clear the playing flag from the background.
+                    def _clear_flag_fr():
+                        tts_wait_done(timeout=30)
+                        pipeline.set_tts_playing(False)
+                    threading.Thread(target=_clear_flag_fr, daemon=True).start()
+            history = self.conversation_history.get(persona, [])
+            history.append({"role": "user", "content": transcript})
+            history.append({"role": "assistant", "content": fast})
+            self.conversation_history[persona] = history
+            _log_turn(persona, transcript, fast, {"path": "fast_reply"})
+            self._timeline("loop_complete")
+            result["timeline"] = self.timeline
+            result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            result["stage_ms"] = self._compute_stage_ms()
+            return result
+
+        # ── Phase 1d: Intent router (local actions + agent delegation) ──
+        # Imperative commands (play/pause/open/volume/time) execute locally in
+        # <200ms; complex tasks go to the pi agent. Neither touches the LLM.
+        try:
+            from intent_router import route_intent
+            intent_res = route_intent(transcript, persona)
+        except Exception as e:
+            logger.warning(f"[INTENT] router error: {e}")
+            intent_res = None
+        if intent_res and intent_res.action in ("local", "agent"):
+            self._timeline("intent", {"intent": intent_res.intent, "action": intent_res.action})
+            result["response"] = intent_res.reply
+            result["intent"] = intent_res.intent
+            if speak:
+                turn_id = tts_begin_turn()
+                if pipeline:
+                    # Text chat: disarm the interrupt trigger (typing, not talking)
+                    pipeline.set_tts_playing(True, listen=not text_input)
+                try:
+                    tts_speak(intent_res.reply, voice, turn_id=turn_id)
+                except Exception as e:
+                    logger.error(f"[TTS] intent-reply speak failed: {e}")
+                # Wait for REAL playback end before re-opening the mic.
+                if wait_for_playback:
+                    tts_wait_done(timeout=30)
+                    if pipeline:
+                        pipeline.set_tts_playing(False)
+                elif pipeline:
+                    def _clear_flag_in():
+                        tts_wait_done(timeout=30)
+                        pipeline.set_tts_playing(False)
+                    threading.Thread(target=_clear_flag_in, daemon=True).start()
+            history = self.conversation_history.get(persona, [])
+            history.append({"role": "user", "content": transcript})
+            history.append({"role": "assistant", "content": intent_res.reply})
+            self.conversation_history[persona] = history
+            _log_turn(persona, transcript, intent_res.reply, {"path": "intent", "intent": intent_res.intent})
+            self._timeline("loop_complete")
+            result["timeline"] = self.timeline
+            result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            result["stage_ms"] = self._compute_stage_ms()
+            return result
+
+        # ── Phase 2: LLM ─────────────────────────────────
+        self._timeline("llm_start")
+        # TTS is always resident — no juggler wake needed
+        
+        # Preload TTS voice IN PARALLEL with LLM (saves ~3s on cold voice swap)
+        # Silent text-chat mode: no audio is produced, so skip the preload
+        # entirely (it can also 500 and waste the 10s wait).
+        preload_done = threading.Event()
+        if speak:
+            def _preload_tts():
+                try:
+                    tts_preload(voice)
+                except Exception as e:
+                    logger.warning(f"[TTS] preload failed: {e}")
+                finally:
+                    preload_done.set()
+            threading.Thread(target=_preload_tts, daemon=True).start()
+        else:
+            preload_done.set()
+        
+        history = self.conversation_history.get(persona, [])
+        
+        # ── Phase 2+3 interleaved: Stream LLM tokens → TTS sentences concurrently ─
+        # Instead of waiting for full LLM response, we use streaming API to get
+        # sentences as they arrive and send each to TTS immediately.
+        # This is the ChatGPT Live Voice / Gemini Live approach.
+        
+        # Wait for parallel preload to finish (should be done by now)
+        preload_done.wait(timeout=10)
+        self._timeline("tts_voice_loaded", {"voice": voice})
+
+        # Turn gating: flush any leftover audio from a previous turn and claim
+        # a turn id. Stale sentences from a barged-in turn get discarded by the
+        # server, so they can't repeat before this reply.
+        # (Skipped entirely in silent text-chat mode — no audio is produced.)
+        turn_id = None
+        if speak:
+            turn_id = tts_begin_turn()
+            self._timeline("tts_turn_begin", {"turn_id": turn_id})
+
+            # Tell pipeline TTS is playing (for barge-in + AEC)
+            # Text chat: disarm the interrupt trigger — the user is typing,
+            # not talking, so ambient noise must not kill the reply.
+            if pipeline:
+                pipeline.set_tts_playing(True, listen=not text_input)
+        
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from realtime_voice import llm_complete as _llm_complete, get_mode
+            
+            # Try streaming mode first — generates sentences while TTS speaks
+            try:
+                from voice_loop import llm_stream
+                sentences = []
+                sentence_buffer = ""
+                all_text = ""
+                tts_threads = []
+                
+                self._timeline("llm_start")
+                self._timeline("tts_start", {"voice": voice, "streaming": True})
+                
+                _last_abort_check = 0.0
+                for chunk in llm_stream(transcript, persona, conversation_history=history):
+                    # HOLO-DECK H2: first yielded chunk = first LLM sentence → TTFT
+                    if self._first_llm_sentence_t is None:
+                        self._first_llm_sentence_t = time.time() - self._loop_t0
+                    # Barge-in abort (2026-08-16): if the user interrupted this
+                    # turn, /stop bumped the turn id — stop generating so we
+                    # don't waste GPU or leak tail sentences into the next reply.
+                    # Throttled to ~2 checks/sec to avoid HTTP spam.
+                    _now = time.time()
+                    if speak and _now - _last_abort_check > 0.5:
+                        _last_abort_check = _now
+                        if turn_id is not None and tts_turn_aborted(turn_id):
+                            logger.info(f"[LLM] Turn {turn_id} aborted (barge-in), stopping stream")
+                            self._timeline("llm_aborted", {"turn_id": turn_id})
+                            break
+                    sentence_buffer += chunk
+                    all_text += chunk
+                    # Check if we have a complete sentence
+                    if re.search(r'[.!?。！？\n]\s*$', sentence_buffer.strip()):
+                        sentence = sentence_buffer.strip()
+                        sentence_buffer = ""
+                        if not sentence:
+                            continue
+                        # Skip emoji-only or very short (<2 char) sentences
+                        import re as _re
+                        if not _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF\s\W]', '', sentence).strip():
+                            logger.info(f"[TTS] Skipping emoji/short sentence: {sentence!r}")
+                            continue
+                        sentences.append(sentence)
+                        # Send to TTS immediately in a background thread
+                        # (silent text-chat mode: collect text only, no audio)
+                        if speak:
+                            def _speak(s, idx):
+                                self._timeline(f"tts_say_{idx}", {"text": s[:60]})
+                                try:
+                                    tts_result = tts_speak(s, voice, turn_id=turn_id, seq=idx)
+                                    self._timeline(f"tts_done_{idx}", tts_result)
+                                except Exception as e:
+                                    logger.error(f"[TTS] sentence {idx} failed: {e}")
+                                    self._timeline(f"tts_error_{idx}", {"error": str(e)})
+                            t = threading.Thread(target=_speak, args=(sentence, len(sentences)-1), daemon=True)
+                            t.start()
+                            tts_threads.append(t)
+                
+                # Handle any remaining text as a final sentence
+                if sentence_buffer.strip():
+                    sentence = sentence_buffer.strip()
+                    # Skip emoji-only remaining text
+                    import re as _re
+                    if not _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF\s\W]', '', sentence).strip():
+                        pass  # Skip emoji-only
+                    else:
+                        sentences.append(sentence)
+                        if speak:
+                            def _speak_last(s, idx):
+                                self._timeline(f"tts_say_{idx}", {"text": s[:60]})
+                                try:
+                                    tts_result = tts_speak(s, voice, turn_id=turn_id, seq=idx)
+                                    self._timeline(f"tts_done_{idx}", tts_result)
+                                except Exception as e:
+                                    logger.error(f"[TTS] last sentence failed: {e}")
+                            t = threading.Thread(target=_speak_last, args=(sentence, len(sentences)-1), daemon=True)
+                            t.start()
+                            tts_threads.append(t)
+                
+                self._timeline("llm_done", {"response": all_text[:100], "sentences": len(sentences)})
+                response = " ".join(sentences)
+                
+                # Wait for all TTS sentences to finish playing
+                # (text chat: skip — return immediately so the reply prints
+                #  while she speaks; audio keeps playing in the background)
+                if wait_for_playback:
+                    for t in tts_threads:
+                        t.join(timeout=30)
+                    
+            except ImportError:
+                # Fallback: non-streaming (original approach)
+                response = _llm_complete(transcript, persona, max_tokens=400)
+                if not response:
+                    response = "I'm sorry, I couldn't generate a response right now."
+                sentences = re.split(r'(?<=[.!?。！？\n])\s+', response)
+                sentences = [s.strip() for s in sentences if s.strip()]
+                response = " ".join(sentences)
+                
+                self._timeline("llm_done", {"response": response[:100], "sentences": len(sentences)})
+                self._timeline("tts_start", {"voice": voice, "sentences": len(sentences)})
+                
+                # Speak each sentence sequentially (silent mode: skip audio)
+                if speak:
+                    for i, sentence in enumerate(sentences):
+                        if not sentence.strip():
+                            continue
+                        self._timeline(f"tts_say_{i}", {"text": sentence[:60]})
+                        try:
+                            tts_result = tts_speak(sentence, voice, turn_id=turn_id, seq=i)
+                            self._timeline(f"tts_done_{i}", tts_result)
+                        except Exception as e:
+                            logger.error(f"[TTS] sentence {i} failed: {e}")
+                            self._timeline(f"tts_error_{i}", {"error": str(e)})
+            
+            if not response:
+                response = "I'm sorry, I couldn't generate a response right now."
+        except Exception as e:
+            logger.error(f"[LLM] failed: {e}", exc_info=True)
+            response = "I'm sorry, I couldn't generate a response right now."
+            sentences = [response]
+        
+        result["response"] = response
+        
+        # Store conversation history (emotion tokens stripped — keep memory clean,
+        # the spoken audio already had the real laughs/sighs)
+        try:
+            from emotion_lexicon import strip_emotion_tokens
+            stored_response = strip_emotion_tokens(response)
+        except Exception:
+            stored_response = response
+        history.append({"role": "user", "content": transcript})
+        history.append({"role": "assistant", "content": stored_response})
+        self.conversation_history[persona] = history
+        _log_turn(persona, transcript, stored_response,
+                  {"path": "llm", "text_input": text_input, "spoken": speak})
+        
+        # Wait for REAL playback end before re-opening the mic — otherwise she
+        # hears her own voice (sd.play is non-blocking; /say returned long ago).
+        # Text chat (wait_for_playback=False): return NOW so the UI prints the
+        # reply while she speaks; the playing flag clears from the background.
+        if speak:
+            if wait_for_playback:
+                tts_wait_done(timeout=60)
+                if pipeline:
+                    pipeline.set_tts_playing(False)
+            elif pipeline:
+                def _clear_flag_llm():
+                    tts_wait_done(timeout=60)
+                    pipeline.set_tts_playing(False)
+                threading.Thread(target=_clear_flag_llm, daemon=True).start()
+        
+        self._timeline("loop_complete")
+        result["timeline"] = self.timeline
+        result["total_latency"] = round(time.time() - self._loop_t0, 3)
+        result["stage_ms"] = self._compute_stage_ms()
+        
+        return result
+    
+    def reset_history(self, persona: str = None):
+        """Clear conversation history."""
+        if persona:
+            self.conversation_history.pop(persona, None)
+        else:
+            self.conversation_history.clear()
+
+
+# ── Test mode ────────────────────────────────────────────
+
+def test_with_wav(wav_path: str, persona: str = "moonlight"):
+    """Test the full voice loop with a WAV file (bypasses mic/wake)."""
+    logger.info(f"=== Voice Loop Test: {wav_path} as {persona} ===")
+    
+    # Load audio
+    w = wave.open(wav_path, 'r')
+    frames = w.readframes(w.getnframes())
+    audio = np.array(struct.unpack(f'<{w.getnframes()}h', frames), dtype=np.int16)
+    sr = w.getframerate()
+    w.close()
+    
+    # Resample to 16kHz if needed
+    if sr != 16000:
+        ratio = 16000 / sr
+        n_new = int(len(audio) * ratio)
+        indices = np.linspace(0, len(audio) - 1, n_new)
+        audio = np.interp(indices, np.arange(len(audio)), audio).astype(np.int16)
+    
+    # Trim to first 10s for testing
+    max_samples = 16000 * 10
+    if len(audio) > max_samples:
+        audio = audio[:max_samples]
+    
+    logger.info(f"Audio: {len(audio)} samples, {len(audio)/16000:.1f}s")
+    
+    loop = VoiceLoop()
+    result = loop.process_command(audio, persona)
+    
+    print(f"\n{'='*60}")
+    print(f"VOICE LOOP RESULT")
+    print(f"{'='*60}")
+    print(f"Persona: {result['persona']}")
+    print(f"Voice: {result['voice']}")
+    print(f"Transcript: {result.get('transcript', '')}")
+    print(f"Response: {result.get('response', '')}")
+    print(f"Total latency: {result.get('total_latency', 0):.3f}s")
+    print(f"\nTimeline:")
+    for entry in result.get('timeline', []):
+        print(f"  {entry['t']:.3f}s | {entry['event']} | {json.dumps(entry.get('data', {}), default=str)[:80]}")
+    
+    return result
+
+
+if __name__ == "__main__":
+    import argparse
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    
+    parser = argparse.ArgumentParser(description="Voice Loop Test")
+    parser.add_argument("wav_path", nargs="?", 
+                        default=os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/pankaj_16k.wav"),
+                        help="WAV file to transcribe")
+    parser.add_argument("--persona", default="moonlight", choices=["moonlight", "zero_two"])
+    args = parser.parse_args()
+    
+    test_with_wav(args.wav_path, args.persona)

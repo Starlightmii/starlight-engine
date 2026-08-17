@@ -1,0 +1,57 @@
+# Hybrid Voice Agent Configuration
+# Combines jarods-pi-extensions architecture with Nemotron ASR + Moonlight TTS
+
+# Audio Settings
+audio:
+  sample_rate: 16000
+  vad_chunk_sec: 0.5
+  silence_timeout: 1.0
+  min_speech_sec: 0.3
+  energy_threshold: 100.0
+
+# Model Settings
+models:
+  nemotron:
+    path: "~/.cache/huggingface/hub/models--nvidia--nemotron-3.5-asr-streaming-0.6b/snapshots/f3d333391852ba876df169dcc9ba902d25b6ab0b/nemotron-3.5-asr-streaming-0.6b.nemo"
+    vram_mb: 4730
+  
+  tts:
+    url: "http://127.0.0.1:9880"
+    voice: "qiqi"
+    vram_mb: 0  # Unloaded during ASR
+
+# Agent Settings
+agent:
+  work_dir: "/home/starlight/Documents/Starlight Memories"
+  hermes_home: "~/.hermes"
+  max_vram_mb: 10000
+
+# Command Whitelist
+whitelist:
+  - ls
+  - pwd
+  - date
+  - whoami
+  - git
+  - cat
+  - head
+  - tail
+  - grep
+  - find
+  - echo
+  - cd
+  - mkdir
+  - touch
+  - cp
+  - mv
+  - python3
+  - pip
+  - nvidia-smi
+  - df
+  - free
+
+# Session Awareness
+sessions:
+  hermes: true
+  opencode: true
+  tmux: true

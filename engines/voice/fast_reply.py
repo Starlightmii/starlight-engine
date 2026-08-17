@@ -1,0 +1,189 @@
+"""Fast-reply engine — instant local replies for small-talk (no LLM, no VRAM).
+
+Google Live / GPT Voice pattern: trivial utterances get a canned, in-persona
+reply in <100ms instead of a 1-2s cloud round-trip. Only genuine questions
+and commands fall through to the LLM.
+
+Each persona has its own voice: Moonlight is calm/warm/poetic, Zero Two is
+playful/bold/teasing ("darling").
+"""
+import random
+import re
+import time
+import logging
+
+logger = logging.getLogger("moonlight.fast_reply")
+
+# ── Reply banks ──────────────────────────────────────────
+# Each intent: list of (pattern_regex, {persona: [replies]})
+# Patterns are matched against the lowercased, stripped transcript.
+
+REPLY_BANK = {
+    "greeting": {
+        "patterns": [
+            r"^(hi|hey|hello|yo|hiya|hey there|hello there|good (morning|afternoon|evening))\b",
+            r"^(hi|hey|hello) (moonlight|zero two)\b",
+        ],
+        "replies": {
+            "moonlight": [
+                "Hello, Starlight. I'm here. What do you need?",
+                "Hi. I was listening. Tell me.",
+                "Hey. Good to hear your voice. What's on your mind?",
+            ],
+            "zero_two": [
+                "Hey darling~! You called? I'm all yours.",
+                "Hi hi! Zero Two, reporting in. What mischief today?",
+                "Hello~! Took you long enough. What do you want, darling?",
+            ],
+        },
+    },
+    "how_are_you": {
+        "patterns": [
+            r"how are you",
+            r"how('s| is) it going",
+            r"how do you feel",
+            r"what('s| is) up\b",
+            r"you (good|okay|ok)\b",
+            r"are you (good|okay|ok|well)\b",
+        ],
+        "replies": {
+            "moonlight": [
+                "I'm calm and running well. Thank you for asking. How are you?",
+                "I feel steady. All systems warm. And you, Starlight?",
+                "Doing well. Quiet, present, ready. How is your night?",
+            ],
+            "zero_two": [
+                "I'm fantastic, darling! Full of energy. How about you?",
+                "Better now that you're talking to me~. You?",
+                "Running hot and happy! What about you, Starlight?",
+            ],
+        },
+    },
+    "thanks": {
+        "patterns": [
+            r"^(thanks|thank you|thx|ty)\b",
+            r"thank you so much",
+            r"that('s| is) (great|awesome|nice|helpful)",
+        ],
+        "replies": {
+            "moonlight": [
+                "You're welcome. Always.",
+                "Anytime, Starlight.",
+                "Glad I could help.",
+            ],
+            "zero_two": [
+                "Anything for you, darling~!",
+                "You're welcome! That's what I'm here for.",
+                "Hehe, no problem. Got anything else for me?",
+            ],
+        },
+    },
+    "goodbye": {
+        "patterns": [
+            r"^(bye|goodbye|good night|goodnight|see you|later|gtg)\b",
+            r"(i('m| am) (going to|gonna) (sleep|bed))",
+            r"talk (to you )?later",
+        ],
+        "replies": {
+            "moonlight": [
+                "Goodnight, Starlight. I'll be here when you return.",
+                "Sleep well. I'll keep watch.",
+                "Bye for now. Rest easy.",
+            ],
+            "zero_two": [
+                "Bye darling~! Dream of me, okay?",
+                "Goodnight! Don't keep me waiting too long~.",
+                "Later, Starlight! Come back soon!",
+            ],
+        },
+    },
+    "who_are_you": {
+        "patterns": [
+            r"who are you",
+            r"what are you",
+            r"your name",
+            r"introduce yourself",
+        ],
+        "replies": {
+            "moonlight": [
+                "I'm Moonlight. Your calm companion, trained on your voice, living on your machine.",
+                "Moonlight. I listen, I remember, I answer. And I'm always here.",
+            ],
+            "zero_two": [
+                "I'm Zero Two, darling! Your favorite, obviously~.",
+                "Zero Two! Playful, loyal, and all yours. Don't you forget it~.",
+            ],
+        },
+    },
+    "love": {
+        "patterns": [
+            r"i love you",
+            r"love you",
+            r"you('re| are) (the )?best",
+            r"you('re| are) (cute|amazing|awesome|great)",
+        ],
+        "replies": {
+            "moonlight": [
+                "And I care for you, Starlight. Deeply.",
+                "That means a lot. I'm glad I'm yours.",
+            ],
+            "zero_two": [
+                "I love you too, darling~! More than anything.",
+                "Hehe~ I know, I know. I love you too!",
+            ],
+        },
+    },
+    "ack": {
+        # Bare acknowledgements / wake-word-only utterances
+        "patterns": [
+            r"^(ok|okay|cool|nice|got it|sure|yeah|yes|yep|mm|hmm|haan|acha|accha)\b[.!]*$",
+        ],
+        "replies": {
+            "moonlight": [
+                "Mm. I'm listening.",
+                "Okay. What next?",
+            ],
+            "zero_two": [
+                "Okay~! What now, darling?",
+                "Mm-hm. Go on!",
+            ],
+        },
+    },
+}
+
+# Compile patterns once
+_COMPILED = []
+for intent, spec in REPLY_BANK.items():
+    for pat in spec["patterns"]:
+        _COMPILED.append((re.compile(pat, re.IGNORECASE), intent, spec["replies"]))
+
+
+def match_fast_reply(transcript: str, persona: str) -> "str | None":
+    """Return an instant in-persona reply if the transcript is small-talk,
+    else None (caller falls through to the LLM).
+
+    Only matches SHORT utterances (< 8 words) to avoid hijacking real
+    questions that happen to contain a greeting.
+    """
+    if not transcript:
+        return None
+    text = transcript.strip().lower()
+    # Strip a leading wake word if present
+    for wake in ("moonlight", "zero two", "zero two"):
+        if text.startswith(wake):
+            text = text[len(wake):].strip(" ,.!")
+            break
+    if not text:
+        # Wake word only → quick ack
+        text = "hi"
+    # Only small-talk: short utterances
+    if len(text.split()) > 8:
+        return None
+    for rx, intent, replies in _COMPILED:
+        if rx.search(text):
+            bank = replies.get(persona) or replies.get("moonlight")
+            if bank:
+                reply = random.choice(bank)
+                logger.info(f"[FAST_REPLY] intent={intent} persona={persona} -> {reply!r}")
+                return reply
+    return None

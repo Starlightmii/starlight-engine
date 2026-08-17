@@ -1,0 +1,29 @@
+bert_base_path: weights/chinese-roberta-wwm-ext-large
+cnhuhbert_base_path: weights/chinese-hubert-base
+batch_size: 5
+fragment_interval: 0.3
+media_type: wav
+parallel_infer: true
+repetition_penalty: 1.2
+sample_steps: 12
+seed: -1
+speed_factor: 1.0
+streaming_mode: false
+super_sampling: false
+temperature: 0.9
+text_lang: en
+text_split_method: cut0
+top_k: 5
+top_p: 0.9
+overlap_length: 3
+min_chunk_length: 8
+fixed_length_chunk: false
+device: cuda
+gpt_weights_path: weights/QiQi Voice-e50.ckpt
+is_half: true
+ref_audio_path: ref_audio/ref.wav
+ref_lang: en
+ref_text: i forgot my umbrella again
+sovits_weights_path: weights/QiQi Voice_e25_s1575.pth
+sv_base_path: weights/sv
+version: v2ProPlus

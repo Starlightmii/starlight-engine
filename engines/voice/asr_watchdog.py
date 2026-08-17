@@ -1,0 +1,203 @@
+"""ASR self-healing watchdog — Phase 8 P0.
+
+Two layers of protection so a dead/hung Nemotron ASR never silences Starlight:
+
+1. ASRServiceWatchdog — background thread pings the ASR HTTP admin health
+   endpoint every `interval` seconds; `max_misses` consecutive failures →
+   `systemctl --user restart <service>`. Self-heals crashes, hangs, OOM kills.
+
+2. wait_asr_green() — blocking poll used by the per-utterance retry path so a
+   turn that lost its live stream can re-transcribe (batch) the moment the
+   service is back, instead of failing fast.
+
+The per-utterance "no ASRPartial within 5s of speech start" guard lives in the
+pipeline audio loop (main.py) because it needs live access to the VAD state
+and the LiveASRStream; it calls restart_asr_service() + wait_asr_green() here.
+"""
+
+import logging
+import subprocess
+import threading
+import time
+
+import requests
+
+logger = logging.getLogger("moonlight.asr_watchdog")
+
+ASR_HEALTH_URL = "http://127.0.0.1:8766/health"
+ASR_SERVICE = "starlight-asr.service"
+
+
+def asr_is_healthy(timeout: float = 2.0) -> bool:
+    """True if the ASR admin health endpoint answers with status ok."""
+    try:
+        r = requests.get(ASR_HEALTH_URL, timeout=timeout)
+        if r.status_code != 200:
+            return False
+        d = r.json()
+        return d.get("status") == "ok" and bool(d.get("model_loaded", d.get("modelLoaded")))
+    except Exception:
+        return False
+
+
+def asr_service_recovering() -> bool:
+    """True if systemd is already restarting/activating starlight-asr.service.
+
+    The unit has Restart=always, so a kill -9 is self-healed by systemd within
+    ~5s + model-load time. When that's in flight we must NOT issue our own
+    restart — doing so kills the mid-load process and thrashes the service.
+    """
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "show", ASR_SERVICE, "-p", "ActiveState",
+             "-p", "SubState", "--value"],
+            timeout=5, check=False, capture_output=True, text=True,
+        ).stdout.split()
+        active = out[0] if out else ""
+        sub = out[1] if len(out) > 1 else ""
+        # "activating/auto-restart" = systemd restart in flight;
+        # "deactivating" = a stop is in flight (restart follows).
+        return active == "activating" or sub in ("auto-restart", "start") or active == "deactivating"
+    except Exception:
+        return False
+
+
+def restart_asr_service() -> bool:
+    """Restart the ASR systemd user service — unless systemd is already
+    recovering it (Restart=always). Returns True if a restart was issued."""
+    if asr_service_recovering():
+        logger.info("[ASR-WATCHDOG] systemd already recovering ASR — not re-restarting")
+        return False
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "restart", ASR_SERVICE],
+            timeout=30, check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        logger.warning(f"[ASR-WATCHDOG] issued restart of {ASR_SERVICE}")
+        return True
+    except Exception as e:
+        logger.error(f"[ASR-WATCHDOG] restart failed: {e}")
+        return False
+
+
+def wait_asr_green(timeout: float = 20.0, poll: float = 0.5) -> bool:
+    """Block until the ASR service reports healthy (or timeout). Used by the
+    retry-turn path so batch transcription starts only once the model is up."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if asr_is_healthy():
+            return True
+        time.sleep(poll)
+    return False
+
+
+class ASRServiceWatchdog:
+    """Ping ASR health every `interval`s; `max_misses` in a row → restart.
+
+    Grace period (P0): the Nemotron model takes ~125s to cold-load (CPU
+    deserialization of the 2.4GB .nemo dominates). During that window the
+    service is `active/running` but health is not-ok — indistinguishable from
+    a genuine hang. So after ANY restart (ours or systemd's Restart=always) we
+    suppress miss-counting for `grace_after_restart` seconds to avoid killing
+    a service that is mid-load (thrash loop).
+    """
+
+    def __init__(self, interval: float = 10.0, max_misses: int = 3,
+                 on_event=None, grace_after_restart: float = 150.0):
+        self.interval = interval
+        self.max_misses = max_misses
+        self.grace_after_restart = grace_after_restart
+        self._on_event = on_event  # callable(name, data) for pipeline event log
+        self._stop = threading.Event()
+        self._thread = None
+        self.misses = 0
+        self.restarts = 0
+        self.last_check_ts = 0.0
+        self.last_healthy = None
+        self._last_restart_ts = 0.0          # when we (or systemd) last restarted
+        self._last_exec_main_start = None      # systemd ExecMainStartTimestamp
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True,
+                                        name="asr-watchdog")
+        self._thread.start()
+        logger.info(f"[ASR-WATCHDOG] started (interval={self.interval}s, "
+                    f"max_misses={self.max_misses}, grace={self.grace_after_restart}s)")
+
+    def stop(self):
+        self._stop.set()
+
+    def _emit(self, name, data):
+        if self._on_event:
+            try:
+                self._on_event(name, data)
+            except Exception:
+                pass
+
+    def _systemd_restarted_recently(self) -> bool:
+        """Detect that systemd's Restart=always relaunched the service (so we
+        grant a grace period even though WE didn't issue the restart)."""
+        try:
+            out = subprocess.run(
+                ["systemctl", "--user", "show", ASR_SERVICE,
+                 "-p", "ExecMainStartTimestamp", "--value"],
+                timeout=5, check=False, capture_output=True, text=True,
+            ).stdout.strip()
+            if out and out != self._last_exec_main_start:
+                if self._last_exec_main_start is not None:
+                    # ExecMainStart changed → systemd restarted it
+                    self._last_exec_main_start = out
+                    self._last_restart_ts = time.time()
+                    logger.info("[ASR-WATCHDOG] systemd relaunched ASR — granting grace period")
+                    return True
+                self._last_exec_main_start = out
+        except Exception:
+            pass
+        return False
+
+    def _in_grace(self) -> bool:
+        return (time.time() - self._last_restart_ts) < self.grace_after_restart
+
+    def _loop(self):
+        # Seed the systemd start timestamp so the very first check doesn't
+        # mistake the boot-time launch for a restart.
+        self._systemd_restarted_recently()
+        while not self._stop.is_set():
+            self.last_check_ts = time.time()
+            self._systemd_restarted_recently()
+            healthy = asr_is_healthy()
+            self.last_healthy = healthy
+            if healthy:
+                if self.misses > 0:
+                    logger.info("[ASR-WATCHDOG] ASR recovered")
+                    self._emit("ASRRecovered", {"after_misses": self.misses})
+                self.misses = 0
+            elif self._in_grace():
+                # Mid model-load after a restart — expected not-ok. Don't count.
+                self.misses = 0
+            else:
+                self.misses += 1
+                logger.warning(f"[ASR-WATCHDOG] health miss {self.misses}/{self.max_misses}")
+                self._emit("ASRHealthMiss", {"misses": self.misses})
+                if self.misses >= self.max_misses:
+                    logger.error("[ASR-WATCHDOG] ASR unresponsive — restarting service")
+                    self._emit("ASRWatchdogRestart", {"misses": self.misses})
+                    if restart_asr_service():
+                        self.restarts += 1
+                        self._last_restart_ts = time.time()
+                    self.misses = 0
+                    # Model reload takes ~125s — wait generously (and the grace
+                    # period suppresses further miss-counting meanwhile).
+                    if wait_asr_green(timeout=self.grace_after_restart + 30):
+                        logger.info("[ASR-WATCHDOG] ASR back online after restart")
+                        self._emit("ASRRecovered", {"after_restart": True})
+                    else:
+                        logger.error("[ASR-WATCHDOG] ASR still down after restart+grace")
+            # Fast-confirm (P0): after a miss, re-check in 2s instead of the
+            # nominal 10s so 3 misses land in ~6s → restart trigger < 10s.
+            wait_s = 2.0 if (self.misses > 0 and healthy is False) else self.interval
+            self._stop.wait(wait_s)

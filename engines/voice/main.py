@@ -1,0 +1,1335 @@
+"""Pipeline main: wire all pre-ASR modules + HTTP debug server.
+
+Event flow:
+  MIC → AEC → VAD → Wake → CommandBuffer → SpeakerVerify → ASR
+
+Run:
+  python main.py                # full pipeline
+  python main.py --test-mic     # just test mic capture
+  python main.py --test-vad     # mic + VAD only
+"""
+
+import sys
+import os
+import time
+import json
+import logging
+import threading
+import subprocess
+import numpy as np
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+from urllib.parse import urlparse
+import urllib.request
+
+# Add this dir to path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from mic_capture import AudioCapture
+from aec_filter import EchoCanceller
+from vad_engine import VADEngine
+from wakeword import WakeWordDetector
+from command_buffer import CommandBuffer
+from semantic_vad import SemanticVAD
+from verifier import SpeakerVerifier
+from barge_in import BargeInController
+from backchannel import BackchannelPlayer
+from live_asr import LiveASRStream
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("moonlight.pipeline")
+
+# ── Config ──────────────────────────────────────────────
+CONFIG = {
+    "audio": {
+        "target_rate": 16000,
+        "chunk_ms": 80,
+    },
+    "aec": {"enabled": True},
+    "vad": {
+        "silence_threshold": 0.9,  # legacy fixed threshold (used when semantic off)
+        "speech_confidence": 0.35,  # Lowered from 0.5 — noisy room, detect more speech
+        # P3 (Phase 8): semantic VAD — complete thought fires after 0.3s silence,
+        # incomplete thought holds the mic up to 1.2s. Requires ASR partials
+        # during recording (LiveASR streaming provides them).
+        "semantic_enabled": True,
+        "semantic_min_silence": 0.3,   # complete → fire after this much silence
+        "semantic_max_hold": 1.2,      # incomplete → hold mic up to this long
+    },
+    "backchannel": {
+        # ChatGPT Advanced Voice style: while the user speaks, she stays quiet
+        # and drops short engagement acks ("mm-hmm", "yeah") into their pauses —
+        # never talking over them, replying only after the full utterance.
+        "enabled": True,
+        "trigger_silence": 0.5,     # s of user pause before an ack plays
+        "cooldown": 4.0,            # min s between two backchannels
+        "max_per_utterance": 3,     # don't overdo it
+        "min_utterance": 2.0,       # only after user has spoken this long
+    },
+    "wake": {
+        # zero_two lowered to 0.15 (2026-08-16): after mic gain fix (56%), live
+        # zero_two scores dropped below 0.3 and it stopped triggering. Measured
+        # false-positive ceiling on ALL negatives (moonlight speech, general
+        # speech, zero_two negs) = 0.023 → 0.15 keeps a 6x safety margin.
+        "threshold": {"moonlight": 0.3, "zero_two": 0.15},
+        "consecutive_frames": 1,  # single hit enough (ONNX discrimination is strong)
+        "cooldown": 3.0,  # 3s cooldown between triggers
+        "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
+    },
+    "verify": {
+        "threshold": 0.02,            # Lowered — scores 0.02-0.16 on real audio with 30% mic gain
+        "cache_seconds": 120.0,       # Cache verify for 2min (was 30s) — less rejections during conversation
+        "embedding_path": os.path.expanduser("~/.hermes/moonlight-voice/data/biometrics/starlight_embedding.pt"),
+    },
+    "barge_in": {
+        # P2 (Phase 8): adaptive echo guard — the trigger is
+        # max(leak_floor, leak_baseline * leak_multiplier), learned live from
+        # playback echo. Static threshold is now just a soft floor, so it can
+        # drop back down without false-triggering on her own voice.
+        "rms_threshold": 0.06,          # soft floor (adaptive guard dominates)
+        "rms_duration": 0.3,            # spec: sustained 300ms
+        "leak_multiplier": 1.5,         # spec: trigger at 1.5x leak baseline
+        # leak_floor raised 0.03 -> 0.06 (2026-08-16): this room's ambient noise
+        # peaks at clean-RMS ~0.049, which exceeded the old 0.03 floor and
+        # false-triggered barge-in, cutting her speech mid-sentence. 0.06 sits
+        # above ambient but well below real speech, so genuine interrupts still
+        # work. The startup-window force-learning also adapts the baseline up.
+        "leak_floor": 0.06,             # minimum effective threshold
+    },
+    "command_buffer": {
+        "max_duration": 30.0,
+    },
+}
+
+# ── Event log (ring buffer) ────────────────────────────
+EVENT_LOG = []
+EVENT_LOCK = threading.Lock()
+
+
+def log_event(name: str, data: dict):
+    entry = {"event": name, "timestamp": time.time(), "data": data}
+    with EVENT_LOCK:
+        EVENT_LOG.append(entry)
+        if len(EVENT_LOG) > 100:
+            EVENT_LOG.pop(0)
+    logger.info(f"EVENT: {name} {json.dumps(data, default=str)[:120]}")
+
+
+# ── Pipeline ────────────────────────────────────────────
+class VoicePipeline:
+    def __init__(self):
+        self.capture = AudioCapture(
+            target_rate=CONFIG["audio"]["target_rate"],
+            chunk_ms=CONFIG["audio"]["chunk_ms"],
+        )
+        self.aec = EchoCanceller(
+            sample_rate=CONFIG["audio"]["target_rate"],
+            enabled=CONFIG["aec"]["enabled"],
+        )
+        self.vad = VADEngine(
+            silence_threshold=CONFIG["vad"]["silence_threshold"],
+            speech_confidence=CONFIG["vad"]["speech_confidence"],
+            semantic_enabled=CONFIG["vad"].get("semantic_enabled", False),
+            semantic_min_silence=CONFIG["vad"].get("semantic_min_silence", 0.3),
+            semantic_max_hold=CONFIG["vad"].get("semantic_max_hold", 1.2),
+        )
+        self.wake = WakeWordDetector(
+            threshold=CONFIG["wake"]["threshold"],
+            cooldown=CONFIG["wake"]["cooldown"],
+            consecutive_frames=CONFIG["wake"].get("consecutive_frames", 1),
+            models_dir=CONFIG["wake"]["models_dir"],
+        )
+        # Clap activation (GOAL.md Workstream M): double-clap wakes Moonlight.
+        from clap_detector import ClapDetector
+        clap_cfg = CONFIG.get("clap", {})
+        self.clap = ClapDetector(
+            claps_required=clap_cfg.get("claps_required", 2),
+            window_s=clap_cfg.get("window_s", 1.6),
+            enabled=clap_cfg.get("enabled", True),
+        )
+        self.cmd_buf = CommandBuffer(
+            max_duration=CONFIG["command_buffer"]["max_duration"],
+        )
+        self.semantic_vad = SemanticVAD()
+        self.verifier = SpeakerVerifier(
+            threshold=CONFIG["verify"]["threshold"],
+            cache_seconds=CONFIG["verify"]["cache_seconds"],
+            embedding_path=CONFIG["verify"]["embedding_path"],
+        )
+        self.barge_in = BargeInController(
+            rms_threshold=CONFIG["barge_in"]["rms_threshold"],
+            rms_duration=CONFIG["barge_in"]["rms_duration"],
+            leak_multiplier=CONFIG["barge_in"].get("leak_multiplier", 1.5),
+            leak_floor=CONFIG["barge_in"].get("leak_floor", 0.03),
+        )
+        bc = CONFIG.get("backchannel", {})
+        self.backchannel = BackchannelPlayer(
+            enabled=bc.get("enabled", True),
+            trigger_silence=bc.get("trigger_silence", 0.5),
+            cooldown=bc.get("cooldown", 4.0),
+            max_per_utterance=bc.get("max_per_utterance", 3),
+            min_utterance=bc.get("min_utterance", 2.0),
+        )
+        # Live ASR streaming (2026-08-16): transcribe WHILE the user speaks so
+        # the final transcript is ready the instant silence is detected —
+        # removes the ~0.4s post-silence re-transcription dead time.
+        self.live_asr = LiveASRStream(on_partial=self._on_asr_partial)
+        self._tts_stop_time = 0  # track when TTS stopped (for post-TTS cooldown)
+        self.tts_cooldown = 1.5  # seconds after TTS stops before wake resumes
+        self.conversation_window = 10.0  # 10s conversation mode after TTS (no wake needed)
+
+        self.running = False
+        self._thread = None
+        self.post_wake = False
+        self.last_wake_persona = None
+        self._last_wake_was_conversation = False
+        self._heard_speech = False      # set when VAD hears speech during recording
+        self._presence_acked = False    # presence ack played at wake
+        self._attention_lapsed = False  # attention window closed with no speech
+        # P0 (Phase 8): per-utterance ASR liveness guard. If VAD hears speech
+        # but no ASR partial arrives within 5s, the ASR stream is dead/hung →
+        # fire ASRTimeout, restart the service, and retry the turn (batch)
+        # once the service is green again.
+        self._speech_start_ts = 0.0     # when VAD first heard speech this turn
+        self._asr_timed_out = False     # guard fired → batch-retry when green
+
+        # N3/pre-roll: rolling buffer of recent audio chunks so speech spoken
+        # during/right-after the wake word is not lost. The wake word uses a
+        # 2s sliding window, so by the time it fires the user may have already
+        # started (or finished) their command. Keep ~3s of pre-roll.
+        from collections import deque
+        self._pre_roll = deque(maxlen=int(3.0 * 16000 / 1280))  # ~3s at 80ms chunks
+
+        # Wire callbacks
+        self.vad.semantic_vad = self.semantic_vad
+        self.vad.on_speech_detected = lambda d: log_event("SpeechDetected", d)
+        self.vad.on_silence_detected = self._on_silence
+
+        self.cmd_buf.on_command_ready = self._on_command_ready
+
+        self.wake.on_wake_detected = self._on_wake
+
+        self.barge_in.on_barge_in = self._on_barge_in
+
+    def start(self):
+        """Start the pipeline."""
+        logger.info("=== Moonlight Voice Pipeline Starting ===")
+
+        # Init modules
+        self.aec.init()
+        self.vad.load()
+        self.wake.load_models()
+        self.verifier.load()
+
+        # P0 (Phase 8): ASR self-healing watchdog — pings :8766/health every
+        # 10s; 3 consecutive misses → systemctl restart starlight-asr.service.
+        from asr_watchdog import ASRServiceWatchdog
+        self.asr_watchdog = ASRServiceWatchdog(interval=10.0, max_misses=3,
+                                               on_event=log_event)
+        self.asr_watchdog.start()
+
+        # System monitor (GOAL.md K/L): watches disk/VRAM/RAM/services,
+        # auto-heals dead services, speaks warnings to Starlight when idle.
+        from system_monitor import SystemMonitor
+        self.sysmon = SystemMonitor(speak_fn=self._sysmon_speak)
+        self.sysmon.start()
+
+        # Start mic capture
+        self.capture.start()
+
+        self.running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        logger.info("=== Pipeline running ===")
+
+    def _loop(self):
+        """Main audio processing loop."""
+        while self.running:
+            try:
+                # 1. Capture chunk
+                chunk, rms = self.capture.read_chunk()
+
+                # 2. AEC: cancel TTS echo
+                clean_chunk = self.aec.process(chunk)
+                clean_rms = float(np.sqrt(np.mean((clean_chunk.astype(np.float32) / 32768.0) ** 2)))
+
+                # 2b. Barge-in check during TTS playback
+                if self.barge_in.is_playing:
+                    if self.barge_in.check_barge_in(clean_rms):
+                        self.barge_in.handle_barge_in()
+                    # DO NOT run wake word detection during TTS — the TTS audio
+                    # itself triggers false wakes (e.g. "Simon HK" loop).
+                    # Only barge-in (loud user speech above TTS) can interrupt.
+
+                # 3. VAD: detect speech/silence
+                vad_result = self.vad.process_chunk(clean_chunk)
+                vad_state = vad_result["is_speech"] if isinstance(vad_result, dict) else bool(vad_result)
+
+                # 4. Wake word detection — ONLY when TTS NOT playing AND post-TTS cooldown passed
+                in_tts_cooldown = (time.time() - self._tts_stop_time) < self.tts_cooldown if self._tts_stop_time > 0 else False
+                
+                # Conversational mode: after TTS, stay listening for follow-ups (no wake needed)
+                # ChatGPT Live Voice / Gemini Live approach — 10s window after TTS
+                in_conversation = (time.time() - self._tts_stop_time) < self.conversation_window if self._tts_stop_time > 0 else False
+                if in_conversation and not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
+                    # Auto-detect speech in conversation mode — VAD triggers command buffer
+                    if vad_state and not self.cmd_buf.is_recording:
+                        logger.info("[PIPELINE] Conversation mode: VAD speech detected, starting recording")
+                        self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
+                
+                # Normal wake word detection
+                if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown and self.wake.mode in ("onnx", "verifier"):
+                    if self.wake.mode == "onnx" or vad_state:
+                        persona = self.wake.check_wake(clean_chunk)
+                        if persona:
+                            self._on_wake({"persona": persona, "confidence": 0.5})
+
+                # Clap activation (GOAL.md M): double-clap wakes Moonlight.
+                # Runs on AEC-cleaned audio so TTS echo can't trigger it.
+                if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
+                    if self.clap.process(clean_chunk):
+                        log_event("ClapWake", {"claps": self.clap.claps_required})
+                        self._on_wake({"persona": "moonlight", "confidence": 0.6, "clap": True})
+
+                # 5. Command buffer: add chunks while recording
+                if self.cmd_buf.is_recording:
+                    # Track that we heard real speech (for attention window:
+                    # only close-on-silence if the user actually spoke).
+                    if vad_state:
+                        if not self._heard_speech:
+                            self._speech_start_ts = time.time()  # P0 guard anchor
+                        self._heard_speech = True
+                        # P0 (Phase 8): ASR liveness guard — speech is flowing
+                        # but no partial has arrived within 5s → the live ASR
+                        # stream is dead/hung. Fire ASRTimeout, restart the
+                        # service, and mark for batch retry when green.
+                        if (not self._asr_timed_out
+                                and not self.live_asr.last_partial
+                                and self._speech_start_ts > 0
+                                and time.time() - self._speech_start_ts > 5.0):
+                            self._asr_timed_out = True
+                            log_event("ASRTimeout", {
+                                "speech_s": round(time.time() - self._speech_start_ts, 1),
+                                "had_partial": False,
+                            })
+                            logger.error("[PIPELINE] ASR partial timeout (5s) — restarting ASR, will batch-retry")
+                            try:
+                                self.live_asr.cancel()
+                            except Exception:
+                                pass
+                            from asr_watchdog import restart_asr_service
+                            restart_asr_service()
+                    # ChatGPT-style backchannels: track user speech/pauses and
+                    # drop short engagement acks ("mm-hmm") into their pauses.
+                    chunk_dt = len(clean_chunk) / 16000.0
+                    if vad_state:
+                        self.backchannel.add_speech_time(chunk_dt)
+                    else:
+                        # User paused — maybe play an engagement ack.
+                        bc_voice = {"moonlight": "qiqi", "zero_two": "mi"}.get(
+                            self.last_wake_persona or "moonlight", "qiqi")
+                        self.backchannel.maybe_play(
+                            bc_voice, vad_result.get("silence_duration", 0.0))
+
+                    # While a backchannel ack plays, do NOT feed mic chunks into
+                    # the command buffer — the ack's speaker echo would otherwise
+                    # be transcribed by ASR as part of the user's command.
+                    if not self.backchannel.is_muted():
+                        self.cmd_buf.add_chunk(clean_chunk)
+                        # Live ASR: stream the same chunk so the transcript is
+                        # ready the instant silence is detected.
+                        self.live_asr.send_chunk(clean_chunk)
+                else:
+                    # Not recording — keep the rolling pre-roll buffer fresh so
+                    # speech spoken during/right-after the wake word is captured.
+                    self._pre_roll.append(clean_chunk)
+
+            except Exception as e:
+                logger.error(f"Pipeline error: {e}", exc_info=True)
+                time.sleep(0.01)
+
+    def _predictive_preload_voice(self, persona: str):
+        """PERF FIX (2026-08-17): preload the persona's TTS voice the instant
+        the wake word fires, in a background thread.
+
+        Root cause of the ~12s turns: when the user said the wake word for a
+        persona whose voice was NOT resident in VRAM, the loop had to evict the
+        current voice + load the new one (~6-10s) AFTER ASR+LLM finished —
+        right in the critical path. LLM was fast (1.2s), TTS synth fast (0.75s);
+        the entire ~10s was the voice swap.
+
+        Fix: start the swap NOW, while ASR is still listening (ASR+LLM take
+        ~2-3s). By the time the reply is ready to speak, the voice is loaded.
+        Runs in a daemon thread so it never blocks wake handling / ASR start.
+        """
+        try:
+            from voice_loop import tts_preload, PERSONA_VOICES
+        except Exception:
+            return
+        voice = PERSONA_VOICES.get(persona)
+        if not voice:
+            return
+
+        def _worker():
+            try:
+                # Skip if already resident (cheap health check first).
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:9880/health", timeout=3) as r:
+                        h = json.loads(r.read())
+                    if voice in (h.get("voices_loaded") or []):
+                        return  # already hot — nothing to do
+                except Exception:
+                    pass  # health check failed — preload anyway
+                t0 = time.time()
+                res = tts_preload(voice)
+                logger.info(f"[PERF] predictive preload '{voice}' for persona "
+                            f"'{persona}' done in {time.time()-t0:.1f}s: {res}")
+            except Exception as e:
+                logger.warning(f"[PERF] predictive preload '{voice}' failed: {e}")
+
+        threading.Thread(target=_worker, daemon=True,
+                         name=f"preload-{voice}").start()
+
+    def _on_wake(self, data: dict):
+        """Handle wake word detection."""
+        persona = data.get("persona", "unknown")
+        confidence = data.get("confidence", 0.0)
+        self.post_wake = True
+        self.last_wake_persona = persona
+        self._last_wake_was_conversation = bool(data.get("conversation"))
+        self._heard_speech = False      # fresh attention window
+        self._attention_lapsed = False
+        self._speech_start_ts = 0.0     # P0: fresh per-utterance guard
+        self._asr_timed_out = False
+        log_event("WakeDetected", {"persona": persona, "confidence": confidence})
+
+        # PERF FIX: start loading this persona's voice NOW (background), so the
+        # VRAM voice-swap overlaps with ASR listening instead of blocking the reply.
+        self._predictive_preload_voice(persona)
+
+        # Start command buffer with pre-roll (speech spoken during/right-after
+        # the wake word is preserved instead of lost to the 2s detection window)
+        pre = list(self._pre_roll)
+        self.cmd_buf.start(pre_buffer=pre)
+        self._pre_roll.clear()
+        self.semantic_vad.reset()
+        self.vad.reset()
+        self.backchannel.reset()  # fresh engagement-ack budget per utterance
+
+        # Presence ack (2026-08-16): the user wants her to FEEL present the
+        # instant the wake word lands — a short "mm-hmm"/"yeah" from pre-synth
+        # WAVs (zero latency, no TTS round-trip). Only for a REAL wake word,
+        # not speculative conversation-mode auto-triggers.
+        self._presence_acked = False
+        if not self._last_wake_was_conversation:
+            bc_voice = {"moonlight": "qiqi", "zero_two": "mi"}.get(persona, "qiqi")
+            try:
+                self._presence_acked = self.backchannel.play_presence_ack(bc_voice)
+            except Exception as e:
+                logger.warning(f"[PIPELINE] presence ack failed: {e}")
+
+        # Live ASR streaming (2026-08-16): start transcribing NOW, feeding the
+        # pre-roll so speech spoken during the wake word is included. The final
+        # transcript will be ready the instant silence is detected.
+        try:
+            self.live_asr.start()
+            for c in pre:
+                self.live_asr.send_chunk(c)
+        except Exception as e:
+            logger.warning(f"[PIPELINE] live ASR start failed: {e}")
+
+        # Play ack backchannel (disabled — causes unwanted beep before TTS)
+        # self._play_ack(persona)
+
+        # Attention window (2026-08-16): after the wake word she STAYS PRESENT
+        # and keeps listening — the user may pause to think before speaking.
+        # The old version killed the buffer after just 5s of silence, so if
+        # Starlight said the wake word then paused >5s, she went deaf. Now the
+        # buffer stays open up to 30s of continuous silence; any speech activity
+        # extends the window, and normal VAD→silence→command flow handles the
+        # actual utterance. If the window lapses with no speech, close quietly
+        # (the presence ack already said "I'm here" — no second ack needed).
+        def _no_speech_timeout():
+            deadline = time.time() + 30.0  # 30s attention window
+            while time.time() < deadline:
+                time.sleep(2.0)
+                if not (self.cmd_buf.is_recording and self.post_wake):
+                    return  # already processed or cancelled
+                # Is the user speaking right now? If so, keep listening.
+                recent = self.cmd_buf.buffer[-25:]  # ~2s of 80ms chunks
+                recent_rms = 0.0
+                if recent:
+                    audio = np.concatenate(recent)
+                    recent_rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
+                if self.vad.is_speaking or recent_rms >= 0.06:
+                    deadline = time.time() + 15.0  # extend: user is active
+            # Window elapsed in continuous silence — close quietly.
+            if self.cmd_buf.is_recording and self.post_wake:
+                logger.info("[PIPELINE] Attention window elapsed (no speech), closing quietly")
+                self._attention_lapsed = True  # presence ack already said "I'm here"
+                self.cmd_buf.stop()
+
+        import threading
+        t = threading.Thread(target=_no_speech_timeout, daemon=True)
+        t.start()
+
+    def _on_silence(self, data: dict):
+        """Handle silence detected (VAD + Semantic VAD)."""
+        log_event("SilenceDetected", data)
+        if self.cmd_buf.is_recording:
+            # Attention window (2026-08-16): if the user hasn't actually spoken
+            # yet (just said the wake word and is pausing to think), do NOT
+            # close the buffer on this silence — keep listening. The 30s
+            # attention-window timer is the only thing allowed to close a
+            # no-speech buffer. This fixes "she stops listening a few seconds
+            # after the wake word".
+            if not self._heard_speech:
+                logger.info("[PIPELINE] Silence before any speech — keeping attention window open")
+                return
+            self.cmd_buf.stop()
+            # post_wake reset is owned by _on_command_ready (all paths: verified
+            # → voice-loop finally; rejected/too-short → immediate). Do NOT reset
+            # here — doing so re-armed wake detection while the voice loop was
+            # still running ASR→intent→TTS, letting the user's own speech tail
+            # trigger a PHANTOM re-wake → stray fallback ack. (2026-08-16)
+        else:
+            # Edge case: silence fired but nothing was recording — safe to reset.
+            self.post_wake = False
+    def _on_command_ready(self, data: dict):
+        """Handle command buffer complete → verify → ASR → LLM → TTS."""
+        audio = data["audio"]
+        duration = data["duration"]
+        log_event("CommandReady", {"duration": duration, "samples": len(audio)})
+
+        # Skip if audio is too short (likely no-speech timeout, just noise)
+        if duration < 1.0:
+            logger.info(f"[PIPELINE] Audio too short ({duration:.1f}s), skipping")
+            self.live_asr.cancel()  # abandon any in-flight live stream
+            self.post_wake = False
+            return
+
+        # Quiet-audio short-circuit (2026-08-16): a false wake followed by pure
+        # silence produces a long buffer of near-ambient RMS. Transcribing it is
+        # wasted work — detect it here and skip the voice loop entirely. The
+        # fallback-ack logic below still answers a REAL wake with a short ack.
+        #
+        # CRITICAL GUARD (2026-08-16, phone-audio bug): if live ASR already
+        # produced ANY partial transcript, real speech is present — NEVER drop
+        # it. Phone/speaker audio is quieter than direct voice and was being
+        # killed by the energy threshold even though ASR heard it fine.
+        # The energy check is now a LAST-RESORT filter for truly silent buffers.
+        live_partial = (self.live_asr.last_partial or "").strip()
+        if live_partial:
+            logger.info(f"[PIPELINE] Live ASR heard speech ('{live_partial[:40]}'), transcribing")
+        else:
+            # Robust detector: count 100ms windows whose RMS exceeds the speech
+            # threshold. Real speech produces MANY consecutive above-threshold
+            # windows; ambient noise only produces isolated spikes. Require at
+            # least 3 above-threshold windows (>=0.3s of genuine speech energy).
+            # Threshold lowered to 0.04 (ambient p90) so quiet/phone audio passes.
+            speech_windows = 0
+            if len(audio):
+                audio_f = audio.astype(np.float32) / 32768.0
+                win = 1600  # 100ms at 16kHz
+                n_win = max(1, len(audio_f) // win)
+                wins = audio_f[: n_win * win].reshape(n_win, win)
+                win_rms = np.sqrt(np.mean(wins ** 2, axis=1))
+                speech_windows = int((win_rms > 0.04).sum())
+            if speech_windows < 3:
+                logger.info(f"[PIPELINE] Quiet audio ({speech_windows} speech-windows < 3), skipping transcription")
+                self.live_asr.cancel()
+                # Real wake (not a speculative conversation auto-trigger) → ack.
+                # BUT if the presence ack already played at wake (or the attention
+                # window lapsed), don't speak a SECOND ack — she already said
+                # "I'm here". Avoids double-ack on a silent wake.
+                if not self._last_wake_was_conversation and not self._presence_acked and not self._attention_lapsed:
+                    self._speak_fallback_ack()
+                self.post_wake = False
+                return
+
+        # Speaker verification gate — but don't block on bad scores
+        # In noisy environments, verify scores can be low. Skip rejection
+        # if we have decent audio duration (user clearly spoke for >2s)
+        result = self.verifier.verify(audio, wake_confidence=0.5)
+
+        if result["verified"] or duration > 2.5:
+            if not result["verified"]:
+                logger.info(f"[PIPELINE] Verify rejected (score={result['score']:.3f}) but duration={duration:.1f}s > 2.5s, allowing")
+            log_event("SpeakerVerified", {"score": result["score"], "cached": result.get("cached", False), "forced": not result["verified"]})
+            log_event("VoiceLoopStart", {"persona": self.last_wake_persona, "audio_duration": duration})
+            
+            # Run the full voice loop in a background thread (non-blocking)
+            import threading
+            def _run_loop():
+                try:
+                    # Live ASR (2026-08-16): finish the stream HERE (background
+                    # thread) — never in the audio loop, or mic capture stalls.
+                    # Near-instant when the server already computed partials.
+                    live_transcript = ""
+                    if self._asr_timed_out:
+                        # P0 (Phase 8): the live stream died mid-utterance and
+                        # we restarted the ASR service. Wait for it to come
+                        # back green, then let the voice loop batch-retry the
+                        # full buffered audio (pre_transcript="" forces the
+                        # batch transcribe path).
+                        from asr_watchdog import wait_asr_green
+                        log_event("ASRRetry", {"waiting_for_green": True})
+                        if wait_asr_green(timeout=20.0):
+                            logger.info("[PIPELINE] ASR green — batch-retrying turn")
+                        else:
+                            logger.error("[PIPELINE] ASR still down after 20s — turn will use fallback ack")
+                    else:
+                        try:
+                            t_fin = time.time()
+                            live_transcript = self.live_asr.finish(timeout=6.0)
+                            logger.info(f"[PIPELINE] live ASR final in {time.time()-t_fin:.3f}s: '{live_transcript[:60]}'")
+                        except Exception as e:
+                            logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
+
+                    from voice_loop import VoiceLoop
+                    loop = VoiceLoop()
+                    result = loop.process_command(
+                        audio, self.last_wake_persona or "moonlight",
+                        pipeline=self,
+                        pre_transcript=live_transcript,
+                    )
+                    # Guaranteed answer (2026-08-16): after a REAL wake word,
+                    # never leave Starlight in silence. If ASR heard nothing
+                    # usable, speak a short in-persona ack. (Conversation-mode
+                    # auto-triggers stay silent — those are speculative.)
+                    # Skip if the presence ack already played at wake — she
+                    # already said "I'm here", a second ack is redundant.
+                    if (not result.get("response")
+                            and not self._last_wake_was_conversation
+                            and not self._presence_acked
+                            and not self._attention_lapsed):
+                        ack = self._speak_fallback_ack()
+                        if ack:
+                            result["response"] = ack
+                            result["fallback_ack"] = True
+                    log_event("VoiceLoopComplete", {
+                        "transcript": result.get("transcript", "")[:80],
+                        "response": result.get("response", "")[:80],
+                        "latency": result.get("total_latency", 0),
+                        "stage_ms": result.get("stage_ms", {}),
+                    })
+                except Exception as e:
+                    logger.error(f"Voice loop failed: {e}", exc_info=True)
+                    log_event("VoiceLoopError", {"error": str(e)})
+                finally:
+                    # Re-arm wake detection only AFTER the full turn completes.
+                    # (Keeps wake gated during ASR→intent→TTS so the user's own
+                    # speech tail / TTS echo can't trigger a phantom re-wake.)
+                    self.post_wake = False
+            
+            t = threading.Thread(target=_run_loop, daemon=True)
+            t.start()
+            # NOTE: post_wake stays True until _run_loop finishes (VoiceLoopComplete).
+            # Resetting it here (the old behavior) re-armed wake detection during
+            # the ~1s ASR→intent→TTS window, so the tail of the user's own speech
+            # (or TTS echo) triggered a PHANTOM second wake → empty VoiceLoop →
+            # stray fallback ack on top of the real answer. (2026-08-16)
+        else:
+            log_event("SpeakerRejected", {"score": result["score"]})
+            # Play not-verified sound
+            self._play_not_verified()
+            # Rejected → safe to reset immediately (no voice loop running)
+            self.post_wake = False
+
+    def _on_barge_in(self, event: dict):
+        """Handle user interruption during TTS.
+
+        ChatGPT Advanced Voice behavior: when the user starts speaking while she
+        is talking, she cuts her own speech and IMMEDIATELY starts listening to
+        the user — no re-wake needed. The user's interrupted-utterance audio is
+        captured via the pre-roll + fresh command buffer.
+        """
+        log_event("UserInterrupted", event)
+        # Halt TTS playback (server /stop also invalidates the turn so stale
+        # tail sentences like a trailing "Hahaha!" get discarded).
+        try:
+            import requests
+            requests.post("http://127.0.0.1:9880/stop", timeout=2)
+            logger.info("[PIPELINE] Sent /stop to TTS server (barge-in)")
+        except Exception:
+            pass
+
+        # Immediately start listening to the user (no re-wake).
+        # Mark TTS as stopped so cooldown/conversation timers reset cleanly.
+        self._tts_stop_time = time.time()
+        self.post_wake = True
+        self._last_wake_was_conversation = True
+        # Fresh command buffer seeded with pre-roll (captures the user's
+        # interrupting speech that started before/during the cut).
+        pre = list(self._pre_roll)
+        self.cmd_buf.start(pre_buffer=pre)
+        self._pre_roll.clear()
+        self.semantic_vad.reset()
+        self.vad.reset()
+        self.backchannel.reset()
+        # Live ASR streaming (2026-08-16): transcribe the interrupting speech
+        # live so the final transcript is ready the instant they pause.
+        try:
+            self.live_asr.start()
+            for c in pre:
+                self.live_asr.send_chunk(c)
+        except Exception as e:
+            logger.warning(f"[PIPELINE] live ASR start failed (barge-in): {e}")
+        logger.info("[PIPELINE] Barge-in: cut TTS, now listening to user")
+
+    def _play_ack(self, persona: str):
+        """Play a random backchannel ack."""
+        import random
+        import glob
+        ack_dir = os.path.expanduser("~/.hermes/moonlight-tts/backchannels")
+        wavs = glob.glob(os.path.join(ack_dir, "*.wav"))
+        if wavs:
+            ack = random.choice(wavs)
+            try:
+                import soundfile as sf
+                import sounddevice as sd
+                audio, sr = sf.read(ack)
+                sd.play(audio, sr, blocking=False)
+                logger.info(f"[PIPELINE] Playing ack: {os.path.basename(ack)}")
+            except Exception as e:
+                logger.warning(f"[PIPELINE] Ack play failed: {e}")
+
+    def _play_not_verified(self):
+        """Play a short rejection sound when speaker verification fails."""
+        try:
+            import sounddevice as sd
+            # Short low beep: 220Hz, 200ms
+            sr = 22050
+            t = np.arange(int(sr * 0.2)) / sr
+            beep = (np.sin(2 * np.pi * 220 * t) * 0.3 * 32768).astype(np.int16)
+            sd.play(beep, sr, blocking=True)
+            logger.info("[PIPELINE] Played not-verified beep")
+        except Exception as e:
+            logger.warning(f"[PIPELINE] Not-verified beep failed: {e}")
+
+    def set_tts_playing(self, playing: bool, listen: bool = True):
+        """Tell pipeline TTS is playing (for barge-in + AEC reference).
+
+        listen=False → text-chat turn: keep wake suppressed while she speaks,
+        but disarm the interrupt trigger (user is typing, not talking).
+        """
+        if playing:
+            # Cancel any in-progress command recording — TTS echo would be captured
+            if self.cmd_buf.is_recording:
+                logger.info("[PIPELINE] TTS started, cancelling command buffer (echo prevention)")
+                self.cmd_buf.cancel()
+                # Also abort the live ASR stream for that abandoned utterance
+                try:
+                    self.live_asr.cancel()
+                except Exception:
+                    pass
+            # NOTE (2026-08-16): do NOT reset post_wake here. The old reset
+            # re-armed wake detection during the 1.0s barge-in arm delay, so the
+            # tail of the user's own speech triggered a PHANTOM re-wake → empty
+            # VoiceLoop → stray fallback ack on top of the real answer.
+            # post_wake now stays True until the voice loop's finally block
+            # resets it after VoiceLoopComplete.
+        else:
+            if self.barge_in.is_playing:
+                self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
+        self.barge_in.set_playing(playing, listen=listen)
+
+    def feed_tts_reference(self, tts_chunk: np.ndarray):
+        """Feed TTS audio to AEC as echo reference."""
+        self.aec.set_reference(tts_chunk)
+
+    def update_transcript(self, partial: str):
+        """Feed ASR partial transcript to Semantic VAD."""
+        self.semantic_vad.update_transcript(partial)
+
+    def _on_asr_partial(self, partial: str):
+        """Live ASR partial arrived (2026-08-16) — feed semantic VAD + log."""
+        try:
+            self.semantic_vad.update_transcript(partial)
+            logger.info(f"[PIPELINE] live ASR partial: '{partial[:60]}'")
+        except Exception:
+            pass
+
+    def _speak_fallback_ack(self) -> str:
+        """Speak a short in-persona ack after a real wake with no usable speech.
+
+        Returns the ack text spoken, or "" on failure. Waits for REAL playback
+        end before returning so the mic doesn't reopen while she's audible.
+        """
+        import random as _rnd
+        try:
+            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
+            persona = self.last_wake_persona or "moonlight"
+            acks = {
+                "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening."],
+                "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~"],
+            }
+            ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
+            turn_id = tts_begin_turn()
+            self.set_tts_playing(True)
+            tts_speak(ack, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
+            # Wait for REAL playback end before re-opening the mic —
+            # otherwise she hears her own ack and answers herself.
+            tts_wait_done(timeout=15)
+            self.set_tts_playing(False)
+            logger.info(f"[PIPELINE] fallback ack: '{ack}'")
+            return ack
+        except Exception as ack_err:
+            logger.warning(f"[PIPELINE] fallback ack failed: {ack_err}")
+            return ""
+
+    def _sysmon_speak(self, text: str) -> None:
+        """Voice a system-monitor alert — ONLY when idle (never interrupts
+        an active conversation or TTS playback). Drops the alert otherwise;
+        it stays in /sysmon history."""
+        try:
+            if self.post_wake or self.barge_in.is_playing or self.cmd_buf.is_recording:
+                logger.info(f"[SYSMON] busy — alert held: {text[:60]}")
+                return
+            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
+            persona = self.last_wake_persona or "moonlight"
+            turn_id = tts_begin_turn()
+            self.set_tts_playing(True)
+            tts_speak(text, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
+            tts_wait_done(timeout=15)
+            self.set_tts_playing(False)
+            log_event("SysmonAlert", {"text": text[:120]})
+        except Exception as e:
+            logger.warning(f"[SYSMON] speak failed: {e}")
+
+    def stop(self):
+        """Stop the pipeline."""
+        self.running = False
+        self.capture.stop()
+        if self._thread:
+            self._thread.join(timeout=3)
+        logger.info("=== Pipeline stopped ===")
+
+    def stats(self) -> dict:
+        return {
+            "capture": self.capture.stats(),
+            "aec": self.aec.stats(),
+            "vad": self.vad.stats(),
+            "wake": self.wake.stats(),
+            "command_buffer": self.cmd_buf.stats(),
+            "semantic_vad": self.semantic_vad.stats(),
+            "verifier": self.verifier.stats(),
+            "barge_in": self.barge_in.stats(),
+            "post_wake": self.post_wake,
+            "last_wake_persona": self.last_wake_persona,
+        }
+
+
+# ── HTTP Debug Server ──────────────────────────────────
+PIPELINE: VoicePipeline = None
+
+
+class DebugHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, data: dict):
+        body = json.dumps(data, indent=2, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _query_param(self, name: str):
+        """Return a URL query param value (or None)."""
+        from urllib.parse import parse_qs
+        qs = parse_qs(urlparse(self.path).query)
+        vals = qs.get(name)
+        return vals[0] if vals else None
+
+    def log_message(self, fmt, *args):
+        pass  # Silence HTTP request logging (was spamming /stats /events polls)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+
+        if path == "/health":
+            self._send_json(200, {"status": "ok", "running": PIPELINE.running})
+
+        elif path == "/stats":
+            self._send_json(200, PIPELINE.stats())
+
+        elif path == "/sysmon":
+            # System monitor snapshot + alert history (GOAL.md K)
+            try:
+                mon = getattr(PIPELINE, "sysmon", None)
+                if mon:
+                    self._send_json(200, {
+                        "snapshot": mon.snapshot(),
+                        "alerts": [
+                            {"level": a.level, "key": a.key, "message": a.message,
+                             "ts": round(a.ts, 1)}
+                            for a in mon.alerts[-20:]
+                        ],
+                    })
+                else:
+                    self._send_json(200, {"snapshot": {}, "alerts": [], "note": "monitor not started"})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
+        elif path == "/memory":
+            # Conversation-memory state for the TUI: how many turns are loaded
+            # per persona + total log size.
+            try:
+                from voice_loop import _SHARED_HISTORY, CONVO_LOG_PATH
+                per = {p: len(v) for p, v in _SHARED_HISTORY.items()}
+                log_lines = 0
+                if os.path.exists(CONVO_LOG_PATH):
+                    with open(CONVO_LOG_PATH, "r", encoding="utf-8") as f:
+                        log_lines = sum(1 for _ in f)
+                self._send_json(200, {
+                    "loaded": True,
+                    "turns_per_persona": per,
+                    "total_msgs": sum(per.values()),
+                    "log_entries": log_lines,
+                })
+            except Exception as e:
+                self._send_json(200, {"loaded": False, "error": str(e)})
+
+        elif path == "/tools":
+            # Self-contained tool engine: list tools, or run one via ?q=...
+            try:
+                from tool_engine import list_tools, run_tool
+                q = self._query_param("q")
+                if q:
+                    reply = run_tool(q)
+                    self._send_json(200, {"query": q, "reply": reply,
+                                          "handled": reply is not None})
+                else:
+                    self._send_json(200, {"tools": list_tools()})
+            except Exception as e:
+                self._send_json(200, {"error": str(e)})
+
+        elif path == "/skills":
+            # Hermes skills bridge: list/search/get without Hermes dependency.
+            try:
+                from skills_bridge import list_skills, search_skills, get_skill
+                q = self._query_param("q")
+                name = self._query_param("name")
+                if name:
+                    skill = get_skill(name)
+                    self._send_json(200, skill or {"error": f"skill '{name}' not found"})
+                elif q:
+                    self._send_json(200, {"matches": search_skills(q)})
+                else:
+                    skills = list_skills()
+                    self._send_json(200, {"count": len(skills), "skills": skills})
+            except Exception as e:
+                self._send_json(200, {"error": str(e)})
+
+        elif path == "/agents":
+            # Agent bridge: live Hermes/Pi/Prime sessions + services + GPU.
+            try:
+                from agent_bridge import overview
+                self._send_json(200, overview())
+            except Exception as e:
+                self._send_json(200, {"error": str(e)})
+
+        elif path == "/events":
+            with EVENT_LOCK:
+                events = list(EVENT_LOG[-50:])
+            self._send_json(200, {"events": events, "count": len(events)})
+
+        elif path == "/timeline":
+            # Return the full event log as a timeline
+            with EVENT_LOCK:
+                events = list(EVENT_LOG)
+            self._send_json(200, {"timeline": events, "count": len(events)})
+
+        elif path == "/debug/wake":
+            self._send_json(200, {
+                "wake": PIPELINE.wake.stats(),
+                "capture": PIPELINE.capture.stats(),
+                "vad": PIPELINE.vad.stats(),
+                "post_wake": PIPELINE.post_wake,
+            })
+
+        elif path == "/tts/playing":
+            self._send_json(200, {"tts_playing": PIPELINE.barge_in.is_playing})
+
+        elif path == "/config":
+            # HOLO-DECK H3: expose live-tunable voice-pipeline config.
+            self._send_json(200, {
+                "vad": {
+                    "silence_threshold": CONFIG["vad"]["silence_threshold"],
+                    "speech_confidence": CONFIG["vad"]["speech_confidence"],
+                    "semantic_enabled": CONFIG["vad"]["semantic_enabled"],
+                    "semantic_min_silence": CONFIG["vad"]["semantic_min_silence"],
+                    "semantic_max_hold": CONFIG["vad"]["semantic_max_hold"],
+                },
+                "wake": {"threshold": CONFIG["wake"]["threshold"]},
+                "barge_in": {
+                    "rms_threshold": CONFIG["barge_in"]["rms_threshold"],
+                    "rms_duration": CONFIG["barge_in"]["rms_duration"],
+                },
+            })
+
+        elif path in ("/jarvis", "/ui", "/"):
+            # Jarvis visualizer UI (same-origin → no CORS, polls /debug/wake etc.)
+            ui = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jarvis_ui.html")
+            try:
+                with open(ui, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                self._send_json(404, {"error": "jarvis_ui.html missing"})
+
+        elif path == "/last_result":
+            # Last transcript + response from event log
+            with EVENT_LOCK:
+                events = list(EVENT_LOG)
+            last_transcript = ""
+            last_response = ""
+            last_persona = ""
+            for ev in reversed(events):
+                ev_name = ev.get("event", "")
+                ev_data = ev.get("data", {})
+                if ev_name == "VoiceLoopComplete" and not last_transcript:
+                    last_transcript = ev_data.get("transcript", "")
+                    last_response = ev_data.get("response", "")
+                if ev_name == "WakeDetected" and not last_persona:
+                    last_persona = ev_data.get("persona", "")
+                if last_transcript and last_persona:
+                    break
+            self._send_json(200, {
+                "transcript": last_transcript,
+                "response": last_response,
+                "persona": last_persona,
+            })
+
+        elif path == "/perf":
+            # Performance states: per-stage latency from recent turns +
+            # rolling averages + system resource snapshot.
+            with EVENT_LOCK:
+                events = list(EVENT_LOG)
+            turns = []
+            for ev in events:
+                if ev.get("event") == "VoiceLoopComplete":
+                    d = ev.get("data", {})
+                    turns.append({
+                        "ts": ev.get("ts", 0),
+                        "transcript": d.get("transcript", "")[:60],
+                        "total_ms": round(d.get("latency", 0) * 1000),
+                        "stage_ms": d.get("stage_ms", {}),
+                    })
+            recent = turns[-20:]
+            # Rolling averages per stage
+            stages = ("asr_ms", "llm_ttft_ms", "tts_first_sentence_ms",
+                      "first_audio_out_ms")
+            avg = {}
+            for s in stages:
+                vals = [t["stage_ms"][s] for t in recent if s in t.get("stage_ms", {})]
+                if vals:
+                    avg[s] = round(sum(vals) / len(vals))
+            totals = [t["total_ms"] for t in recent if t["total_ms"]]
+            # System snapshot
+            sysinfo = {}
+            try:
+                import shutil
+                du = shutil.disk_usage("/")
+                sysinfo["disk_free_gb"] = round(du.free / 1024**3, 1)
+            except Exception:
+                pass
+            try:
+                with open("/proc/loadavg") as f:
+                    sysinfo["load_1m"] = float(f.read().split()[0])
+            except Exception:
+                pass
+            try:
+                with open("/proc/meminfo") as f:
+                    mi = {}
+                    for line in f:
+                        k, _, v = line.partition(":")
+                        mi[k.strip()] = int(v.strip().split()[0])
+                    sysinfo["ram_used_gb"] = round(
+                        (mi.get("MemTotal", 0) - mi.get("MemAvailable", 0)) / 1024**2, 1)
+                    sysinfo["ram_total_gb"] = round(mi.get("MemTotal", 0) / 1024**2, 1)
+            except Exception:
+                pass
+            try:
+                out = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total,utilization.gpu",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=3)
+                if out.returncode == 0:
+                    u, fr, tot, util = out.stdout.strip().split(",")
+                    sysinfo["vram_used_mb"] = int(u)
+                    sysinfo["vram_free_mb"] = int(fr)
+                    sysinfo["vram_total_mb"] = int(tot)
+                    sysinfo["gpu_util_pct"] = int(util)
+            except Exception:
+                pass
+            self._send_json(200, {
+                "turns": recent[-10:],
+                "turn_count": len(turns),
+                "avg_stage_ms": avg,
+                "avg_total_ms": round(sum(totals) / len(totals)) if totals else 0,
+                "best_total_ms": min(totals) if totals else 0,
+                "worst_total_ms": max(totals) if totals else 0,
+                "system": sysinfo,
+            })
+
+        else:
+            self._send_json(404, {"error": f"unknown path: {path}"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", 0))
+        body = {}
+        if length:
+            try:
+                body = json.loads(self.rfile.read(length))
+            except Exception:
+                pass
+
+        if path == "/tts/playing":
+            playing = body.get("playing", False)
+            PIPELINE.set_tts_playing(playing)
+            self._send_json(200, {"status": "ok", "playing": playing})
+        elif path == "/config":
+            # HOLO-DECK H3: live-tunable voice-pipeline config.
+            # Accepts: wake_enabled (legacy), vad.silence_threshold,
+            # vad.speech_confidence, wake.threshold.{moonlight,zero_two},
+            # barge_in.rms_threshold, barge_in.rms_duration.
+            changed = {}
+
+            if "wake_enabled" in body:
+                wake_enabled = body.get("wake_enabled", True)
+                if wake_enabled:
+                    CONFIG["wake"]["threshold"] = {"moonlight": 0.3, "zero_two": 0.3}
+                else:
+                    CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
+                PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+                changed["wake_enabled"] = wake_enabled
+
+            vad = body.get("vad") or {}
+            if "silence_threshold" in vad:
+                v = float(vad["silence_threshold"])
+                if 0.1 <= v <= 5.0:
+                    CONFIG["vad"]["silence_threshold"] = v
+                    PIPELINE.vad.silence_threshold = v
+                    changed["vad.silence_threshold"] = v
+            if "speech_confidence" in vad:
+                v = float(vad["speech_confidence"])
+                if 0.05 <= v <= 0.95:
+                    CONFIG["vad"]["speech_confidence"] = v
+                    if hasattr(PIPELINE.vad, "speech_confidence"):
+                        PIPELINE.vad.speech_confidence = v
+                    changed["vad.speech_confidence"] = v
+
+            wake = body.get("wake") or {}
+            thr = wake.get("threshold") or {}
+            if thr:
+                for k in ("moonlight", "zero_two"):
+                    if k in thr:
+                        v = float(thr[k])
+                        if 0.01 <= v <= 1.0:
+                            CONFIG["wake"]["threshold"][k] = v
+                            changed[f"wake.threshold.{k}"] = v
+                PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+
+            bi = body.get("barge_in") or {}
+            if "rms_threshold" in bi:
+                v = float(bi["rms_threshold"])
+                if 0.01 <= v <= 1.0:
+                    CONFIG["barge_in"]["rms_threshold"] = v
+                    PIPELINE.barge_in.rms_threshold = v
+                    changed["barge_in.rms_threshold"] = v
+            if "rms_duration" in bi:
+                v = float(bi["rms_duration"])
+                if 0.05 <= v <= 3.0:
+                    CONFIG["barge_in"]["rms_duration"] = v
+                    PIPELINE.barge_in.rms_duration = v
+                    changed["barge_in.rms_duration"] = v
+
+            log_event("ConfigChanged", changed)
+            self._send_json(200, {"status": "ok", "changed": changed})
+
+        elif path == "/transcript":
+            partial = body.get("text", "")
+            PIPELINE.update_transcript(partial)
+            self._send_json(200, {"status": "ok", "semantic_complete": PIPELINE.semantic_vad.is_complete()})
+
+        elif path == "/wake/test":
+            persona = body.get("persona", "moonlight")
+            PIPELINE._on_wake({"persona": persona, "confidence": 1.0})
+            self._send_json(200, {"status": "ok", "persona": persona})
+
+        elif path == "/chat":
+            # TEXT BOX (2026-08-16): type to talk — full persona pipeline
+            # (fast-reply → intent → LLM → TTS) with a typed transcript.
+            # Body: {"text": str, "persona": "moonlight"|"zero_two",
+            #        "speak": bool (default true), "wait": bool (default true)}
+            text = (body.get("text") or "").strip()
+            persona = body.get("persona") or PIPELINE.last_wake_persona or "moonlight"
+            if persona not in ("moonlight", "zero_two"):
+                persona = "moonlight"
+            speak = bool(body.get("speak", True))
+            wait = bool(body.get("wait", True))
+            if not text:
+                self._send_json(400, {"error": "empty text"})
+                return
+
+            log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak})
+
+            # PERF FIX (2026-08-17): text-chat turns also block on the VRAM
+            # voice-swap if the persona's voice isn't resident. Kick off the
+            # preload NOW so it overlaps LLM generation instead of the reply.
+            if speak:
+                try:
+                    PIPELINE._predictive_preload_voice(persona)
+                except Exception as e:
+                    logger.warning(f"[PERF] chat preload failed: {e}")
+
+            def _run_chat():
+                try:
+                    from voice_loop import VoiceLoop
+                    loop = VoiceLoop()
+                    result = loop.process_command(
+                        np.zeros(1600, dtype=np.int16),  # no audio — typed text
+                        persona,
+                        pipeline=PIPELINE,
+                        pre_transcript=text,
+                        text_input=True,
+                        speak=speak,
+                        # Text box: return as soon as the reply is GENERATED so
+                        # the UI prints it while she speaks — don't block on
+                        # playback end (that made voice finish before the text
+                        # appeared on screen).
+                        wait_for_playback=False,
+                    )
+                    log_event("VoiceLoopComplete", {
+                        "transcript": result.get("transcript", "")[:80],
+                        "response": result.get("response", "")[:80],
+                        "latency": result.get("total_latency", 0),
+                        "stage_ms": result.get("stage_ms", {}),
+                        "text_input": True,
+                    })
+                    return result
+                except Exception as e:
+                    logger.error(f"Chat turn failed: {e}", exc_info=True)
+                    log_event("VoiceLoopError", {"error": str(e)})
+                    return {"error": str(e)}
+
+            if wait:
+                result = _run_chat()
+                self._send_json(200, {
+                    "status": "ok",
+                    "persona": result.get("persona", persona),
+                    "voice": result.get("voice"),
+                    "response": result.get("response", ""),
+                    "intent": result.get("intent"),
+                    "fast_reply": bool(result.get("fast_reply")),
+                    "wake_only_ack": bool(result.get("wake_only_ack")),
+                    "latency": result.get("total_latency", 0),
+                })
+            else:
+                threading.Thread(target=_run_chat, daemon=True).start()
+                self._send_json(202, {"status": "accepted", "persona": persona})
+
+        else:
+            self._send_json(404, {"error": f"unknown path: {path}"})
+
+
+def main():
+    global PIPELINE
+    PIPELINE = VoicePipeline()
+
+    # CLI modes
+    if "--test-mic" in sys.argv:
+        # Just test mic capture — read chunks in a loop
+        duration = 10
+        for i, arg in enumerate(sys.argv):
+            if arg == "--seconds" and i + 1 < len(sys.argv):
+                duration = int(sys.argv[i + 1])
+        logger.info(f"=== MIC TEST MODE ({duration}s) ===")
+        PIPELINE.capture.start()
+        logger.info(f"Capturing for {duration} seconds... speak now!")
+        start = time.time()
+        chunk_count = 0
+        while time.time() - start < duration:
+            try:
+                chunk, rms = PIPELINE.capture.read_chunk()
+                chunk_count += 1
+                elapsed = time.time() - start
+                if chunk_count % 50 == 0 or rms > 0.05:
+                    logger.info(
+                        f"  [{elapsed:5.1f}s] chunk#{chunk_count} "
+                        f"rms={rms:.4f} peak={PIPELINE.capture.peak_meter:.4f}"
+                    )
+            except Exception as e:
+                logger.error(f"  read_chunk error: {e}")
+                time.sleep(0.01)
+        stats = PIPELINE.capture.stats()
+        logger.info(f"Chunks read: {chunk_count}")
+        logger.info(f"Stats: {json.dumps(stats, indent=2)}")
+        PIPELINE.capture.stop()
+        return
+
+    if "--test-vad" in sys.argv:
+        # Mic + VAD only — read chunks and run VAD in loop
+        duration = 15
+        for i, arg in enumerate(sys.argv):
+            if arg == "--seconds" and i + 1 < len(sys.argv):
+                duration = int(sys.argv[i + 1])
+        logger.info(f"=== VAD TEST MODE ({duration}s) ===")
+        PIPELINE.vad.load()
+        PIPELINE.capture.start()
+        logger.info(f"Listening for {duration} seconds... speak and pause...")
+        start = time.time()
+        chunk_count = 0
+        while time.time() - start < duration:
+            try:
+                chunk, rms = PIPELINE.capture.read_chunk()
+                chunk_count += 1
+                vad_state = PIPELINE.vad.process_chunk(chunk)
+                if vad_state or chunk_count % 50 == 0:
+                    elapsed = time.time() - start
+                    logger.info(
+                        f"  [{elapsed:5.1f}s] chunk#{chunk_count} "
+                        f"rms={rms:.4f} vad={'SPEECH' if vad_state else 'silence'}"
+                    )
+            except Exception as e:
+                logger.error(f"  VAD loop error: {e}")
+                time.sleep(0.01)
+        logger.info(f"VAD stats: {json.dumps(PIPELINE.vad.stats(), indent=2)}")
+        PIPELINE.capture.stop()
+        return
+
+    # Full pipeline
+    PIPELINE.start()
+
+    # Start HTTP debug server (threaded: a blocking /chat turn must not
+    # freeze the TUI's /stats polling)
+    port = 8760
+
+    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), DebugHandler)
+    logger.info(f"Debug server on http://0.0.0.0:{port}")
+    logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing")
+    logger.info("POST: /tts/playing /transcript /wake/test /chat")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")
+        PIPELINE.stop()
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
