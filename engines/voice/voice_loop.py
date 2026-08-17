@@ -29,7 +29,7 @@ logger = logging.getLogger("moonlight.voice_loop")
 
 # Paths
 ASR_WS_URL = "ws://127.0.0.1:8765/ws"
-ASR_ADMIN = "http://127.0.0.1:8765"
+ASR_ADMIN = "http://127.0.0.1:8766"
 TTS_BASE = "http://127.0.0.1:9880"
 LLM_BASE = "http://127.0.0.1:20128/v1"
 LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "Fastest")  # T5: cloud "Fastest" primary
@@ -490,7 +490,14 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
     # Persona moods: explicit emotion modes + Starlight-only devotion guard
     try:
         from persona_moods import mood_prompt_addendum
-        add = mood_prompt_addendum(persona)
+        # Resolve the speaker (GOAL.md E). Local voice/text = Starlight's own
+        # machine, so this is him; remote paths pass source/uid via /chat.
+        try:
+            from identity import identify
+            _speaker = identify("local", "")
+        except Exception:
+            _speaker = "starlight"
+        add = mood_prompt_addendum(persona, speaker=_speaker)
         if add:
             system_prompt += " " + add
     except Exception:
@@ -593,7 +600,14 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     # Persona moods: explicit emotion modes + Starlight-only devotion guard
     try:
         from persona_moods import mood_prompt_addendum
-        add = mood_prompt_addendum(persona)
+        # Resolve the speaker (GOAL.md E). Local voice/text = Starlight's own
+        # machine, so this is him; remote paths pass source/uid via /chat.
+        try:
+            from identity import identify
+            _speaker = identify("local", "")
+        except Exception:
+            _speaker = "starlight"
+        add = mood_prompt_addendum(persona, speaker=_speaker)
         if add:
             system_prompt += " " + add
     except Exception:
