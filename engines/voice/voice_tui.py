@@ -281,6 +281,7 @@ def make_mic_meter():
     if stats and debug:
         rms = stats.get("capture", {}).get("rms", 0)
         peak = stats.get("capture", {}).get("peak", 0)
+        mic_device = stats.get("capture", {}).get("device_label", "")
         wake_scores = stats.get("wake", {}).get("last_scores", {})
         post_wake = stats.get("post_wake", False)
         last_persona = stats.get("last_wake_persona", "none")
@@ -291,7 +292,7 @@ def make_mic_meter():
     else:
         rms = 0; wake_scores = {}; post_wake = False; vad_speaking = False
         recording = False; rec_elapsed = 0; verify_score = 0; last_persona = "none"
-        peak = 0
+        peak = 0; mic_device = ""
 
     content = Text()
 
@@ -310,6 +311,11 @@ def make_mic_meter():
         state_color = C_DIM
     content.append(f"  State: ", style=C_DIM)
     content.append(f"{state_text}\n", style=f"bold {state_color}")
+
+    # Active mic device (2026-08-18)
+    if mic_device:
+        content.append(f"  Input:  ", style=C_DIM)
+        content.append(f"{mic_device[:38]}\n", style=C_ACCENT)
 
     # Last persona + verify score
     if last_persona and last_persona != "none":
