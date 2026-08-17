@@ -1105,6 +1105,25 @@ def tool_pipeline_status(args=""):
         return f"I couldn't read my collection status right now: {e}"
 
 
+def tool_proposals(args=""):
+    """List her self-build proposals (GOAL.md L)."""
+    try:
+        from self_build import list_proposals
+        return list_proposals()
+    except Exception as e:
+        return f"I couldn't read my proposals right now: {e}"
+
+
+def tool_draft_proposals(args=""):
+    """Draft new self-build proposals from unmet intents (GOAL.md L)."""
+    try:
+        from self_build import propose, proposal_report
+        propose(max_new=5)
+        return proposal_report()
+    except Exception as e:
+        return f"I couldn't draft proposals right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1519,6 +1538,8 @@ TOOLS = {
     "vault_recall":  (tool_vault_recall, "recall a specific memory", ["do you remember", "recall", "what do you remember about", "search your memory", "look up", "find in your memory", "remember when", "what did we talk about"]),
     "collect":       (tool_collect, "run data collection now", ["collect data", "collect my data", "save my data", "run the pipeline", "data collection", "update your memory", "sync your memory", "learn from our chats"]),
     "pipeline_status": (tool_pipeline_status, "last collection status", ["collection status", "pipeline status", "when did you last collect", "did you save my data", "is my data saved", "data pipeline"]),
+    "proposals":    (tool_proposals, "list self-build proposals", ["show proposals", "what do you want to build", "your proposals", "what should you build", "build proposals", "what can't you do yet", "what are your limitations"]),
+    "draft_proposals": (tool_draft_proposals, "draft new self-build proposals", ["draft proposals", "design new tools", "plan your growth", "what will you build next", "propose new tools"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),

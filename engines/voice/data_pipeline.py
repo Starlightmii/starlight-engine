@@ -74,6 +74,22 @@ def stage_index() -> dict:
     return out
 
 
+def stage_self_build() -> dict:
+    """Draft self-build proposals from unmet intents (GOAL.md L)."""
+    out = {"stage": "self_build", "ok": False}
+    try:
+        import self_build
+        fresh = self_build.propose(max_new=5)
+        out["ok"] = True
+        out["new_proposals"] = len(fresh)
+        if fresh:
+            out["proposals"] = [p["slug"] for p in fresh]
+    except Exception as e:
+        out["error"] = str(e)
+        logger.warning(f"[PIPELINE] self_build failed: {e}")
+    return out
+
+
 def stage_commit() -> dict:
     """Commit + push the vault so no data is lost."""
     out = {"stage": "commit", "ok": False}
@@ -106,7 +122,7 @@ def stage_commit() -> dict:
 def run_pipeline(commit: bool = True) -> dict:
     """Run all collection stages. Returns a summary dict."""
     t0 = time.time()
-    results = [stage_mine(), stage_index()]
+    results = [stage_mine(), stage_index(), stage_self_build()]
     if commit:
         results.append(stage_commit())
     summary = {
