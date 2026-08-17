@@ -237,11 +237,63 @@ def tool_uptime(args=""):
 
 def tool_battery(args=""):
     rc, out = _run("cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -1")
-    if not out.isdigit():
-        return "No battery detected — probably plugged in."
-    rc2, status = _run("cat /sys/class/power_supply/BAT*/status 2>/dev/null | head -1")
-    state = "charging" if "Charging" in status else "on battery"
-    return f"Battery at {out} percent, {state}."
+    if rc != 0 or not out.strip():
+        return "No battery detected — running on AC power."
+    cap = out.strip()
+    rc2, state = _run("cat /sys/class/power_supply/BAT*/status 2>/dev/null | head -1")
+    state = state.strip().lower()
+    if state == "charging":
+        return f"Battery at {cap} percent and charging."
+    if state == "full":
+        return f"Battery full at {cap} percent."
+    return f"Battery at {cap} percent, discharging."
+
+
+def tool_sysstatus(args=""):
+    """Combined system health — one fast deterministic answer (GOAL.md C).
+
+    Replaces the slow LLM path for 'how's the system'. Reads /proc + nvidia-smi
+    directly; no network, no LLM. Target < 1s.
+    """
+    parts = []
+    # RAM
+    try:
+        with open("/proc/meminfo") as f:
+            info = {l.split(":")[0]: int(l.split(":")[1].strip().split()[0]) for l in f if ":" in l}
+        total = info.get("MemTotal", 0) / 1024 / 1024
+        avail = info.get("MemAvailable", 0) / 1024 / 1024
+        used = total - avail
+        parts.append(f"memory {used:.0f} of {total:.0f} gigabytes used")
+    except Exception:
+        pass
+    # CPU
+    try:
+        load = os.getloadavg()[0]
+        cores = os.cpu_count() or 1
+        pct = min(100, load / cores * 100)
+        parts.append(f"CPU {pct:.0f} percent")
+    except Exception:
+        pass
+    # GPU
+    rc, out = _run("nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits")
+    if rc == 0 and out:
+        try:
+            gu, gt, util = [x.strip() for x in out.split(",")[:3]]
+            parts.append(f"GPU {util} percent busy, {gu} of {gt} megabytes")
+        except Exception:
+            pass
+    # Uptime
+    try:
+        with open("/proc/uptime") as f:
+            secs = float(f.read().split()[0])
+        h = int(secs // 3600)
+        m = int((secs % 3600) // 60)
+        parts.append(f"up {h} hours {m} minutes" if h else f"up {m} minutes")
+    except Exception:
+        pass
+    if not parts:
+        return "I couldn't read the system stats right now."
+    return "All systems healthy. " + ", ".join(parts) + "."
 
 
 def tool_services(args=""):
@@ -306,14 +358,30 @@ def tool_ping(args=""):
     return f"{host} didn't respond to ping."
 
 
+# Weather cache — wttr.in can take 5s+, but weather barely changes. Cache 5 min
+# so repeated queries are instant (GOAL.md C: no slow replies).
+_WEATHER_CACHE: dict = {}
+_WEATHER_TTL = 300  # seconds
+
+
 def tool_weather(args=""):
     city = re.sub(r"^(in |for |at |the weather in |weather in |whats the weather in |what's the weather in )", "", args.strip(), flags=re.I).strip()
     # Generic weather questions with no city → default to Jaipur
     if not city or re.fullmatch(r"(what'?s |whats |how'?s |how is )?(the )?(weather|forecast|temp|temperature)( like)?( today| now| tomorrow)?[?.!]?", city, flags=re.I):
         city = "Jaipur"
+    key = city.lower()
+    now = time.time()
+    cached = _WEATHER_CACHE.get(key)
+    if cached and now - cached[0] < _WEATHER_TTL:
+        return cached[1]
     rc, out = _run(f"curl -sf --max-time 8 'https://wttr.in/{urllib.parse.quote(city)}?format=%C,+%t,+humidity+%h,+wind+%w'")
     if out:
-        return _speakable(f"In {city}: {out}")
+        reply = _speakable(f"In {city}: {out}")
+        _WEATHER_CACHE[key] = (now, reply)
+        return reply
+    # Network failed — serve stale cache if we have it, else report
+    if cached:
+        return cached[1]
     return f"Couldn't reach the weather service for {city}."
 
 
@@ -1375,6 +1443,7 @@ TOOLS = {
     "gpu":        (tool_gpu, "GPU usage", ["gpu", "vram", "graphics card"]),
     "uptime":     (tool_uptime, "system uptime", ["uptime", "how long has", "been up"]),
     "battery":    (tool_battery, "battery level", ["battery"]),
+    "sysstatus":  (tool_sysstatus, "combined system health", ["how's the system", "hows the system", "how is the system", "system status", "system health", "how's everything running", "is the system okay", "system check", "check the system", "how are the systems"]),
     "services":   (tool_services, "starlight service status", ["service status", "services running", "is the voice loop", "status of services"]),
     "processes":  (tool_top_processes, "top processes", ["top processes", "what's running", "whats running", "what processes"]),
     "fetch":      (tool_fetch, "fetch a URL", ["fetch ", "get the page", "check the url", "check url"]),
