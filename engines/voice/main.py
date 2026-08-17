@@ -1349,6 +1349,28 @@ def main():
     except Exception as e:
         logger.warning(f"[VAULT] could not start vault learning: {e}")
 
+    # Managed data-collection pipeline (GOAL.md A) — auto-collect every 30 min
+    # in the background: mine Starlight's profile, refresh the index, commit
+    # the vault. Runs quietly; failures are logged, never crash the loop.
+    try:
+        import threading as _th2
+
+        def _auto_collect():
+            time.sleep(120)  # let startup settle first
+            while True:
+                try:
+                    import data_pipeline
+                    s = data_pipeline.run_pipeline(commit=True)
+                    logger.info(f"[PIPELINE] auto-collect ok={s['all_ok']} "
+                                f"({s['duration_s']}s)")
+                except Exception as e:
+                    logger.warning(f"[PIPELINE] auto-collect failed: {e}")
+                time.sleep(1800)  # every 30 minutes
+
+        _th2.Thread(target=_auto_collect, daemon=True, name="auto-collect").start()
+    except Exception as e:
+        logger.warning(f"[PIPELINE] could not start auto-collect: {e}")
+
     # CLI modes
     if "--test-mic" in sys.argv:
         # Just test mic capture — read chunks in a loop

@@ -1086,6 +1086,25 @@ def tool_vault_recall(args=""):
         return f"I couldn't search my memory vault right now: {e}"
 
 
+def tool_collect(args=""):
+    """Run the data-collection pipeline now (GOAL.md A)."""
+    try:
+        from data_pipeline import run_pipeline, pipeline_report
+        run_pipeline(commit=True)
+        return pipeline_report()
+    except Exception as e:
+        return f"I couldn't run my data collection right now: {e}"
+
+
+def tool_pipeline_status(args=""):
+    """Status of the last data-collection run (GOAL.md A)."""
+    try:
+        from data_pipeline import pipeline_report
+        return pipeline_report()
+    except Exception as e:
+        return f"I couldn't read my collection status right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1498,6 +1517,8 @@ TOOLS = {
     "whoami":     (tool_whoami, "identify who she's talking to", ["who am i", "who do you think i am", "do you know who i am", "who is talking", "who's talking", "recognize me", "do you recognize me", "who am i talking to"]),
     "vault_summary": (tool_vault_summary, "what her memory vault holds", ["what do you remember", "what's in your memory", "what do you know about me", "your memory vault", "what memories do you have", "how much do you remember", "show me your memory", "what's in your vault"]),
     "vault_recall":  (tool_vault_recall, "recall a specific memory", ["do you remember", "recall", "what do you remember about", "search your memory", "look up", "find in your memory", "remember when", "what did we talk about"]),
+    "collect":       (tool_collect, "run data collection now", ["collect data", "collect my data", "save my data", "run the pipeline", "data collection", "update your memory", "sync your memory", "learn from our chats"]),
+    "pipeline_status": (tool_pipeline_status, "last collection status", ["collection status", "pipeline status", "when did you last collect", "did you save my data", "is my data saved", "data pipeline"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
