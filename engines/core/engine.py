@@ -408,16 +408,23 @@ async def audio_level_emitter():
         sr = 48000
         dev = None
         try:
-            # HOLO-DECK H4 FIX: pick the PipeWire aggregate monitor = the
-            # input device with the MOST channels (128). Name-substring
-            # matching is fragile because PipeWire re-indexes devices on
-            # every restart (a bare "pipewire" match once grabbed Firefox).
+            # MIC-CONFLICT FIX (2026-08-18): this emitter's job is to show TTS
+            # PLAYBACK level for the avatar — it must capture the OUTPUT
+            # MONITOR, NOT the microphone. The old "most input channels"
+            # heuristic grabbed the mic capture aggregate and held the single
+            # ALSA capture subdevice (pcmC0D0c), which blocked the voice-loop
+            # from opening the mic → crash-loop + mic vanishing from PipeWire.
+            # Now: prefer a device whose name marks it as an output monitor.
             devs = sd.query_devices()
-            best_ch = 0
             for i, d in enumerate(devs):
-                if d["max_input_channels"] > best_ch:
-                    best_ch = d["max_input_channels"]
+                if d["max_input_channels"] <= 0:
+                    continue
+                nm = d.get("name", "").lower()
+                if "monitor" in nm:
                     dev = i
+                    break
+            # Fallback: if no monitor device, DO NOT grab the mic — leave dev
+            # None so we emit level from TTS playing-state only (below).
         except Exception:
             pass
         log.info(f"audio_level_emitter: monitor device={dev}")
@@ -435,6 +442,13 @@ async def audio_level_emitter():
                 pass
 
         while True:
+            if dev is None:
+                # No monitor device available — do NOT open the default input
+                # (that's the mic; it would fight the voice-loop for the ALSA
+                # capture subdevice). Emit a flat level instead.
+                _last_audio_level = 0.0
+                time.sleep(1.0)
+                continue
             try:
                 with sd.InputStream(samplerate=sr, channels=2, device=dev,
                                     dtype="float32", callback=_cb,

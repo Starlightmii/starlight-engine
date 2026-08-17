@@ -30,6 +30,131 @@ class AudioCapture:
         self._chunk_count = 0
         self._last_stat_time = 0
         self._fallback_attempted = False
+        # MIC SETTINGS (2026-08-18): device list cache + queued hot-switch.
+        # THREAD-SAFETY: PortAudio must NOT be called from the HTTP thread
+        # while the capture stream is active (heap corruption). So list_inputs()
+        # returns a cache built at start(), and set_device() only QUEUES the
+        # switch — read_chunk() (audio thread) applies it.
+        self._device_cache = []
+        self._pending_switch = None
+        self._device_label = "analog"
+
+    # ── MIC SETTINGS (2026-08-18) ─────────────────────────────────
+    def list_inputs(self) -> list:
+        """Enumerate usable input devices (CACHED — safe from any thread)."""
+        if self._device_cache:
+            return self._device_cache
+        try:
+            self._device_cache = self._enumerate()
+        except Exception:
+            self._device_cache = []
+        return self._device_cache
+
+    def _enumerate(self) -> list:
+        """Actually query PortAudio. Call only at start / from audio thread."""
+        out = []
+        for i, d in enumerate(sd.query_devices()):
+            if d.get("max_input_channels", 0) <= 0 or d["max_input_channels"] >= 32:
+                continue
+            name = d.get("name", "")
+            low = name.lower()
+            if any(k in low for k in ("buds", "bluetooth", "bluez", "airpods", "headset")):
+                kind = "bluetooth"
+            elif any(k in low for k in ("built-in", "analog", "alc", "internal", "hda", "pch")):
+                kind = "analog"
+            elif "monitor" in low:
+                kind = "monitor"
+            else:
+                kind = "other"
+            out.append({"idx": i, "name": name,
+                        "rate": int(d["default_samplerate"]),
+                        "channels": d["max_input_channels"], "kind": kind})
+        return out
+
+    def current_device(self) -> dict:
+        return {"device": self._device_label, "idx": self.device,
+                "native_rate": self.native_rate, "running": self.running}
+
+    def set_device(self, pref) -> dict:
+        """Queue a hot-switch: pref = 'analog'|'bluetooth'|<idx>.
+
+        THREAD-SAFE: validates against the cache and queues; the audio thread
+        applies it on the next read_chunk(). Never touches PortAudio here.
+        """
+        cache = self.list_inputs()
+        if isinstance(pref, str) and pref.isdigit():
+            pref = int(pref)
+        if isinstance(pref, int):
+            hit = next((d for d in cache if d["idx"] == pref), None)
+            if not hit:
+                return {"status": "error", "error": f"no input device idx {pref}"}
+            name = hit["name"]
+        elif pref == "bluetooth":
+            hit = next((d for d in cache if d["kind"] == "bluetooth"), None)
+            if not hit:
+                return {"status": "error", "error": "no bluetooth input found"}
+            name = hit["name"]
+        elif pref == "analog":
+            hit = next((d for d in cache if d["kind"] == "analog"), None)
+            if not hit:
+                return {"status": "error", "error": "no analog input found"}
+            name = hit["name"]
+        else:
+            return {"status": "error", "error": f"unknown device pref {pref!r}"}
+        self._pending_switch = pref
+        logger.info(f"[CAPTURE] Device switch queued: {pref!r}")
+        return {"status": "ok", "device": pref, "name": name,
+                "note": "applied on next audio cycle"}
+
+    def _apply_pending_switch(self):
+        """Apply a queued device switch. Called ONLY from the audio thread."""
+        pref = self._pending_switch
+        self._pending_switch = None
+        try:
+            cache = self._enumerate()  # fresh list (audio thread — safe)
+            self._device_cache = cache
+            if isinstance(pref, int):
+                hit = next((d for d in cache if d["idx"] == pref), None)
+            elif pref == "bluetooth":
+                hit = next((d for d in cache if d["kind"] == "bluetooth"), None)
+            else:
+                hit = next((d for d in cache if d["kind"] == "analog"), None)
+            if not hit:
+                logger.warning(f"[CAPTURE] switch to {pref!r}: device gone, keeping current")
+                return
+            # Close current stream, reopen on the new device
+            if self.stream:
+                try:
+                    self.stream.stop()
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+            self.device = hit["idx"]
+            self.native_rate = int(hit["rate"])
+            self._device_label = str(pref)
+            native_chunk = int(self.native_rate * self.chunk_ms / 1000)
+            self.stream = sd.InputStream(
+                device=self.device, samplerate=self.native_rate,
+                channels=self.channels, dtype="float32", blocksize=native_chunk)
+            self.stream.start()
+            self.running = True
+            logger.info(f"[CAPTURE] Switched to [{hit['idx']}] '{hit['name']}' rate={self.native_rate}")
+        except Exception as e:
+            logger.error(f"[CAPTURE] device switch failed: {e} — restoring analog")
+            try:
+                self._device_label = "analog"
+                self.device, dev_info = self._pick_input_device()
+                if dev_info is not None:
+                    self.native_rate = int(dev_info["default_samplerate"])
+                    native_chunk = int(self.native_rate * self.chunk_ms / 1000)
+                    self.stream = sd.InputStream(
+                        device=self.device, samplerate=self.native_rate,
+                        channels=self.channels, dtype="float32", blocksize=native_chunk)
+                    self.stream.start()
+                    self.running = True
+            except Exception as e2:
+                logger.error(f"[CAPTURE] restore failed: {e2}")
 
     def _pick_input_device(self):
         """Pick the physical analog mic, NOT the PipeWire 'default' aggregate.
@@ -67,11 +192,17 @@ class AudioCapture:
 
     def start(self):
         """Start audio capture on the physical analog mic (PipeWire-routed)."""
+        # Build the device cache FIRST (safe here — stream not open yet).
+        try:
+            self._device_cache = self._enumerate()
+        except Exception:
+            self._device_cache = []
         # Prefer the physical analog input over the broken 'default' aggregate
         dev_idx, dev_info = self._pick_input_device()
         if dev_idx is not None and dev_info is not None:
             self.device = dev_idx
             self.native_rate = int(dev_info["default_samplerate"])
+            self._device_label = "analog"
             logger.info(
                 f"[CAPTURE] Selected input [{dev_idx}] '{dev_info['name']}' "
                 f"rate={self.native_rate} ch={dev_info['max_input_channels']}"
@@ -134,6 +265,9 @@ class AudioCapture:
             int16_chunk: np.ndarray of shape (chunk_samples,) dtype int16
             rms: float RMS level of the chunk (0.0-1.0)
         """
+        # Apply any queued device switch (from HTTP /mic) — audio thread only.
+        if self._pending_switch is not None:
+            self._apply_pending_switch()
         if not self.stream:
             raise RuntimeError("Capture not started")
 
@@ -199,6 +333,7 @@ class AudioCapture:
     def stats(self) -> dict:
         return {
             "device": self.device,
+            "device_label": self._device_label,
             "native_rate": self.native_rate,
             "target_rate": self.target_rate,
             "rms": round(self.rms_meter, 4),

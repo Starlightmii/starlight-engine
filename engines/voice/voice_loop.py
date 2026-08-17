@@ -40,6 +40,76 @@ PERSONA_VOICES = {
     "zero_two": "mi",
 }
 
+# ── Self-echo guard (2026-08-18) ─────────────────────────────────────────────
+# The mic picks up her own speaker output → ASR transcribes her own reply →
+# she answers herself in an endless loop ("hello starlight" → hears
+# "starlight" → replies again). TTS plays in a separate process, so classic
+# AEC can't get a clean reference. Instead: remember every sentence she
+# SPEAKS, and reject any incoming transcript that is substantially her own
+# words coming back. This is the robust layer that breaks the loop.
+from collections import deque as _deque
+_RECENT_TTS = _deque(maxlen=40)  # (timestamp, frozenset(tokens), token_list)
+_ECHO_WINDOW_S = 15.0
+# Common words the USER is likely to say on their own — a 1-2 token
+# transcript made only of these is NOT treated as echo even if she also
+# said them (e.g. she says "Hello Starlight", user says "hello").
+_ECHO_COMMON_WORDS = {
+    "hello", "hi", "hey", "yes", "no", "ok", "okay", "yeah", "yep", "nope",
+    "thanks", "thank", "you", "please", "good", "bye", "goodbye", "sure",
+    "what", "why", "how", "who", "when", "where", "the", "a", "an", "and",
+    "stop", "start", "wait", "hmm", "um", "uh", "oh", "ha", "he", "she",
+}
+
+
+def _echo_tokens(text: str) -> list:
+    return re.findall(r"[a-z0-9']+", text.lower())
+
+
+def tts_register_spoken(text: str):
+    """Record a sentence she is about to speak (called from tts_speak)."""
+    toks = _echo_tokens(text)
+    if toks:
+        _RECENT_TTS.append((time.time(), frozenset(toks), toks))
+
+
+def is_self_echo(transcript: str) -> bool:
+    """True if this transcript looks like her own TTS echoing off the mic.
+
+    Rules (transcript tokens vs each sentence spoken in the last 15s):
+      - >=2 tokens: >=80% of the transcript's tokens appear in a spoken
+        sentence, OR sequence similarity > 0.8 → echo.
+      - 1-2 tokens: ALL tokens appear in a spoken sentence → echo (catches
+        the 'starlight' fragment of 'Hello Starlight.').
+    """
+    toks = _echo_tokens(transcript)
+    if not toks:
+        return False
+    # Short transcripts made only of common words are the user's own speech,
+    # not echo — never drop them.
+    if len(toks) <= 2 and all(t in _ECHO_COMMON_WORDS for t in toks):
+        return False
+    now = time.time()
+    tok_set = set(toks)
+    for ts, spoken_set, spoken_list in list(_RECENT_TTS):
+        if now - ts > _ECHO_WINDOW_S:
+            continue
+        if len(toks) <= 2:
+            if tok_set <= spoken_set:
+                return True
+        else:
+            overlap = len(tok_set & spoken_set) / len(tok_set)
+            if overlap >= 0.8:
+                return True
+            try:
+                import difflib
+                ratio = difflib.SequenceMatcher(
+                    None, " ".join(toks), " ".join(spoken_list)).ratio()
+                if ratio > 0.8:
+                    return True
+            except Exception:
+                pass
+    return False
+
 # Persona system prompts
 PERSONA_PROMPTS = {
     "moonlight": (
@@ -283,6 +353,43 @@ def normalize_wake_words(transcript: str) -> str:
     for dev, eng in sorted(_DEVANAGARI_WAKE_MAP, key=lambda kv: len(kv[0]), reverse=True):
         if dev in out:
             out = out.replace(dev, eng)
+    return out
+
+
+# ── ASR mishearing corrector (2026-08-18) ────────────────────────────────────
+# The bilingual ASR regularly mangles proper nouns and common app/tech words
+# ("sportify" → Spotify, "spotyfy", "you tube" → YouTube, ...). Correct the
+# known ones so intents + LLM see the real word. Word-boundary regex so we
+# never corrupt substrings inside other words.
+_ASR_FIXES = {
+    # music / apps
+    r"\bsportify\b": "Spotify", r"\bspotify\b": "Spotify",
+    r"\bspotifai\b": "Spotify", r"\bspotfy\b": "Spotify",
+    r"\byou tube\b": "YouTube", r"\byoutube\b": "YouTube",
+    r"\bwhats app\b": "WhatsApp", r"\bwhatsapp\b": "WhatsApp",
+    r"\btele gram\b": "Telegram", r"\btelegram\b": "Telegram",
+    r"\bface book\b": "Facebook", r"\binstag ram\b": "Instagram",
+    r"\bchro me\b": "Chrome", r"\bfire fox\b": "Firefox",
+    r"\bobsi dian\b": "Obsidian", r"\bthun ar\b": "Thunar",
+    # personas / names
+    r"\bmoon lite\b": "Moonlight", r"\bmoon light\b": "Moonlight",
+    r"\bstar lite\b": "Starlight", r"\bstar light\b": "Starlight",
+    r"\bzero to\b": "Zero Two", r"\bzero too\b": "Zero Two",
+    # tech
+    r"\btermi nal\b": "terminal", r"\bterminla\b": "terminal",
+    r"\bblue tooth\b": "bluetooth", r"\bwi fi\b": "Wi-Fi",
+    r"\bgpu\b": "GPU", r"\bcpu\b": "CPU",
+}
+_ASR_FIX_RE = [(re.compile(p, re.IGNORECASE), r) for p, r in _ASR_FIXES.items()]
+
+
+def fix_asr_mishears(transcript: str) -> str:
+    """Correct common ASR mishearings (proper nouns, app names, tech words)."""
+    if not transcript:
+        return transcript
+    out = transcript
+    for rx, repl in _ASR_FIX_RE:
+        out = rx.sub(repl, out)
     return out
 
 
@@ -600,7 +707,16 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     mode = get_mode()
     if mode == "local":
         url = LLM_LOCAL_URL
-        model = "MiniCPM5-1B"
+        model = "moonlight-qwen35-0.8b"  # actual model id served by :8081
+        # LOCAL MODE FIX (2026-08-18): the streaming path hit :8081 directly
+        # WITHOUT auto-starting the service (only the non-streaming path did),
+        # and sent the wrong model name. Ensure it's up before streaming.
+        try:
+            from realtime_voice import _ensure_local_llm_running
+            if not _ensure_local_llm_running():
+                logger.error("[LLM] local mode but starlight-llm failed to start")
+        except Exception as _e:
+            logger.warning(f"[LLM] local auto-start check failed: {_e}")
     else:
         # both or omni — T5: cloud "Fastest" primary, fallback to local on error
         url = LLM_OMNI_URL
@@ -713,7 +829,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     # connection hiccups) — free router pools drop briefly but always recover.
     # Bounded total (~45s) so a voice turn never hangs forever. Local: 60s, 1 try.
     _cloud_timeout = 20 if mode != "local" else 60
-    _attempts = 1 if mode == "local" else 6
+    _attempts = 3 if mode == "local" else 6  # local: retry while model loads
     _backoffs = [1.0, 2.0, 4.0, 8.0, 12.0]
     resp = None
     for _attempt in range(_attempts):
@@ -959,6 +1075,7 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
                            "play": True, "turn_id": turn_id, "seq": seq}).encode()
 
     last_err = None
+    tts_register_spoken(text)  # self-echo guard (2026-08-18)
     for attempt in range(3):
         try:
             return _post(_payload(voice))
@@ -1152,6 +1269,24 @@ class VoiceLoop:
             logger.info(f"[ASR] Normalized Devanagari wake words: '{transcript[:60]}' → '{_norm[:60]}'")
             transcript = _norm
             result["transcript"] = transcript
+
+        # ASR mishearing correction (2026-08-18): sportify→Spotify etc.
+        _fixed = fix_asr_mishears(transcript)
+        if _fixed != transcript:
+            logger.info(f"[ASR] Corrected mishears: '{transcript[:60]}' → '{_fixed[:60]}'")
+            transcript = _fixed
+            result["transcript"] = transcript
+
+        # ── Self-echo guard (2026-08-18) ──────────────────────────
+        # The mic hears her own speaker output → ASR transcribes her reply →
+        # she answers herself forever. If this transcript is substantially
+        # her own recent TTS, drop it silently (no reply, no ack).
+        if transcript.strip() and is_self_echo(transcript):
+            logger.warning(f"[ECHO] Self-echo detected, dropping: '{transcript[:60]}'")
+            self._timeline("self_echo_dropped", {"transcript": transcript[:80]})
+            result["self_echo"] = True
+            result["response"] = ""
+            return result
 
         if not transcript.strip():
             # Wake-word-only ping ("moonlight" with no command) — answer with a

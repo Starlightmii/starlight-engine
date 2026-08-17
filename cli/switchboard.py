@@ -20,6 +20,7 @@ import subprocess
 import json
 import time
 import select
+from shlex import quote as shell_quote
 
 # ─── Service definitions ─────────────────────────────────────────────────────
 # All Moonlight/Starlight services unified in one registry.
@@ -1738,6 +1739,96 @@ WantedBy=default.target
         print(f"  ✓ Diagnostic complete")
         print(f"{'='*80}\n")
 
+    # ── MIC SETTINGS (2026-08-18) ─────────────────────────────────
+    def _mic_get(self):
+        out, _, _ = self._run("curl -s -m 5 http://127.0.0.1:8760/mic", timeout=8)
+        try:
+            return json.loads(out)
+        except Exception:
+            return None
+
+    def mic_list(self):
+        """Show current mic + available inputs + live levels."""
+        d = self._mic_get()
+        if not d:
+            print(f"  {self.COLOR_FAILED}✗ Voice loop offline — no mic info{self.COLOR_RESET}")
+            return
+        cur = d.get("current", {})
+        lvl = d.get("levels", {})
+        print(f"\n  🎤 Current input: {self.COLOR_RUNNING}{cur.get('device_label','?')}{self.COLOR_RESET}"
+              f" (idx={cur.get('idx')}, {cur.get('native_rate')}Hz)")
+        rms = lvl.get("rms", 0)
+        bars = min(20, int(rms * 400))
+        print(f"  Level: [{'█'*bars}{'·'*(20-bars)}] rms={rms:.4f}\n")
+        print("  Available inputs:")
+        for inp in d.get("inputs", []):
+            kind = inp.get("kind", "?")
+            tag = {"analog": "🖥 laptop", "bluetooth": "🎧 BT", "monitor": "🔁 mon", "other": "· other"}.get(kind, kind)
+            print(f"    [{inp['idx']:2}] {tag:10} {inp['name'][:48]} ({inp['rate']}Hz)")
+        print()
+
+    def mic_use(self, dev):
+        """Switch input device: default|analog|bluetooth|<idx>."""
+        payload = json.dumps({"device": dev})
+        out, _, _ = self._run(
+            "curl -s -m 8 -X POST http://127.0.0.1:8760/mic "
+            "-H 'Content-Type: application/json' -d " + shell_quote(payload),
+            timeout=12)
+        try:
+            res = json.loads(out)
+        except Exception:
+            res = {}
+        if res.get("status") == "ok":
+            print(f"  {self.COLOR_RUNNING}✓ Mic switched to {res.get('name', dev)}{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_FAILED}✗ Switch failed: {res.get('error', out[:80])}{self.COLOR_RESET}")
+
+    def mic_level(self):
+        """Live mic level meter (3s)."""
+        import time as _t
+        print("  🎤 Live mic level (Ctrl+C to stop)...")
+        try:
+            for _ in range(15):
+                d = self._mic_get()
+                if not d:
+                    break
+                rms = d.get("levels", {}).get("rms", 0)
+                bars = min(30, int(rms * 600))
+                print(f"\r  [{'█'*bars}{'·'*(30-bars)}] rms={rms:.4f}   ", end="", flush=True)
+                _t.sleep(0.2)
+            print()
+        except KeyboardInterrupt:
+            print()
+
+    def mic_menu(self):
+        """Interactive mic submenu (user prefers menu-style commands)."""
+        while True:
+            d = self._mic_get()
+            cur = (d or {}).get("current", {})
+            print(f"\n  🎤 MIC SETTINGS — current: {self.COLOR_RUNNING}{cur.get('device_label','?')}{self.COLOR_RESET}")
+            print("    1) List inputs + levels")
+            print("    2) Use laptop mic (analog — stable default)")
+            print("    3) Use Bluetooth mic")
+            print("    4) Use PipeWire default (shows in audio UI; experimental)")
+            print("    5) Live level meter")
+            print("    q) Back")
+            try:
+                ch = input("  > ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if ch == "1":
+                self.mic_list()
+            elif ch == "2":
+                self.mic_use("analog")
+            elif ch == "3":
+                self.mic_use("bluetooth")
+            elif ch == "4":
+                self.mic_use("pipewire")
+            elif ch == "5":
+                self.mic_level()
+            elif ch in ("q", "quit", "exit", ""):
+                break
+
 
 def show_usage():
     # Reflect the ACTUAL current LLM mode so the help never goes stale.
@@ -1961,6 +2052,19 @@ def main():
         action = sys.argv[2] if len(sys.argv) > 2 else "status"
         args = sys.argv[3:]
         voice_cli(action, *args)
+    elif cmd == "mic":
+        # MIC SETTINGS (2026-08-18): list/switch input device, live levels.
+        # No args → interactive submenu (user prefers menu-style commands).
+        sb = Switchboard()
+        sub = sys.argv[2] if len(sys.argv) > 2 else ""
+        if sub == "list":
+            sb.mic_list()
+        elif sub == "use" and len(sys.argv) > 3:
+            sb.mic_use(sys.argv[3])
+        elif sub == "level":
+            sb.mic_level()
+        else:
+            sb.mic_menu()
     else:
         print(f"  Unknown command: {cmd}")
         show_usage()

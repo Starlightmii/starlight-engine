@@ -91,6 +91,14 @@ def _intent_open(text: str, persona: str) -> "IntentResult | None":
         return None
     target = m.group(2).strip(" .!?")
     low = target.lower()
+    # ASR noise cleanup (2026-08-18): "open spotify mode" / "open spotify app"
+    # — trailing filler words used to break the exact-match and fall through
+    # to open_unknown. Strip them before matching.
+    for _filler in (" mode", " app", " application", " please", " now",
+                    " for me", " the app"):
+        if low.endswith(_filler):
+            low = low[: -len(_filler)].strip()
+            target = target[: -len(_filler)].strip()
 
     # Known apps → direct launch
     APPS = {
@@ -110,7 +118,9 @@ def _intent_open(text: str, persona: str) -> "IntentResult | None":
         "settings": ["gnome-control-center"],
     }
     for name, cmd in APPS.items():
-        if low == name or low.startswith(f"the {name}"):
+        # Fuzzy match (2026-08-18): exact, "the <app>", or "<app> ..." prefix —
+        # so "open spotify mode" still opens Spotify.
+        if low == name or low.startswith(f"the {name}") or low.startswith(name):
             try:
                 subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return IntentResult("local",

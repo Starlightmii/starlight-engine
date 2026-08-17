@@ -179,8 +179,9 @@ class VoicePipeline:
         # removes the ~0.4s post-silence re-transcription dead time.
         self.live_asr = LiveASRStream(on_partial=self._on_asr_partial)
         self._tts_stop_time = 0  # track when TTS stopped (for post-TTS cooldown)
-        self.tts_cooldown = 1.5  # seconds after TTS stops before wake resumes
+        self.tts_cooldown = 2.0  # seconds after TTS stops before wake resumes
         self.conversation_window = 10.0  # 10s conversation mode after TTS (no wake needed)
+        self._conv_speech_streak = 0  # consecutive speech chunks (echo-proof auto-trigger)
 
         self.running = False
         self._thread = None
@@ -292,10 +293,18 @@ class VoicePipeline:
                 # Conversational mode: after TTS, stay listening for follow-ups (no wake needed)
                 # ChatGPT Live Voice / Gemini Live approach — 10s window after TTS
                 in_conversation = (time.time() - self._tts_stop_time) < self.conversation_window if self._tts_stop_time > 0 else False
+                # Sustained-speech requirement (2026-08-18): a single VAD blip
+                # of residual speaker echo used to auto-trigger a new turn →
+                # she transcribed her own voice → endless self-reply loop.
+                # Require 3 consecutive speech chunks (~240ms) of REAL speech.
+                if vad_state:
+                    self._conv_speech_streak += 1
+                else:
+                    self._conv_speech_streak = 0
                 if in_conversation and not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
                     # Auto-detect speech in conversation mode — VAD triggers command buffer
-                    if vad_state and not self.cmd_buf.is_recording:
-                        logger.info("[PIPELINE] Conversation mode: VAD speech detected, starting recording")
+                    if self._conv_speech_streak >= 3 and not self.cmd_buf.is_recording:
+                        logger.info(f"[PIPELINE] Conversation mode: sustained speech ({self._conv_speech_streak} chunks), starting recording")
                         self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
                 
                 # Normal wake word detection
@@ -627,6 +636,7 @@ class VoicePipeline:
                     # Skip if the presence ack already played at wake — she
                     # already said "I'm here", a second ack is redundant.
                     if (not result.get("response")
+                            and not result.get("self_echo")
                             and not self._last_wake_was_conversation
                             and not self._presence_acked
                             and not self._attention_lapsed):
@@ -880,6 +890,20 @@ class DebugHandler(BaseHTTPRequestHandler):
 
         elif path == "/stats":
             self._send_json(200, PIPELINE.stats())
+
+        elif path == "/mic":
+            # MIC SETTINGS (2026-08-18): current device + available inputs.
+            try:
+                self._send_json(200, {
+                    "current": PIPELINE.capture.current_device(),
+                    "inputs": PIPELINE.capture.list_inputs(),
+                    "levels": {
+                        "rms": PIPELINE.capture.rms_meter,
+                        "peak": PIPELINE.capture.peak_meter,
+                    },
+                })
+            except Exception as e:
+                self._send_json(500, {"status": "error", "error": str(e)})
 
         elif path == "/sysmon":
             # System monitor snapshot + alert history (GOAL.md K)
@@ -1176,6 +1200,18 @@ class DebugHandler(BaseHTTPRequestHandler):
             playing = body.get("playing", False)
             PIPELINE.set_tts_playing(playing)
             self._send_json(200, {"status": "ok", "playing": playing})
+        elif path == "/mic":
+            # MIC SETTINGS (2026-08-18): hot-switch input device.
+            # body: {"device": "default"|"analog"|"bluetooth"|<idx>}
+            dev = body.get("device", "default")
+            try:
+                if isinstance(dev, str) and dev.isdigit():
+                    dev = int(dev)
+                res = PIPELINE.capture.set_device(dev)
+                log_event("MicDeviceChanged", res)
+                self._send_json(200, res)
+            except Exception as e:
+                self._send_json(500, {"status": "error", "error": str(e)})
         elif path == "/config":
             # HOLO-DECK H3: live-tunable voice-pipeline config.
             # Accepts: wake_enabled (legacy), vad.silence_threshold,
