@@ -824,6 +824,18 @@ def tool_charger(args=""):
     return msg + "."
 
 
+def tool_see(args=""):
+    """Look through the camera and describe what she sees (GOAL.md G)."""
+    try:
+        from vision import see
+        q = args.strip()
+        if q and q.lower() not in ("what do you see", "what can you see", "look", "see"):
+            return see(q)
+        return see()
+    except Exception as e:
+        return f"My vision isn't working right now: {e}"
+
+
 # ── WEB: OPEN / SEARCH ───────────────────────────────────────────────────────
 
 _KNOWN_SITES = {
@@ -1071,6 +1083,7 @@ TOOLS = {
     "bluetooth":  (tool_bluetooth, "bluetooth status/control", ["bluetooth", "blue tooth", "bluetooth status", "bluetooth devices", "turn on bluetooth", "turn off bluetooth"]),
     "network_scan": (tool_network_scan, "scan local network devices", ["scan the network", "scan network", "devices on the network", "who is on the network", "network devices", "scan for devices", "local network"]),
     "charger":    (tool_charger, "charger/power status", ["charger", "charging", "am i charging", "is it charging", "plugged in", "power status", "time to full", "battery time"]),
+    "see":        (tool_see, "look through the camera", ["what do you see", "what can you see", "look at me", "look at the", "can you see me", "do you see me", "take a look", "see me", "look around", "what's in front", "whats in front", "describe what you see"]),
     "open_website": (tool_open_website, "open a website", ["open youtube", "open google", "open github", "open gmail", "open twitter", "open reddit", "open wikipedia", "open instagram", "open facebook", "open linkedin", "open amazon", "open flipkart", "open netflix", "open whatsapp", "open maps", "open hacker news", "open stack overflow", "open chatgpt", "open claude", "open the website", "open website", "go to youtube", "go to google", "take me to"]),
     "search_on_site": (tool_search_on_site, "search X on a site", [" on youtube", " on google", " on wikipedia", " on github", " on reddit", " on amazon", " on flipkart", " on twitter"]),
     "web_search": (tool_web_search, "search the web", ["search for ", "search the web", "web search", "look up ", "google ", "search online"]),
