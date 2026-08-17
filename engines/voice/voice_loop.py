@@ -521,7 +521,30 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
-        messages.extend(conversation_history[-16:])  # last 8 turns
+        # HISTORY-POISONING FIX (2026-08-17): never feed error/fallback strings
+        # back to the LLM. If a prior turn failed, its "I'm sorry, I couldn't
+        # generate a response" reply got saved; the model then MIMICS that
+        # string and keeps failing. Drop the whole (user, fallback-assistant)
+        # PAIR so no orphaned consecutive user turns remain either.
+        _FALLBACK_MARKERS = (
+            "couldn't generate a response",
+            "could not generate a response",
+            "i'm sorry, i couldn",
+            "sorry, something went wrong",
+        )
+        _hist = list(conversation_history[-16:])
+        _clean = []
+        for _m in _hist:
+            _c = (_m.get("content") or "").strip()
+            if _m.get("role") == "assistant":
+                _bad = (not _c) or any(mk in _c.lower() for mk in _FALLBACK_MARKERS)
+                if _bad:
+                    # drop this assistant turn AND the user turn before it
+                    if _clean and _clean[-1].get("role") == "user":
+                        _clean.pop()
+                    continue
+            _clean.append(_m)
+        messages.extend(_clean)  # last 8 turns
     messages.append({"role": "user", "content": user_text})
     
     payload = {
@@ -630,7 +653,30 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
-        messages.extend(conversation_history[-16:])  # last 8 turns
+        # HISTORY-POISONING FIX (2026-08-17): never feed error/fallback strings
+        # back to the LLM. If a prior turn failed, its "I'm sorry, I couldn't
+        # generate a response" reply got saved; the model then MIMICS that
+        # string and keeps failing. Drop the whole (user, fallback-assistant)
+        # PAIR so no orphaned consecutive user turns remain either.
+        _FALLBACK_MARKERS = (
+            "couldn't generate a response",
+            "could not generate a response",
+            "i'm sorry, i couldn",
+            "sorry, something went wrong",
+        )
+        _hist = list(conversation_history[-16:])
+        _clean = []
+        for _m in _hist:
+            _c = (_m.get("content") or "").strip()
+            if _m.get("role") == "assistant":
+                _bad = (not _c) or any(mk in _c.lower() for mk in _FALLBACK_MARKERS)
+                if _bad:
+                    # drop this assistant turn AND the user turn before it
+                    if _clean and _clean[-1].get("role") == "user":
+                        _clean.pop()
+                    continue
+            _clean.append(_m)
+        messages.extend(_clean)  # last 8 turns
     messages.append({"role": "user", "content": user_text})
     
     payload = {
@@ -1172,7 +1218,34 @@ class VoiceLoop:
             if _left_is_wake_only:
                 logger.info(f"[PERSONA] Wake-only switch → ack as {persona}")
                 return self._wake_only_ack(result, persona, voice, pipeline)
-        
+
+        # ── Phase 1d: Persona AUTO-select from context/mood (GOAL.md) ──
+        # Only when Starlight did NOT explicitly name a persona this turn.
+        # Deterministic + zero-latency; an internal cooldown prevents flapping
+        # between the two TTS voices (each swap costs VRAM).
+        if not switched and transcript.strip():
+            try:
+                from persona_select import auto_persona, note_switch
+                rec = auto_persona(transcript, current=persona)
+                if rec["switch"] and rec["confidence"] >= 0.6:
+                    new_p = rec["persona"]
+                    logger.info(f"[PERSONA] auto-select {persona}→{new_p} "
+                                f"({rec['reason']}, conf {rec['confidence']})")
+                    persona = new_p
+                    voice = PERSONA_VOICES.get(persona, "qiqi" if persona == "moonlight" else "mi")
+                    result["persona"] = persona
+                    result["voice"] = voice
+                    result["persona_auto"] = rec["reason"]
+                    note_switch(new_p)
+                    # Preload the new voice now so the swap overlaps LLM gen.
+                    if pipeline is not None:
+                        try:
+                            pipeline._predictive_preload_voice(persona)
+                        except Exception:
+                            pass
+            except Exception as e:
+                logger.warning(f"[PERSONA] auto-select failed: {e}")
+
         # ── Attention gate (2026-08-16): reply only when addressed ──
         # User's request: after the wake word she feels presence and KEEPS
         # listening. If the utterance is directed at her (a question, command,
@@ -1427,8 +1500,9 @@ class VoiceLoop:
                     for t in tts_threads:
                         t.join(timeout=30)
                     
-            except ImportError:
+            except ImportError as _ie:
                 # Fallback: non-streaming (original approach)
+                logger.error(f"[LLM] streaming ImportError: {_ie}", exc_info=True)
                 response = _llm_complete(transcript, persona, max_tokens=400)
                 if not response:
                     response = "I'm sorry, I couldn't generate a response right now."
@@ -1460,7 +1534,7 @@ class VoiceLoop:
             sentences = [response]
         
         result["response"] = response
-        
+
         # Store conversation history (emotion tokens stripped — keep memory clean,
         # the spoken audio already had the real laughs/sighs)
         try:
@@ -1469,7 +1543,17 @@ class VoiceLoop:
         except Exception:
             stored_response = response
         history.append({"role": "user", "content": transcript})
-        history.append({"role": "assistant", "content": stored_response})
+        # HISTORY-POISONING FIX (2026-08-17): never store error/fallback strings
+        # as assistant turns — the model mimics them on the next turn and gets
+        # stuck in a failure loop. Record the user turn, skip the bad reply.
+        _is_fallback = (not stored_response.strip()) or any(
+            mk in stored_response.lower() for mk in (
+                "couldn't generate a response",
+                "could not generate a response",
+                "sorry, something went wrong",
+            ))
+        if not _is_fallback:
+            history.append({"role": "assistant", "content": stored_response})
         self.conversation_history[persona] = history
         _log_turn(persona, transcript, stored_response,
                   {"path": "llm", "text_input": text_input, "spoken": speak})
