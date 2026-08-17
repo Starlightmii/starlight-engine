@@ -1124,6 +1124,31 @@ def tool_draft_proposals(args=""):
         return f"I couldn't draft proposals right now: {e}"
 
 
+def tool_forge_status(args=""):
+    """What she has forged herself (GOAL.md North Star: build itself)."""
+    try:
+        from forge import forge_report
+        return forge_report()
+    except Exception as e:
+        return f"I couldn't read my forge right now: {e}"
+
+
+def tool_self_build(args=""):
+    """Run a self-build pass: mine unmet intents, forge safe tools live."""
+    try:
+        from forge import self_build_pass, load_forged
+        core_names = {n for n in TOOLS if not n.startswith("_")}
+        core_trigs = set()
+        for _, (_, _, trigs) in TOOLS.items():
+            core_trigs.update(t.strip().lower() for t in trigs)
+        msg = self_build_pass(core_names, core_trigs)
+        # Hot-load anything newly forged into the live registry.
+        TOOLS.update(load_forged())
+        return msg
+    except Exception as e:
+        return f"I couldn't run a self-build pass right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1551,7 +1576,18 @@ TOOLS = {
     "search_on_site": (tool_search_on_site, "search X on a site", [" on youtube", " on google", " on wikipedia", " on github", " on reddit", " on amazon", " on flipkart", " on twitter"]),
     "web_search": (tool_web_search, "search the web", ["search for ", "search the web", "web search", "look up ", "google ", "search online"]),
     "agent":      (tool_agent, "delegate a task to Hermes/Pi/Prime", ["ask hermes", "ask pi", "ask prime", "use hermes", "use pi", "use prime", "make a webpage", "make a web page", "create a webpage", "create a web page", "build a webpage", "build a web page", "make a website", "create a website", "build a website", "write a script", "write a program", "write code", "make an app", "create an app", "build an app", "make a game", "create a game", "write a python", "make a html", "create a html", "delegate this", "hand this to"]),
+    "forge_status": (tool_forge_status, "what she has forged herself", ["forge status", "what have you forged", "forged tools", "what did you build yourself", "self-built tools", "your forge"]),
+    "self_build":   (tool_self_build, "run a self-build pass now", ["build yourself", "forge a tool", "self build", "self-build", "grow yourself", "build a new tool", "make yourself better"]),
 }
+
+# ── FORGED TOOLS (self-built, declarative, vault-persisted) ─────────────────
+# The engine builds itself: forge.py validates + loads JSON tool specs she
+# writes. They join the registry here on every import (and after a forge pass).
+try:
+    from forge import load_forged as _load_forged
+    TOOLS.update(_load_forged())
+except Exception:
+    pass
 
 
 def list_tools():
