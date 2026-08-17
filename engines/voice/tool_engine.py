@@ -967,6 +967,15 @@ def tool_crash_forecast(args=""):
         return f"I couldn't check the crash forecast: {e}"
 
 
+def tool_growth(args=""):
+    """How she's evolving — tool coverage + what to learn next (GOAL.md M)."""
+    try:
+        from evolution import growth_summary
+        return growth_summary()
+    except Exception as e:
+        return f"I couldn't check my growth right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1319,6 +1328,7 @@ TOOLS = {
     "data_security":(tool_data_security, "audit private data protection", ["is my data safe", "is my data secure", "check my data security", "data security", "are my files safe", "protect my data", "data protection"]),
     "fix_security":(tool_fix_security, "lock down + encrypt private data", ["fix security", "secure my data", "lock down my files", "encrypt my data", "harden security", "protect my files", "make my data safe"]),
     "crash_forecast":(tool_crash_forecast, "crash prediction", ["crash forecast", "will it crash", "predict a crash", "crash prediction", "when will the disk fill", "disk forecast", "resource forecast", "are we going to crash", "predict crash"]),
+    "growth":     (tool_growth, "how she's evolving", ["how are you growing", "how are you evolving", "your growth", "what are you learning", "how much have you learned", "your evolution", "are you evolving", "growth report"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
@@ -1333,6 +1343,24 @@ TOOLS = {
 def list_tools():
     """All tools with descriptions (for /tools endpoint + help)."""
     return [{"name": n, "description": d} for n, (_, d, _) in TOOLS.items()]
+
+
+def _evo_hit():
+    """Evolution tracking: a tool covered this request (GOAL.md M)."""
+    try:
+        from evolution import record_hit
+        record_hit()
+    except Exception:
+        pass
+
+
+def _evo_miss(text: str):
+    """Evolution tracking: no tool covered this — raw material for growth."""
+    try:
+        from evolution import record_miss_counted
+        record_miss_counted(text)
+    except Exception:
+        pass
 
 
 def run_tool(text):
@@ -1369,6 +1397,7 @@ def run_tool(text):
             if reply is None:  # handler declined — try the next candidate
                 continue
             logger.info(f"[TOOLS] {name} -> {reply[:60]!r}")
+            _evo_hit()
             return _speakable(reply)
         except Exception as e:
             logger.warning(f"[TOOLS] {name} failed: {e}")
@@ -1380,11 +1409,13 @@ def run_tool(text):
         handler, _, _ = TOOLS[first]
         args = text[len(first):].strip()
         try:
+            _evo_hit()
             return _speakable(handler(args))
         except Exception as e:
             logger.warning(f"[TOOLS] {first} failed: {e}")
             return f"The {first} tool hit an error."
 
+    _evo_miss(text)
     return None
 
 
