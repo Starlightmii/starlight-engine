@@ -35,10 +35,51 @@ _STOP = {
     "or", "me", "my", "i", "you", "it", "this", "that", "what", "how", "why",
     "when", "where", "who", "please", "now", "just", "get", "make", "tell",
     "show", "give", "want", "need", "hey", "moonlight", "zero", "two",
+    # benchmark artifacts ("say hi in one word" runs every bench) — never
+    # real intents
+    "say", "one", "word", "hi", "hello", "test",
+    # overheard-speech fragments / fillers
+    "which", "right", "point", "well", "mean",
 }
 
 MIN_WORD_LEN = 3
 LEARN_THRESHOLD = 3  # an intent recurring >= 3 times deserves a tool
+
+# ── Miss classification: tool-worthy vs conversational noise ────────────────
+# Laughter, fillers, and tiny fragments are NOT unmet tool intents — they're
+# conversational turns the LLM handles. Counting them as misses poisons the
+# growth signal (and the coverage stat). Keep the signal honest.
+
+import re as _re
+
+_LAUGH_RE = _re.compile(
+    r"\b(ha(ha)+|lol|lmao|rofl|hehe+|xd|lul+|hahaha+)\b|(^|\s)(😂|🤣)",
+    _re.IGNORECASE,
+)
+_FILLER_WORDS = {
+    "yeah", "yep", "nope", "okay", "ok", "yes", "no", "wow", "omg", "nice",
+    "cool", "great", "awesome", "thanks", "thank", "good", "bad", "cute",
+    "really", "very", "so", "too", "hmm", "huh", "oh", "ah", "well",
+}
+
+
+def is_conversational(text: str) -> bool:
+    """True if this text is chit-chat/laughter/filler, not a tool-worthy request."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if _LAUGH_RE.search(t):
+        return True
+    words = [w for w in _re.findall(r"[a-z']+", t.lower()) if len(w) >= 2]
+    if not words:
+        return True  # no latin words at all (pure fragment/emoji)
+    if len(words) <= 2 and all(w in _FILLER_WORDS for w in words):
+        return True
+    # all-same-char runs ("aaaa", "hhhh")
+    stripped = _re.sub(r"[^a-z]", "", t.lower())
+    if stripped and len(set(stripped)) <= 2 and len(stripped) >= 4:
+        return True
+    return False
 
 
 def record_miss(text: str) -> None:
@@ -49,7 +90,11 @@ def record_miss(text: str) -> None:
     try:
         os.makedirs(os.path.dirname(MISS_LOG), exist_ok=True)
         with open(MISS_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"t": time.time(), "text": text[:200]}) + "\n")
+            f.write(json.dumps({
+                "t": time.time(),
+                "text": text[:200],
+                "kind": "chat" if is_conversational(text) else "tool",
+            }) + "\n")
     except Exception:
         pass
 
@@ -88,25 +133,37 @@ def record_miss_counted(text: str) -> None:
     record_miss(text)
     s = _load_state()
     s["total_requests"] = s.get("total_requests", 0) + 1
-    s["misses"] = s.get("misses", 0) + 1
+    # Only tool-worthy misses count against coverage — laughter/chit-chat is
+    # the LLM's job, not a tool gap.
+    if not is_conversational(text):
+        s["misses"] = s.get("misses", 0) + 1
+    else:
+        s["chat_misses"] = s.get("chat_misses", 0) + 1
     _save_state(s)
 
 
 def mine_misses(limit: int = 200) -> list[tuple[str, int]]:
-    """Cluster recent misses by keyword; return (keyword, count) desc."""
+    """Cluster recent TOOL-WORTHY misses by keyword; return (keyword, count) desc."""
     counts: Counter = Counter()
     try:
         with open(MISS_LOG, encoding="utf-8") as f:
-            lines = f.readlines()[-limit:]
+            lines = f.readlines()[-limit * 3:]
     except Exception:
         return []
-    for line in lines:
+    seen = 0
+    for line in reversed(lines):
         try:
-            text = json.loads(line).get("text", "")
+            rec = json.loads(line)
         except Exception:
             continue
+        if rec.get("kind", "tool") != "tool":
+            continue  # skip laughter/chit-chat — not growth material
+        text = rec.get("text", "")
         for kw in _keywords(text):
             counts[kw] += 1
+        seen += 1
+        if seen >= limit:
+            break
     return counts.most_common()
 
 
@@ -118,11 +175,16 @@ def growth_report() -> dict:
     unmet = [(kw, n) for kw, n in ranked if n >= LEARN_THRESHOLD]
     total = s.get("total_requests", 0)
     hits = s.get("tool_hits", 0)
-    coverage = round(100 * hits / total, 1) if total else 0.0
+    chat = s.get("chat_misses", 0)
+    # Honest coverage: tool-worthy requests only (chit-chat is the LLM's job).
+    toolworthy = max(total - chat, 0)
+    coverage = round(100 * hits / toolworthy, 1) if toolworthy else 0.0
     return {
         "total_requests": total,
         "tool_hits": hits,
         "misses": s.get("misses", 0),
+        "chat_turns": chat,
+        "toolworthy_requests": toolworthy,
         "coverage_pct": coverage,
         "learned_count": len(learned),
         "unmet_intents": unmet[:8],
