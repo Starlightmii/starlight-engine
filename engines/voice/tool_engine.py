@@ -845,6 +845,109 @@ def tool_trends(args=""):
         return f"I couldn't fetch trends right now: {e}"
 
 
+def tool_market(args=""):
+    """Crypto market prices (GOAL.md G)."""
+    try:
+        from market import market_summary
+        return market_summary()
+    except Exception as e:
+        return f"I couldn't fetch market data right now: {e}"
+
+
+# ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
+
+def _launch_desktop(app_hint: str) -> str | None:
+    """Find and launch a .desktop launcher fuzzy-matching app_hint."""
+    import glob
+    hint = app_hint.lower().strip()
+    if not hint:
+        return None
+    best = None
+    for path in glob.glob("/usr/share/applications/*.desktop"):
+        name = os.path.basename(path).lower()
+        if hint in name:
+            best = path
+            break
+    if not best:
+        # looser match: any token of the hint in the filename
+        for tok in hint.split():
+            if len(tok) < 3:
+                continue
+            for path in glob.glob("/usr/share/applications/*.desktop"):
+                if tok in os.path.basename(path).lower():
+                    best = path
+                    break
+            if best:
+                break
+    if not best:
+        return None
+    _run(f"gtk-launch $(basename {best} .desktop) >/dev/null 2>&1 &")
+    return os.path.basename(best)
+
+
+def tool_open_app(args=""):
+    """Open a desktop app by name (agentic OS)."""
+    app = args.strip()
+    if not app:
+        return "Which app should I open?"
+    launched = _launch_desktop(app)
+    if launched:
+        return f"Opening {app}."
+    return f"I couldn't find an app called {app}."
+
+
+def tool_list_apps(args=""):
+    """List currently open windows (Hyprland)."""
+    rc, out = _run("hyprctl clients 2>/dev/null | grep -E '^\\s+title:' | sed 's/.*title: //' | head -10")
+    if not out:
+        return "No windows are open right now."
+    titles = [t.strip() for t in out.strip().splitlines() if t.strip()]
+    return "Open right now: " + ", ".join(titles[:8]) + "."
+
+
+def tool_focus_app(args=""):
+    """Focus/switch to an open window by title keyword (Hyprland)."""
+    kw = args.strip().lower()
+    if not kw:
+        return "Which window should I switch to?"
+    rc, out = _run("hyprctl clients 2>/dev/null")
+    if not out:
+        return "I couldn't list the windows."
+    # parse address + title pairs
+    addr = None
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
+        if "address:" in line:
+            addr = line.split("address:")[-1].strip()
+        if "title:" in line and addr:
+            title = line.split("title:")[-1].strip().lower()
+            if kw in title:
+                _run(f"hyprctl dispatch focuswindow address:{addr} 2>/dev/null")
+                return f"Switched to {line.split('title:')[-1].strip()}."
+    return f"I don't see a window matching {kw}."
+
+
+def tool_close_app(args=""):
+    """Close an open window by title keyword (Hyprland)."""
+    kw = args.strip().lower()
+    if not kw:
+        return "Which window should I close?"
+    rc, out = _run("hyprctl clients 2>/dev/null")
+    if not out:
+        return "I couldn't list the windows."
+    addr = None
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
+        if "address:" in line:
+            addr = line.split("address:")[-1].strip()
+        if "title:" in line and addr:
+            title = line.split("title:")[-1].strip().lower()
+            if kw in title:
+                _run(f"hyprctl dispatch closewindow address:{addr} 2>/dev/null")
+                return f"Closed {line.split('title:')[-1].strip()}."
+    return f"I don't see a window matching {kw}."
+
+
 # ── WEB: OPEN / SEARCH ───────────────────────────────────────────────────────
 
 _KNOWN_SITES = {
@@ -1094,6 +1197,11 @@ TOOLS = {
     "charger":    (tool_charger, "charger/power status", ["charger", "charging", "am i charging", "is it charging", "plugged in", "power status", "time to full", "battery time"]),
     "see":        (tool_see, "look through the camera", ["what do you see", "what can you see", "look at me", "look at the", "can you see me", "do you see me", "take a look", "see me", "look around", "what's in front", "whats in front", "describe what you see"]),
     "trends":     (tool_trends, "what's trending in tech", ["what's trending", "whats trending", "trending now", "tech news", "what's new in tech", "whats new in tech", "latest tech", "news in tech", "hacker news"]),
+    "market":     (tool_market, "crypto market prices", ["bitcoin price", "btc price", "crypto price", "crypto prices", "market price", "ethereum price", "solana price", "how is the market", "market update", "coin price"]),
+    "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
+    "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
+    "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
+    "close_app":  (tool_close_app, "close a window", ["close the window", "close this window", "close the app", "close firefox", "close kitty", "close the terminal", "close the browser"]),
     "open_website": (tool_open_website, "open a website", ["open youtube", "open google", "open github", "open gmail", "open twitter", "open reddit", "open wikipedia", "open instagram", "open facebook", "open linkedin", "open amazon", "open flipkart", "open netflix", "open whatsapp", "open maps", "open hacker news", "open stack overflow", "open chatgpt", "open claude", "open the website", "open website", "go to youtube", "go to google", "take me to"]),
     "search_on_site": (tool_search_on_site, "search X on a site", [" on youtube", " on google", " on wikipedia", " on github", " on reddit", " on amazon", " on flipkart", " on twitter"]),
     "web_search": (tool_web_search, "search the web", ["search for ", "search the web", "web search", "look up ", "google ", "search online"]),
