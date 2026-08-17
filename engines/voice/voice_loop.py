@@ -150,13 +150,20 @@ _load_history()
 def recall_memories(query: str, max_results: int = 3, max_chars: int = 500) -> str:
     """Pull relevant memories from the vault for `query`, as a compact prompt
     block. Returns "" if nothing relevant (keeps the prompt lean)."""
+    hits = []
+    # Fast in-process vault index (GOAL.md A: efficient recall, no subprocess)
     try:
-        from memory_vault import recall
-        hits = recall(query, max_results=max_results)
-        if not hits:
-            hits = []
+        from vault_index import recall
+        for e in recall(query, max_results=max_results):
+            title = e.get("title") or os.path.splitext(os.path.basename(e.get("path", "")))[0]
+            hits.append(f"{title} ({e.get('tag', '')})")
     except Exception:
-        hits = []
+        # Fallback to the subprocess-based vault recall
+        try:
+            from memory_vault import recall as _recall
+            hits.extend(_recall(query, max_results=max_results) or [])
+        except Exception:
+            pass
     # Also search the conversation log — facts the user stated ("my favorite
     # color is teal") live there, not in the wiki vault. This is what makes
     # long-term memory actually work after the sliding window moves on.

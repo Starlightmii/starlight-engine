@@ -1331,6 +1331,24 @@ def main():
     global PIPELINE
     PIPELINE = VoicePipeline()
 
+    # Learn the vault at startup (GOAL.md A) — build the fast recall index
+    # in a background thread so it never delays the voice loop coming up.
+    try:
+        import threading as _th
+
+        def _learn_vault():
+            try:
+                import vault_index
+                vault_index._ensure_loaded()
+                s = vault_index.stats()
+                logger.info(f"[VAULT] startup learning done: {s['entries']} notes indexed")
+            except Exception as e:
+                logger.warning(f"[VAULT] startup learning failed: {e}")
+
+        _th.Thread(target=_learn_vault, daemon=True, name="vault-learn").start()
+    except Exception as e:
+        logger.warning(f"[VAULT] could not start vault learning: {e}")
+
     # CLI modes
     if "--test-mic" in sys.argv:
         # Just test mic capture — read chunks in a loop

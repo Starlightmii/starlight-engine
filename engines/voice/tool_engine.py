@@ -994,6 +994,30 @@ def tool_whoami(args=""):
         return f"I couldn't check who you are right now: {e}"
 
 
+def tool_vault_summary(args=""):
+    """What her memory vault holds (GOAL.md A)."""
+    try:
+        from vault_index import vault_summary
+        return vault_summary()
+    except Exception as e:
+        return f"I couldn't read my memory vault right now: {e}"
+
+
+def tool_vault_recall(args=""):
+    """Recall a specific memory from the vault (GOAL.md A)."""
+    q = args.strip()
+    if not q:
+        return "What should I remember? Tell me a topic."
+    try:
+        from vault_index import recall_text
+        txt = recall_text(q, max_results=4)
+        if not txt:
+            return f"I searched my memory vault for '{q}' but found nothing yet."
+        return f"Here's what I remember about {q}:\n{txt}"
+    except Exception as e:
+        return f"I couldn't search my memory vault right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1403,6 +1427,8 @@ TOOLS = {
     "growth":     (tool_growth, "how she's evolving", ["how are you growing", "how are you evolving", "your growth", "what are you learning", "how much have you learned", "your evolution", "are you evolving", "growth report"]),
     "aware":      (tool_aware, "peak awareness — feel her life", ["are you aware", "feel your life", "what do you feel", "are you conscious", "do you feel alive", "your awareness", "feel yourself", "are you there", "you there", "check in with yourself"]),
     "whoami":     (tool_whoami, "identify who she's talking to", ["who am i", "who do you think i am", "do you know who i am", "who is talking", "who's talking", "recognize me", "do you recognize me", "who am i talking to"]),
+    "vault_summary": (tool_vault_summary, "what her memory vault holds", ["what do you remember", "what's in your memory", "what do you know about me", "your memory vault", "what memories do you have", "how much do you remember", "show me your memory", "what's in your vault"]),
+    "vault_recall":  (tool_vault_recall, "recall a specific memory", ["do you remember", "recall", "what do you remember about", "search your memory", "look up", "find in your memory", "remember when", "what did we talk about"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
