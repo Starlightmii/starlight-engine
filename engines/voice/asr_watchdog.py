@@ -40,6 +40,38 @@ def asr_is_healthy(timeout: float = 2.0) -> bool:
         return False
 
 
+# Swap-bloat guard (2026-08-18): the Nemotron ASR process can accumulate
+# gigabytes of swap (observed 10.7 GB) while its /health endpoint still
+# answers "ok". The model weights then page in from disk on every transcribe,
+# so live partials can't keep up with real-time speech and finals come back
+# empty — the service LOOKS healthy but can't actually transcribe. When the
+# process's VmSwap exceeds this threshold we restart it to clear the bloat.
+ASR_SWAP_LIMIT_KB = 2 * 1024 * 1024  # 2 GB
+
+
+def asr_swap_kb() -> int:
+    """VmSwap (kB) of the ASR service's main process, or 0 if unreadable."""
+    try:
+        pid = subprocess.run(
+            ["systemctl", "--user", "show", ASR_SERVICE, "-p", "MainPID", "--value"],
+            timeout=5, check=False, capture_output=True, text=True,
+        ).stdout.strip()
+        if not pid or pid == "0":
+            return 0
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmSwap:"):
+                    return int(line.split()[1])
+    except Exception:
+        pass
+    return 0
+
+
+def asr_swap_excessive() -> bool:
+    """True if the ASR process is swap-bloated beyond the safe limit."""
+    return asr_swap_kb() > ASR_SWAP_LIMIT_KB
+
+
 def asr_service_recovering() -> bool:
     """True if systemd is already restarting/activating starlight-asr.service.
 
@@ -117,6 +149,7 @@ class ASRServiceWatchdog:
         self.last_healthy = None
         self._last_restart_ts = 0.0          # when we (or systemd) last restarted
         self._last_exec_main_start = None      # systemd ExecMainStartTimestamp
+        self._last_swap_restart_ts = 0.0       # cooldown for swap-bloat restarts
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -176,6 +209,23 @@ class ASRServiceWatchdog:
                     logger.info("[ASR-WATCHDOG] ASR recovered")
                     self._emit("ASRRecovered", {"after_misses": self.misses})
                 self.misses = 0
+                # Swap-bloat guard: health answers ok but the process has
+                # swapped gigabytes → transcription is disk-bound and finals
+                # come back empty. Restart to clear it (with a long cooldown
+                # so we never thrash; model reload takes ~125s).
+                if (not self._in_grace()
+                        and time.time() - self._last_swap_restart_ts > 900.0
+                        and asr_swap_excessive()):
+                    swap_mb = asr_swap_kb() // 1024
+                    logger.error(f"[ASR-WATCHDOG] ASR swap-bloated ({swap_mb} MB) — restarting to clear")
+                    self._emit("ASRSwapRestart", {"swap_mb": swap_mb})
+                    if restart_asr_service():
+                        self.restarts += 1
+                        self._last_restart_ts = time.time()
+                        self._last_swap_restart_ts = time.time()
+                    if wait_asr_green(timeout=self.grace_after_restart + 30):
+                        logger.info("[ASR-WATCHDOG] ASR back online after swap-bloat restart")
+                        self._emit("ASRRecovered", {"after_swap_restart": True})
             elif self._in_grace():
                 # Mid model-load after a restart — expected not-ok. Don't count.
                 self.misses = 0
