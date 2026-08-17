@@ -143,6 +143,14 @@ class VoicePipeline:
             consecutive_frames=CONFIG["wake"].get("consecutive_frames", 1),
             models_dir=CONFIG["wake"]["models_dir"],
         )
+        # Clap activation (GOAL.md Workstream M): double-clap wakes Moonlight.
+        from clap_detector import ClapDetector
+        clap_cfg = CONFIG.get("clap", {})
+        self.clap = ClapDetector(
+            claps_required=clap_cfg.get("claps_required", 2),
+            window_s=clap_cfg.get("window_s", 1.6),
+            enabled=clap_cfg.get("enabled", True),
+        )
         self.cmd_buf = CommandBuffer(
             max_duration=CONFIG["command_buffer"]["max_duration"],
         )
@@ -273,6 +281,13 @@ class VoicePipeline:
                         persona = self.wake.check_wake(clean_chunk)
                         if persona:
                             self._on_wake({"persona": persona, "confidence": 0.5})
+
+                # Clap activation (GOAL.md M): double-clap wakes Moonlight.
+                # Runs on AEC-cleaned audio so TTS echo can't trigger it.
+                if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
+                    if self.clap.process(clean_chunk):
+                        log_event("ClapWake", {"claps": self.clap.claps_required})
+                        self._on_wake({"persona": "moonlight", "confidence": 0.6, "clap": True})
 
                 # 5. Command buffer: add chunks while recording
                 if self.cmd_buf.is_recording:
