@@ -863,6 +863,33 @@ def tool_feel(args=""):
         return f"I can't check myself right now: {e}"
 
 
+def tool_location(args=""):
+    """Where Starlight is (GOAL.md G)."""
+    try:
+        from location import location_summary
+        return location_summary()
+    except Exception as e:
+        return f"I couldn't get the location right now: {e}"
+
+
+def tool_security(args=""):
+    """Defensive security overview (GOAL.md J)."""
+    try:
+        from cyber import security_summary
+        return security_summary()
+    except Exception as e:
+        return f"I couldn't run a security check right now: {e}"
+
+
+def tool_ports(args=""):
+    """What ports are listening (GOAL.md J)."""
+    try:
+        from cyber import listening_ports
+        return listening_ports()
+    except Exception as e:
+        return f"I couldn't read the ports right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1208,6 +1235,9 @@ TOOLS = {
     "trends":     (tool_trends, "what's trending in tech", ["what's trending", "whats trending", "trending now", "tech news", "what's new in tech", "whats new in tech", "latest tech", "news in tech", "hacker news"]),
     "market":     (tool_market, "crypto market prices", ["bitcoin price", "btc price", "crypto price", "crypto prices", "market price", "ethereum price", "solana price", "how is the market", "market update", "coin price"]),
     "feel":       (tool_feel, "how she feels (self-check)", ["how do you feel", "how are you feeling", "are you okay", "are you ok", "are you alright", "how are you doing", "check yourself", "are you healthy", "body check"]),
+    "location":   (tool_location, "where Starlight is", ["where am i", "where are we", "my location", "what's my location", "whats my location", "where do i live", "what city", "my ip", "whats my ip", "what's my ip"]),
+    "security":   (tool_security, "security overview", ["security check", "security status", "am i secure", "is it secure", "check security", "firewall status", "is the firewall on", "network security"]),
+    "ports":      (tool_ports, "listening ports", ["listening ports", "what ports", "which ports", "check my ports", "what ports are open", "which ports are open", "show my ports"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
