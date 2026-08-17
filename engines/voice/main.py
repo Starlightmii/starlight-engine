@@ -911,6 +911,16 @@ class DebugHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        elif path == "/body":
+            # Organism self-model — cells/heart/brain living report (GOAL.md M)
+            try:
+                from organism import body_scan, feeling
+                s = body_scan(PIPELINE)
+                s["feeling"] = feeling(PIPELINE)
+                self._send_json(200, s)
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
         elif path == "/memory":
             # Conversation-memory state for the TUI: how many turns are loaded
             # per persona + total log size.

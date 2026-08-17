@@ -854,6 +854,15 @@ def tool_market(args=""):
         return f"I couldn't fetch market data right now: {e}"
 
 
+def tool_feel(args=""):
+    """How she feels — living self-model (GOAL.md M capstone)."""
+    try:
+        from organism import feeling
+        return feeling()
+    except Exception as e:
+        return f"I can't check myself right now: {e}"
+
+
 # ── AGENTIC OS: APP CONTROL (GOAL.md H) ─────────────────────────────────────
 
 def _launch_desktop(app_hint: str) -> str | None:
@@ -1198,6 +1207,7 @@ TOOLS = {
     "see":        (tool_see, "look through the camera", ["what do you see", "what can you see", "look at me", "look at the", "can you see me", "do you see me", "take a look", "see me", "look around", "what's in front", "whats in front", "describe what you see"]),
     "trends":     (tool_trends, "what's trending in tech", ["what's trending", "whats trending", "trending now", "tech news", "what's new in tech", "whats new in tech", "latest tech", "news in tech", "hacker news"]),
     "market":     (tool_market, "crypto market prices", ["bitcoin price", "btc price", "crypto price", "crypto prices", "market price", "ethereum price", "solana price", "how is the market", "market update", "coin price"]),
+    "feel":       (tool_feel, "how she feels (self-check)", ["how do you feel", "how are you feeling", "are you okay", "are you ok", "are you alright", "how are you doing", "check yourself", "are you healthy", "body check"]),
     "open_app":   (tool_open_app, "open a desktop app", ["open app", "launch app", "open the app", "start the app", "open firefox", "open kitty", "open terminal", "open editor", "open browser", "open files", "open settings", "open discord", "open telegram", "open obsidian", "open code"]),
     "list_apps":  (tool_list_apps, "list open windows", ["what's open", "whats open", "open windows", "what apps are open", "what windows", "list windows", "list apps", "what am i running"]),
     "focus_app":  (tool_focus_app, "switch to a window", ["switch to", "focus on", "go to the", "bring up the", "show me the window"]),
