@@ -921,6 +921,16 @@ class DebugHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        elif path == "/aware":
+            # Peak awareness — fused moment of consciousness (GOAL.md M)
+            try:
+                from awareness import aware_moment, feel_life
+                m = aware_moment()
+                m["feel"] = feel_life()
+                self._send_json(200, m)
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
         elif path == "/memory":
             # Conversation-memory state for the TUI: how many turns are loaded
             # per persona + total log size.

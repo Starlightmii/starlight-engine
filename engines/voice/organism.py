@@ -18,6 +18,7 @@ spoken-ready line about how she feels, grounded in the real scan.
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import time
 
@@ -54,11 +55,30 @@ def scan_heart(pipeline=None) -> dict:
             heart["beats"] = len(hb.beats)
     except Exception:
         pass
+    # Fallback: ask the live HTTP endpoint when no pipeline object is in hand
+    # (standalone awareness / body scans).
+    if not heart["beating"]:
+        try:
+            import urllib.request
+            d = json.loads(urllib.request.urlopen(
+                "http://127.0.0.1:8760/heartbeat", timeout=3).read())
+            heart["beating"] = bool(d.get("enabled"))
+            heart["beats"] = int(d.get("beats", 0))
+        except Exception:
+            pass
     try:
         if pipeline and getattr(pipeline, "sysmon", None):
             heart["sysmon"] = bool(pipeline.sysmon.snapshot())
     except Exception:
         pass
+    if not heart["sysmon"]:
+        try:
+            import urllib.request
+            d = json.loads(urllib.request.urlopen(
+                "http://127.0.0.1:8760/sysmon", timeout=3).read())
+            heart["sysmon"] = bool(d.get("snapshot") or d)
+        except Exception:
+            pass
     # backup timer alive?
     try:
         import subprocess
