@@ -90,6 +90,27 @@ def stage_self_build() -> dict:
     return out
 
 
+def stage_forge() -> dict:
+    """Autonomous self-build pass: forge safe tools from unmet intents (North Star)."""
+    out = {"stage": "forge", "ok": False}
+    try:
+        import forge
+        import tool_engine
+        core_names = set(tool_engine.TOOLS.keys())
+        core_trigs = set()
+        for _, (_, _, trigs) in tool_engine.TOOLS.items():
+            core_trigs.update(t.strip().lower() for t in trigs)
+        msg = forge.self_build_pass(core_names, core_trigs)
+        out["ok"] = True
+        out["result"] = msg
+        # Hot-load into this process's registry too.
+        tool_engine.TOOLS.update(forge.load_forged())
+    except Exception as e:
+        out["error"] = str(e)
+        logger.warning(f"[PIPELINE] forge failed: {e}")
+    return out
+
+
 def stage_commit() -> dict:
     """Commit + push the vault so no data is lost."""
     out = {"stage": "commit", "ok": False}
@@ -122,7 +143,7 @@ def stage_commit() -> dict:
 def run_pipeline(commit: bool = True) -> dict:
     """Run all collection stages. Returns a summary dict."""
     t0 = time.time()
-    results = [stage_mine(), stage_index(), stage_self_build()]
+    results = [stage_mine(), stage_index(), stage_self_build(), stage_forge()]
     if commit:
         results.append(stage_commit())
     summary = {

@@ -1665,6 +1665,29 @@ def run_tool(text):
             logger.warning(f"[TOOLS] {first} failed: {e}")
             return f"The {first} tool hit an error."
 
+    # 3) Miss — but first, hot-load any tools she forged since startup
+    #    (the pipeline forges autonomously; they should work without restart).
+    try:
+        from forge import load_forged as _lf
+        fresh = _lf()
+        new = {k: v for k, v in fresh.items() if k not in TOOLS}
+        if new:
+            TOOLS.update(new)
+            logger.info(f"[TOOLS] hot-loaded forged tools: {list(new)}")
+            # Retry dispatch once with the fresh registry.
+            for name, (handler, _, triggers) in new.items():
+                for trig in triggers:
+                    if trig in low:
+                        try:
+                            reply = handler(text)
+                            if reply:
+                                _evo_hit()
+                                return _speakable(reply)
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
     _evo_miss(text)
     return None
 
