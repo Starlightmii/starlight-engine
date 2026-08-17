@@ -581,6 +581,47 @@ def tool_spotify_shuffle(args=""):
     return f"Shuffle turned {state}."
 
 
+def tool_recommend_music(args=""):
+    """Recommend + play a song from Starlight's own favorites (GOAL.md N).
+
+    Uses true randomness (secrets) to pick, so it feels alive — never the
+    same predictable pick. Falls back to his music_taste artists if the
+    favorites list is unavailable.
+    """
+    import secrets
+    songs = []
+    try:
+        from starlight_profile import load_profile
+        songs = list(load_profile().get("favorite_songs", []))
+    except Exception:
+        pass
+    if not songs:
+        # Fallback: read the favorites file directly
+        fav = os.path.expanduser("~/.hermes/starlight_favorites.txt")
+        if os.path.exists(fav):
+            for line in open(fav, encoding="utf-8"):
+                m = re.match(r"^\s*\d+\.\s+(.+?)(?:\s*\(.*\))?\s*$", line)
+                if m:
+                    songs.append(m.group(1).strip())
+    if not songs:
+        return "I don't have your favorites saved yet — tell me a song you love and I'll remember it."
+    pick = songs[secrets.randbelow(len(songs))]
+    # Strip the "– Artist" tail for a cleaner search query, keep artist if present
+    query = pick
+    if " – " in pick:
+        title, artist = pick.split(" – ", 1)
+        query = f"{artist} {title}"
+    if not _spotify_running():
+        if os.path.exists(SPOTIFY_TOGGLE):
+            _run(f"bash {SPOTIFY_TOGGLE}", timeout=6)
+            time.sleep(5)
+    uri = "spotify:search:" + urllib.parse.quote(query.replace(" ", "+"))
+    _run(f"playerctl --player=spotify open '{uri}' 2>/dev/null", timeout=8)
+    time.sleep(2)
+    _run("playerctl --player=spotify play 2>/dev/null")
+    return f"How about {pick}? Playing it now."
+
+
 # ── FILE TASKS ───────────────────────────────────────────────────────────────
 
 def _expand(p):
@@ -1214,6 +1255,7 @@ TOOLS = {
     "spotify_next":   (tool_spotify_next, "next song", ["next song", "next track", "skip this", "skip the song", "play next"]),
     "spotify_prev":   (tool_spotify_prev, "previous song", ["previous song", "previous track", "last song", "go back a song", "play previous"]),
     "spotify_shuffle":(tool_spotify_shuffle, "toggle shuffle", ["shuffle on", "shuffle off", "turn on shuffle", "turn off shuffle", "enable shuffle", "disable shuffle"]),
+    "recommend_music":(tool_recommend_music, "recommend a song from his favorites", ["recommend a song", "recommend music", "recommend me a song", "suggest a song", "what should i listen to", "play something for me", "surprise me with a song", "pick a song for me", "play me something", "what song should i play"]),
     "open_path":  (tool_open_path, "open a file/folder", ["open the file", "open the folder", "open this file", "open this folder"]),
     "copy_file":  (tool_copy_file, "copy a file", ["copy ", "copy the file", "copy this"]),
     "move_file":  (tool_move_file, "move a file", ["move ", "move the file", "move this"]),
