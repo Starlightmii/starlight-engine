@@ -238,6 +238,23 @@ class VoicePipeline:
         self.sysmon = SystemMonitor(speak_fn=self._sysmon_speak)
         self.sysmon.start()
 
+        # Heartbeat (GOAL.md M): spontaneous inner life — true-random moments
+        # when idle. Checked every 60s by its own thread.
+        from heartbeat import Heartbeat
+        self.heartbeat = Heartbeat(
+            speak_fn=self._sysmon_speak,           # reuse idle-only safe speaker
+            snapshot_fn=lambda: self.sysmon.snapshot(),
+        )
+        import threading as _th
+        def _hb_loop():
+            while self.running:
+                try:
+                    self.heartbeat.maybe_beat()
+                except Exception as e:
+                    logger.warning(f"[HEARTBEAT] error: {e}")
+                time.sleep(60)
+        _th.Thread(target=_hb_loop, daemon=True, name="heartbeat").start()
+
         # Start mic capture
         self.capture.start()
 
@@ -875,6 +892,14 @@ class DebugHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        elif path == "/heartbeat":
+            # Heartbeat status — her spontaneous inner life (GOAL.md M)
+            try:
+                hb = getattr(PIPELINE, "heartbeat", None)
+                self._send_json(200, hb.status() if hb else {"enabled": False})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
         elif path == "/memory":
             # Conversation-memory state for the TUI: how many turns are loaded
             # per persona + total log size.
@@ -1181,6 +1206,11 @@ class DebugHandler(BaseHTTPRequestHandler):
             if not text:
                 self._send_json(400, {"error": "empty text"})
                 return
+            # Heartbeat: any interaction resets her idle clock (GOAL.md M)
+            try:
+                PIPELINE.heartbeat.note_activity()
+            except Exception:
+                pass
 
             log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak})
 
