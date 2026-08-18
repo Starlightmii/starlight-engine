@@ -1200,7 +1200,8 @@ def build_dashboard(console):
 # ════════════════════════════════════════════════════════════
 
 HELP_TEXT = ("commands: /q mute · /persona moonlight|zero_two · /theme "
-             + "|".join(THEMES) + " · /doctor · /restart <svc> · /clear · /health · /help")
+             + "|".join(THEMES) + " · /doctor · /restart <svc> · /export · "
+             "/bugreport · /clear · /health · /help")
 
 
 def run_doctor():
@@ -1245,6 +1246,65 @@ def restart_service(unit):
     threading.Thread(target=_w, daemon=True).start()
 
 
+def export_report():
+    """§106 /export — dump full session state to a JSON report file."""
+    report = {
+        "ts": datetime.now().isoformat(),
+        "mode": STATE.mode,
+        "health": dict(zip(("level", "reasons"), STATE.health())),
+        "theme": THEME_NAME,
+        "session": {
+            "turns": STATE.turns,
+            "avg_latency_s": STATE.lat_sum / STATE.turns if STATE.turns else None,
+            "wake_count": STATE.wake_count,
+            "interrupts": STATE.interrupts,
+            "errors": STATE.errors,
+            "uptime_s": round(time.time() - STATE.started, 1),
+        },
+        "latency": {
+            "turn_totals_ms": list(STATE.h_latency),
+            "p50": percentile(list(STATE.h_latency), 50),
+            "p95": percentile(list(STATE.h_latency), 95),
+            "perf_endpoint": STATE.perf,
+        },
+        "system": {
+            "gpu_util": STATE.gpu_util, "vram_used": STATE.vram_used,
+            "vram_total": STATE.vram_total, "gpu_procs": STATE.gpu_procs,
+            "sysmon": STATE.sysmon,
+        },
+        "voice": STATE.stats,
+        "chat_log": list(CHAT["log"]),
+        "events": [(ts, lvl, msg) for ts, lvl, msg in NOTIFY],
+    }
+    path = os.path.expanduser(
+        f"~/.config/starlight/reports/tui_report_{datetime.now():%Y%m%d_%H%M%S}.json")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(report, f, indent=2, default=str)
+        notify(f"exported → {os.path.basename(path)}", "ok")
+    except Exception as e:
+        notify(f"export failed: {e}", "error")
+    return path
+
+
+def bugreport():
+    """§105 /bugreport — export + recent journal lines for filing issues."""
+    path = export_report()
+    logs = _run("journalctl --user -u starlight-voice-loop -n 30 --no-pager "
+                "--no-hostname 2>/dev/null | tail -20", timeout=8)
+    if logs:
+        try:
+            with open(path) as f:
+                rep = json.load(f)
+            rep["journal_voice_loop"] = logs.splitlines()
+            with open(path, "w") as f:
+                json.dump(rep, f, indent=2, default=str)
+        except Exception:
+            pass
+    notify("bugreport ready (report + journal)", "ok")
+
+
 def handle_command(text):
     """§44 slash commands. Returns True if handled."""
     parts = text[1:].strip().split(None, 1)
@@ -1285,6 +1345,12 @@ def handle_command(text):
         return True
     if cmd == "restart":
         restart_service(arg)
+        return True
+    if cmd == "export":
+        export_report()
+        return True
+    if cmd == "bugreport":
+        bugreport()
         return True
     if cmd in ("h", "help"):
         notify(HELP_TEXT[:90], "info")
@@ -1358,7 +1424,7 @@ def _input_thread():
                 buf = CHAT["buffer"]
                 if buf.startswith("/"):
                     cmds = ["/q", "/persona", "/theme", "/doctor", "/restart",
-                            "/clear", "/health", "/help"]
+                            "/export", "/bugreport", "/clear", "/health", "/help"]
                     matches = [c for c in cmds if c.startswith(buf)]
                     if len(matches) == 1:
                         CHAT["buffer"] = matches[0] + " "
