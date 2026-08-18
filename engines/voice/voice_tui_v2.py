@@ -169,6 +169,13 @@ def percentile(vals, p):
     return s[lo] + (s[hi] - s[lo]) * (k - lo)
 
 
+def mask(text):
+    """§80 privacy mode: mask transcript content, keep length shape."""
+    if not CHAT.get("privacy") or not text:
+        return text
+    return "".join("•" if not c.isspace() else " " for c in text)
+
+
 def bar(pct, width, color=None):
     """Horizontal gauge bar. pct 0–100."""
     if pct is None:
@@ -524,6 +531,7 @@ CHAT = {
     "last_latency": None,
     "history": deque(maxlen=100),   # §46 persisted command history
     "hist_idx": None,               # position while arrow-key browsing
+    "privacy": False,               # §80 privacy mode — mask transcript text
 }
 
 HIST_FILE = os.path.expanduser("~/.config/starlight/tui_history")
@@ -627,6 +635,8 @@ def make_topbar(width):
     r1 = Text()
     r1.append(now, style=T["dim"])
     r1.append("  ")
+    if CHAT.get("privacy"):
+        r1.append("PRIVACY ", style=f"bold {T['warning']}")
     mic = "ON" if CHAT["speak"] else "MUTED"  # §158 mute always visible
     r1.append(f"🎙 {mic}", style=T["accent"] if CHAT["speak"] else T["error"])
 
@@ -864,12 +874,12 @@ def make_live_asr():
     final = la.get("last_final") or ""
     p = Text()
     p.append("PARTIAL ", style=T["dim"])
-    p.append(f'"{partial[:48]}"' if partial else "—",
+    p.append(f'"{mask(partial)[:48]}"' if partial else "—",
              style=T["info"] if partial else T["dim"])
     rows.append(p)
     f = Text()
     f.append("FINAL   ", style=T["dim"])
-    f.append(f'"{final[:48]}"' if final else "—",
+    f.append(f'"{mask(final)[:48]}"' if final else "—",
              style=f"bold {T['text']}" if final else T["dim"])
     rows.append(f)
     return Panel(Group(*rows), title=f"[bold {T['info']}]LIVE ASR[/]",
@@ -932,13 +942,13 @@ def make_response_panel():
     for who, text in msgs:
         if who == "you":
             rows.append(Text.assemble(Text("YOU ", style=f"bold {T['info']}"),
-                                      Text(text[:120], style=T["text"])))
+                                      Text(mask(text)[:120], style=T["text"])))
         elif who == "!":
             rows.append(Text(text[:120], style=T["error"]))
         else:
             rows.append(Text.assemble(
                 Text(f"{who.upper()[:9]} ", style=f"bold {T['primary']}"),
-                Text(text[:120], style=T["text"])))
+                Text(mask(text)[:120], style=T["text"])))
     # §16 last voice turn (from /last_result) — the live voice conversation
     lr = STATE.last_result
     tr = (lr.get("transcript") or "").strip()
@@ -948,12 +958,12 @@ def make_response_panel():
             rows.append(Text("─" * 8, style=T["border"]))
         if tr:
             rows.append(Text.assemble(Text("HEARD ", style=f"bold {T['info']}"),
-                                      Text(f'"{tr[:100]}"', style=T["text"])))
+                                      Text(f'"{mask(tr)[:100]}"', style=T["text"])))
         if resp:
             rows.append(Text.assemble(
                 Text(f"{(lr.get('persona') or 'moonlight').upper()[:9]} ",
                      style=f"bold {T['primary']}"),
-                Text(resp[:160], style=T["text"])))
+                Text(mask(resp)[:160], style=T["text"])))
     if CHAT["busy"]:
         rows.append(Text(f"{SYM['processing']} thinking…", style=T["warning"]))
     if not rows:
@@ -1314,6 +1324,11 @@ def handle_command(text):
         CHAT["speak"] = not CHAT["speak"]
         notify(f"mic {'unmuted' if CHAT['speak'] else 'muted'}", "ok")
         return True
+    if cmd == "privacy":
+        CHAT["privacy"] = not CHAT["privacy"]
+        notify(f"privacy mode {'ON — transcripts masked' if CHAT['privacy'] else 'off'}",
+               "ok" if CHAT["privacy"] else "info")
+        return True
     if cmd == "persona" and arg in ("moonlight", "zero_two"):
         CHAT["persona"] = arg
         notify(f"persona → {arg}", "ok")
@@ -1423,8 +1438,9 @@ def _input_thread():
                 # §45 tab completion for slash commands
                 buf = CHAT["buffer"]
                 if buf.startswith("/"):
-                    cmds = ["/q", "/persona", "/theme", "/doctor", "/restart",
-                            "/export", "/bugreport", "/clear", "/health", "/help"]
+                    cmds = ["/q", "/privacy", "/persona", "/theme", "/doctor",
+                            "/restart", "/export", "/bugreport", "/clear",
+                            "/health", "/help"]
                     matches = [c for c in cmds if c.startswith(buf)]
                     if len(matches) == 1:
                         CHAT["buffer"] = matches[0] + " "
