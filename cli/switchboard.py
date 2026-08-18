@@ -2052,6 +2052,10 @@ def main():
         action = sys.argv[2] if len(sys.argv) > 2 else "status"
         args = sys.argv[3:]
         voice_cli(action, *args)
+    elif cmd == "ui":
+        # Starlight Voice TUI v2 (spec docs/TUI_SPEC.md)
+        from engines.voice.realtime_voice import handle_cli as voice_cli
+        voice_cli("ui")
     elif cmd == "mic":
         # MIC SETTINGS (2026-08-18): list/switch input device, live levels.
         # No args → interactive submenu (user prefers menu-style commands).

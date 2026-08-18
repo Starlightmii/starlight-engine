@@ -1,0 +1,1126 @@
+#!/usr/bin/env python3
+"""Starlight Voice TUI v2 — Phase 1 foundation (spec: docs/TUI_SPEC.md).
+
+Design (spec §1–§7, §39, §52–§59, §200):
+  THREE information levels:
+    L1 LIVE CONTROL   — pipeline strip, live ASR, current response, latency
+    L2 PERFORMANCE    — GPU/VRAM/RAM, services, token row
+    L3 DIAGNOSTICS    — events, chat log (moved out of primary weight)
+
+  Screen: TOP BAR → PIPELINE STRIP → 3-col MAIN → PERF STRIP → INPUT → FOOTER
+  Responsive: <100 compact · 100–140 normal · 140–180 wide · >180 expanded.
+  Theme engine: semantic colors (meaning, not decoration) + status symbols.
+  Data: tiered polling — voice 6Hz, system 0.5Hz (spec §73).
+
+Replaces voice_tui.py once verified. Launch: `starlight ui` or
+`python engines/voice/voice_tui_v2.py`.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+import urllib.request
+from collections import deque
+from datetime import datetime
+
+from rich import box
+from rich.align import Align
+from rich.console import Console, Group
+from rich.layout import Layout
+from rich.panel import Panel
+from rich.text import Text
+
+# ════════════════════════════════════════════════════════════
+# §52/§53 THEME ENGINE — semantic colors, meaning not decoration
+# ════════════════════════════════════════════════════════════
+
+THEMES = {
+    # Moonlight signature: black + emerald + violet consciousness (spec Part B §14)
+    "moonlight": {
+        "primary": "#C4B5FD",   # voice/personality (violet)
+        "accent": "#34D399",    # emerald — healthy/live
+        "info": "#67E8F9",      # cyan — information
+        "system": "#93C5FD",    # blue — system
+        "warning": "#FDE047",   # yellow
+        "error": "#FCA5A5",     # red
+        "dim": "#6B7280",
+        "text": "#E5E7EB",
+        "border": "#3B3654",
+        "border_active": "#34D399",
+    },
+    "jarvis": {  # teal/blue elegant (Part B §13)
+        "primary": "#7DD3FC", "accent": "#2DD4BF", "info": "#67E8F9",
+        "system": "#60A5FA", "warning": "#FCD34D", "error": "#F87171",
+        "dim": "#64748B", "text": "#E2E8F0", "border": "#1E3A4C",
+        "border_active": "#2DD4BF",
+    },
+    "ultron": {  # aggressive red/orange (Part B §12)
+        "primary": "#FB923C", "accent": "#F87171", "info": "#FDBA74",
+        "system": "#FCA5A5", "warning": "#FDE047", "error": "#EF4444",
+        "dim": "#78716C", "text": "#FEF2F2", "border": "#4C1D1D",
+        "border_active": "#EF4444",
+    },
+    "amber": {
+        "primary": "#FCD34D", "accent": "#FBBF24", "info": "#FDE68A",
+        "system": "#F59E0B", "warning": "#FB923C", "error": "#F87171",
+        "dim": "#78716C", "text": "#FEF3C7", "border": "#44371D",
+        "border_active": "#FBBF24",
+    },
+    "mono": {
+        "primary": "#FFFFFF", "accent": "#D1D5DB", "info": "#9CA3AF",
+        "system": "#9CA3AF", "warning": "#E5E7EB", "error": "#FFFFFF",
+        "dim": "#6B7280", "text": "#F9FAFB", "border": "#374151",
+        "border_active": "#FFFFFF",
+    },
+}
+
+THEME_FILE = os.path.expanduser("~/.config/starlight/tui_theme")
+
+
+def load_theme_name():
+    try:
+        with open(THEME_FILE) as f:
+            name = f.read().strip()
+        if name in THEMES:
+            return name
+    except Exception:
+        pass
+    return "moonlight"
+
+
+THEME_NAME = load_theme_name()
+T = THEMES[THEME_NAME]
+
+# ════════════════════════════════════════════════════════════
+# §57 STATUS SYMBOLS + §78 ASCII fallback
+# ════════════════════════════════════════════════════════════
+
+UNICODE_OK = os.environ.get("STARLIGHT_TUI_ASCII", "") == ""
+
+SYM = {
+    "running": "●" if UNICODE_OK else "*",
+    "idle": "○" if UNICODE_OK else "o",
+    "starting": "◐" if UNICODE_OK else ">",
+    "paused": "◌" if UNICODE_OK else "-",
+    "complete": "✓" if UNICODE_OK else "+",
+    "warning": "▲" if UNICODE_OK else "!",
+    "error": "✕" if UNICODE_OK else "x",
+    "active": "⚡" if UNICODE_OK else ">",
+    "processing": "→" if UNICODE_OK else ">",
+    "arrow": "→" if UNICODE_OK else "->",
+    "heart": "♥" if UNICODE_OK else "<3",
+}
+
+SPARK_CHARS = "▁▂▃▄▅▆▇█" if UNICODE_OK else "._-~*#%@"
+BAR_FULL = "█" if UNICODE_OK else "#"
+BAR_EMPTY = "░" if UNICODE_OK else "-"
+
+# ════════════════════════════════════════════════════════════
+# §58 NUMBER FORMATTING + §177/§179 data age & N/A
+# ════════════════════════════════════════════════════════════
+
+
+def fmt_mb(mb):
+    """5355 MB → '5.36 GB'; small values stay MB."""
+    if mb is None:
+        return "N/A"
+    if mb >= 1024:
+        return f"{mb/1024:.2f} GB"
+    return f"{int(mb)} MB"
+
+
+def fmt_ms(ms):
+    if ms is None:
+        return "N/A"
+    if ms >= 1000:
+        return f"{ms/1000:.2f}s"
+    return f"{int(ms)}ms"
+
+
+def fmt_pct(p):
+    return "N/A" if p is None else f"{p:.0f}%"
+
+
+def fmt_age(ts):
+    """Human age of a unix timestamp; None → 'N/A'."""
+    if not ts:
+        return "N/A"
+    d = time.time() - ts
+    if d < 60:
+        return f"{d:.0f}s ago"
+    if d < 3600:
+        return f"{d/60:.0f}m ago"
+    return f"{d/3600:.1f}h ago"
+
+
+def bar(pct, width, color=None):
+    """Horizontal gauge bar. pct 0–100."""
+    if pct is None:
+        return Text("N/A", style=T["dim"])
+    pct = max(0.0, min(100.0, pct))
+    n = int(round(width * pct / 100))
+    c = color or _pct_color(pct)
+    t = Text()
+    t.append(BAR_FULL * n, style=c)
+    t.append(BAR_EMPTY * (width - n), style=T["dim"])
+    return t
+
+
+def _pct_color(pct, warn=75, crit=90):
+    if pct >= crit:
+        return T["error"]
+    if pct >= warn:
+        return T["warning"]
+    return T["accent"]
+
+
+def sparkline(values, width=16):
+    """▁▂▃▄▆▇ sparkline from a numeric deque (spec §20/§27/§72)."""
+    vals = list(values)[-width:]
+    if not vals:
+        return Text("·" * width, style=T["dim"])
+    lo, hi = min(vals), max(vals)
+    rng = (hi - lo) or 1.0
+    t = Text()
+    for v in vals:
+        idx = int((v - lo) / rng * (len(SPARK_CHARS) - 1))
+        t.append(SPARK_CHARS[idx], style=T["info"])
+    # pad left so the line is stable-width as history fills
+    pad = width - len(vals)
+    if pad > 0:
+        t = Text(" " * pad) + t
+    return t
+
+
+def kv(label, value, unit="", vstyle=None):
+    """'LABEL  value' row: dim label, bright value (spec §56 typography)."""
+    t = Text()
+    t.append(f"{label:<9}", style=T["dim"])
+    t.append(str(value), style=vstyle or f"bold {T['text']}")
+    if unit:
+        t.append(f" {unit}", style=T["dim"])
+    return t
+
+
+# ════════════════════════════════════════════════════════════
+# §131/§134 STATE — structured data, tiered polling (§73)
+# ════════════════════════════════════════════════════════════
+
+MODE_FILE = "/tmp/starlight_voice_mode"
+HIST = 60  # samples kept per metric
+
+
+def _curl_json(url, timeout=2):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def _run(cmd, timeout=4):
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+class State:
+    """All TUI data in one place; widgets never touch backends directly."""
+
+    def __init__(self):
+        self.mode = "both"
+        self.ts_stats = 0.0      # freshness stamps (§177)
+        self.ts_sysmon = 0.0
+        self.ts_gpu = 0.0
+        # voice (fast)
+        self.stats = {}
+        # system (slow)
+        self.sysmon = {}
+        self.gpu_util = None
+        self.gpu_temp = None
+        self.gpu_power = None
+        self.vram_used = None
+        self.vram_total = None
+        self.gpu_procs = []
+        self.services = {}
+        # histories (§60/§72)
+        self.h_vram = deque(maxlen=HIST)
+        self.h_gpu = deque(maxlen=HIST)
+        self.h_ram = deque(maxlen=HIST)
+        self.h_temp = deque(maxlen=HIST)
+        self.h_rms = deque(maxlen=HIST)
+        self.h_latency = deque(maxlen=HIST)  # total turn latency
+        # session metrics (§64/§99)
+        self.turns = 0
+        self.lat_sum = 0.0
+        self.wake_count = 0
+        self.interrupts = 0
+        self.errors = 0
+        self.started = time.time()
+        self.alerts_seen = set()
+
+    # ── polling ────────────────────────────────────────────
+    def poll_fast(self):
+        """/stats — voice pipeline state (~6Hz)."""
+        d = _curl_json("http://127.0.0.1:8760/stats", timeout=1)
+        if d:
+            self.stats = d
+            self.ts_stats = time.time()
+            cap = d.get("capture", {})
+            self.h_rms.append(cap.get("rms", 0.0))
+
+    def poll_slow(self):
+        """/sysmon + nvidia-smi + services (~0.5Hz)."""
+        d = _curl_json("http://127.0.0.1:8760/sysmon", timeout=2)
+        if d:
+            self.sysmon = d
+            self.ts_sysmon = time.time()
+            snap = d.get("snapshot", {})
+            self.services = snap.get("services", {})
+            if snap.get("vram_used") is not None:
+                self.vram_used = snap["vram_used"]
+                self.vram_total = (snap["vram_used"] + snap.get("vram_free", 0)) or 6144
+                self.h_vram.append(self.vram_used)
+            if snap.get("ram_pct") is not None:
+                self.h_ram.append(snap["ram_pct"])
+
+        out = _run("nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,power.draw,"
+                   "memory.used,memory.total --format=csv,noheader,nounits")
+        if out:
+            p = [x.strip() for x in out.split(",")]
+            if len(p) >= 5:
+                try:
+                    self.gpu_util = int(p[0])
+                    self.gpu_temp = int(p[1])
+                    self.gpu_power = int(float(p[2]))
+                    self.vram_used = int(p[3])
+                    self.vram_total = int(p[4])
+                    self.h_gpu.append(self.gpu_util)
+                    self.h_temp.append(self.gpu_temp)
+                    self.ts_gpu = time.time()
+                except ValueError:
+                    pass
+
+        procs = _run("nvidia-smi --query-compute-apps=pid,process_name,used_memory "
+                     "--format=csv,noheader,nounits")
+        gp = []
+        for line in procs.splitlines():
+            if "," in line:
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) >= 3:
+                    try:
+                        gp.append((parts[1].split("/")[-1][:24], int(parts[2])))
+                    except ValueError:
+                        pass
+        self.gpu_procs = sorted(gp, key=lambda x: -x[1])
+
+        try:
+            with open(MODE_FILE) as f:
+                self.mode = f.read().strip() or "both"
+        except Exception:
+            self.mode = "both"
+
+    # ── derived (§4 health model) ─────────────────────────
+    def svc_active(self, name):
+        return self.services.get(name) == "active" or \
+            _run(f"systemctl --user is-active {name}") == "active"
+
+    def pipeline_ok(self):
+        """Which core legs are up, for health + pipeline strip."""
+        mode = self.mode
+        llm_up = (self.svc_active("starlight-llm") if mode == "local"
+                  else _curl_json("http://127.0.0.1:20128/v1/models", timeout=1) is not None
+                  if mode == "omni" else True)
+        return {
+            "voice_loop": self.svc_active("starlight-voice-loop"),
+            "asr": self.svc_active("starlight-asr"),
+            "tts": self.svc_active("moonlight-tts"),
+            "llm": llm_up,
+        }
+
+    def health(self):
+        """§4: NOMINAL / DEGRADED / WARNING / CRITICAL / OFFLINE + reasons."""
+        reasons = []
+        legs = self.pipeline_ok()
+        if not legs["voice_loop"]:
+            return "OFFLINE", ["voice loop down"]
+        down = [k for k, v in legs.items() if not v]
+        vram_pct = (self.vram_used / self.vram_total * 100) if self.vram_total else None
+        snap = self.sysmon.get("snapshot", {})
+        ram_pct = snap.get("ram_pct")
+
+        level = "NOMINAL"
+        if vram_pct is not None and vram_pct >= 95:
+            level, reasons = "CRITICAL", [f"VRAM {vram_pct:.0f}%"]
+        elif down:
+            level = "DEGRADED"
+            reasons.append(f"{', '.join(down)} down")
+        if vram_pct is not None and vram_pct >= 90 and level == "NOMINAL":
+            level = "WARNING"
+            reasons.append(f"VRAM {vram_pct:.0f}%")
+        if ram_pct is not None and ram_pct >= 90 and level in ("NOMINAL",):
+            level = "WARNING"
+            reasons.append(f"RAM {ram_pct:.0f}%")
+        # crash-prediction alerts from sysmon (§62)
+        for a in self.sysmon.get("alerts", [])[-3:]:
+            if a.get("level") in ("warn", "critical") and level == "NOMINAL":
+                level = "WARNING"
+            if a.get("level") == "warn":
+                msg = a.get("message", "")[:44]
+                if msg and msg not in reasons:
+                    reasons.append(msg)
+        return level, reasons
+
+    # ── voice helpers ──────────────────────────────────────
+    @property
+    def capture(self):
+        return self.stats.get("capture", {})
+
+    @property
+    def wake(self):
+        return self.stats.get("wake", {})
+
+    @property
+    def live_asr(self):
+        return self.stats.get("live_asr", {})
+
+    @property
+    def barge(self):
+        return self.stats.get("barge_in", {})
+
+    @property
+    def vad(self):
+        return self.stats.get("vad", {})
+
+    def stage_now(self):
+        """Active pipeline stage for the strip (§5)."""
+        s = self.stats
+        if s.get("post_wake"):
+            if self.live_asr.get("active"):
+                return "ASR"
+            return "VERIFY"
+        if self.barge.get("is_playing"):
+            return "SPEAK"
+        if CHAT["busy"]:
+            return "LLM"
+        return "MIC"
+
+
+STATE = State()
+
+# ════════════════════════════════════════════════════════════
+# CHAT / INPUT state (kept from v1, spec §15/§44)
+# ════════════════════════════════════════════════════════════
+
+CHAT = {
+    "buffer": "",
+    "persona": "moonlight",
+    "speak": True,
+    "busy": False,
+    "log": deque(maxlen=60),
+    "status": "",
+    "response_stream": "",   # §16 streaming response view
+    "last_latency": None,
+}
+
+NOTIFY = deque(maxlen=8)  # §95 bottom notifications
+
+
+def notify(msg, level="info"):
+    NOTIFY.append((time.time(), level, msg))
+
+
+def send_chat(text):
+    CHAT["busy"] = True
+    CHAT["status"] = "thinking…"
+    CHAT["log"].append(("you", text))
+    persona, speak = CHAT["persona"], CHAT["speak"]
+
+    def _worker():
+        t0 = time.time()
+        try:
+            body = json.dumps({"text": text, "persona": persona,
+                               "speak": speak, "wait": True}).encode()
+            req = urllib.request.Request(
+                "http://127.0.0.1:8760/chat", data=body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read())
+            reply = (data.get("response") or "").strip()
+            who = data.get("persona", persona)
+            lat = data.get("latency") or (time.time() - t0)
+            CHAT["last_latency"] = lat
+            STATE.h_latency.append(lat * 1000)
+            STATE.turns += 1
+            STATE.lat_sum += lat
+            CHAT["log"].append((who, reply or "(no reply)"))
+            CHAT["status"] = f"replied in {lat:.1f}s"
+        except Exception as e:
+            CHAT["log"].append(("!", f"chat failed: {e}"))
+            CHAT["status"] = "error — is the voice loop running?"
+            STATE.errors += 1
+        finally:
+            CHAT["busy"] = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+# ════════════════════════════════════════════════════════════
+# §3 TOP BAR
+# ════════════════════════════════════════════════════════════
+
+def make_topbar(width):
+    level, reasons = STATE.health()
+    hcol = {"NOMINAL": T["accent"], "DEGRADED": T["warning"],
+            "WARNING": T["warning"], "CRITICAL": T["error"],
+            "OFFLINE": T["error"]}[level]
+    now = datetime.now().strftime("%H:%M:%S")
+    mode = STATE.mode.upper()
+    mode_col = {"LOCAL": T["accent"], "OMNI": T["info"],
+                "BOTH": T["primary"], "CLOUD": T["info"]}.get(mode, T["warning"])
+
+    l1 = Text()
+    l1.append("★ ", style=f"bold {T['primary']}")
+    l1.append("STARLIGHT VOICE", style=f"bold {T['text']}")
+    l1.append("   ")
+    l1.append(mode, style=f"bold {mode_col}")
+    l1.append("   ")
+    l1.append(f"{SYM['running']} {level}", style=f"bold {hcol}")
+    if reasons:
+        l1.append(f"  {SYM['warning']} {reasons[0][:40]}", style=T["warning"])
+
+    r1 = Text()
+    r1.append(now, style=T["dim"])
+    r1.append("  ")
+    mic = "ON" if CHAT["speak"] else "MUTED"  # §158 mute always visible
+    r1.append(f"🎙 {mic}", style=T["accent"] if CHAT["speak"] else T["error"])
+
+    l2 = Text()
+    gu = STATE.gpu_util
+    l2.append("GPU ", style=T["dim"])
+    l2.append(fmt_pct(gu), style=f"bold {_pct_color(gu or 0)}")
+    l2.append("   VRAM ", style=T["dim"])
+    if STATE.vram_used is not None:
+        vp = STATE.vram_used / STATE.vram_total * 100 if STATE.vram_total else 0
+        l2.append(f"{fmt_mb(STATE.vram_used)}/{fmt_mb(STATE.vram_total)}",
+                  style=f"bold {_pct_color(vp)}")
+    else:
+        l2.append("N/A", style=T["dim"])
+    snap = STATE.sysmon.get("snapshot", {})
+    l2.append("   RAM ", style=T["dim"])
+    rp = snap.get("ram_pct")
+    l2.append(fmt_pct(rp), style=f"bold {_pct_color(rp or 0)}")
+    l2.append("   DISK ", style=T["dim"])
+    l2.append(f"{snap.get('disk_free_gb', 'N/A')}G free", style=T["dim"])
+
+    # justify: l1 left, r1 right on line 1
+    pad = max(1, width - len(l1.plain) - len(r1.plain) - 2)
+    line1 = Text.assemble(l1, " " * pad, r1)
+    return Group(line1, l2)
+
+
+# ════════════════════════════════════════════════════════════
+# §5/§6 PIPELINE STRIP — live stage highlight
+# ════════════════════════════════════════════════════════════
+
+PIPE_STAGES = ["MIC", "WAKE", "VERIFY", "ASR", "LLM", "TTS", "SPEAK"]
+
+
+def make_pipeline_strip():
+    active = STATE.stage_now()
+    legs = STATE.pipeline_ok()
+    up = {
+        "MIC": STATE.capture.get("running", False),
+        "WAKE": legs["voice_loop"],
+        "VERIFY": legs["voice_loop"],
+        "ASR": legs["asr"],
+        "LLM": legs["llm"],
+        "TTS": legs["tts"],
+        "SPEAK": legs["tts"],
+    }
+    t = Text()
+    t.append("  ")
+    for i, st in enumerate(PIPE_STAGES):
+        is_active = st == active
+        ok = up[st]
+        if is_active:
+            t.append(f" {st} ", style=f"bold white on {T['border_active']}")
+            t.append(" ", style=T["dim"])
+            t.append(f"{SYM['active']}", style=T["border_active"])
+            t.append(" ", style=T["dim"])
+        elif ok:
+            t.append(f" {st} ", style=f"bold {T['dim']}")
+            t.append(f"{SYM['complete']}", style=T["accent"])
+            t.append(" ", style=T["dim"])
+        else:
+            t.append(f" {st} ", style=T["dim"])
+            t.append(f"{SYM['error']}", style=T["error"])
+            t.append(" ", style=T["dim"])
+        if i < len(PIPE_STAGES) - 1:
+            t.append("→ ", style=T["dim"])
+    # voice-activity state on the right (§160)
+    vad = STATE.vad
+    if vad.get("is_speaking"):
+        va, vc = "SPEECH", T["accent"]
+    elif STATE.live_asr.get("active"):
+        va, vc = "LISTENING", T["info"]
+    elif CHAT["busy"]:
+        va, vc = "PROCESSING", T["warning"]
+    elif STATE.barge.get("is_playing"):
+        va, vc = "SPEAKING", T["primary"]
+    else:
+        va, vc = "SILENCE", T["dim"]
+    t.append(f"    {va}", style=f"bold {vc}")
+    return t
+
+
+# ════════════════════════════════════════════════════════════
+# LEFT COLUMN — SYSTEM (§25/§26/§23 compact)
+# ════════════════════════════════════════════════════════════
+
+def make_gpu_panel():
+    rows = []
+    gu = STATE.gpu_util
+    rows.append(Text.assemble(
+        Text("UTIL ", style=T["dim"]),
+        Text(fmt_pct(gu), style=f"bold {_pct_color(gu or 0)}"),
+        Text("  "), bar(gu, 14)))
+    vp = (STATE.vram_used / STATE.vram_total * 100) if STATE.vram_total else None
+    rows.append(Text.assemble(
+        Text("VRAM ", style=T["dim"]),
+        Text(f"{fmt_mb(STATE.vram_used)}", style=f"bold {_pct_color(vp or 0)}"),
+        Text(f"/{fmt_mb(STATE.vram_total)} ", style=T["dim"]),
+        bar(vp, 14)))
+    rows.append(Text.assemble(
+        Text("TEMP ", style=T["dim"]),
+        Text(f"{STATE.gpu_temp}°C" if STATE.gpu_temp is not None else "N/A",
+             style=f"bold {_pct_color((STATE.gpu_temp or 0) - 20, warn=65, crit=80)}"),
+        Text("  PWR ", style=T["dim"]),
+        Text(f"{STATE.gpu_power}W" if STATE.gpu_power is not None else "N/A",
+             style=T["text"]),
+        Text("  "), sparkline(STATE.h_temp, 8)))
+    # §26 VRAM breakdown per process
+    if STATE.gpu_procs:
+        rows.append(Text(" "))
+        tot = STATE.vram_total or 6144
+        for name, mb in STATE.gpu_procs[:4]:
+            w = max(1, int(mb / tot * 14))
+            rows.append(Text.assemble(
+                Text(f"{name[:10]:<10}", style=T["dim"]),
+                Text(BAR_FULL * w, style=T["system"]),
+                Text(f" {fmt_mb(mb)}", style=T["text"])))
+    return Panel(Group(*rows), title=f"[bold {T['system']}]GPU[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_services_panel():
+    legs = STATE.pipeline_ok()
+    rows = []
+    items = [
+        ("Voice Loop", legs["voice_loop"]),
+        ("ASR", legs["asr"]),
+        ("LLM", legs["llm"]),
+        ("TTS", legs["tts"]),
+    ]
+    for name, ok in items:
+        rows.append(Text.assemble(
+            Text(f"{SYM['running'] if ok else SYM['error']} ",
+                 style=T["accent"] if ok else T["error"]),
+            Text(f"{name:<11}", style=T["text"] if ok else T["error"]),
+            Text("RUNNING" if ok else "DOWN",
+                 style=T["dim"] if ok else f"bold {T['error']}")))
+    return Panel(Group(*rows), title=f"[bold {T['system']}]SERVICES[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_system_left():
+    snap = STATE.sysmon.get("snapshot", {})
+    rows = [
+        kv("CPU load", f"{snap.get('load', 'N/A')}"),
+        Text.assemble(Text("RAM      ", style=T["dim"]),
+                      Text(fmt_pct(snap.get("ram_pct")),
+                           style=f"bold {_pct_color(snap.get('ram_pct') or 0)}"),
+                      Text("  "), sparkline(STATE.h_ram, 10)),
+        kv("Swap", fmt_pct(snap.get("swap_pct")),
+           vstyle=_pct_color(snap.get("swap_pct") or 0)),
+        kv("Disk", f"{snap.get('disk_free_gb', 'N/A')}G free",
+           vstyle=_pct_color(snap.get("disk_pct") or 0, warn=80, crit=92)),
+    ]
+    return Panel(Group(*rows), title=f"[bold {T['system']}]SYSTEM[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+# ════════════════════════════════════════════════════════════
+# CENTER COLUMN — CURRENT INTERACTION (§8/§10/§11/§16)
+# ════════════════════════════════════════════════════════════
+
+def make_live_asr():
+    """§8: STATE / AUDIO / PARTIAL / FINAL — the star of the show."""
+    la = STATE.live_asr
+    vad = STATE.vad
+    active = la.get("active", False)
+
+    rows = []
+    st = Text()
+    if active:
+        st.append(f"{SYM['running']} STREAMING", style=f"bold {T['info']}")
+    else:
+        st.append(f"{SYM['idle']} IDLE", style=T["dim"])
+    st.append(f"   silence {vad.get('silence_duration', 0):.1f}s", style=T["dim"])
+    if la.get("first_partial_ms") is not None:
+        st.append(f"   first {fmt_ms(la['first_partial_ms'])}", style=T["dim"])
+    if la.get("finish_latency_ms") is not None:
+        st.append(f"   final {fmt_ms(la['finish_latency_ms'])}", style=T["dim"])
+    rows.append(st)
+
+    rows.append(Text.assemble(Text("AUDIO ", style=T["dim"]),
+                              sparkline(STATE.h_rms, 24)))
+
+    partial = la.get("last_partial") or ""
+    final = la.get("last_final") or ""
+    p = Text()
+    p.append("PARTIAL ", style=T["dim"])
+    p.append(f'"{partial[:48]}"' if partial else "—",
+             style=T["info"] if partial else T["dim"])
+    rows.append(p)
+    f = Text()
+    f.append("FINAL   ", style=T["dim"])
+    f.append(f'"{final[:48]}"' if final else "—",
+             style=f"bold {T['text']}" if final else T["dim"])
+    rows.append(f)
+    return Panel(Group(*rows), title=f"[bold {T['info']}]LIVE ASR[/]",
+                 border_style=T["info"] if active else T["border"],
+                 box=box.ROUNDED, padding=(0, 1))
+
+
+def make_wake_panel():
+    """§10: per-word score bars + threshold."""
+    w = STATE.wake
+    scores = w.get("last_scores", {})
+    thresh = w.get("threshold", {})
+    rows = []
+    for name in ("moonlight", "zero_two"):
+        sc = scores.get(name, 0.0)
+        th = thresh.get(name, 0.3)
+        hit = sc >= th
+        col = T["primary"] if name == "moonlight" else "#F472B6"
+        rows.append(Text.assemble(
+            Text(f"{name:<10}", style=col),
+            bar(sc * 100, 12, color=col if hit else T["dim"]),
+            Text(f" {sc:.3f}", style=f"bold {col}" if hit else T["dim"]),
+            Text(f"/{th:.2f}", style=T["dim"])))
+    cap = STATE.capture
+    rows.append(Text.assemble(
+        Text("MIC ", style=T["dim"]),
+        bar((cap.get("rms", 0) or 0) * 400, 12),
+        Text(f" rms {cap.get('rms', 0):.3f}", style=T["dim"]),
+        Text(f"  {cap.get('device_label', '?')}", style=T["dim"])))
+    return Panel(Group(*rows), title=f"[bold {T['primary']}]WAKE[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_response_panel():
+    """§16 streaming response + §15 chat viewport."""
+    rows = []
+    # last few chat messages, newest at bottom
+    msgs = list(CHAT["log"])[-6:]
+    for who, text in msgs:
+        if who == "you":
+            rows.append(Text.assemble(Text("YOU ", style=f"bold {T['info']}"),
+                                      Text(text[:120], style=T["text"])))
+        elif who == "!":
+            rows.append(Text(text[:120], style=T["error"]))
+        else:
+            rows.append(Text.assemble(
+                Text(f"{who.upper()[:9]} ", style=f"bold {T['primary']}"),
+                Text(text[:120], style=T["text"])))
+    if CHAT["busy"]:
+        rows.append(Text(f"{SYM['processing']} thinking…", style=T["warning"]))
+    if not rows:
+        rows.append(Text("Say 'Moonlight' or type below…", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['primary']}]CONVERSATION[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+# ════════════════════════════════════════════════════════════
+# RIGHT COLUMN — ACTIVITY (§31 events, §12 TTS, §14 barge-in)
+# ════════════════════════════════════════════════════════════
+
+def make_tts_panel():
+    b = STATE.barge
+    tts_up = STATE.pipeline_ok()["tts"]
+    rows = [
+        Text.assemble(
+            Text(f"{SYM['running'] if tts_up else SYM['error']} ",
+                 style=T["accent"] if tts_up else T["error"]),
+            Text("GPT-SoVITS FP16", style=T["text"] if tts_up else T["error"])),
+        Text.assemble(Text("Voice    ", style=T["dim"]),
+                      Text(CHAT["persona"], style=f"bold {T['primary']}")),
+        Text.assemble(Text("Playing  ", style=T["dim"]),
+                      Text("YES" if b.get("is_playing") else "no",
+                           style=f"bold {T['accent']}" if b.get("is_playing") else T["dim"])),
+        Text.assemble(Text("Barge-in ", style=T["dim"]),
+                      Text(f"{SYM['running']} ARMED" if b.get("enabled") else f"{SYM['paused']} OFF",
+                           style=T["accent"] if b.get("enabled") else T["dim"]),
+                      Text(f"  thr {b.get('effective_threshold', 0):.3f}", style=T["dim"]),
+                      Text(f"  ints {b.get('interrupt_count', 0)}", style=T["dim"])),
+    ]
+    return Panel(Group(*rows), title=f"[bold {T['primary']}]TTS[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_activity_panel():
+    """§31 event bus — recent notable events with severity symbols (§32)."""
+    rows = []
+    now = time.time()
+    for ts, level, msg in list(NOTIFY)[-6:]:
+        sym = {"info": SYM["idle"], "ok": SYM["complete"],
+               "warn": SYM["warning"], "error": SYM["error"]}.get(level, SYM["idle"])
+        col = {"info": T["info"], "ok": T["accent"],
+               "warn": T["warning"], "error": T["error"]}.get(level, T["dim"])
+        rows.append(Text.assemble(
+            Text(f"{datetime.fromtimestamp(ts).strftime('%H:%M:%S')} ", style=T["dim"]),
+            Text(f"{sym} ", style=col),
+            Text(msg[:60], style=T["text"])))
+    # pipeline state changes as pseudo-events
+    s = STATE.stats
+    if s.get("post_wake"):
+        rows.append(Text.assemble(Text(f"{SYM['active']} ", style=T["accent"]),
+                                  Text(f"wake: {s.get('last_wake_persona', '?')}",
+                                       style=T["text"])))
+    if not rows:
+        rows.append(Text("no recent events", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]ACTIVITY[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_memory_panel():
+    snap = STATE.sysmon.get("snapshot", {})
+    rows = [
+        kv("Turns", STATE.turns),
+        kv("Avg lat", fmt_ms(STATE.lat_sum / STATE.turns * 1000) if STATE.turns else "N/A"),
+        kv("Errors", STATE.errors, vstyle=T["error"] if STATE.errors else T["accent"]),
+        kv("Uptime", f"{(time.time()-STATE.started)/60:.0f}m"),
+    ]
+    return Panel(Group(*rows), title=f"[bold {T['system']}]SESSION[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+# ════════════════════════════════════════════════════════════
+# §7 PERF STRIP — stage latency map + §17 token row
+# ════════════════════════════════════════════════════════════
+
+def make_perf_strip(width):
+    la = STATE.live_asr
+    items = [
+        ("ASR first", la.get("first_partial_ms")),
+        ("ASR fin", la.get("finish_latency_ms")),
+        ("Turn", (CHAT["last_latency"] * 1000) if CHAT["last_latency"] else None),
+    ]
+    vals = [v for _, v in items if v]
+    mx = max(vals) if vals else 1
+
+    t = Text()
+    t.append(" LATENCY ", style=f"bold {T['dim']}")
+    for name, v in items:
+        t.append(f"{name} ", style=T["dim"])
+        if v is None:
+            t.append("N/A", style=T["dim"])
+        else:
+            w = max(1, int(v / mx * 12))
+            t.append(BAR_FULL * w, style=T["info"])
+            t.append(f" {fmt_ms(v)}", style=f"bold {T['text']}")
+        t.append("   ")
+    # session averages (§60/§64)
+    if STATE.turns:
+        avg = STATE.lat_sum / STATE.turns
+        t.append(f"│ turns {STATE.turns}  avg {avg:.2f}s", style=T["dim"])
+    hist = list(STATE.h_latency)[-12:]
+    if hist:
+        t.append("  ")
+        t.append_text(sparkline(hist, 12))
+    return t
+
+
+# ════════════════════════════════════════════════════════════
+# INPUT + §125 FOOTER (4–6 keys only)
+# ════════════════════════════════════════════════════════════
+
+def make_input():
+    buf = CHAT["buffer"]
+    t = Text()
+    t.append(" ❯ " if UNICODE_OK else " > ", style=f"bold {T['accent']}")
+    t.append(buf if buf else "type to talk · /help · /q mute · /theme jarvis",
+             style=T["text"] if buf else T["dim"])
+    if CHAT["status"]:
+        t.append(f"   {CHAT['status']}", style=T["dim"])
+    return t
+
+
+def make_footer():
+    t = Text()
+    t.append(" Enter", style=f"bold {T['dim']}")
+    t.append(" send  ", style=T["dim"])
+    t.append("/help", style=f"bold {T['dim']}")
+    t.append(" commands  ", style=T["dim"])
+    t.append("/q", style=f"bold {T['dim']}")
+    t.append(" mute  ", style=T["dim"])
+    t.append("/theme", style=f"bold {T['dim']}")
+    t.append(" look  ", style=T["dim"])
+    t.append("Ctrl+C", style=f"bold {T['dim']}")
+    t.append(" quit", style=T["dim"])
+    # notification line (§95) right-aligned
+    if NOTIFY:
+        ts, level, msg = NOTIFY[-1]
+        if time.time() - ts < 8:
+            col = {"ok": T["accent"], "warn": T["warning"],
+                   "error": T["error"]}.get(level, T["info"])
+            t.append(f"    {msg[:40]}", style=col)
+    return t
+
+
+# ════════════════════════════════════════════════════════════
+# §39 RESPONSIVE LAYOUT + §200 screen assembly
+# ════════════════════════════════════════════════════════════
+
+def build_dashboard(console):
+    width, height = console.size
+    mode = STATE.mode
+
+    layout = Layout()
+    if width < 100:
+        # §40 COMPACT MODE — pipeline + ASR + input only
+        layout.split_column(
+            Layout(make_topbar(width), name="top", size=3),
+            Layout(Panel(make_pipeline_strip(), border_style=T["border"],
+                         box=box.SQUARE, padding=0), name="pipe", size=3),
+            Layout(make_live_asr(), name="asr", size=8),
+            Layout(make_response_panel(), name="resp"),
+            Layout(make_input(), name="input", size=1),
+            Layout(make_footer(), name="footer", size=1),
+        )
+        return layout
+
+    layout.split_column(
+        Layout(make_topbar(width), name="top", size=3),
+        Layout(Panel(make_pipeline_strip(), border_style=T["border"],
+                     box=box.SQUARE, padding=0), name="pipe", size=3),
+        Layout(name="body"),
+        Layout(make_perf_strip(width), name="perf", size=1),
+        Layout(make_input(), name="input", size=1),
+        Layout(make_footer(), name="footer", size=1),
+    )
+
+    # 3-column main (§200): SYSTEM | CURRENT INTERACTION | ACTIVITY
+    if width >= 180:
+        lr, cr, rr = 11, 14, 12   # expanded
+    elif width >= 140:
+        lr, cr, rr = 10, 14, 12   # wide
+    else:
+        lr, cr, rr = 10, 13, 11   # normal
+
+    layout["body"].split_row(
+        Layout(name="left", ratio=lr),
+        Layout(name="center", ratio=cr),
+        Layout(name="right", ratio=rr),
+    )
+    layout["left"].split_column(
+        Layout(make_gpu_panel(), name="gpu"),
+        Layout(make_services_panel(), name="svc", size=8),
+        Layout(make_system_left(), name="sys", size=8),
+        Layout(make_memory_panel(), name="sess", size=8),
+    )
+    layout["center"].split_column(
+        Layout(make_live_asr(), name="asr", size=9),
+        Layout(make_wake_panel(), name="wake", size=7),
+        Layout(make_response_panel(), name="resp"),
+    )
+    layout["right"].split_column(
+        Layout(make_tts_panel(), name="tts", size=8),
+        Layout(make_activity_panel(), name="act"),
+    )
+    return layout
+
+
+# ════════════════════════════════════════════════════════════
+# INPUT THREAD (raw mode; v1 machinery + §44 slash commands)
+# ════════════════════════════════════════════════════════════
+
+HELP_TEXT = ("commands: /q mute · /persona moonlight|zero_two · /theme "
+             + "|".join(THEMES) + " · /clear · /health · /help")
+
+
+def handle_command(text):
+    """§44 slash commands. Returns True if handled."""
+    parts = text[1:].strip().split(None, 1)
+    cmd = parts[0].lower() if parts else ""
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if cmd in ("q", "mute", "unmute"):
+        CHAT["speak"] = not CHAT["speak"]
+        notify(f"mic {'unmuted' if CHAT['speak'] else 'muted'}", "ok")
+        return True
+    if cmd == "persona" and arg in ("moonlight", "zero_two"):
+        CHAT["persona"] = arg
+        notify(f"persona → {arg}", "ok")
+        return True
+    if cmd == "theme":
+        name = arg or "moonlight"
+        if name in THEMES:
+            global T, THEME_NAME
+            THEME_NAME = name
+            T = THEMES[name]
+            os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
+            with open(THEME_FILE, "w") as f:
+                f.write(name)
+            notify(f"theme → {name}", "ok")
+        else:
+            notify(f"unknown theme '{name}' — try: {', '.join(THEMES)}", "warn")
+        return True
+    if cmd == "clear":
+        CHAT["log"].clear()
+        NOTIFY.clear()
+        return True
+    if cmd == "health":
+        level, reasons = STATE.health()
+        notify(f"health: {level} {'; '.join(reasons)[:60]}",
+               "ok" if level == "NOMINAL" else "warn")
+        return True
+    if cmd in ("h", "help"):
+        notify(HELP_TEXT[:90], "info")
+        return True
+    notify(f"unknown command /{cmd} — /help", "warn")
+    return True
+
+
+def _drain_escape(fd):
+    """Consume a full escape sequence (arrows/mouse/fn) so it never leaks
+    garbage into the input buffer. (kept from v1)"""
+    import select
+    seq = ["\x1b"]
+    for _ in range(6):
+        r, _, _ = select.select([fd], [], [], 0.02)
+        if not r:
+            if len(seq) > 1:
+                break
+            continue
+        try:
+            ch = os.read(fd, 1)
+        except OSError:
+            break
+        if not ch:
+            break
+        seq.append(ch.decode("utf-8", "ignore"))
+        last = seq[-1]
+        if len(seq) >= 2 and seq[1] == "[" and "@" <= last <= "~":
+            break
+        if len(seq) >= 2 and seq[1] == "O" and len(seq) == 3:
+            break
+        if len(seq) >= 3 and seq[1] == "[" and seq[2] == "M" and len(seq) == 6:
+            break
+    return "".join(seq)
+
+
+def _input_thread():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        while True:
+            ch = sys.stdin.read(1)
+            if not ch:
+                time.sleep(0.05)
+                continue
+            if ch == "\x1b":
+                _drain_escape(fd)
+                continue
+            if ch in ("\r", "\n"):
+                text = CHAT["buffer"].strip()
+                CHAT["buffer"] = ""
+                if not text:
+                    continue
+                if text.startswith("/"):
+                    handle_command(text)
+                else:
+                    send_chat(text)
+                continue
+            if ch == "\x7f" or ch == "\x08":  # backspace
+                CHAT["buffer"] = CHAT["buffer"][:-1]
+                continue
+            if ch == "\x03":  # Ctrl+C
+                raise KeyboardInterrupt
+            if ch == "\x15":  # Ctrl+U clear line
+                CHAT["buffer"] = ""
+                continue
+            if ch.isprintable():
+                CHAT["buffer"] += ch
+    except KeyboardInterrupt:
+        raise
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+# ════════════════════════════════════════════════════════════
+# POLLING THREADS (§73 tiered rates) + MAIN
+# ════════════════════════════════════════════════════════════
+
+def _poll_fast_loop():
+    while True:
+        STATE.poll_fast()
+        time.sleep(0.15)
+
+
+def _poll_slow_loop():
+    while True:
+        STATE.poll_slow()
+        time.sleep(2.0)
+
+
+def render_once(console):
+    """Headless/test render of one frame (returns the captured text)."""
+    STATE.poll_fast()
+    STATE.poll_slow()
+    with console.capture() as cap:
+        console.print(build_dashboard(console))
+    return cap.get()
+
+
+def main():
+    console = Console()
+    console.clear()
+
+    if not STATE.svc_active("starlight-voice-loop"):
+        console.print(f"\n  [bold {T['error']}]⚠ Voice loop is not running![/]")
+        console.print(f"  [{T['dim']}]Start it: [white]starlight voice start[/]\n")
+        time.sleep(1.5)
+
+    console.print(f"  [{T['primary']}]★ Starlight Voice TUI v2 — theme '{THEME_NAME}'[/]")
+    console.print(f"  [{T['dim']}]type to talk · /help · /theme jarvis|ultron|amber|mono · Ctrl+C exit[/]")
+    time.sleep(0.8)
+
+    threading.Thread(target=_poll_fast_loop, daemon=True).start()
+    threading.Thread(target=_poll_slow_loop, daemon=True).start()
+
+    interactive = sys.stdin.isatty()
+    if interactive:
+        threading.Thread(target=_input_thread, daemon=True).start()
+
+    from rich.live import Live
+    try:
+        with Live(build_dashboard(console), console=console,
+                  refresh_per_second=7, screen=True) as live:
+            while True:
+                time.sleep(0.15)
+                live.update(build_dashboard(console))
+    except KeyboardInterrupt:
+        console.print(f"\n  [{T['primary']}]★ Dashboard closed. Voice loop still running.[/]")
+
+
+if __name__ == "__main__":
+    main()
