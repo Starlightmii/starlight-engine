@@ -1201,8 +1201,12 @@ class DebugHandler(BaseHTTPRequestHandler):
             PIPELINE.set_tts_playing(playing)
             self._send_json(200, {"status": "ok", "playing": playing})
         elif path == "/mic":
-            # MIC SETTINGS (2026-08-18): hot-switch input device.
+            # MIC SETTINGS (2026-08-18): switch input device.
             # body: {"device": "default"|"analog"|"bluetooth"|<idx>}
+            # RESTART-BASED: set_device() validates + persists the pref, then we
+            # trigger a CLEAN SERVICE RESTART to apply it (the old in-place
+            # PortAudio hot-swap SIGABRTed the process). Conversation memory
+            # persists via JSONL so the restart is seamless.
             dev = body.get("device", "default")
             try:
                 if isinstance(dev, str) and dev.isdigit():
@@ -1210,6 +1214,10 @@ class DebugHandler(BaseHTTPRequestHandler):
                 res = PIPELINE.capture.set_device(dev)
                 log_event("MicDeviceChanged", res)
                 self._send_json(200, res)
+                if res.get("status") == "ok":
+                    # Schedule a clean restart AFTER this response is flushed.
+                    threading.Timer(0.5, lambda: os.system(
+                        "systemctl --user restart starlight-voice-loop")).start()
             except Exception as e:
                 self._send_json(500, {"status": "error", "error": str(e)})
         elif path == "/config":

@@ -8,9 +8,58 @@ PipeWire sees the stream → pavucontrol shows live levels.
 import numpy as np
 import sounddevice as sd
 import logging
+import os
+import json
 from typing import Optional, Tuple
 
 logger = logging.getLogger("moonlight.capture")
+
+# Persistent mic device preference (survives restart). The in-place PortAudio
+# hot-swap corrupts the heap and SIGABRTs the whole voice loop (native crash in
+# PipeWire stream teardown), so device changes are applied via a CLEAN RESTART
+# that re-runs start() honoring this pref. Conversation memory persists via JSONL.
+MIC_PREF_PATH = os.environ.get("STARLIGHT_MIC_PREF", "/tmp/starlight_mic_device.json")
+
+
+class _SoundcardStream:
+    """Adapter: wraps a `soundcard` (PipeWire-native) recorder so it exposes the
+    same interface as sounddevice.InputStream — .read(n) -> (data, overflowed),
+    .stop(), .close().
+
+    WHY: PortAudio's ALSA backend has a native heap-corruption bug (SIGABRT /
+    glibc malloc assertion) when capturing from ANY PipeWire-routed node —
+    Bluetooth headsets and aggregate devices. It only survives on the direct
+    ALSA hardware mic. `soundcard` talks to PipeWire natively (ctypes, no
+    PortAudio) and captures from Bluetooth cleanly. Reproduced standalone:
+    PortAudio on buds = SIGABRT; soundcard on buds = clean.
+    """
+
+    def __init__(self, mic, samplerate: int, channels: int):
+        import soundcard as sc  # PipeWire-native, installed in the voice venv
+        self._mic = mic
+        self._samplerate = samplerate
+        self._channels = channels
+        # recorder() is a context manager; enter it now so .record() works.
+        self._rec = mic.recorder(samplerate=samplerate, channels=channels)
+        self._rec.__enter__()
+        self._closed = False
+
+    def read(self, numframes: int):
+        # soundcard returns float32 in [-1,1], shape (numframes, channels).
+        data = self._rec.record(numframes=numframes)
+        return data, False  # no overflow flag from soundcard
+
+    def stop(self):
+        pass  # soundcard has no separate stop; close() handles teardown
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._rec.__exit__(None, None, None)
+        except Exception:
+            pass
 
 
 class AudioCapture:
@@ -38,8 +87,48 @@ class AudioCapture:
         self._device_cache = []
         self._pending_switch = None
         self._device_label = "analog"
+        # BACKEND SELECT (2026-08-18): "portaudio" (default, direct ALSA hw mic)
+        # or "soundcard" (PipeWire-native, required for Bluetooth — PortAudio
+        # SIGABRTs on PipeWire-routed nodes). Set by start() based on device kind.
+        self._backend = "portaudio"
+        self._sc_mic = None  # soundcard.Microphone when backend == "soundcard"
+        self._device_name = ""
+        self._device_kind = "analog"
 
     # ── MIC SETTINGS (2026-08-18) ─────────────────────────────────
+    @staticmethod
+    def load_pref():
+        """Read the persisted device pref (None if unset/invalid)."""
+        try:
+            with open(MIC_PREF_PATH) as f:
+                return json.load(f).get("device")
+        except Exception:
+            return None
+
+    @staticmethod
+    def save_pref(pref):
+        """Persist the device pref so a restart applies it."""
+        try:
+            with open(MIC_PREF_PATH, "w") as f:
+                json.dump({"device": pref}, f)
+            return True
+        except Exception as e:
+            logger.error(f"[CAPTURE] failed to persist mic pref: {e}")
+            return False
+
+    def _resolve_pref(self, pref):
+        """Resolve a pref ('analog'|'bluetooth'|<idx>) to a device dict, or None."""
+        cache = self._device_cache
+        if isinstance(pref, str) and pref.isdigit():
+            pref = int(pref)
+        if isinstance(pref, int):
+            return next((d for d in cache if d["idx"] == pref), None)
+        if pref == "bluetooth":
+            return next((d for d in cache if d["kind"] == "bluetooth"), None)
+        if pref == "analog":
+            return next((d for d in cache if d["kind"] == "analog"), None)
+        return None
+
     def list_inputs(self) -> list:
         """Enumerate usable input devices (CACHED — safe from any thread)."""
         if self._device_cache:
@@ -76,10 +165,14 @@ class AudioCapture:
                 "native_rate": self.native_rate, "running": self.running}
 
     def set_device(self, pref) -> dict:
-        """Queue a hot-switch: pref = 'analog'|'bluetooth'|<idx>.
+        """Select a mic device: pref = 'analog'|'bluetooth'|<idx>.
 
-        THREAD-SAFE: validates against the cache and queues; the audio thread
-        applies it on the next read_chunk(). Never touches PortAudio here.
+        RESTART-BASED (2026-08-18): the old in-place PortAudio hot-swap
+        corrupted the heap and SIGABRTed the whole voice loop (native crash in
+        PipeWire stream teardown). Instead we VALIDATE + PERSIST the pref here
+        and let the caller trigger a CLEAN SERVICE RESTART, which re-runs
+        start() honoring the pref. Conversation memory persists via JSONL, so
+        the restart is seamless.
         """
         cache = self.list_inputs()
         if isinstance(pref, str) and pref.isdigit():
@@ -101,10 +194,13 @@ class AudioCapture:
             name = hit["name"]
         else:
             return {"status": "error", "error": f"unknown device pref {pref!r}"}
-        self._pending_switch = pref
-        logger.info(f"[CAPTURE] Device switch queued: {pref!r}")
+
+        # Persist so the restart applies it.
+        if not self.save_pref(pref):
+            return {"status": "error", "error": "failed to persist device pref"}
+        logger.info(f"[CAPTURE] Device pref persisted: {pref!r} ({name}) — restart will apply")
         return {"status": "ok", "device": pref, "name": name,
-                "note": "applied on next audio cycle"}
+                "note": "persisted; applying via clean restart"}
 
     def _apply_pending_switch(self):
         """Apply a queued device switch. Called ONLY from the audio thread."""
@@ -197,12 +293,35 @@ class AudioCapture:
             self._device_cache = self._enumerate()
         except Exception:
             self._device_cache = []
+
+        # HONOR PERSISTED DEVICE PREF (2026-08-18): a mic change is applied via
+        # clean restart (in-place PortAudio swap SIGABRTs the process). If the
+        # user picked a device, resolve it here and use it instead of analog.
+        pref = self.load_pref()
+        if pref is not None:
+            hit = self._resolve_pref(pref)
+            if hit is not None:
+                self.device = hit["idx"]
+                self.native_rate = int(hit["rate"])
+                self._device_label = str(pref)
+                self._device_name = hit["name"]
+                self._device_kind = hit.get("kind", "analog")
+                logger.info(
+                    f"[CAPTURE] Persisted pref {pref!r} → [{hit['idx']}] "
+                    f"'{hit['name']}' rate={self.native_rate} kind={self._device_kind}"
+                )
+                self._open_stream()
+                return
+            logger.warning(f"[CAPTURE] persisted pref {pref!r} not found, using analog")
+
         # Prefer the physical analog input over the broken 'default' aggregate
         dev_idx, dev_info = self._pick_input_device()
         if dev_idx is not None and dev_info is not None:
             self.device = dev_idx
             self.native_rate = int(dev_info["default_samplerate"])
             self._device_label = "analog"
+            self._device_name = dev_info["name"]
+            self._device_kind = "analog"
             logger.info(
                 f"[CAPTURE] Selected input [{dev_idx}] '{dev_info['name']}' "
                 f"rate={self.native_rate} ch={dev_info['max_input_channels']}"
@@ -223,7 +342,78 @@ class AudioCapture:
                 self._fallback_attempted = True
 
         native_chunk = int(self.native_rate * self.chunk_ms / 1000)
+        self._open_stream()
 
+    def _find_soundcard_mic(self):
+        """Match self._device_name to a `soundcard` Microphone (PipeWire-native).
+
+        soundcard sees PipeWire source nodes by name/id. We match on the device
+        name (e.g. 'realme Buds Wireless 3') or fall back to the default mic.
+        """
+        try:
+            import soundcard as sc
+        except Exception as e:
+            logger.error(f"[CAPTURE] soundcard not available: {e}")
+            return None
+        mics = sc.all_microphones()
+        want = (self._device_name or "").lower()
+        # exact-ish name match first
+        for m in mics:
+            nm = (getattr(m, "name", "") or "").lower()
+            mid = (getattr(m, "id", "") or "").lower()
+            if want and (want in nm or want in mid or nm in want):
+                return m
+        # bluetooth keyword match
+        for m in mics:
+            mid = (getattr(m, "id", "") or "").lower()
+            if "bluez" in mid or "bluetooth" in mid:
+                return m
+        # last resort: default mic
+        try:
+            return sc.default_microphone()
+        except Exception:
+            return mics[0] if mics else None
+
+    def _open_stream(self):
+        """Open + start the capture stream on self.device/self.native_rate.
+
+        BACKEND SELECT: Bluetooth / PipeWire-routed devices use `soundcard`
+        (PipeWire-native, no crash). The direct ALSA hardware mic uses
+        PortAudio (sounddevice) as before.
+        """
+        native_chunk = int(self.native_rate * self.chunk_ms / 1000)
+
+        # Bluetooth → soundcard backend (PortAudio SIGABRTs on PipeWire nodes).
+        if self._device_kind == "bluetooth":
+            mic = self._find_soundcard_mic()
+            if mic is not None:
+                try:
+                    self.stream = _SoundcardStream(
+                        mic, samplerate=self.native_rate, channels=self.channels)
+                    self._backend = "soundcard"
+                    self._sc_mic = mic
+                    self.running = True
+                    logger.info(
+                        f"[CAPTURE] Stream started (soundcard/PipeWire): "
+                        f"'{getattr(mic,'name',mic.id)}' native={self.native_rate}Hz "
+                        f"chunk={native_chunk} → target={self.target_rate}Hz"
+                    )
+                    return
+                except Exception as e:
+                    logger.error(f"[CAPTURE] soundcard open failed: {e} — falling back to analog")
+            else:
+                logger.error("[CAPTURE] no soundcard mic matched — falling back to analog")
+            # fall through to analog/PortAudio
+            self._device_kind = "analog"
+            self._device_label = "analog"
+            dev_idx, dev_info = self._pick_input_device()
+            if dev_idx is not None and dev_info is not None:
+                self.device = dev_idx
+                self.native_rate = int(dev_info["default_samplerate"])
+                self._device_name = dev_info["name"]
+                native_chunk = int(self.native_rate * self.chunk_ms / 1000)
+
+        # PortAudio path (analog hardware mic).
         try:
             self.stream = sd.InputStream(
                 device=self.device,        # None = PipeWire default
@@ -233,9 +423,10 @@ class AudioCapture:
                 blocksize=native_chunk,
             )
             self.stream.start()
+            self._backend = "portaudio"
             self.running = True
             logger.info(
-                f"[CAPTURE] Stream started: device={self.device} "
+                f"[CAPTURE] Stream started (portaudio): device={self.device} "
                 f"native={self.native_rate}Hz chunk={native_chunk} "
                 f"→ target={self.target_rate}Hz"
             )
@@ -253,6 +444,7 @@ class AudioCapture:
                     blocksize=native_chunk,
                 )
                 self.stream.start()
+                self._backend = "portaudio"
                 self.running = True
                 logger.info("[CAPTURE] Fallback to device 0 started")
             else:
