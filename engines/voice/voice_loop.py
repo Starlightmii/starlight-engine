@@ -707,7 +707,11 @@ _FAST_PATH_PATTERNS = re.compile(
     r"good night|goodnight|bye|goodbye|see you|are you there|you there|"
     r"who are you|what are you|do you love me|say hi|say hello|"
     r"how are you doing|are you ok|are you okay|you ok|you okay|"
-    r"what do you think of me|do you miss me|kiss|good girl|bad girl)\b",
+    r"what do you think of me|do you miss me|kiss|good girl|bad girl|"
+    r"tell me a joke|tell a joke|make me laugh|say something funny|"
+    r"how do you feel right now|how are you feeling|you happy|are you happy|"
+    r"i'm tired|im tired|i'm bored|im bored|good morning starlight|"
+    r"hey moonlight|hey zero two|hi moonlight|hi zero two)\b",
     re.IGNORECASE,
 )
 
