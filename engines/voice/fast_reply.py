@@ -21,8 +21,12 @@ logger = logging.getLogger("moonlight.fast_reply")
 REPLY_BANK = {
     "greeting": {
         "patterns": [
-            r"^(hi|hey|hello|yo|hiya|hey there|hello there|good (morning|afternoon|evening))\b",
-            r"^(hi|hey|hello) (moonlight|zero two)\b",
+            # Anchored to the WHOLE utterance (2026-08-18): a greeting followed
+            # by a command ("hey zero two be rude", "hey moonlight what time is
+            # it") must NOT be swallowed by the canned greeting — it has to fall
+            # through to the intent router. Only a bare greeting matches.
+            r"^(hi|hey|hello|yo|hiya|hey there|hello there|good (morning|afternoon|evening))\b[.!]*$",
+            r"^(hi|hey|hello) (moonlight|zero two)\b[.!]*$",
         ],
         "replies": {
             "moonlight": [
@@ -168,6 +172,14 @@ def match_fast_reply(transcript: str, persona: str) -> "str | None":
     if not transcript:
         return None
     text = transcript.strip().lower()
+    # MOOD-COMMAND GUARD (2026-08-18): "be rude"/"romantic mode"/etc. must
+    # ALWAYS reach the intent router's mood handler — never a canned reply.
+    try:
+        from persona_moods import detect_mood_command
+        if detect_mood_command(text):
+            return None
+    except Exception:
+        pass
     # Strip a leading wake word if present
     for wake in ("moonlight", "zero two", "zero two"):
         if text.startswith(wake):

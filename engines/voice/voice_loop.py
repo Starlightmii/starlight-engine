@@ -751,6 +751,21 @@ def _local_llm_is_up() -> bool:
         return False
 
 
+def _mood_active(persona: str) -> bool:
+    """True if a non-calm mood is set for this persona (2026-08-18).
+
+    When a mood is active we must NOT take the lean fast-path — the mood
+    overlay lives in the heavy addenda, and a mood reply needs the full
+    persona. Moods are rare + decay after 8 turns, so the latency cost
+    is acceptable.
+    """
+    try:
+        from persona_moods import get_mood
+        return get_mood(persona) != "calm"
+    except Exception:
+        return False
+
+
 def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     """Stream LLM response, yield text chunks for TTS.
     
@@ -785,7 +800,10 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         # so she starts speaking in ~150ms instead of ~1s. Complex/knowledge
         # queries still go to cloud for quality. Only when local is already up
         # (no cold-start penalty); otherwise stay cloud.
-        if _is_fast_path_query(user_text) and _local_llm_is_up():
+        # MOOD GUARD (2026-08-18): skip fast-path when a mood is active — the
+        # mood overlay lives in the heavy addenda the fast-path skips.
+        if (_is_fast_path_query(user_text) and _local_llm_is_up()
+                and not _mood_active(persona)):
             url = LLM_LOCAL_URL
             model = "moonlight-qwen35-0.8b"
             _fast_path = True
