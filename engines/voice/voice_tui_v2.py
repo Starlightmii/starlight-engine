@@ -158,6 +158,17 @@ def fmt_age(ts):
     return f"{d/3600:.1f}h ago"
 
 
+def percentile(vals, p):
+    """p-th percentile (0–100) of a list; None if empty."""
+    if not vals:
+        return None
+    s = sorted(vals)
+    k = (len(s) - 1) * p / 100.0
+    lo = int(k)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
 def bar(pct, width, color=None):
     """Horizontal gauge bar. pct 0–100."""
     if pct is None:
@@ -245,6 +256,7 @@ class State:
         self.sysmon = {}
         self.memory = {}          # §19 /memory endpoint
         self.last_result = {}     # §16 /last_result (streaming response source)
+        self.perf = {}            # §7 /perf — real per-stage voice-turn latencies
         self.gpu_util = None
         self.gpu_temp = None
         self.gpu_power = None
@@ -259,6 +271,10 @@ class State:
         self.h_temp = deque(maxlen=HIST)
         self.h_rms = deque(maxlen=HIST)
         self.h_latency = deque(maxlen=HIST)  # total turn latency
+        self.h_cpu = deque(maxlen=HIST)
+        self.h_net = deque(maxlen=HIST)      # net kB/s
+        self._cpu_prev = None                # (idle, total) jiffies
+        self._net_prev = None                # (bytes, ts)
         # session metrics (§64/§99)
         self.turns = 0
         self.lat_sum = 0.0
@@ -273,6 +289,49 @@ class State:
         self.last_wake_persona = ""
 
     # ── polling ────────────────────────────────────────────
+    def sample_cpu(self):
+        """CPU% from /proc/stat delta (no psutil dependency)."""
+        try:
+            with open("/proc/stat") as f:
+                parts = f.readline().split()[1:]
+            vals = [int(x) for x in parts]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)  # idle + iowait
+            total = sum(vals)
+            if self._cpu_prev:
+                pidle, ptotal = self._cpu_prev
+                dt = total - ptotal
+                if dt > 0:
+                    pct = 100.0 * (1.0 - (idle - pidle) / dt)
+                    self.h_cpu.append(max(0.0, min(100.0, pct)))
+            self._cpu_prev = (idle, total)
+        except Exception:
+            pass
+
+    def sample_net(self):
+        """Network throughput kB/s from /proc/net/dev delta."""
+        try:
+            rx = tx = 0
+            with open("/proc/net/dev") as f:
+                for line in f.readlines()[2:]:
+                    if ":" not in line:
+                        continue
+                    iface = line.split(":")[0].strip()
+                    if iface == "lo":
+                        continue
+                    cols = line.split(":")[1].split()
+                    rx += int(cols[0])
+                    tx += int(cols[8])
+            now = time.time()
+            if self._net_prev:
+                pbytes, pts = self._net_prev
+                dt = now - pts
+                if dt > 0:
+                    kbs = (rx + tx - pbytes) / dt / 1024.0
+                    self.h_net.append(max(0.0, kbs))
+            self._net_prev = (rx + tx, now)
+        except Exception:
+            pass
+
     def poll_fast(self):
         """/stats — voice pipeline state (~6Hz)."""
         d = _curl_json("http://127.0.0.1:8760/stats", timeout=1)
@@ -302,6 +361,12 @@ class State:
 
     def poll_slow(self):
         """/sysmon + nvidia-smi + services (~0.5Hz)."""
+        self.sample_cpu()
+        self.sample_net()
+        # §7 real per-stage voice-turn latencies
+        pf = _curl_json("http://127.0.0.1:8760/perf", timeout=1)
+        if pf:
+            self.perf = pf
         d = _curl_json("http://127.0.0.1:8760/sysmon", timeout=2)
         if d:
             self.sysmon = d
@@ -671,18 +736,58 @@ def make_services_panel():
 
 def make_system_left():
     snap = STATE.sysmon.get("snapshot", {})
+    cpu = STATE.h_cpu[-1] if STATE.h_cpu else None
+    net = STATE.h_net[-1] if STATE.h_net else None
     rows = [
-        kv("CPU load", f"{snap.get('load', 'N/A')}"),
+        Text.assemble(Text("CPU      ", style=T["dim"]),
+                      Text(fmt_pct(cpu), style=f"bold {_pct_color(cpu or 0)}"),
+                      Text("  "), sparkline(STATE.h_cpu, 10)),
         Text.assemble(Text("RAM      ", style=T["dim"]),
                       Text(fmt_pct(snap.get("ram_pct")),
                            style=f"bold {_pct_color(snap.get('ram_pct') or 0)}"),
                       Text("  "), sparkline(STATE.h_ram, 10)),
+        Text.assemble(Text("NET      ", style=T["dim"]),
+                      Text(f"{net:.0f}kB/s" if net is not None else "N/A",
+                           style=T["text"]),
+                      Text("  "), sparkline(STATE.h_net, 10)),
+        kv("Load", f"{snap.get('load', 'N/A')}"),
         kv("Swap", fmt_pct(snap.get("swap_pct")),
            vstyle=_pct_color(snap.get("swap_pct") or 0)),
         kv("Disk", f"{snap.get('disk_free_gb', 'N/A')}G free",
            vstyle=_pct_color(snap.get("disk_pct") or 0, warn=80, crit=92)),
     ]
     return Panel(Group(*rows), title=f"[bold {T['system']}]SYSTEM[/]",
+                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_latency_stats():
+    """§60/§64 real voice-turn latency stats from /perf (AVG/P50/P95/P99)."""
+    turns = STATE.perf.get("turns", [])
+    totals = [t.get("total_ms", 0) for t in turns if t.get("total_ms")]
+    rows = []
+    if totals:
+        rows.append(Text.assemble(
+            Text("Turns ", style=T["dim"]), Text(str(len(totals)), style=f"bold {T['text']}"),
+            Text("  AVG ", style=T["dim"]), Text(fmt_ms(sum(totals)/len(totals)), style=f"bold {T['accent']}"),
+            Text("  P50 ", style=T["dim"]), Text(fmt_ms(percentile(totals, 50)), style=T["text"]),
+            Text("  P95 ", style=T["dim"]), Text(fmt_ms(percentile(totals, 95)), style=T["warning"]),
+            Text("  P99 ", style=T["dim"]), Text(fmt_ms(percentile(totals, 99)), style=T["error"])))
+        rows.append(Text.assemble(Text("hist ", style=T["dim"]), sparkline(totals, 20)))
+    else:
+        rows.append(Text("no voice turns yet", style=T["dim"]))
+    # per-stage rolling averages from /perf
+    avg = STATE.perf.get("avg", {})
+    if avg:
+        st = Text()
+        for k in ("asr_ms", "llm_ttft_ms", "tts_first_sentence_ms", "first_audio_out_ms"):
+            if k in avg:
+                label = {"asr_ms": "ASR", "llm_ttft_ms": "TTFT",
+                         "tts_first_sentence_ms": "TTS1", "first_audio_out_ms": "AUD"}[k]
+                st.append(f"{label} ", style=T["dim"])
+                st.append(fmt_ms(avg[k]), style=T["text"])
+                st.append("  ")
+        rows.append(st)
+    return Panel(Group(*rows), title=f"[bold {T['info']}]VOICE LATENCY[/]",
                  border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
 
 
@@ -1020,9 +1125,10 @@ def build_dashboard(console):
     )
     layout["left"].split_column(
         Layout(make_gpu_panel(), name="gpu"),
+        Layout(make_latency_stats(), name="lat", size=7),
         Layout(make_services_panel(), name="svc", size=8),
-        Layout(make_system_left(), name="sys", size=8),
-        Layout(make_memory_panel(), name="sess", size=8),
+        Layout(make_system_left(), name="sys", size=10),
+        Layout(make_memory_panel(), name="sess", size=11),
     )
     layout["center"].split_column(
         Layout(make_live_asr(), name="asr", size=9),
