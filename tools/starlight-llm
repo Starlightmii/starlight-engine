@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# starlight-llm — convenience wrapper for the local LLM service.
+# Usage:
+#   starlight-llm            -> status (health + VRAM)
+#   starlight-llm start      -> start service
+#   starlight-llm stop       -> stop service
+#   starlight-llm restart    -> restart service
+#   starlight-llm logs       -> tail journal
+set -euo pipefail
+
+SVC="starlight-llm.service"
+HEALTH="http://127.0.0.1:8081/health"
+
+status() {
+  local state
+  state=$(systemctl --user is-active "$SVC" 2>/dev/null || echo "inactive")
+  printf "service: %s\n" "$state"
+  if curl -sf -m 3 "$HEALTH" -o /tmp/.llm_health.json 2>/dev/null; then
+    python3 -c "import json;print('health  :', json.load(open('/tmp/.llm_health.json')).get('status','?'))" 2>/dev/null || echo "health  : ok"
+  else
+    echo "health  : not responding"
+  fi
+  # model id from /v1/models
+  curl -sf -m 3 "http://127.0.0.1:8081/v1/models" -o /tmp/.llm_models.json 2>/dev/null && \
+    python3 -c "import json;d=json.load(open('/tmp/.llm_models.json'));print('model   :', ', '.join(m.get('id','?') for m in d.get('data',[])))" 2>/dev/null
+  # VRAM from nvidia-smi for this service's PID
+  local pid
+  pid=$(systemctl --user show -p MainPID --value "$SVC" 2>/dev/null || echo "")
+  if [ -n "$pid" ] && [ "$pid" != "0" ]; then
+    nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader 2>/dev/null | grep "^$pid" | awk -F', ' '{print "vram    :", $2}'
+  fi
+}
+
+case "${1:-status}" in
+  status|"")  status ;;
+  start)      systemctl --user start "$SVC"; sleep 2; status ;;
+  stop)       systemctl --user stop "$SVC"; echo "stopped" ;;
+  restart)    systemctl --user restart "$SVC"; sleep 2; status ;;
+  logs)       journalctl --user -u "$SVC" -n 40 --no-pager ;;
+  *)          echo "usage: starlight-llm [status|start|stop|restart|logs]"; exit 1 ;;
+esac

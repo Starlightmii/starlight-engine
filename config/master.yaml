@@ -2,7 +2,7 @@ system:
   data_dir: /run/media/starlight/Data Storage/MOONLIGHT V2
   vram_budget_mb: 5500
 toggles:
-  semantic_vad: true
+  semantic_vad: false
   barge_in: true
   gpu_juggler: false
   auto_ack_backchannel: true
