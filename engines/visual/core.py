@@ -12,6 +12,7 @@ import time
 
 from .bus import BusAdapter
 from .canvas import BrailleCanvas, HalfBlockCanvas
+from . import hud
 from .personas import get as get_persona
 from .scenes import SceneEngine
 
@@ -43,6 +44,8 @@ class VisualCore:
         self.canvas = None
         self.engine = None
         self._size = (0, 0)
+        self.scene_override = None   # None = follow pipeline state
+        self.show_hud = True
 
     def _fit(self, cols, rows):
         if self._size != (cols, rows):
@@ -56,7 +59,13 @@ class VisualCore:
     def frame(self, cols, rows, t, state):
         """Render one frame → list of row strings."""
         self._fit(cols, rows)
-        return self.engine.draw(t, state)
+        if self.scene_override:
+            state.stage = self.scene_override
+        lines = self.engine.draw(t, state)
+        if self.show_hud:
+            hud.draw(self.canvas, t, state, self.persona)
+            lines = self.canvas.render()
+        return lines
 
     def run(self, fps=15):
         """Fullscreen loop with raw-mode exit on q/Ctrl+C."""
@@ -72,23 +81,40 @@ class VisualCore:
         try:
             tty.setcbreak(fd)
             import select
+            scene_keys = {"1": "IDLE", "2": "LISTENING", "3": "THINKING",
+                          "4": "SPEAKING", "5": "ERROR", "w": "WORLD",
+                          "W": "WORLD"}
             while True:
-                # exit keys
+                # keys: q quit · 1-5/w scene override · 0 auto · h HUD toggle
                 r, _, _ = select.select([fd], [], [], 0)
                 if r:
                     ch = os.read(fd, 1)
-                    if ch in (b"q", b"Q", b"\x03", b"\x1b"):
+                    if ch in (b"q", b"Q", b"\x03"):
                         break
+                    key = ch.decode("utf-8", "ignore")
+                    if key in scene_keys:
+                        self.scene_override = scene_keys[key]
+                    elif key == "0":
+                        self.scene_override = None
+                    elif key in ("h", "H"):
+                        self.show_hud = not self.show_hud
                 cols, rows = shutil.get_terminal_size((80, 24))
                 rows -= 2  # status line + margin
                 state = self.bus.poll()
                 t = time.time() - t0
                 lines = self.frame(cols, rows, t, state)
+                # HUD text labels (geometry drawn in hud.py)
+                if self.show_hud and lines:
+                    lbl = f" {state.stage} · {self.persona.name}"
+                    lines[0] = (lbl + lines[0][len(lbl):]) if len(lines[0]) > len(lbl) else lines[0]
+                    g = f"GPU {state.gpu_util:.0f}%  VRAM {state.vram_pct:.0f}%  RAM {state.ram_pct:.0f}%"
+                    if len(lines[0]) > len(g) + 1:
+                        lines[0] = lines[0][:cols - len(g)] + g[:cols - (cols - len(g))]
                 out = ["\x1b[H"]
                 out.extend(lines[:rows])
-                status = (f" {state.stage:<9} {self.persona.name}  "
-                          f"mode={state.mode}  rms={state.rms:.3f}  "
-                          f"renderer={self.renderer}   [q]uit")
+                auto = "AUTO" if not self.scene_override else self.scene_override
+                status = (f" {auto:<9} mode={state.mode}  rms={state.rms:.3f}  "
+                          f"{self.renderer}   [1-5/w]scene [0]auto [h]hud [q]uit")
                 out.append(status[:cols])
                 sys.stdout.write("\n".join(out) + "\x1b[J")
                 sys.stdout.flush()

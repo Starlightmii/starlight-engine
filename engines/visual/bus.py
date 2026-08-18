@@ -22,7 +22,7 @@ class VisualState:
 
     __slots__ = ("mode", "stage", "energy", "speaking", "listening",
                  "thinking", "rms", "wake_score", "vram_pct", "gpu_util",
-                 "health", "persona", "ts")
+                 "ram_pct", "health", "persona", "active", "ts")
 
     def __init__(self):
         self.mode = "both"
@@ -35,8 +35,12 @@ class VisualState:
         self.wake_score = 0.0
         self.vram_pct = 0.0
         self.gpu_util = 0.0
+        self.ram_pct = 0.0
         self.health = "NOMINAL"
         self.persona = "moonlight"
+        # subsystem activity flags for the WORLD scene / HUD
+        self.active = {"MIC": False, "ASR": False, "LLM": False,
+                       "TTS": False, "GPU": False, "NET": False}
         self.ts = time.time()
 
 
@@ -73,6 +77,23 @@ class BusAdapter:
             else:
                 s.stage = "IDLE"
             self._post_wake_prev = post_wake
+            # subsystem activity flags (WORLD scene + HUD)
+            s.active["MIC"] = s.rms > 0.005
+            s.active["ASR"] = s.listening
+            s.active["LLM"] = post_wake and not s.listening and not s.speaking
+            s.active["TTS"] = s.speaking
+        # telemetry from /sysmon (slow poll is fine — HUD tolerates 0.5Hz)
+        sm = _get(f"{self.base}/sysmon", timeout=1)
+        if sm:
+            snap = sm.get("snapshot", {})
+            gpu = sm.get("gpu", {})
+            s.gpu_util = gpu.get("util") or 0
+            v_used = gpu.get("vram_used_mb") or 0
+            v_tot = gpu.get("vram_total_mb") or 0
+            s.vram_pct = (v_used / v_tot * 100.0) if v_tot else 0.0
+            s.ram_pct = snap.get("ram_pct") or 0.0
+            s.active["GPU"] = s.gpu_util > 15
+            s.active["NET"] = bool(sm.get("network", {}).get("connected", True))
         # mode
         try:
             with open("/tmp/starlight_voice_mode") as f:

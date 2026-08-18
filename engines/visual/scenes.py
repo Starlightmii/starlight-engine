@@ -1,13 +1,19 @@
 """Scene engine — procedural scenes generated from live state.
 
-Scenes: BOOT IDLE LISTENING THINKING SPEAKING ERROR
+Scenes: BOOT IDLE LISTENING THINKING SPEAKING ERROR WORLD
 Each scene composes primitives; the persona skins color/motion.
 The engine picks the scene from VisualState.stage and blends transitions.
+
+WORLD: JARVIS-style radial interface — AI CORE center, subsystem nodes
+(MIC ASR LLM TTS GPU NET) orbiting; connection lines illuminate when a
+subsystem activates. Data becomes visual behavior.
 """
 
 import math
 
 from . import primitives as P
+
+SCENES = ("IDLE", "LISTENING", "THINKING", "SPEAKING", "ERROR", "WORLD")
 
 
 class SceneEngine:
@@ -16,6 +22,9 @@ class SceneEngine:
         self.persona = persona
         self.field = P.ParticleField(canvas.w, canvas.h, n=36)
         self._boot_t0 = None
+        self._last_stage = None
+        self._trans_t0 = 0.0     # transition start time
+        self.trans_dur = 0.6     # seconds to blend between scenes
 
     # ── scenes ─────────────────────────────────────────────
     def draw(self, t, state):
@@ -23,6 +32,14 @@ class SceneEngine:
         p = self.persona
         cv.clear()
         stage = state.stage
+        if stage not in SCENES:
+            stage = "IDLE"
+
+        # scene transition tracking
+        if stage != self._last_stage:
+            self._trans_t0 = t
+            self._last_stage = stage
+        blend = min(1.0, (t - self._trans_t0) / self.trans_dur)
 
         # ambient particle field always present (consciousness)
         self.field.step(0.08, p.particle_drift + state.energy * 0.5)
@@ -31,7 +48,9 @@ class SceneEngine:
         cx, cy = cv.w // 2, cv.h // 2
         base_r = min(cv.w, cv.h) // 3
 
-        if stage == "IDLE":
+        if stage == "WORLD":
+            self._world(t, state, cx, cy, base_r, blend)
+        elif stage == "IDLE":
             self._idle(t, state, cx, cy, base_r)
         elif stage == "LISTENING":
             self._listening(t, state, cx, cy, base_r)
@@ -94,3 +113,46 @@ class SceneEngine:
         d = r * 0.5
         self.cv.line(cx - d, cy - d, cx + d, cy + d)
         self.cv.line(cx - d, cy + d, cx + d, cy - d)
+
+    def _world(self, t, state, cx, cy, r, blend=1.0):
+        """JARVIS-style radial interface: AI CORE + orbiting subsystem nodes.
+
+        Connection lines from core to each node illuminate when that
+        subsystem is active — data becomes visual behavior.
+        """
+        cv = self.cv
+        r = int(r * 1.15 * blend)
+        # core: double ring + rotating scanner
+        P.ring(cv, cx, cy, max(4, int(r * 0.28)), t * 0.4, dash=0.0)
+        P.ring(cv, cx, cy, max(8, int(r * 0.42)), -t * 0.25, dash=0.15)
+        P.scanner(cv, cx, cy, max(8, int(r * 0.42)), t * 0.35, sweep=0.2)
+        # orbit guide
+        P.ring(cv, cx, cy, r, t * 0.05, dash=0.08)
+        # subsystem nodes around the orbit
+        names = ("MIC", "ASR", "LLM", "TTS", "GPU", "NET")
+        n = len(names)
+        for i, name in enumerate(names):
+            a = 2 * math.pi * i / n - math.pi / 2 + t * 0.06
+            nx = cx + r * math.cos(a)
+            ny = cy + r * math.sin(a)
+            active = state.active.get(name, False)
+            # connection line core→node (illuminated when active)
+            if active:
+                cv.line(cx, cy, nx, ny)
+                # pulse traveling along the connection
+                ph = (t * 1.5 + i * 0.3) % 1.0
+                px = cx + (nx - cx) * ph
+                py = cy + (ny - cy) * ph
+                cv.set_dot(px, py)
+                cv.set_dot(px + 1, py)
+            # node marker
+            if active:
+                # diamond
+                cv.set_dot(nx, ny - 2)
+                cv.set_dot(nx - 2, ny)
+                cv.set_dot(nx + 2, ny)
+                cv.set_dot(nx, ny + 2)
+                cv.set_dot(nx, ny)
+            else:
+                cv.set_dot(nx, ny)
+                cv.set_dot(nx + 1, ny)
