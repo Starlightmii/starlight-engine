@@ -1331,6 +1331,10 @@ class DebugHandler(BaseHTTPRequestHandler):
                         pre_transcript=text,
                         text_input=True,
                         speak=speak,
+                        # SPEAKER IDENTITY (2026-08-18): thread the resolved
+                        # identity so remote strangers get the cold overlay,
+                        # not love/affection (Starlight-only devotion).
+                        speaker=speaker,
                         # Text box: return as soon as the reply is GENERATED so
                         # the UI prints it while she speaks — don't block on
                         # playback end (that made voice finish before the text

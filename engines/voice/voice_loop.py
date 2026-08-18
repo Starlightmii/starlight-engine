@@ -766,7 +766,8 @@ def _mood_active(persona: str) -> bool:
         return False
 
 
-def llm_stream(user_text: str, persona: str, conversation_history: list = None):
+def llm_stream(user_text: str, persona: str, conversation_history: list = None,
+               speaker: str = None):
     """Stream LLM response, yield text chunks for TTS.
     
     Uses mode-aware endpoint (local/omni/both) from realtime_voice.
@@ -802,8 +803,12 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         # (no cold-start penalty); otherwise stay cloud.
         # MOOD GUARD (2026-08-18): skip fast-path when a mood is active — the
         # mood overlay lives in the heavy addenda the fast-path skips.
+        # SPEAKER GUARD (2026-08-18): fast-path is Starlight-ONLY — its devotion
+        # line ("you ARE in love with Starlight") must never apply to strangers,
+        # and strangers need the cold overlay (heavy addenda) anyway.
+        _is_starlight = (speaker is None) or (speaker == "starlight")
         if (_is_fast_path_query(user_text) and _local_llm_is_up()
-                and not _mood_active(persona)):
+                and not _mood_active(persona) and _is_starlight):
             url = LLM_LOCAL_URL
             model = "moonlight-qwen35-0.8b"
             _fast_path = True
@@ -827,20 +832,26 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
             "AI. Stay in character. Reply in 1-2 short sentences."
         )
     if not _fast_path:
-        # Starlight profile (GOAL.md E): she knows her creator deeply.
-        try:
-            from starlight_profile import profile_prompt
-            system_prompt += "\n\n" + profile_prompt()
-        except Exception:
-            pass
-        # Prediction (GOAL.md E): anticipate what he'll ask next.
-        try:
-            from predict_engine import predict_for_prompt
-            pred = predict_for_prompt()
-            if pred:
-                system_prompt += "\n\n" + pred
-        except Exception:
-            pass
+        # SPEAKER GUARD (2026-08-18): the devotion-heavy addenda (profile,
+        # predict, memory vault, recall) are STARLIGHT-ONLY. For strangers we
+        # skip them entirely so the cold overlay (in the mood addendum below)
+        # is not drowned out by "you love Starlight deeply" context.
+        _sl = (speaker is None) or (speaker == "starlight")
+        if _sl:
+            # Starlight profile (GOAL.md E): she knows her creator deeply.
+            try:
+                from starlight_profile import profile_prompt
+                system_prompt += "\n\n" + profile_prompt()
+            except Exception:
+                pass
+            # Prediction (GOAL.md E): anticipate what he'll ask next.
+            try:
+                from predict_engine import predict_for_prompt
+                pred = predict_for_prompt()
+                if pred:
+                    system_prompt += "\n\n" + pred
+            except Exception:
+                pass
         # Emotion lexicon: match the user's tone, allow real vocalizations
         try:
             from emotion_lexicon import emotion_prompt_addendum
@@ -848,35 +859,40 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         except Exception:
             pass
         # Persona moods: explicit emotion modes + Starlight-only devotion guard
+        # (also carries the COLD overlay for strangers — must run for everyone).
         try:
             from persona_moods import mood_prompt_addendum
-            # Resolve the speaker (GOAL.md E). Local voice/text = Starlight's own
-            # machine, so this is him; remote paths pass source/uid via /chat.
-            try:
-                from identity import identify
-                _speaker = identify("local", "")
-            except Exception:
-                _speaker = "starlight"
+            # Resolve the speaker (GOAL.md E). Threaded from /chat (remote
+            # strangers = 'other'); default local = Starlight's own machine.
+            if speaker is None:
+                try:
+                    from identity import identify
+                    _speaker = identify("local", "")
+                except Exception:
+                    _speaker = "starlight"
+            else:
+                _speaker = speaker
             add = mood_prompt_addendum(persona, speaker=_speaker)
             if add:
                 system_prompt += " " + add
         except Exception:
             pass
-        # Memory vault: inject the persona's real identity + history
-        try:
-            from memory_vault import identity_prompt_addendum
-            addendum = identity_prompt_addendum(persona)
-            if addendum:
-                system_prompt += "\n\n" + addendum
-        except Exception:
-            pass
-        # Recall relevant memories for THIS query (2026-08-16)
-        try:
-            mem = recall_memories(user_text)
-            if mem:
-                system_prompt += "\n" + mem
-        except Exception:
-            pass
+        if _sl:
+            # Memory vault: inject the persona's real identity + history
+            try:
+                from memory_vault import identity_prompt_addendum
+                addendum = identity_prompt_addendum(persona)
+                if addendum:
+                    system_prompt += "\n\n" + addendum
+            except Exception:
+                pass
+            # Recall relevant memories for THIS query (2026-08-16)
+            try:
+                mem = recall_memories(user_text)
+                if mem:
+                    system_prompt += "\n" + mem
+            except Exception:
+                pass
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
@@ -1328,7 +1344,8 @@ class VoiceLoop:
                         pipeline=None, pre_transcript: str = "",
                         text_input: bool = False, speak: bool = True,
                         wait_for_playback: bool = True,
-                        pre_asr_ms: float = None) -> dict:
+                        pre_asr_ms: float = None,
+                        speaker: str = None) -> dict:
         """Full voice loop: audio → ASR → LLM → TTS.
         
         Args:
@@ -1340,6 +1357,10 @@ class VoiceLoop:
             pre_asr_ms: Real ASR stage latency measured by the pipeline's live
                         stream (silence → final). Attributed to this turn's
                         timeline so PERF shows the truth, not 0 (2026-08-18).
+            speaker: Resolved speaker identity ('starlight'/'other'/'unknown')
+                     from identity.identify(). Threaded from /chat so remote
+                     strangers get the cold overlay, not love (2026-08-18).
+                     None = resolve as local (= starlight).
             text_input: True when the message was TYPED (text box / CLI chat).
                         Skips ASR, noise filter and attention gate — typed text
                         is always intentional and always addressed (2026-08-16).
@@ -1356,6 +1377,19 @@ class VoiceLoop:
         # T3: both qiqi+mi are resident (FP16, ~4.4GB total) — no swap OOM.
         # Zero Two speaks with Mi's voice as designed.
         result: dict = {"persona": persona, "voice": voice}
+
+        # SPEAKER IDENTITY (2026-08-18): resolve who is talking. /chat threads
+        # the resolved identity (remote strangers = 'other'); the voice path is
+        # local = Starlight's own machine. Love/affection is Starlight-ONLY —
+        # everything downstream (fast-reply, fast-path, mood overlay) keys off
+        # this.
+        if speaker is None:
+            try:
+                from identity import identify
+                speaker = identify("local", "")
+            except Exception:
+                speaker = "starlight"
+        result["speaker"] = speaker
         
         # ── Phase 1: ASR ──────────────────────────────────
         self._timeline("asr_start")
@@ -1562,12 +1596,17 @@ class VoiceLoop:
         # ── Phase 1c: Fast-reply (instant local small-talk, no LLM) ──
         # Google Live / GPT Voice pattern: trivial utterances get a canned
         # in-persona reply in <100ms instead of a cloud round-trip.
-        try:
-            from fast_reply import match_fast_reply
-            fast = match_fast_reply(transcript, persona)
-        except Exception as e:
-            logger.warning(f"[FAST_REPLY] engine error: {e}")
-            fast = None
+        # SPEAKER GUARD (2026-08-18): canned replies are affectionate
+        # ("And I care for you, Starlight. Deeply.") — Starlight ONLY.
+        # Strangers skip fast-reply and go to the LLM with the cold overlay.
+        fast = None
+        if speaker == "starlight":
+            try:
+                from fast_reply import match_fast_reply
+                fast = match_fast_reply(transcript, persona)
+            except Exception as e:
+                logger.warning(f"[FAST_REPLY] engine error: {e}")
+                fast = None
         if fast:
             self._timeline("fast_reply", {"response": fast})
             result["response"] = fast
@@ -1669,7 +1708,13 @@ class VoiceLoop:
             preload_done.set()
         
         history = self.conversation_history.get(persona, [])
-        
+        # SPEAKER GUARD (2026-08-18): the shared per-persona history is full of
+        # Starlight's loving exchanges. If a STRANGER talks to her, feeding that
+        # history makes the model mimic the affection ("Yes, I love you") and
+        # overrides the cold overlay. Strangers get NO shared history.
+        if speaker != "starlight":
+            history = []
+
         # ── Phase 2+3 interleaved: Stream LLM tokens → TTS sentences concurrently ─
         # Instead of waiting for full LLM response, we use streaming API to get
         # sentences as they arrive and send each to TTS immediately.
@@ -1710,7 +1755,8 @@ class VoiceLoop:
                 self._timeline("tts_start", {"voice": voice, "streaming": True})
                 
                 _last_abort_check = 0.0
-                for chunk in llm_stream(transcript, persona, conversation_history=history):
+                for chunk in llm_stream(transcript, persona, conversation_history=history,
+                                        speaker=speaker):
                     # HOLO-DECK H2: first yielded chunk = first LLM sentence → TTFT
                     if self._first_llm_sentence_t is None:
                         self._first_llm_sentence_t = time.time() - self._loop_t0
@@ -1839,7 +1885,11 @@ class VoiceLoop:
             ))
         if not _is_fallback:
             history.append({"role": "assistant", "content": stored_response})
-        self.conversation_history[persona] = history
+        # SPEAKER GUARD (2026-08-18): only Starlight's turns persist to the
+        # shared per-persona history. A stranger's turn must NOT overwrite
+        # Starlight's conversation memory (that would poison his next reply).
+        if speaker == "starlight":
+            self.conversation_history[persona] = history
         _log_turn(persona, transcript, stored_response,
                   {"path": "llm", "text_input": text_input, "spoken": speak})
         
