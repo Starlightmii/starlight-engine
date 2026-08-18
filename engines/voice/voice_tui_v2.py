@@ -718,18 +718,27 @@ def make_services_panel():
     legs = STATE.pipeline_ok()
     rows = []
     items = [
-        ("Voice Loop", legs["voice_loop"]),
-        ("ASR", legs["asr"]),
-        ("LLM", legs["llm"]),
-        ("TTS", legs["tts"]),
+        ("Voice Loop", legs["voice_loop"], "starlight-voice-loop"),
+        ("ASR", legs["asr"], "starlight-asr"),
+        ("LLM", legs["llm"], "starlight-llm"),
+        ("TTS", legs["tts"], "moonlight-tts"),
     ]
-    for name, ok in items:
+    for name, ok, unit in items:
         rows.append(Text.assemble(
             Text(f"{SYM['running'] if ok else SYM['error']} ",
                  style=T["accent"] if ok else T["error"]),
             Text(f"{name:<11}", style=T["text"] if ok else T["error"]),
             Text("RUNNING" if ok else "DOWN",
                  style=T["dim"] if ok else f"bold {T['error']}")))
+    # §97 stale detection — data freshness, "updated Xs ago" never silent 0
+    age = time.time() - STATE.ts_stats if STATE.ts_stats else None
+    rows.append(Text.assemble(
+        Text("data ", style=T["dim"]),
+        Text(fmt_age(STATE.ts_stats) if STATE.ts_stats else "N/A",
+             style=T["accent"] if (age or 99) < 5 else T["warning"]),
+        Text("  svc ", style=T["dim"]),
+        Text(fmt_age(STATE.ts_sysmon) if STATE.ts_sysmon else "N/A",
+             style=T["dim"])))
     return Panel(Group(*rows), title=f"[bold {T['system']}]SERVICES[/]",
                  border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
 
@@ -947,10 +956,18 @@ def make_tts_panel():
 
 
 def make_activity_panel():
-    """§31 event bus — recent notable events with severity symbols (§32)."""
+    """§31 event bus + §62 sysmon alerts with severity symbols (§32)."""
     rows = []
+    # sysmon alerts (crash predictions etc.) — most recent first
+    for a in STATE.sysmon.get("alerts", [])[-2:]:
+        lvl = a.get("level", "info")
+        sym = {"warn": SYM["warning"], "critical": SYM["error"]}.get(lvl, SYM["idle"])
+        col = {"warn": T["warning"], "critical": T["error"]}.get(lvl, T["info"])
+        rows.append(Text.assemble(
+            Text(f"{sym} ", style=col),
+            Text(a.get("message", "")[:58], style=col)))
     now = time.time()
-    for ts, level, msg in list(NOTIFY)[-6:]:
+    for ts, level, msg in list(NOTIFY)[-5:]:
         sym = {"info": SYM["idle"], "ok": SYM["complete"],
                "warn": SYM["warning"], "error": SYM["error"]}.get(level, SYM["idle"])
         col = {"info": T["info"], "ok": T["accent"],
@@ -958,7 +975,7 @@ def make_activity_panel():
         rows.append(Text.assemble(
             Text(f"{datetime.fromtimestamp(ts).strftime('%H:%M:%S')} ", style=T["dim"]),
             Text(f"{sym} ", style=col),
-            Text(msg[:60], style=T["text"])))
+            Text(msg[:56], style=T["text"])))
     # pipeline state changes as pseudo-events
     s = STATE.stats
     if s.get("post_wake"):
@@ -1147,7 +1164,49 @@ def build_dashboard(console):
 # ════════════════════════════════════════════════════════════
 
 HELP_TEXT = ("commands: /q mute · /persona moonlight|zero_two · /theme "
-             + "|".join(THEMES) + " · /clear · /health · /help")
+             + "|".join(THEMES) + " · /doctor · /restart <svc> · /clear · /health · /help")
+
+
+def run_doctor():
+    """§100 /doctor — quick self-diagnostic across the pipeline."""
+    checks = []
+    legs = STATE.pipeline_ok()
+    checks.append(("voice loop", legs["voice_loop"]))
+    checks.append(("asr", legs["asr"]))
+    checks.append(("llm", legs["llm"]))
+    checks.append(("tts", legs["tts"]))
+    # data freshness
+    fresh = STATE.ts_stats and (time.time() - STATE.ts_stats) < 5
+    checks.append(("live data", bool(fresh)))
+    # mic capture flowing
+    checks.append(("mic chunks", STATE.capture.get("running", False)))
+    # VRAM headroom
+    vp = (STATE.vram_used / STATE.vram_total * 100) if STATE.vram_total else None
+    checks.append(("vram headroom", vp is not None and vp < 90))
+    ok = sum(1 for _, v in checks if v)
+    for name, v in checks:
+        notify(f"{'✓' if v else '✕'} {name}", "ok" if v else "error")
+    notify(f"doctor: {ok}/{len(checks)} checks passed",
+           "ok" if ok == len(checks) else "warn")
+
+
+def restart_service(unit):
+    """§98 restart a systemd user service from the TUI."""
+    valid = {"voice": "starlight-voice-loop", "asr": "starlight-asr",
+             "llm": "starlight-llm", "tts": "moonlight-tts"}
+    target = valid.get(unit, unit if unit.startswith("starlight") or
+                       unit.startswith("moonlight") else None)
+    if not target:
+        notify(f"restart: unknown '{unit}' — try voice|asr|llm|tts", "warn")
+        return
+    notify(f"restarting {target}…", "info")
+
+    def _w():
+        r = _run(f"systemctl --user restart {target}", timeout=30)
+        active = _run(f"systemctl --user is-active {target}") == "active"
+        notify(f"{target}: {'restarted ✓' if active else 'FAILED'}",
+               "ok" if active else "error")
+    threading.Thread(target=_w, daemon=True).start()
 
 
 def handle_command(text):
@@ -1184,6 +1243,12 @@ def handle_command(text):
         level, reasons = STATE.health()
         notify(f"health: {level} {'; '.join(reasons)[:60]}",
                "ok" if level == "NOMINAL" else "warn")
+        return True
+    if cmd == "doctor":
+        run_doctor()
+        return True
+    if cmd == "restart":
+        restart_service(arg)
         return True
     if cmd in ("h", "help"):
         notify(HELP_TEXT[:90], "info")
