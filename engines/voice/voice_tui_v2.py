@@ -243,6 +243,8 @@ class State:
         self.stats = {}
         # system (slow)
         self.sysmon = {}
+        self.memory = {}          # §19 /memory endpoint
+        self.last_result = {}     # §16 /last_result (streaming response source)
         self.gpu_util = None
         self.gpu_temp = None
         self.gpu_power = None
@@ -265,6 +267,10 @@ class State:
         self.errors = 0
         self.started = time.time()
         self.alerts_seen = set()
+        self._post_wake_prev = False   # edge-detect wake triggers
+        self._ints_prev = 0            # edge-detect barge-in interrupts
+        self.last_wake_ts = 0.0
+        self.last_wake_persona = ""
 
     # ── polling ────────────────────────────────────────────
     def poll_fast(self):
@@ -275,6 +281,24 @@ class State:
             self.ts_stats = time.time()
             cap = d.get("capture", {})
             self.h_rms.append(cap.get("rms", 0.0))
+            # §10 wake trigger edge-detection (count real triggers)
+            pw = bool(d.get("post_wake"))
+            if pw and not self._post_wake_prev:
+                self.wake_count += 1
+                self.last_wake_ts = time.time()
+                self.last_wake_persona = d.get("last_wake_persona", "")
+                notify(f"wake: {self.last_wake_persona or '?'}", "ok")
+            self._post_wake_prev = pw
+            # §14 barge-in interrupt edge-detection
+            ints = d.get("barge_in", {}).get("interrupt_count", 0) or 0
+            if ints > self._ints_prev:
+                self.interrupts += ints - self._ints_prev
+                notify("barge-in: interrupted", "warn")
+            self._ints_prev = ints
+        # §16 streaming/last response (cheap, same host)
+        lr = _curl_json("http://127.0.0.1:8760/last_result", timeout=1)
+        if lr:
+            self.last_result = lr
 
     def poll_slow(self):
         """/sysmon + nvidia-smi + services (~0.5Hz)."""
@@ -320,6 +344,11 @@ class State:
                     except ValueError:
                         pass
         self.gpu_procs = sorted(gp, key=lambda x: -x[1])
+
+        # §19 conversation memory
+        mem = _curl_json("http://127.0.0.1:8760/memory", timeout=1)
+        if mem:
+            self.memory = mem
 
         try:
             with open(MODE_FILE) as f:
@@ -701,7 +730,7 @@ def make_live_asr():
 
 
 def make_wake_panel():
-    """§10: per-word score bars + threshold."""
+    """§10: per-word score bars + threshold + trigger counts; §11 verification."""
     w = STATE.wake
     scores = w.get("last_scores", {})
     thresh = w.get("threshold", {})
@@ -722,15 +751,36 @@ def make_wake_panel():
         bar((cap.get("rms", 0) or 0) * 400, 12),
         Text(f" rms {cap.get('rms', 0):.3f}", style=T["dim"]),
         Text(f"  {cap.get('device_label', '?')}", style=T["dim"])))
+    # §10 trigger stats
+    rows.append(Text.assemble(
+        Text("Triggers ", style=T["dim"]),
+        Text(str(STATE.wake_count), style=f"bold {T['accent']}"),
+        Text("  last ", style=T["dim"]),
+        Text(fmt_age(STATE.last_wake_ts) if STATE.last_wake_ts else "—",
+             style=T["text"]),
+        Text(f"  ({STATE.last_wake_persona})" if STATE.last_wake_persona else "",
+             style=T["dim"])))
+    # §11 speaker verification
+    v = STATE.stats.get("verifier", {})
+    if v:
+        sc = v.get("last_score")
+        ok = sc is not None and sc >= v.get("threshold", 0.02)
+        rows.append(Text.assemble(
+            Text("Speaker  ", style=T["dim"]),
+            Text(f"{SYM['running']} VERIFIED" if ok else
+                 (f"{SYM['idle']} score {sc:.3f}" if sc is not None else f"{SYM['idle']} idle"),
+                 style=T["accent"] if ok else T["dim"]),
+            Text(f"  thr {v.get('threshold', 0.02):.3f}", style=T["dim"]),
+            Text("  OFF" if not v.get("enabled") else "", style=T["warning"])))
     return Panel(Group(*rows), title=f"[bold {T['primary']}]WAKE[/]",
                  border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
 
 
 def make_response_panel():
-    """§16 streaming response + §15 chat viewport."""
+    """§16 streaming response + §15 chat viewport + last voice turn."""
     rows = []
     # last few chat messages, newest at bottom
-    msgs = list(CHAT["log"])[-6:]
+    msgs = list(CHAT["log"])[-5:]
     for who, text in msgs:
         if who == "you":
             rows.append(Text.assemble(Text("YOU ", style=f"bold {T['info']}"),
@@ -741,6 +791,21 @@ def make_response_panel():
             rows.append(Text.assemble(
                 Text(f"{who.upper()[:9]} ", style=f"bold {T['primary']}"),
                 Text(text[:120], style=T["text"])))
+    # §16 last voice turn (from /last_result) — the live voice conversation
+    lr = STATE.last_result
+    tr = (lr.get("transcript") or "").strip()
+    resp = (lr.get("response") or "").strip()
+    if tr or resp:
+        if msgs:
+            rows.append(Text("─" * 8, style=T["border"]))
+        if tr:
+            rows.append(Text.assemble(Text("HEARD ", style=f"bold {T['info']}"),
+                                      Text(f'"{tr[:100]}"', style=T["text"])))
+        if resp:
+            rows.append(Text.assemble(
+                Text(f"{(lr.get('persona') or 'moonlight').upper()[:9]} ",
+                     style=f"bold {T['primary']}"),
+                Text(resp[:160], style=T["text"])))
     if CHAT["busy"]:
         rows.append(Text(f"{SYM['processing']} thinking…", style=T["warning"]))
     if not rows:
@@ -803,12 +868,26 @@ def make_activity_panel():
 
 def make_memory_panel():
     snap = STATE.sysmon.get("snapshot", {})
+    mem = STATE.memory
+    tpp = mem.get("turns_per_persona") or {}
+    if isinstance(tpp, str):
+        try:
+            import ast
+            tpp = ast.literal_eval(tpp)
+        except Exception:
+            tpp = {}
     rows = [
         kv("Turns", STATE.turns),
         kv("Avg lat", fmt_ms(STATE.lat_sum / STATE.turns * 1000) if STATE.turns else "N/A"),
         kv("Errors", STATE.errors, vstyle=T["error"] if STATE.errors else T["accent"]),
         kv("Uptime", f"{(time.time()-STATE.started)/60:.0f}m"),
     ]
+    if mem:
+        rows.append(Text("─" * 8, style=T["border"]))
+        rows.append(kv("Mem msgs", mem.get("total_msgs", "N/A")))
+        mp = "  ".join(f"{k[:4]} {v}" for k, v in tpp.items()) if tpp else "—"
+        rows.append(kv("Persona", mp))
+        rows.append(kv("Log", mem.get("log_entries", "N/A"), vstyle=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['system']}]SESSION[/]",
                  border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
 
@@ -818,10 +897,12 @@ def make_memory_panel():
 # ════════════════════════════════════════════════════════════
 
 def make_perf_strip(width):
+    """§7/§17 stage latency map: bars scaled to max + TOTAL + session avg."""
     la = STATE.live_asr
     items = [
         ("ASR first", la.get("first_partial_ms")),
-        ("ASR fin", la.get("finish_latency_ms")),
+        ("ASR final", la.get("finish_latency_ms")),
+        ("Stream", la.get("stream_total_ms")),
         ("Turn", (CHAT["last_latency"] * 1000) if CHAT["last_latency"] else None),
     ]
     vals = [v for _, v in items if v]
@@ -834,14 +915,20 @@ def make_perf_strip(width):
         if v is None:
             t.append("N/A", style=T["dim"])
         else:
-            w = max(1, int(v / mx * 12))
-            t.append(BAR_FULL * w, style=T["info"])
+            w = max(1, int(v / mx * 10))
+            col = T["accent"] if v < 800 else (T["warning"] if v < 2000 else T["error"])
+            t.append(BAR_FULL * w, style=col)
             t.append(f" {fmt_ms(v)}", style=f"bold {T['text']}")
-        t.append("   ")
+        t.append("  ")
+    # TOTAL (sum of known stages)
+    if vals:
+        t.append("│ TOTAL ", style=T["dim"])
+        t.append(fmt_ms(sum(vals)), style=f"bold {T['accent']}")
+        t.append("  ")
     # session averages (§60/§64)
     if STATE.turns:
         avg = STATE.lat_sum / STATE.turns
-        t.append(f"│ turns {STATE.turns}  avg {avg:.2f}s", style=T["dim"])
+        t.append(f"│ turns {STATE.turns} avg {avg:.2f}s", style=T["dim"])
     hist = list(STATE.h_latency)[-12:]
     if hist:
         t.append("  ")
