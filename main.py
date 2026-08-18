@@ -86,7 +86,7 @@ if __name__ == "__main__":
         "enable", "disable",
         "logs", "fix", "watch",
         "test", "diagnose",
-        "voice", "mic", "ui",
+        "voice", "mic", "ui", "core",
         # Hyphenated test aliases (starlight test-latency == starlight test latency)
         "test-gpu", "test-audio", "test-asr", "test-tts",
         "test-llm", "test-pipeline", "test-latency",

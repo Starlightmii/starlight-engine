@@ -2056,6 +2056,14 @@ def main():
         # Starlight Voice TUI v2 (spec docs/TUI_SPEC.md)
         from engines.voice.realtime_voice import handle_cli as voice_cli
         voice_cli("ui")
+    elif cmd == "core":
+        # Starlight Visual Core — realtime visual engine (braille scenes)
+        # starlight core [moonlight|zero_two]
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from engines.visual.core import VisualCore
+        persona = sys.argv[2] if len(sys.argv) > 2 else "moonlight"
+        VisualCore(persona).run()
     elif cmd == "mic":
         # MIC SETTINGS (2026-08-18): list/switch input device, live levels.
         # No args → interactive submenu (user prefers menu-style commands).
