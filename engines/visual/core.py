@@ -83,9 +83,12 @@ class VisualCore:
             import select
             scene_keys = {"1": "IDLE", "2": "LISTENING", "3": "THINKING",
                           "4": "SPEAKING", "5": "ERROR", "w": "WORLD",
-                          "W": "WORLD"}
+                          "W": "WORLD", "b": "BOOT", "B": "BOOT"}
+            emo_keys = {"c": "calm", "y": "happy", "x": "excited",
+                        "f": "focused", "s": "sad", "a": "alert"}
             while True:
-                # keys: q quit · 1-5/w scene override · 0 auto · h HUD toggle
+                # keys: q quit · 1-5/w/b scene · 0 auto · h HUD · e unpins
+                # emotion · c/y/x/f/s/a pin emotion
                 r, _, _ = select.select([fd], [], [], 0)
                 if r:
                     ch = os.read(fd, 1)
@@ -98,14 +101,21 @@ class VisualCore:
                         self.scene_override = None
                     elif key in ("h", "H"):
                         self.show_hud = not self.show_hud
+                    elif key == "e":
+                        if self.engine:
+                            self.engine.emotion.auto = True
+                    elif key in emo_keys and self.engine:
+                        self.engine.emotion.auto = False
+                        self.engine.emotion.set(emo_keys[key])
                 cols, rows = shutil.get_terminal_size((80, 24))
                 rows -= 2  # status line + margin
                 state = self.bus.poll()
                 t = time.time() - t0
                 lines = self.frame(cols, rows, t, state)
                 # HUD text labels (geometry drawn in hud.py)
+                emo_name = self.engine.emotion.current if self.engine else "calm"
                 if self.show_hud and lines:
-                    lbl = f" {state.stage} · {self.persona.name}"
+                    lbl = f" {state.stage} · {self.persona.name} · {emo_name}"
                     lines[0] = (lbl + lines[0][len(lbl):]) if len(lines[0]) > len(lbl) else lines[0]
                     g = f"GPU {state.gpu_util:.0f}%  VRAM {state.vram_pct:.0f}%  RAM {state.ram_pct:.0f}%"
                     if len(lines[0]) > len(g) + 1:
@@ -113,8 +123,10 @@ class VisualCore:
                 out = ["\x1b[H"]
                 out.extend(lines[:rows])
                 auto = "AUTO" if not self.scene_override else self.scene_override
-                status = (f" {auto:<9} mode={state.mode}  rms={state.rms:.3f}  "
-                          f"{self.renderer}   [1-5/w]scene [0]auto [h]hud [q]uit")
+                emo_tag = emo_name if (self.engine and not self.engine.emotion.auto) else "auto"
+                status = (f" {auto:<9} emo={emo_tag:<7} mode={state.mode}  "
+                          f"rms={state.rms:.3f}  {self.renderer}   "
+                          f"[1-5/w/b]scene [0]auto [c y x f s a]emo [e]auto-emo [h]hud [q]uit")
                 out.append(status[:cols])
                 sys.stdout.write("\n".join(out) + "\x1b[J")
                 sys.stdout.flush()
