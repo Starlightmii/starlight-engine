@@ -695,6 +695,43 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
     return text
 
 
+# ── FAST-PATH ROUTER helpers (2026-08-18) ────────────────────────────────────
+# Route short conversational turns to the local 0.8B model (TTFT ~100ms)
+# instead of cloud (~1s network-bound). Quality-critical / knowledge queries
+# stay on cloud. Conservative on purpose: when in doubt, use cloud.
+_FAST_PATH_MAX_WORDS = 6
+_FAST_PATH_PATTERNS = re.compile(
+    r"^(hi|hello|hey|yo|sup|good (morning|afternoon|evening|night)|"
+    r"how are you|how's it going|hows it going|how do you feel|"
+    r"what's up|whats up|i love you|love you|miss you|thank you|thanks|"
+    r"good night|goodnight|bye|goodbye|see you|are you there|you there|"
+    r"who are you|what are you|do you love me|say hi|say hello|"
+    r"how are you doing|are you ok|are you okay|you ok|you okay|"
+    r"what do you think of me|do you miss me|kiss|good girl|bad girl)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_fast_path_query(text: str) -> bool:
+    """True if this is a short chitchat turn safe for the local model."""
+    t = (text or "").strip().lower().rstrip("?!.")
+    if not t:
+        return False
+    words = t.split()
+    if len(words) > _FAST_PATH_MAX_WORDS:
+        return False
+    return bool(_FAST_PATH_PATTERNS.match(t))
+
+
+def _local_llm_is_up() -> bool:
+    """Cheap health probe of the local LLM (no cold-start)."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=1) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
 def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     """Stream LLM response, yield text chunks for TTS.
     
@@ -705,6 +742,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     from realtime_voice import get_mode, LLM_LOCAL_URL, LLM_OMNI_URL
     
     mode = get_mode()
+    _fast_path = False
     if mode == "local":
         url = LLM_LOCAL_URL
         model = "moonlight-qwen35-0.8b"  # actual model id served by :8081
@@ -721,58 +759,76 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
         # both or omni — T5: cloud "Fastest" primary, fallback to local on error
         url = LLM_OMNI_URL
         model = "Fastest"
+        # FAST-PATH ROUTER (2026-08-18): beat Gemini Live on perceived latency.
+        # Local TTFT is 31-153ms vs cloud ~1000ms (network-bound, prompt-size
+        # independent). For SHORT conversational turns (greetings/chitchat) the
+        # local 0.8B model answers instantly and well enough — route those local
+        # so she starts speaking in ~150ms instead of ~1s. Complex/knowledge
+        # queries still go to cloud for quality. Only when local is already up
+        # (no cold-start penalty); otherwise stay cloud.
+        if _is_fast_path_query(user_text) and _local_llm_is_up():
+            url = LLM_LOCAL_URL
+            model = "moonlight-qwen35-0.8b"
+            _fast_path = True
+            logger.info("[LLM] fast-path: short chitchat → local (TTFT ~100ms)")
+        else:
+            _fast_path = False
     
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
-    # Starlight profile (GOAL.md E): she knows her creator deeply.
-    try:
-        from starlight_profile import profile_prompt
-        system_prompt += "\n\n" + profile_prompt()
-    except Exception:
-        pass
-    # Prediction (GOAL.md E): anticipate what he'll ask next.
-    try:
-        from predict_engine import predict_for_prompt
-        pred = predict_for_prompt()
-        if pred:
-            system_prompt += "\n\n" + pred
-    except Exception:
-        pass
-    # Emotion lexicon: match the user's tone, allow real vocalizations
-    try:
-        from emotion_lexicon import emotion_prompt_addendum
-        system_prompt += " " + emotion_prompt_addendum(persona, user_text)
-    except Exception:
-        pass
-    # Persona moods: explicit emotion modes + Starlight-only devotion guard
-    try:
-        from persona_moods import mood_prompt_addendum
-        # Resolve the speaker (GOAL.md E). Local voice/text = Starlight's own
-        # machine, so this is him; remote paths pass source/uid via /chat.
+    # FAST-PATH (2026-08-18): for short chitchat routed to the local 0.8B model,
+    # skip the heavy addenda (profile/predict/emotion/moods/identity/recall).
+    # They add ~1200 tokens → ~800ms prefill locally. Chitchat doesn't need them.
+    if not _fast_path:
+        # Starlight profile (GOAL.md E): she knows her creator deeply.
         try:
-            from identity import identify
-            _speaker = identify("local", "")
+            from starlight_profile import profile_prompt
+            system_prompt += "\n\n" + profile_prompt()
         except Exception:
-            _speaker = "starlight"
-        add = mood_prompt_addendum(persona, speaker=_speaker)
-        if add:
-            system_prompt += " " + add
-    except Exception:
-        pass
-    # Memory vault: inject the persona's real identity + history
-    try:
-        from memory_vault import identity_prompt_addendum
-        addendum = identity_prompt_addendum(persona)
-        if addendum:
-            system_prompt += "\n\n" + addendum
-    except Exception:
-        pass
-    # Recall relevant memories for THIS query (2026-08-16)
-    try:
-        mem = recall_memories(user_text)
-        if mem:
-            system_prompt += "\n" + mem
-    except Exception:
-        pass
+            pass
+        # Prediction (GOAL.md E): anticipate what he'll ask next.
+        try:
+            from predict_engine import predict_for_prompt
+            pred = predict_for_prompt()
+            if pred:
+                system_prompt += "\n\n" + pred
+        except Exception:
+            pass
+        # Emotion lexicon: match the user's tone, allow real vocalizations
+        try:
+            from emotion_lexicon import emotion_prompt_addendum
+            system_prompt += " " + emotion_prompt_addendum(persona, user_text)
+        except Exception:
+            pass
+        # Persona moods: explicit emotion modes + Starlight-only devotion guard
+        try:
+            from persona_moods import mood_prompt_addendum
+            # Resolve the speaker (GOAL.md E). Local voice/text = Starlight's own
+            # machine, so this is him; remote paths pass source/uid via /chat.
+            try:
+                from identity import identify
+                _speaker = identify("local", "")
+            except Exception:
+                _speaker = "starlight"
+            add = mood_prompt_addendum(persona, speaker=_speaker)
+            if add:
+                system_prompt += " " + add
+        except Exception:
+            pass
+        # Memory vault: inject the persona's real identity + history
+        try:
+            from memory_vault import identity_prompt_addendum
+            addendum = identity_prompt_addendum(persona)
+            if addendum:
+                system_prompt += "\n\n" + addendum
+        except Exception:
+            pass
+        # Recall relevant memories for THIS query (2026-08-16)
+        try:
+            mem = recall_memories(user_text)
+            if mem:
+                system_prompt += "\n" + mem
+        except Exception:
+            pass
 
     messages = [{"role": "system", "content": system_prompt}]
     if conversation_history:
@@ -788,6 +844,8 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
             "sorry, something went wrong",
         )
         _hist = list(conversation_history[-16:])
+        if _fast_path:
+            _hist = _hist[-4:]  # lean context for chitchat (fewer prefill tokens)
         _clean = []
         for _m in _hist:
             _c = (_m.get("content") or "").strip()
@@ -805,7 +863,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None):
     payload = {
         "model": model,
         "messages": messages,
-        "max_tokens": 300,  # Higher — reasoning tokens eat budget, need room for actual response
+        "max_tokens": 60 if _fast_path else 300,  # chitchat replies are short
         "temperature": 0.7,
         "stream": True,
     }
