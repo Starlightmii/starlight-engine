@@ -522,7 +522,41 @@ CHAT = {
     "status": "",
     "response_stream": "",   # §16 streaming response view
     "last_latency": None,
+    "history": deque(maxlen=100),   # §46 persisted command history
+    "hist_idx": None,               # position while arrow-key browsing
 }
+
+HIST_FILE = os.path.expanduser("~/.config/starlight/tui_history")
+
+
+def load_history():
+    try:
+        with open(HIST_FILE) as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if line:
+                    CHAT["history"].append(line)
+    except Exception:
+        pass
+
+
+def save_history_entry(text):
+    CHAT["history"].append(text)
+    CHAT["hist_idx"] = None
+    try:
+        os.makedirs(os.path.dirname(HIST_FILE), exist_ok=True)
+        with open(HIST_FILE, "a") as f:
+            f.write(text + "\n")
+        # trim file to last 100
+        with open(HIST_FILE) as f:
+            lines = f.readlines()[-100:]
+        with open(HIST_FILE, "w") as f:
+            f.writelines(lines)
+    except Exception:
+        pass
+
+
+load_history()
 
 NOTIFY = deque(maxlen=8)  # §95 bottom notifications
 
@@ -1077,12 +1111,14 @@ def make_footer():
     t = Text()
     t.append(" Enter", style=f"bold {T['dim']}")
     t.append(" send  ", style=T["dim"])
-    t.append("/help", style=f"bold {T['dim']}")
-    t.append(" commands  ", style=T["dim"])
+    t.append("↑", style=f"bold {T['dim']}")
+    t.append(" history  ", style=T["dim"])
+    t.append("Tab", style=f"bold {T['dim']}")
+    t.append(" complete  ", style=T["dim"])
     t.append("/q", style=f"bold {T['dim']}")
     t.append(" mute  ", style=T["dim"])
-    t.append("/theme", style=f"bold {T['dim']}")
-    t.append(" look  ", style=T["dim"])
+    t.append("/doctor", style=f"bold {T['dim']}")
+    t.append(" check  ", style=T["dim"])
     t.append("Ctrl+C", style=f"bold {T['dim']}")
     t.append(" quit", style=T["dim"])
     # notification line (§95) right-aligned
@@ -1296,13 +1332,45 @@ def _input_thread():
                 time.sleep(0.05)
                 continue
             if ch == "\x1b":
-                _drain_escape(fd)
+                seq = _drain_escape(fd)
+                # §46 up/down arrows → history recall
+                if seq == "\x1b[A":  # up
+                    if CHAT["history"]:
+                        idx = CHAT["hist_idx"]
+                        if idx is None:
+                            idx = len(CHAT["history"]) - 1
+                        elif idx > 0:
+                            idx -= 1
+                        CHAT["hist_idx"] = idx
+                        CHAT["buffer"] = list(CHAT["history"])[idx]
+                elif seq == "\x1b[B":  # down
+                    if CHAT["hist_idx"] is not None:
+                        idx = CHAT["hist_idx"] + 1
+                        if idx >= len(CHAT["history"]):
+                            CHAT["hist_idx"] = None
+                            CHAT["buffer"] = ""
+                        else:
+                            CHAT["hist_idx"] = idx
+                            CHAT["buffer"] = list(CHAT["history"])[idx]
+                continue
+            if ch == "\t":
+                # §45 tab completion for slash commands
+                buf = CHAT["buffer"]
+                if buf.startswith("/"):
+                    cmds = ["/q", "/persona", "/theme", "/doctor", "/restart",
+                            "/clear", "/health", "/help"]
+                    matches = [c for c in cmds if c.startswith(buf)]
+                    if len(matches) == 1:
+                        CHAT["buffer"] = matches[0] + " "
+                    elif matches:
+                        notify("  ".join(matches), "info")
                 continue
             if ch in ("\r", "\n"):
                 text = CHAT["buffer"].strip()
                 CHAT["buffer"] = ""
                 if not text:
                     continue
+                save_history_entry(text)
                 if text.startswith("/"):
                     handle_command(text)
                 else:
