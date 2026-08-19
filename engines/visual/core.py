@@ -13,6 +13,7 @@ import time
 
 from .bus import BusAdapter
 from .canvas import BrailleCanvas, HalfBlockCanvas
+from .events import EventAdapter
 from . import hud
 from .personas import get as get_persona
 from .pixel import KittyCanvas, SixelCanvas
@@ -98,6 +99,7 @@ class VisualCore:
     def __init__(self, persona_name="moonlight"):
         self.bus = BusAdapter()
         self.persona = get_persona(persona_name)
+        self.events = EventAdapter()
         self.renderer = detect_renderer()
         self.canvas = None
         self.engine = None
@@ -105,6 +107,7 @@ class VisualCore:
         self.scene_override = None   # None = follow pipeline state
         self.show_hud = True
         self.cell_px = None          # (cell_h, cell_w) in pixels, if probed
+        self._last_ev_poll = 0.0
 
     def _fit(self, cols, rows):
         if self._size != (cols, rows):
@@ -201,6 +204,13 @@ class VisualCore:
                 cols, rows = shutil.get_terminal_size((80, 24))
                 rows -= 2  # status line + margin
                 state = self.bus.poll()
+                # event reactions (spec §19) — poll at 2 Hz, not every frame
+                now = time.time()
+                if now - self._last_ev_poll >= 0.5:
+                    self._last_ev_poll = now
+                    if self.engine:
+                        for rx in self.events.poll():
+                            self.engine.add_reaction(rx)
                 t = time.time() - t0
                 emo_name = self.engine.emotion.current if self.engine else "calm"
                 auto = "AUTO" if not self.scene_override else self.scene_override

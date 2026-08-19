@@ -50,10 +50,17 @@ class SceneEngine:
         self.persona = persona
         self.field = P.ParticleField(canvas.w, canvas.h, n=36)
         self.emotion = EmotionState("calm")
+        self.reactions = []          # transient event reactions (spec §19)
         self._boot_t0 = None
         self._last_stage = None
         self._trans_t0 = 0.0     # transition start time
         self.trans_dur = 0.6     # seconds to blend between scenes
+
+    def add_reaction(self, reaction):
+        """Queue a transient visual reaction (from EventAdapter)."""
+        self.reactions.append(reaction)
+        if len(self.reactions) > 8:   # bound the layer stack
+            self.reactions.pop(0)
 
     # ── scenes ─────────────────────────────────────────────
     def draw(self, t, state):
@@ -102,7 +109,68 @@ class SceneEngine:
         else:
             self._idle(t, state, cx, cy, base_r, emo)
 
+        # transient event reactions on top (spec §19)
+        self._draw_reactions(t, cx, cy, base_r)
+
         return cv.render()
+
+    # ── event reactions (spec §19) ─────────────────────────
+    def _draw_reactions(self, t, cx, cy, r):
+        """Draw live transient reactions; prune dead ones."""
+        cv = self.cv
+        live = []
+        for rx in self.reactions:
+            if not rx.alive:
+                continue
+            live.append(rx)
+            p = rx.progress          # 0→1
+            fade = 1.0 - p           # intensity fades out
+            if rx.kind == "burst":
+                # expanding ring burst from center
+                rr = r * 0.3 + p * r * 1.1
+                P.ring(cv, cx, cy, rr, t, dash=0.0, segments=36)
+            elif rx.kind == "ack":
+                # double pulse ring (acknowledged)
+                rr = r * 0.5 + p * r * 0.4
+                P.ring(cv, cx, cy, rr, t, dash=0.0, segments=28)
+                P.ring(cv, cx, cy, rr * 0.7, -t, dash=0.2, segments=20)
+            elif rx.kind == "deny":
+                # shrinking ring + X
+                rr = r * (1.1 - p * 0.5)
+                P.ring(cv, cx, cy, rr, t * 2, dash=0.3)
+                d = r * 0.25 * fade
+                cv.line(cx - d, cy - d, cx + d, cy + d)
+                cv.line(cx - d, cy + d, cx + d, cy - d)
+            elif rx.kind == "ripple":
+                # horizontal ripple sweep across the frame
+                x = int(p * cv.w)
+                cv.line(x, 0, x, cv.h - 1)
+                cv.line(x + 1, 0, x + 1, cv.h - 1)
+            elif rx.kind == "converge":
+                # arcs converging on center (LLM done)
+                for i in range(4):
+                    a = t * 3 + i * math.pi / 2
+                    rr = r * (1.2 - p * 0.8)
+                    P.arc(cv, cx, cy, rr, a, a + math.pi * 0.4, segments=12)
+            elif rx.kind == "rings":
+                # outward wave rings (TTS speaking)
+                for i in range(2):
+                    phase = (p + i * 0.5) % 1.0
+                    rr = r * 0.4 + phase * r
+                    P.ring(cv, cx, cy, rr, t, dash=0.0, segments=32)
+            elif rx.kind == "cross":
+                # sharp cross flash (interruption)
+                d = r * 0.6 * fade
+                cv.line(cx - d, cy, cx + d, cy)
+                cv.line(cx, cy - d, cx, cy + d)
+            elif rx.kind == "glitch":
+                # jitter segments (error)
+                import random
+                for _ in range(6):
+                    gx = random.randint(0, cv.w - 8)
+                    gy = random.randint(0, cv.h - 1)
+                    cv.line(gx, gy, gx + random.randint(3, 7), gy)
+        self.reactions = live
 
     def _idle(self, t, state, cx, cy, r, emo):
         """Calm breathing ring + slow wave."""
