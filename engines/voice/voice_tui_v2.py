@@ -96,6 +96,30 @@ def load_theme_name():
 THEME_NAME = load_theme_name()
 T = THEMES[THEME_NAME]
 
+# §51 saved layouts — persisted like the theme
+LAYOUT_FILE = os.path.expanduser("~/.config/starlight/tui_layout")
+LAYOUTS = ("default", "voice", "debug", "performance", "minimal")
+
+
+def load_layout_name():
+    try:
+        with open(LAYOUT_FILE) as f:
+            name = f.read().strip()
+        if name in LAYOUTS:
+            return name
+    except Exception:
+        pass
+    return "default"
+
+
+def save_layout_name(name):
+    try:
+        os.makedirs(os.path.dirname(LAYOUT_FILE), exist_ok=True)
+        with open(LAYOUT_FILE, "w") as f:
+            f.write(name)
+    except Exception:
+        pass
+
 # ════════════════════════════════════════════════════════════
 # §57 STATUS SYMBOLS + §78 ASCII fallback
 # ════════════════════════════════════════════════════════════
@@ -538,6 +562,19 @@ CHAT = {
     "palette_sel": 0,
     "panel_sel": 0,                 # Tab-cycled panel selection index
     "focus": None,                  # focused panel name (None = dashboard)
+    # Phase 3: §51 saved layouts + §35/§148 debug overlay + §102 turn inspector
+    "layout": load_layout_name(),
+    "debug_overlay": False,
+    "turn_sel": -1,                 # selected turn index for inspector (-1 = latest)
+}
+
+# §148/§149 render diagnostics (F12 overlay)
+DEBUG = {
+    "frames": 0,
+    "render_ms": deque(maxlen=60),
+    "fps_t0": time.time(),
+    "fps": 0.0,
+    "last_frame_ms": 0.0,
 }
 
 HIST_FILE = os.path.expanduser("~/.config/starlight/tui_history")
@@ -1131,6 +1168,8 @@ def make_footer():
     t.append(" focus  ", style=T["dim"])
     t.append("Esc", style=f"bold {T['dim']}")
     t.append(" back  ", style=T["dim"])
+    t.append("F12", style=f"bold {T['dim']}")
+    t.append(" debug  ", style=T["dim"])
     t.append("↑", style=f"bold {T['dim']}")
     t.append(" history  ", style=T["dim"])
     t.append("/help", style=f"bold {T['dim']}")
@@ -1165,6 +1204,14 @@ PALETTE_COMMANDS = [
     ("health report", "SYSTEM", lambda: handle_command("/health")),
     ("doctor — self-diagnostic", "SYSTEM", lambda: handle_command("/doctor")),
     ("session summary", "SYSTEM", lambda: handle_command("/summary")),
+    ("turn inspector", "DEBUG", lambda: _set_focus("turn")),
+    ("session timeline", "DEBUG", lambda: _set_focus("timeline")),
+    ("layout → default", "UI", lambda: handle_command("/layout default")),
+    ("layout → voice", "UI", lambda: handle_command("/layout voice")),
+    ("layout → debug", "UI", lambda: handle_command("/layout debug")),
+    ("layout → performance", "UI", lambda: handle_command("/layout performance")),
+    ("layout → minimal", "UI", lambda: handle_command("/layout minimal")),
+    ("toggle debug overlay (F12)", "DEBUG", lambda: _toggle_debug()),
     ("focus GPU panel", "UI", lambda: _set_focus("gpu")),
     ("focus ASR panel", "UI", lambda: _set_focus("asr")),
     ("focus conversation", "UI", lambda: _set_focus("resp")),
@@ -1193,14 +1240,22 @@ FOCUS_PANELS = {
     "wake": ("WAKE", make_wake_panel),
     "tts": ("TTS", make_tts_panel),
     "sess": ("SESSION", make_memory_panel),
+    "turn": ("TURN INSPECTOR", lambda: make_turn_inspector()),
+    "timeline": ("SESSION TIMELINE", lambda: make_session_timeline()),
 }
-FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake", "tts", "sess"]
+FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
+               "tts", "sess", "turn", "timeline"]
 
 
 def _set_focus(name):
     CHAT["focus"] = name
     if name:
         notify(f"focus → {FOCUS_PANELS[name][0].lower()}", "info")
+
+
+def _toggle_debug():
+    CHAT["debug_overlay"] = not CHAT["debug_overlay"]
+    notify(f"debug overlay {'ON' if CHAT['debug_overlay'] else 'off'}", "info")
 
 
 def _fuzzy_match(query, label):
@@ -1287,11 +1342,110 @@ def make_summary():
                  width=44, padding=(0, 1))
 
 
+# ── Phase 3: §102 TURN INSPECTOR + §101 SESSION TIMELINE ──
+
+STAGE_ORDER = ["asr_ms", "llm_ttft_ms", "tts_first_sentence_ms",
+               "first_audio_out_ms"]
+STAGE_LABEL = {"asr_ms": "ASR", "llm_ttft_ms": "LLM TTFT",
+               "tts_first_sentence_ms": "TTS 1st", "first_audio_out_ms": "AUDIO OUT"}
+
+
+def _turns():
+    return STATE.perf.get("turns") or []
+
+
+def make_turn_inspector():
+    """§102/§103 turn inspector — per-stage latency map for one turn."""
+    turns = _turns()
+    if not turns:
+        return Panel(Text("no voice turns yet", style=T["dim"]),
+                     title=f"[bold {T['accent']}]TURN INSPECTOR[/]",
+                     border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+    idx = CHAT["turn_sel"] if 0 <= CHAT["turn_sel"] < len(turns) else len(turns) - 1
+    turn = turns[idx]
+    stages = turn.get("stage_ms") or {}
+    total = turn.get("total_ms") or 0
+    rows = [Text.assemble(
+        Text(f"TURN #{idx + 1}/{len(turns)}", style=f"bold {T['accent']}"),
+        Text(f"   total {fmt_ms(total)}", style=T["text"]))]
+    tx = (turn.get("transcript") or "").strip()
+    if tx:
+        if CHAT["privacy"]:
+            tx = "[REDACTED]"
+        rows.append(Text(f'"{tx[:60]}"', style=T["dim"]))
+    rows.append(Text(""))
+    # §7 stage latency map with tiny bars
+    max_ms = max((stages.get(s, 0) for s in STAGE_ORDER), default=1) or 1
+    for s in STAGE_ORDER:
+        ms = stages.get(s)
+        if ms is None:
+            continue
+        bar_len = int(20 * ms / max_ms)
+        rows.append(Text.assemble(
+            Text(f"{STAGE_LABEL[s]:<10}", style=T["dim"]),
+            Text(BAR_FULL * max(1, bar_len), style=T["accent"]),
+            Text(f" {fmt_ms(ms)}", style=T["text"])))
+    if total:
+        rows.append(Text.assemble(
+            Text(f"{'TOTAL':<10}", style=f"bold {T['text']}"),
+            Text(f" {fmt_ms(total)}", style=f"bold {T['accent']}")))
+    rows.append(Text(""))
+    rows.append(Text("↑↓ select turn · Esc back", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]TURN INSPECTOR[/]",
+                 border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_session_timeline():
+    """§101 session timeline — recent turns as a compact event list."""
+    turns = _turns()
+    rows = []
+    if not turns:
+        rows.append(Text("no turns yet", style=T["dim"]))
+    for i, turn in enumerate(turns[-12:]):
+        stages = turn.get("stage_ms") or {}
+        total = turn.get("total_ms") or 0
+        ts = turn.get("ts") or 0
+        when = time.strftime("%H:%M:%S", time.localtime(ts)) if ts else "--:--:--"
+        # dominant stage = bottleneck marker (§7)
+        worst = max(stages, key=lambda s: stages.get(s, 0), default=None)
+        mark = f" ▲{STAGE_LABEL.get(worst, '?')}" if worst and total > 2500 else ""
+        tx = (turn.get("transcript") or "")[:24]
+        if CHAT["privacy"]:
+            tx = "[REDACTED]"
+        rows.append(Text.assemble(
+            Text(f"{when} ", style=T["dim"]),
+            Text(f"#{i + 1} ", style=T["dim"]),
+            Text(tx or "(no transcript)", style=T["text"]),
+            Text(f"  {fmt_ms(total)}", style=T["accent"]),
+            Text(mark, style=T["warning"])))
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]SESSION TIMELINE[/]",
+                 border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+
+
+def make_debug_overlay():
+    """§35/§148/§149 live diagnostic overlay — FPS, render time, state."""
+    r = DEBUG["render_ms"]
+    avg = sum(r) / len(r) if r else 0
+    rows = [
+        kv("FPS", f"{DEBUG['fps']:.1f}"),
+        kv("Render", f"{DEBUG['last_frame_ms']:.1f}ms (avg {avg:.1f})"),
+        kv("Frames", DEBUG["frames"]),
+        kv("Layout", CHAT["layout"]),
+        kv("Focus", CHAT["focus"] or "—"),
+        kv("Palette", "open" if CHAT["palette_open"] else "closed"),
+        kv("Privacy", "ON" if CHAT["privacy"] else "off"),
+        kv("Turns", STATE.turns),
+        kv("Chat log", len(CHAT["log"])),
+    ]
+    return Panel(Group(*rows), title=f"[bold {T['warning']}]DEBUG[/]",
+                 border_style=T["warning"], box=box.ROUNDED, width=30, padding=(0, 1))
+
+
 # ════════════════════════════════════════════════════════════
 # §39 RESPONSIVE LAYOUT + §200 screen assembly
 # ════════════════════════════════════════════════════════════
 
-def build_dashboard(console):
+def _build_base(console):
     width, height = console.size
     mode = STATE.mode
 
@@ -1358,28 +1512,103 @@ def build_dashboard(console):
     else:
         lr, cr, rr = 10, 13, 11   # normal
 
+    lo = CHAT["layout"]
     layout["body"].split_row(
         Layout(name="left", ratio=lr),
         Layout(name="center", ratio=cr),
         Layout(name="right", ratio=rr),
     )
-    layout["left"].split_column(
-        Layout(make_gpu_panel(), name="gpu"),
-        Layout(make_latency_stats(), name="lat", size=7),
-        Layout(make_services_panel(), name="svc", size=8),
-        Layout(make_system_left(), name="sys", size=10),
-        Layout(make_memory_panel(), name="sess", size=11),
-    )
-    layout["center"].split_column(
-        Layout(make_live_asr(), name="asr", size=9),
-        Layout(make_wake_panel(), name="wake", size=7),
-        Layout(make_response_panel(), name="resp"),
-    )
-    layout["right"].split_column(
-        Layout(make_tts_panel(), name="tts", size=8),
-        Layout(make_activity_panel(), name="act"),
-    )
+    if lo == "voice":
+        # §51 VOICE — large voice/ASR, compact GPU + logs
+        layout["left"].split_column(
+            Layout(make_live_asr(), name="asr"),
+            Layout(make_wake_panel(), name="wake", size=7),
+            Layout(make_tts_panel(), name="tts", size=8),
+        )
+        layout["center"].split_column(
+            Layout(make_response_panel(), name="resp"),
+            Layout(make_latency_stats(), name="lat", size=7),
+        )
+        layout["right"].split_column(
+            Layout(make_gpu_panel(), name="gpu", size=9),
+            Layout(make_activity_panel(), name="act"),
+        )
+    elif lo == "debug":
+        # §51 DEBUG — large logs, event bus, latency, turn inspector
+        layout["left"].split_column(
+            Layout(make_turn_inspector(), name="turn"),
+            Layout(make_latency_stats(), name="lat", size=7),
+        )
+        layout["center"].split_column(
+            Layout(make_session_timeline(), name="timeline"),
+            Layout(make_activity_panel(), name="act"),
+        )
+        layout["right"].split_column(
+            Layout(make_services_panel(), name="svc", size=8),
+            Layout(make_gpu_panel(), name="gpu"),
+        )
+    elif lo == "performance":
+        # §51 PERFORMANCE — GPU, VRAM, CPU, RAM, timing, graphs
+        layout["left"].split_column(
+            Layout(make_gpu_panel(), name="gpu"),
+            Layout(make_system_left(), name="sys"),
+        )
+        layout["center"].split_column(
+            Layout(make_latency_stats(), name="lat", size=7),
+            Layout(make_turn_inspector(), name="turn"),
+        )
+        layout["right"].split_column(
+            Layout(make_tts_panel(), name="tts", size=8),
+            Layout(make_session_timeline(), name="timeline"),
+        )
+    elif lo == "minimal":
+        # §51 MINIMAL — pipeline + conversation + health only
+        layout["left"].split_column(
+            Layout(make_system_left(), name="sys"),
+            Layout(make_services_panel(), name="svc", size=8),
+        )
+        layout["center"].split_column(
+            Layout(make_live_asr(), name="asr", size=9),
+            Layout(make_response_panel(), name="resp"),
+        )
+        layout["right"].split_column(
+            Layout(make_activity_panel(), name="act"),
+        )
+    else:
+        # DEFAULT (§200)
+        layout["left"].split_column(
+            Layout(make_gpu_panel(), name="gpu"),
+            Layout(make_latency_stats(), name="lat", size=7),
+            Layout(make_services_panel(), name="svc", size=8),
+            Layout(make_system_left(), name="sys", size=10),
+            Layout(make_memory_panel(), name="sess", size=11),
+        )
+        layout["center"].split_column(
+            Layout(make_live_asr(), name="asr", size=9),
+            Layout(make_wake_panel(), name="wake", size=7),
+            Layout(make_response_panel(), name="resp"),
+        )
+        layout["right"].split_column(
+            Layout(make_tts_panel(), name="tts", size=8),
+            Layout(make_activity_panel(), name="act"),
+        )
     return layout
+
+
+def build_dashboard(console):
+    """Assemble the frame; §35/§148 F12 debug overlay docks on the right."""
+    base = _build_base(console)
+    if not CHAT["debug_overlay"]:
+        return base
+    width, _h = console.size
+    if width < 110:
+        return base  # too narrow to dock — skip overlay
+    root = Layout()
+    root.split_row(
+        Layout(base, name="main"),
+        Layout(make_debug_overlay(), name="dbg", size=32),
+    )
+    return root
 
 
 # ════════════════════════════════════════════════════════════
@@ -1387,8 +1616,9 @@ def build_dashboard(console):
 # ════════════════════════════════════════════════════════════
 
 HELP_TEXT = ("commands: /q mute · /persona moonlight|zero_two · /theme "
-             + "|".join(THEMES) + " · /doctor · /summary · /restart <svc> · "
-             "/export · /bugreport · /clear · /health · /help · Ctrl+P palette")
+             + "|".join(THEMES) + " · /layout " + "|".join(LAYOUTS)
+             + " · /doctor · /summary · /restart <svc> · "
+             "/export · /bugreport · /clear · /health · /help · Ctrl+P palette · F12 debug")
 
 
 def run_doctor():
@@ -1523,6 +1753,15 @@ def handle_command(text):
         else:
             notify(f"unknown theme '{name}' — try: {', '.join(THEMES)}", "warn")
         return True
+    if cmd == "layout":
+        name = arg or "default"
+        if name in LAYOUTS:
+            CHAT["layout"] = name
+            save_layout_name(name)
+            notify(f"layout → {name}", "ok")
+        else:
+            notify(f"unknown layout '{name}' — try: {', '.join(LAYOUTS)}", "warn")
+        return True
     if cmd == "clear":
         CHAT["log"].clear()
         NOTIFY.clear()
@@ -1646,6 +1885,9 @@ def _input_thread():
                     if CHAT["focus"]:
                         CHAT["focus"] = None
                     continue
+                if seq == "\x1b[24~":        # F12 → §35/§148 debug overlay
+                    _toggle_debug()
+                    continue
                 # §46 up/down arrows → history recall
                 if seq == "\x1b[A":  # up
                     if CHAT["history"]:
@@ -1681,9 +1923,9 @@ def _input_thread():
                     _set_focus(nxt)
                     continue
                 if buf.startswith("/"):
-                    cmds = ["/q", "/privacy", "/persona", "/theme", "/doctor",
-                            "/summary", "/restart", "/export", "/bugreport",
-                            "/clear", "/health", "/help"]
+                    cmds = ["/q", "/privacy", "/persona", "/theme", "/layout",
+                            "/doctor", "/summary", "/restart", "/export",
+                            "/bugreport", "/clear", "/health", "/help"]
                     matches = [c for c in cmds if c.startswith(buf)]
                     if len(matches) == 1:
                         CHAT["buffer"] = matches[0] + " "
@@ -1768,7 +2010,17 @@ def main():
                   refresh_per_second=7, screen=True) as live:
             while True:
                 time.sleep(0.15)
+                t0 = time.time()
                 live.update(build_dashboard(console))
+                dt = (time.time() - t0) * 1000
+                DEBUG["frames"] += 1
+                DEBUG["last_frame_ms"] = dt
+                DEBUG["render_ms"].append(dt)
+                now = time.time()
+                if now - DEBUG["fps_t0"] >= 2.0:
+                    DEBUG["fps"] = DEBUG["frames"] / (now - DEBUG["fps_t0"])
+                    DEBUG["frames"] = 0
+                    DEBUG["fps_t0"] = now
     except KeyboardInterrupt:
         console.print(f"\n  [{T['primary']}]★ Dashboard closed. Voice loop still running.[/]")
 
