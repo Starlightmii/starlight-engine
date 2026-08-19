@@ -22,7 +22,7 @@ class VisualState:
 
     __slots__ = ("mode", "stage", "energy", "speaking", "listening",
                  "thinking", "rms", "wake_score", "vram_pct", "gpu_util",
-                 "ram_pct", "health", "persona", "active", "tool", "ts")
+                 "ram_pct", "health", "persona", "active", "tool", "mood", "ts")
 
     def __init__(self):
         self.mode = "both"
@@ -43,6 +43,8 @@ class VisualState:
                        "TTS": False, "GPU": False, "NET": False}
         # tool execution state (spec §18) — dict or None
         self.tool = None
+        # persona mood (persona_moods.py) — drives visual emotion (wave 5)
+        self.mood = "calm"
         self.ts = time.time()
 
 
@@ -105,6 +107,19 @@ class BusAdapter:
                 s.tool = ts_state
                 if ts_state.get("status") == "running":
                     s.stage = "TOOL"
+        except Exception:
+            pass
+        # persona mood (wave 5) — her actual mood drives visual emotion
+        try:
+            with open("/tmp/starlight_mood.json") as f:
+                moods = json.load(f)
+            m = moods.get(s.persona, {})
+            mood = m.get("mood", "calm")
+            turns = m.get("turns_left", 0)
+            set_at = m.get("set_at", 0)
+            # same decay rules as persona_moods.get_mood
+            if mood != "calm" and turns > 0 and (time.time() - set_at) <= 20 * 60:
+                s.mood = mood
         except Exception:
             pass
         # mode

@@ -64,8 +64,8 @@ class SceneEngine:
         if stage not in SCENES:
             stage = "IDLE"
 
-        # emotion follows pipeline state (or stays pinned)
-        self.emotion.follow(stage)
+        # emotion follows pipeline state + persona mood (or stays pinned)
+        self.emotion.follow(stage, getattr(state, "mood", None))
         emo = self.emotion.params()
 
         # scene transition tracking

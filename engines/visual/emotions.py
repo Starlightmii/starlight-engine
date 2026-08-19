@@ -44,6 +44,20 @@ STAGE_EMOTION = {
     "TOOL": "focused",
 }
 
+# persona mood (persona_moods.py, 8 moods) → visual emotion (wave 5).
+# Her ACTUAL mood overrides the stage-derived emotion — when she's flirty
+# or angry, the whole environment shows it, not just her words.
+MOOD_EMOTION = {
+    "calm": "calm",
+    "happy": "happy",
+    "funny": "excited",
+    "romantic": "calm",      # tender → slow, soft, intimate
+    "flirty": "excited",     # playful energy
+    "angry": "alert",        # sharp, fast, high contrast
+    "rude": "alert",
+    "sad": "sad",
+}
+
 
 class EmotionState:
     """Current emotion with smooth blending between parameter sets."""
@@ -71,10 +85,19 @@ class EmotionState:
             self._t0 = time.time()
             self.current = target
 
-    def follow(self, stage):
-        """Auto-derive emotion from pipeline stage."""
+    def follow(self, stage, mood=None):
+        """Auto-derive emotion from pipeline stage + persona mood.
+
+        Priority: pinned manual > persona mood (non-calm) > stage default.
+        ERROR stage always wins over mood (failures must be visible).
+        """
         if self.auto:
-            self.set(STAGE_EMOTION.get(stage, "calm"))
+            if stage == "ERROR":
+                self.set("alert")
+            elif mood and mood != "calm" and mood in MOOD_EMOTION:
+                self.set(MOOD_EMOTION[mood])
+            else:
+                self.set(STAGE_EMOTION.get(stage, "calm"))
 
     def params(self):
         """Blended parameter dict for the current moment."""

@@ -116,7 +116,8 @@ class VisualCore:
                 # HUD text labels (geometry drawn in hud.py)
                 emo_name = self.engine.emotion.current if self.engine else "calm"
                 if self.show_hud and lines:
-                    lbl = f" {state.stage} · {self.persona.name} · {emo_name}"
+                    mood_tag = f" · {state.mood}" if state.mood != "calm" else ""
+                    lbl = f" {state.stage} · {self.persona.name}{mood_tag} · {emo_name}"
                     lines[0] = (lbl + lines[0][len(lbl):]) if len(lines[0]) > len(lbl) else lines[0]
                     g = f"GPU {state.gpu_util:.0f}%  VRAM {state.vram_pct:.0f}%  RAM {state.ram_pct:.0f}%"
                     if len(lines[0]) > len(g) + 1:
