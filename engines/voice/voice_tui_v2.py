@@ -736,6 +736,41 @@ def save_macros():
 load_macros()
 
 
+# §191 config validation — check persisted TUI config files at startup
+CONFIG_STATUS = []  # [(name, ok, detail)]
+
+
+def validate_config():
+    global CONFIG_STATUS
+    CONFIG_STATUS = []
+    checks = [
+        ("theme", THEME_FILE, lambda v: v in THEMES, f"one of {len(THEMES)} themes"),
+        ("layout", os.path.expanduser("~/.config/starlight/tui_layout"),
+         lambda v: v in LAYOUTS, f"one of {len(LAYOUTS)} layouts"),
+        ("ui", os.path.expanduser("~/.config/starlight/tui_ui.json"),
+         lambda v: isinstance(v, dict), "JSON object"),
+        ("macros", MACRO_FILE, lambda v: isinstance(v, dict), "JSON object"),
+    ]
+    for name, path, valid, hint in checks:
+        if not os.path.exists(path):
+            CONFIG_STATUS.append((name, True, "default (no file)"))
+            continue
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+            val = json.loads(raw) if path.endswith(".json") else raw
+            if valid(val):
+                CONFIG_STATUS.append((name, True, "valid"))
+            else:
+                CONFIG_STATUS.append((name, False, f"invalid — expected {hint}"))
+        except Exception as e:
+            CONFIG_STATUS.append((name, False, f"parse error: {str(e)[:30]}"))
+    return CONFIG_STATUS
+
+
+validate_config()
+
+
 load_history()
 
 NOTIFY = deque(maxlen=8)  # §95 bottom notifications
@@ -1817,6 +1852,28 @@ def make_toast_panel():
                  padding=panel_pad())
 
 
+def make_theme_preview():
+    """§194 theme preview — every theme's palette rendered live, no switching."""
+    rows = []
+    keys = ("primary", "accent", "info", "warning", "error", "system", "voice")
+    for tn, th in THEMES.items():
+        cur = " ◀ current" if tn == THEME_NAME else ""
+        rows.append(Text.assemble(
+            Text(f" {tn}", style=f"bold {th.get('primary', 'white')}"),
+            Text(cur, style=T["dim"])))
+        swatches = []
+        for k in keys:
+            col = th.get(k)
+            if col:
+                swatches.append(Text(f" ██ {k} ", style=col))
+        rows.append(Text.assemble(*swatches) if swatches else Text("  —"))
+        rows.append(Text(""))
+    rows.append(Text(" /theme <name> to apply · Esc to close", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]THEMES[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
 # ════════════════════════════════════════════════════════════
 # PHASE 4 — §188 F11 snapshot · §105 /record · §104 /replay · §190 regression
 # ════════════════════════════════════════════════════════════
@@ -2444,6 +2501,11 @@ def handle_command(text):
         return True
     if cmd == "theme":
         name = arg or "moonlight"
+        if name == "preview":
+            # §194 theme preview — focused panel showing every palette, no switch
+            CHAT["focus"] = "themeprev"
+            FOCUS_PANELS["themeprev"] = ("THEME PREVIEW", make_theme_preview)
+            return True
         if name in THEMES:
             global T, THEME_NAME
             THEME_NAME = name
@@ -2521,6 +2583,16 @@ def handle_command(text):
         level, reasons = STATE.health()
         notify(f"health: {level} {'; '.join(reasons)[:60]}",
                "ok" if level == "NOMINAL" else "warn")
+        return True
+    if cmd == "config":
+        # §191 config validation — show persisted-config status
+        validate_config()
+        for name, ok, detail in CONFIG_STATUS:
+            notify(f"  {name}: {'✓' if ok else '✕'} {detail}",
+                   "ok" if ok else "error")
+        bad = sum(1 for _, ok, _ in CONFIG_STATUS if not ok)
+        notify(f"config: {'✓ all valid' if not bad else f'▲ {bad} error(s)'}",
+               "ok" if not bad else "warn")
         return True
     if cmd == "doctor":
         run_doctor()
