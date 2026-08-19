@@ -532,6 +532,12 @@ CHAT = {
     "history": deque(maxlen=100),   # §46 persisted command history
     "hist_idx": None,               # position while arrow-key browsing
     "privacy": False,               # §80 privacy mode — mask transcript text
+    # Phase 2: §43 command palette + §36/§37 focus mode
+    "palette_open": False,
+    "palette_query": "",
+    "palette_sel": 0,
+    "panel_sel": 0,                 # Tab-cycled panel selection index
+    "focus": None,                  # focused panel name (None = dashboard)
 }
 
 HIST_FILE = os.path.expanduser("~/.config/starlight/tui_history")
@@ -1119,16 +1125,16 @@ def make_input():
 
 def make_footer():
     t = Text()
-    t.append(" Enter", style=f"bold {T['dim']}")
-    t.append(" send  ", style=T["dim"])
+    t.append(" Ctrl+P", style=f"bold {T['dim']}")
+    t.append(" commands  ", style=T["dim"])
+    t.append("Tab", style=f"bold {T['dim']}")
+    t.append(" focus  ", style=T["dim"])
+    t.append("Esc", style=f"bold {T['dim']}")
+    t.append(" back  ", style=T["dim"])
     t.append("↑", style=f"bold {T['dim']}")
     t.append(" history  ", style=T["dim"])
-    t.append("Tab", style=f"bold {T['dim']}")
-    t.append(" complete  ", style=T["dim"])
-    t.append("/q", style=f"bold {T['dim']}")
-    t.append(" mute  ", style=T["dim"])
-    t.append("/doctor", style=f"bold {T['dim']}")
-    t.append(" check  ", style=T["dim"])
+    t.append("/help", style=f"bold {T['dim']}")
+    t.append(" more  ", style=T["dim"])
     t.append("Ctrl+C", style=f"bold {T['dim']}")
     t.append(" quit", style=T["dim"])
     # notification line (§95) right-aligned
@@ -1142,12 +1148,183 @@ def make_footer():
 
 
 # ════════════════════════════════════════════════════════════
+# Phase 2 — §43 COMMAND PALETTE + §36/§37 FOCUS MODE + §64 SUMMARY
+# ════════════════════════════════════════════════════════════
+
+# §152 command groups keep the palette organized
+PALETTE_COMMANDS = [
+    # (label, group, action)
+    ("mute / unmute mic", "VOICE", lambda: handle_command("/q")),
+    ("persona → moonlight", "VOICE", lambda: handle_command("/persona moonlight")),
+    ("persona → zero_two", "VOICE", lambda: handle_command("/persona zero_two")),
+    ("privacy mode toggle", "VOICE", lambda: handle_command("/privacy")),
+    ("restart voice loop", "SERVICES", lambda: handle_command("/restart voice")),
+    ("restart asr", "SERVICES", lambda: handle_command("/restart asr")),
+    ("restart tts", "SERVICES", lambda: handle_command("/restart tts")),
+    ("restart llm", "SERVICES", lambda: handle_command("/restart llm")),
+    ("health report", "SYSTEM", lambda: handle_command("/health")),
+    ("doctor — self-diagnostic", "SYSTEM", lambda: handle_command("/doctor")),
+    ("session summary", "SYSTEM", lambda: handle_command("/summary")),
+    ("focus GPU panel", "UI", lambda: _set_focus("gpu")),
+    ("focus ASR panel", "UI", lambda: _set_focus("asr")),
+    ("focus conversation", "UI", lambda: _set_focus("resp")),
+    ("focus activity", "UI", lambda: _set_focus("act")),
+    ("focus services", "UI", lambda: _set_focus("svc")),
+    ("return to dashboard", "UI", lambda: _set_focus(None)),
+    ("theme → moonlight", "UI", lambda: handle_command("/theme moonlight")),
+    ("theme → jarvis", "UI", lambda: handle_command("/theme jarvis")),
+    ("theme → ultron", "UI", lambda: handle_command("/theme ultron")),
+    ("theme → amber", "UI", lambda: handle_command("/theme amber")),
+    ("theme → mono", "UI", lambda: handle_command("/theme mono")),
+    ("export session report", "DEBUG", lambda: handle_command("/export")),
+    ("bug report bundle", "DEBUG", lambda: handle_command("/bugreport")),
+    ("clear chat + events", "UI", lambda: handle_command("/clear")),
+]
+
+# §36/§37 focusable panels → builder functions
+FOCUS_PANELS = {
+    "gpu": ("GPU MONITOR", make_gpu_panel),
+    "asr": ("LIVE ASR", make_live_asr),
+    "resp": ("CONVERSATION", make_response_panel),
+    "act": ("ACTIVITY", make_activity_panel),
+    "svc": ("SERVICES", make_services_panel),
+    "sys": ("SYSTEM", make_system_left),
+    "lat": ("LATENCY", make_latency_stats),
+    "wake": ("WAKE", make_wake_panel),
+    "tts": ("TTS", make_tts_panel),
+    "sess": ("SESSION", make_memory_panel),
+}
+FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake", "tts", "sess"]
+
+
+def _set_focus(name):
+    CHAT["focus"] = name
+    if name:
+        notify(f"focus → {FOCUS_PANELS[name][0].lower()}", "info")
+
+
+def _fuzzy_match(query, label):
+    """§153 fuzzy: 'rst a' matches 'restart asr' (subsequence, order kept)."""
+    q = query.lower().replace(" ", "")
+    if not q:
+        return True
+    it = iter(label.lower())
+    return all(ch in it for ch in q)
+
+
+def palette_results():
+    q = CHAT["palette_query"]
+    return [(lbl, grp, act) for lbl, grp, act in PALETTE_COMMANDS
+            if _fuzzy_match(q, lbl + " " + grp)]
+
+
+def make_palette(width):
+    """§43 command palette overlay — fuzzy search over grouped commands."""
+    res = palette_results()
+    sel = min(CHAT["palette_sel"], max(0, len(res) - 1))
+    rows = [Text.assemble(
+        Text(" ❯ ", style=f"bold {T['accent']}"),
+        Text(CHAT["palette_query"] or "type to search…",
+             style=T["text"] if CHAT["palette_query"] else T["dim"]))]
+    rows.append(Text("─" * min(40, width - 4), style=T["border"]))
+    shown = 0
+    for i, (lbl, grp, _act) in enumerate(res):
+        if shown >= 12:
+            rows.append(Text(f"   … {len(res) - 12} more", style=T["dim"]))
+            break
+        marker = "▸ " if i == sel else "  "
+        rows.append(Text.assemble(
+            Text(marker, style=f"bold {T['accent']}" if i == sel else T["dim"]),
+            Text(lbl, style=f"bold {T['text']}" if i == sel else T["text"]),
+            Text(f"  {grp}", style=T["dim"])))
+        shown += 1
+    if not res:
+        rows.append(Text("   no matches", style=T["dim"]))
+    rows.append(Text("─" * min(40, width - 4), style=T["border"]))
+    rows.append(Text(" ↑↓ select · Enter run · Esc close", style=T["dim"]))
+    w = min(52, width - 6)
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]COMMAND PALETTE[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 width=w, padding=(0, 1))
+
+
+def make_focus_view(width, height):
+    """§36/§37 focused fullscreen widget for the selected panel."""
+    name = CHAT["focus"]
+    if name not in FOCUS_PANELS:
+        return None
+    title, builder = FOCUS_PANELS[name]
+    body = builder()
+    rows = [body, Text("")]
+    rows.append(Text.assemble(
+        Text(" Esc", style=f"bold {T['dim']}"),
+        Text(" back to dashboard   ", style=T["dim"]),
+        Text("Tab", style=f"bold {T['dim']}"),
+        Text(" next panel", style=T["dim"])))
+    return Panel(Group(*rows),
+                 title=f"[bold {T['accent']}]◉ {title}[/]",
+                 subtitle=f"[{T['dim']}]focused — Esc to return[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=(1, 2))
+
+
+def make_summary():
+    """§64 session summary — turns, latency, wake, errors, tokens."""
+    avg = STATE.lat_sum / STATE.turns if STATE.turns else None
+    p50 = percentile(list(STATE.h_latency), 50)
+    p95 = percentile(list(STATE.h_latency), 95)
+    rows = [
+        kv("Turns", STATE.turns),
+        kv("Avg latency", f"{avg:.2f}s" if avg else "N/A"),
+        kv("P50 / P95", f"{fmt_ms(p50)} / {fmt_ms(p95)}" if p50 else "N/A"),
+        kv("Wake detections", STATE.wake_count),
+        kv("Interrupts", STATE.interrupts),
+        kv("Errors", STATE.errors, vstyle=T["error"] if STATE.errors else T["accent"]),
+        kv("Uptime", f"{(time.time()-STATE.started)/60:.0f}m"),
+    ]
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]SESSION SUMMARY[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 width=44, padding=(0, 1))
+
+
+# ════════════════════════════════════════════════════════════
 # §39 RESPONSIVE LAYOUT + §200 screen assembly
 # ════════════════════════════════════════════════════════════
 
 def build_dashboard(console):
     width, height = console.size
     mode = STATE.mode
+
+    # §36/§37 FOCUS MODE — one widget fullscreen, Esc returns
+    if CHAT["focus"]:
+        view = make_focus_view(width, height)
+        if view:
+            layout = Layout()
+            layout.split_column(
+                Layout(make_topbar(width), name="top", size=3),
+                Layout(view, name="focus"),
+                Layout(make_input(), name="input", size=1),
+                Layout(make_footer(), name="footer", size=1),
+            )
+            return layout
+        CHAT["focus"] = None  # invalid panel — fall through
+
+    # §43 COMMAND PALETTE — centered overlay replaces the body
+    if CHAT["palette_open"]:
+        layout = Layout()
+        layout.split_column(
+            Layout(make_topbar(width), name="top", size=3),
+            Layout(name="pal"),
+            Layout(make_input(), name="input", size=1),
+            Layout(make_footer(), name="footer", size=1),
+        )
+        layout["pal"].split_row(
+            Layout(name="l"),
+            Layout(Align.center(make_palette(width), vertical="middle"),
+                   name="center", ratio=2),
+            Layout(name="r"),
+        )
+        return layout
 
     layout = Layout()
     if width < 100:
@@ -1210,8 +1387,8 @@ def build_dashboard(console):
 # ════════════════════════════════════════════════════════════
 
 HELP_TEXT = ("commands: /q mute · /persona moonlight|zero_two · /theme "
-             + "|".join(THEMES) + " · /doctor · /restart <svc> · /export · "
-             "/bugreport · /clear · /health · /help")
+             + "|".join(THEMES) + " · /doctor · /summary · /restart <svc> · "
+             "/export · /bugreport · /clear · /health · /help · Ctrl+P palette")
 
 
 def run_doctor():
@@ -1358,6 +1535,11 @@ def handle_command(text):
     if cmd == "doctor":
         run_doctor()
         return True
+    if cmd == "summary":
+        # §64 session summary — shown as focused panel
+        CHAT["focus"] = "summary"
+        FOCUS_PANELS["summary"] = ("SESSION SUMMARY", make_summary)
+        return True
     if cmd == "restart":
         restart_service(arg)
         return True
@@ -1412,8 +1594,58 @@ def _input_thread():
             if not ch:
                 time.sleep(0.05)
                 continue
+
+            # ── §43 COMMAND PALETTE MODE ──────────────────
+            if CHAT["palette_open"]:
+                if ch == "\x1b":
+                    seq = _drain_escape(fd)
+                    if seq == "\x1b[A":      # up
+                        CHAT["palette_sel"] = max(0, CHAT["palette_sel"] - 1)
+                    elif seq == "\x1b[B":    # down
+                        CHAT["palette_sel"] = min(len(palette_results()) - 1,
+                                                  CHAT["palette_sel"] + 1)
+                    elif seq == "\x1b":      # bare Esc → close
+                        CHAT["palette_open"] = False
+                        CHAT["palette_query"] = ""
+                        CHAT["palette_sel"] = 0
+                    continue
+                if ch in ("\r", "\n"):       # run selected
+                    res = palette_results()
+                    if res:
+                        sel = min(CHAT["palette_sel"], len(res) - 1)
+                        _lbl, _grp, act = res[sel]
+                        CHAT["palette_open"] = False
+                        CHAT["palette_query"] = ""
+                        CHAT["palette_sel"] = 0
+                        act()
+                    continue
+                if ch == "\x7f" or ch == "\x08":   # backspace
+                    CHAT["palette_query"] = CHAT["palette_query"][:-1]
+                    CHAT["palette_sel"] = 0
+                    continue
+                if ch == "\x10":             # Ctrl+P toggles off
+                    CHAT["palette_open"] = False
+                    CHAT["palette_query"] = ""
+                    continue
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch.isprintable():
+                    CHAT["palette_query"] += ch
+                    CHAT["palette_sel"] = 0
+                continue
+
+            # ── NORMAL MODE ───────────────────────────────
+            if ch == "\x10":                 # Ctrl+P → open palette
+                CHAT["palette_open"] = True
+                CHAT["palette_query"] = ""
+                CHAT["palette_sel"] = 0
+                continue
             if ch == "\x1b":
                 seq = _drain_escape(fd)
+                if seq == "\x1b":            # bare Esc → exit focus mode
+                    if CHAT["focus"]:
+                        CHAT["focus"] = None
+                    continue
                 # §46 up/down arrows → history recall
                 if seq == "\x1b[A":  # up
                     if CHAT["history"]:
@@ -1435,12 +1667,23 @@ def _input_thread():
                             CHAT["buffer"] = list(CHAT["history"])[idx]
                 continue
             if ch == "\t":
-                # §45 tab completion for slash commands
+                # §37 Tab cycles focus panels (when input buffer empty);
+                # otherwise §45 tab completion for slash commands
                 buf = CHAT["buffer"]
+                if not buf:
+                    cur = CHAT["focus"]
+                    order = FOCUS_ORDER
+                    if cur in order:
+                        nxt = order[(order.index(cur) + 1) % len(order)]
+                    else:
+                        nxt = order[CHAT["panel_sel"] % len(order)]
+                        CHAT["panel_sel"] += 1
+                    _set_focus(nxt)
+                    continue
                 if buf.startswith("/"):
                     cmds = ["/q", "/privacy", "/persona", "/theme", "/doctor",
-                            "/restart", "/export", "/bugreport", "/clear",
-                            "/health", "/help"]
+                            "/summary", "/restart", "/export", "/bugreport",
+                            "/clear", "/health", "/help"]
                     matches = [c for c in cmds if c.startswith(buf)]
                     if len(matches) == 1:
                         CHAT["buffer"] = matches[0] + " "
