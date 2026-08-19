@@ -566,6 +566,12 @@ CHAT = {
     "layout": load_layout_name(),
     "debug_overlay": False,
     "turn_sel": -1,                 # selected turn index for inspector (-1 = latest)
+    # Phase 4: §188 F11 snapshot + §105 /record + §104 /replay + §190 regression
+    "recording": False,             # /record metrics active
+    "record_path": None,
+    "record_n": 0,
+    "baseline": None,               # §190 baseline stage latencies (dict)
+    "regressions": deque(maxlen=8), # recent regression alerts
 }
 
 # §148/§149 render diagnostics (F12 overlay)
@@ -680,6 +686,8 @@ def make_topbar(width):
     r1.append("  ")
     if CHAT.get("privacy"):
         r1.append("PRIVACY ", style=f"bold {T['warning']}")
+    if CHAT.get("recording"):
+        r1.append(f"● REC {CHAT.get('record_n', 0)} ", style=f"bold {T['error']}")
     mic = "ON" if CHAT["speak"] else "MUTED"  # §158 mute always visible
     r1.append(f"🎙 {mic}", style=T["accent"] if CHAT["speak"] else T["error"])
 
@@ -1212,6 +1220,12 @@ PALETTE_COMMANDS = [
     ("layout → performance", "UI", lambda: handle_command("/layout performance")),
     ("layout → minimal", "UI", lambda: handle_command("/layout minimal")),
     ("toggle debug overlay (F12)", "DEBUG", lambda: _toggle_debug()),
+    ("performance snapshot (F11)", "DEBUG", lambda: take_snapshot("palette")),
+    ("open snapshot panel", "DEBUG", lambda: _set_focus("snapshot")),
+    ("pin regression baseline", "DEBUG", lambda: handle_command("/baseline")),
+    ("record metrics start", "DEBUG", lambda: handle_command("/record start")),
+    ("record metrics stop", "DEBUG", lambda: handle_command("/record stop")),
+    ("replay latest turn", "DEBUG", lambda: handle_command("/replay")),
     ("focus GPU panel", "UI", lambda: _set_focus("gpu")),
     ("focus ASR panel", "UI", lambda: _set_focus("asr")),
     ("focus conversation", "UI", lambda: _set_focus("resp")),
@@ -1242,9 +1256,10 @@ FOCUS_PANELS = {
     "sess": ("SESSION", make_memory_panel),
     "turn": ("TURN INSPECTOR", lambda: make_turn_inspector()),
     "timeline": ("SESSION TIMELINE", lambda: make_session_timeline()),
+    "snapshot": ("PERFORMANCE SNAPSHOT", lambda: make_snapshot_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
-               "tts", "sess", "turn", "timeline"]
+               "tts", "sess", "turn", "timeline", "snapshot"]
 
 
 def _set_focus(name):
@@ -1442,6 +1457,203 @@ def make_debug_overlay():
 
 
 # ════════════════════════════════════════════════════════════
+# PHASE 4 — §188 F11 snapshot · §105 /record · §104 /replay · §190 regression
+# ════════════════════════════════════════════════════════════
+
+SNAP_DIR = os.path.expanduser("~/.config/starlight/snapshots")
+RECORD_DIR = os.path.expanduser("~/.config/starlight/recordings")
+BASELINE_FILE = os.path.expanduser("~/.config/starlight/tui_baseline.json")
+
+STAGE_KEYS = ("asr_ms", "llm_ttft_ms", "tts_first_sentence_ms", "first_audio_out_ms")
+STAGE_LABELS = {"asr_ms": "ASR", "llm_ttft_ms": "LLM TTFT",
+                "tts_first_sentence_ms": "TTS 1st", "first_audio_out_ms": "AUDIO OUT"}
+
+
+def _stage_avgs(turns=None):
+    """Average per-stage latency across recent turns (ms)."""
+    turns = turns if turns is not None else (STATE.perf.get("turns") or [])[-10:]
+    sums, counts = {}, {}
+    for t in turns:
+        sm = t.get("stage_ms") or {}
+        for k in STAGE_KEYS:
+            v = sm.get(k)
+            if isinstance(v, (int, float)) and v > 0:
+                sums[k] = sums.get(k, 0.0) + v
+                counts[k] = counts.get(k, 0) + 1
+    return {k: sums[k] / counts[k] for k in sums if counts.get(k)}
+
+
+def _capture_metrics():
+    """One metrics sample: latency stages + GPU/VRAM/RAM + counters."""
+    snap = STATE.sysmon.get("snapshot", {})
+    return {
+        "ts": time.time(),
+        "stages": _stage_avgs(),
+        "total_ms": (STATE.perf.get("turns") or [{}])[-1].get("total_ms"),
+        "gpu_util": STATE.gpu_util,
+        "gpu_temp": STATE.gpu_temp,
+        "vram_used": STATE.vram_used,
+        "vram_total": STATE.vram_total,
+        "ram_pct": snap.get("ram_pct"),
+        "load": snap.get("load"),
+        "turns": STATE.turns,
+        "wake_count": STATE.wake_count,
+    }
+
+
+def take_snapshot(label="manual"):
+    """§188 F11 — capture latency/GPU/VRAM/RAM to a JSON snapshot file."""
+    os.makedirs(SNAP_DIR, exist_ok=True)
+    data = _capture_metrics()
+    data["label"] = label
+    data["baseline"] = CHAT["baseline"]
+    path = os.path.join(SNAP_DIR, f"snap_{datetime.now():%Y%m%d_%H%M%S}.json")
+    with open(path, "w") as f:
+        json.dump(data, f, indent=1)
+    CHAT["last_snapshot"] = (path, data)
+    notify(f"snapshot saved → {os.path.basename(path)}", "ok")
+    return path
+
+
+def load_baseline():
+    try:
+        with open(BASELINE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_baseline():
+    """§190 — pin current stage averages as the regression baseline."""
+    avgs = _stage_avgs()
+    if not avgs:
+        notify("no turn data yet — baseline needs a few turns first", "warn")
+        return False
+    os.makedirs(os.path.dirname(BASELINE_FILE), exist_ok=True)
+    with open(BASELINE_FILE, "w") as f:
+        json.dump({"ts": time.time(), "stages": avgs}, f, indent=1)
+    CHAT["baseline"] = avgs
+    notify(f"baseline pinned ({len(avgs)} stages)", "ok")
+    return True
+
+
+def check_regressions():
+    """§190 — flag any stage >35% slower than baseline. Called from slow loop."""
+    base = CHAT["baseline"] or load_baseline()
+    if not base:
+        return
+    if isinstance(base, dict) and "stages" in base:
+        base = base["stages"]
+    cur = _stage_avgs()
+    for k, b in base.items():
+        c = cur.get(k)
+        if c and b and b > 0 and c > b * 1.35:
+            tag = f"{STAGE_LABELS.get(k, k)} regression"
+            if not any(r["tag"] == tag for r in CHAT["regressions"]):
+                CHAT["regressions"].append(
+                    {"tag": tag, "stage": k, "base": b, "cur": c,
+                     "pct": (c / b - 1) * 100, "ts": time.time()})
+                notify(f"▲ {STAGE_LABELS.get(k, k)} REGRESSION "
+                       f"{fmt_ms(b)} → {fmt_ms(c)} (+{(c/b-1)*100:.0f}%)", "warn")
+
+
+def make_snapshot_panel():
+    """§189 before/after comparison: baseline vs current."""
+    rows = []
+    cur = _stage_avgs()
+    base = CHAT["baseline"] or load_baseline()
+    if isinstance(base, dict) and "stages" in base:
+        base = base["stages"]
+    if not cur:
+        rows.append(Text("  no turn data yet", style=T["dim"]))
+    for k in STAGE_KEYS:
+        c = cur.get(k)
+        b = (base or {}).get(k)
+        if c is None:
+            continue
+        line = Text()
+        line.append(f"  {STAGE_LABELS[k]:<10}", style=T["dim"])
+        line.append(fmt_ms(c), style=f"bold {T['text']}")
+        if b:
+            delta = (c / b - 1) * 100
+            good = delta <= 0
+            line.append(f"   base {fmt_ms(b)}  ", style=T["dim"])
+            line.append(f"{'▼' if good else '▲'}{abs(delta):.0f}%",
+                        style=T["accent"] if good else T["error"])
+        rows.append(line)
+    # regressions footer
+    for r in list(CHAT["regressions"])[-2:]:
+        rows.append(Text(f"  ▲ {r['tag']} +{r['pct']:.0f}%", style=T["error"]))
+    if not rows:
+        rows.append(Text("  no data", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]PERFORMANCE SNAPSHOT[/]",
+                 border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+
+
+def cmd_record(arg):
+    """§105 /record metrics — start/stop JSONL metric recording."""
+    if arg in ("stop", "off") or (CHAT["recording"] and not arg):
+        CHAT["recording"] = False
+        n = CHAT["record_n"]
+        p = CHAT["record_path"]
+        CHAT["record_n"] = 0
+        notify(f"recording stopped — {n} samples → {os.path.basename(p or '')}", "ok")
+        return True
+    if arg in ("start", "on", "metrics", ""):
+        os.makedirs(RECORD_DIR, exist_ok=True)
+        CHAT["record_path"] = os.path.join(
+            RECORD_DIR, f"rec_{datetime.now():%Y%m%d_%H%M%S}.jsonl")
+        CHAT["recording"] = True
+        CHAT["record_n"] = 0
+        notify(f"recording metrics → {os.path.basename(CHAT['record_path'])}", "info")
+        return True
+    notify("usage: /record [start|stop]", "warn")
+    return True
+
+
+def _record_tick():
+    """Append one sample while recording (called from slow poll loop)."""
+    if not CHAT["recording"] or not CHAT["record_path"]:
+        return
+    try:
+        with open(CHAT["record_path"], "a") as f:
+            f.write(json.dumps(_capture_metrics()) + "\n")
+        CHAT["record_n"] += 1
+    except Exception:
+        CHAT["recording"] = False
+
+
+def cmd_replay(arg):
+    """§104 /replay N — open turn N in the inspector; /replay metrics lists recordings."""
+    if arg == "metrics":
+        try:
+            files = sorted(os.listdir(RECORD_DIR))[-5:]
+        except Exception:
+            files = []
+        if not files:
+            notify("no recordings yet — /record start", "warn")
+        else:
+            notify("recordings: " + ", ".join(files), "info")
+        return True
+    turns = STATE.perf.get("turns") or []
+    if not turns:
+        notify("no turns recorded yet", "warn")
+        return True
+    try:
+        idx = int(arg) - 1 if arg else len(turns) - 1
+    except ValueError:
+        notify("usage: /replay <turn#> | /replay metrics", "warn")
+        return True
+    if not (0 <= idx < len(turns)):
+        notify(f"turn {arg} out of range (1–{len(turns)})", "warn")
+        return True
+    CHAT["turn_sel"] = idx
+    CHAT["focus"] = "turn"
+    notify(f"replaying turn #{idx + 1}/{len(turns)}", "info")
+    return True
+
+
+# ════════════════════════════════════════════════════════════
 # §39 RESPONSIVE LAYOUT + §200 screen assembly
 # ════════════════════════════════════════════════════════════
 
@@ -1618,7 +1830,7 @@ def build_dashboard(console):
 HELP_TEXT = ("commands: /q mute · /persona moonlight|zero_two · /theme "
              + "|".join(THEMES) + " · /layout " + "|".join(LAYOUTS)
              + " · /doctor · /summary · /restart <svc> · "
-             "/export · /bugreport · /clear · /health · /help · Ctrl+P palette · F12 debug")
+             "/export · /bugreport · /clear · /health · /help · Ctrl+P palette · F11 snap · F12 debug")
 
 
 def run_doctor():
@@ -1762,6 +1974,16 @@ def handle_command(text):
         else:
             notify(f"unknown layout '{name}' — try: {', '.join(LAYOUTS)}", "warn")
         return True
+    if cmd == "snapshot":
+        take_snapshot(arg or "manual")
+        return True
+    if cmd == "baseline":
+        save_baseline()
+        return True
+    if cmd == "record":
+        return cmd_record(arg)
+    if cmd == "replay":
+        return cmd_replay(arg)
     if cmd == "clear":
         CHAT["log"].clear()
         NOTIFY.clear()
@@ -1888,6 +2110,9 @@ def _input_thread():
                 if seq == "\x1b[24~":        # F12 → §35/§148 debug overlay
                     _toggle_debug()
                     continue
+                if seq == "\x1b[23~":        # F11 → §188 performance snapshot
+                    take_snapshot("F11")
+                    continue
                 # §46 up/down arrows → history recall
                 if seq == "\x1b[A":  # up
                     if CHAT["history"]:
@@ -1925,7 +2150,8 @@ def _input_thread():
                 if buf.startswith("/"):
                     cmds = ["/q", "/privacy", "/persona", "/theme", "/layout",
                             "/doctor", "/summary", "/restart", "/export",
-                            "/bugreport", "/clear", "/health", "/help"]
+                            "/bugreport", "/clear", "/health", "/help",
+                            "/snapshot", "/baseline", "/record", "/replay"]
                     matches = [c for c in cmds if c.startswith(buf)]
                     if len(matches) == 1:
                         CHAT["buffer"] = matches[0] + " "
@@ -1972,6 +2198,8 @@ def _poll_fast_loop():
 def _poll_slow_loop():
     while True:
         STATE.poll_slow()
+        _record_tick()          # §105 metric recording
+        check_regressions()     # §190 regression detection
         time.sleep(2.0)
 
 
