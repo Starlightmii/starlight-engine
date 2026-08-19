@@ -649,6 +649,8 @@ CHAT = {
     # §155 macro recording — /macro <name> records, /macro stop ends
     "macro_rec": None,              # name currently being recorded
     "macro_buf": [],                # commands captured this recording
+    # §168 session lock — Ctrl+L locks input, services keep running
+    "locked": False,
     # Phase 3: §51 saved layouts + §35/§148 debug overlay + §102 turn inspector
     "layout": load_layout_name(),
     "debug_overlay": False,
@@ -738,11 +740,24 @@ load_history()
 
 NOTIFY = deque(maxlen=8)  # §95 bottom notifications
 TOAST_HISTORY = deque(maxlen=200)  # §96 full toast history for F9
+_ALERT_COUNT = {}  # §142 msg → [count, first_ts, last_ts] for suppression
 
 
 def notify(msg, level="info"):
-    NOTIFY.append((time.time(), level, msg))
-    TOAST_HISTORY.append((time.time(), level, msg))
+    now = time.time()
+    # §142 alert suppression — identical repeat within 60s folds into ×N
+    if (NOTIFY and NOTIFY[-1][1] == level and NOTIFY[-1][2] == msg
+            and now - _ALERT_COUNT.get(msg, [0, 0, now])[2] < 60):
+        meta = _ALERT_COUNT.get(msg)
+        if meta:
+            meta[0] += 1
+            meta[2] = now
+        else:
+            _ALERT_COUNT[msg] = [2, NOTIFY[-1][0], now]
+        return
+    _ALERT_COUNT.pop(msg, None)
+    NOTIFY.append((now, level, msg))
+    TOAST_HISTORY.append((now, level, msg))
 
 
 def send_chat(text):
@@ -1315,13 +1330,15 @@ def make_footer():
     t.append(" more  ", style=T["dim"])
     t.append("Ctrl+C", style=f"bold {T['dim']}")
     t.append(" quit", style=T["dim"])
-    # notification line (§95) right-aligned
+    # notification line (§95) right-aligned; §142 shows ×N for suppressed repeats
     if NOTIFY:
         ts, level, msg = NOTIFY[-1]
         if time.time() - ts < 8:
             col = {"ok": T["accent"], "warn": T["warning"],
                    "error": T["error"]}.get(level, T["info"])
-            t.append(f"    {msg[:40]}", style=col)
+            n = _ALERT_COUNT.get(msg, [1])[0]
+            suffix = f" ×{n}" if n > 1 else ""
+            t.append(f"    {msg[:40]}{suffix}", style=col)
     return t
 
 
@@ -2244,6 +2261,21 @@ def _build_base(console):
 def build_dashboard(console):
     """Assemble the frame; §35/§148 F12 debug overlay docks on the right."""
     base = _build_base(console)
+    # §168 session lock — dim banner over the live dashboard
+    if CHAT["locked"]:
+        width, _h = console.size
+        banner = Panel(
+            Text.assemble(
+                Text(" 🔒 SESSION LOCKED ", style=f"bold {T['warning']}"),
+                Text("  services keep running · Ctrl+L to unlock", style=T["dim"])),
+            border_style=T["warning"], box=box.ROUNDED, width=min(56, width - 4))
+        root = Layout()
+        root.split_column(
+            Layout(name="main"),
+            Layout(Align.center(banner), name="lock", size=3),
+        )
+        root["main"].update(base)
+        return root
     if not CHAT["debug_overlay"]:
         return base
     width, _h = console.size
@@ -2610,6 +2642,15 @@ def _input_thread():
                 time.sleep(0.05)
                 continue
 
+            # ── §168 SESSION LOCK — only Ctrl+L unlocks, Ctrl+C quits ──
+            if CHAT["locked"]:
+                if ch == "\x0c":
+                    CHAT["locked"] = False
+                    notify("session unlocked", "ok")
+                elif ch == "\x03":
+                    raise KeyboardInterrupt
+                continue
+
             # ── §43 COMMAND PALETTE MODE ──────────────────
             if CHAT["palette_open"]:
                 if ch == "\x1b":
@@ -2702,6 +2743,10 @@ def _input_thread():
                 CHAT["search_mode"] = "history"
                 CHAT["search_query"] = ""
                 CHAT["search_sel"] = 0
+                continue
+            if ch == "\x0c":                 # Ctrl+L → §168 session lock
+                CHAT["locked"] = True
+                notify("session locked — Ctrl+L to unlock", "warn")
                 continue
             if ch == "\x1b":
                 seq = _drain_escape(fd)
