@@ -41,6 +41,7 @@ STAGE_EMOTION = {
     "SPEAKING": "happy",
     "ERROR": "alert",
     "WORLD": "calm",
+    "TOOL": "focused",
 }
 
 

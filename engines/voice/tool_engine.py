@@ -38,6 +38,30 @@ HOME = os.path.expanduser("~")
 NOTES_DIR = os.path.expanduser("~/.hermes/moonlight-voice/notes")
 TIMERS_FILE = os.path.expanduser("~/.hermes/moonlight-voice/timers.json")
 
+# Tool-execution state for the Visual Core (spec §18 tool-execution scenes).
+# Written atomically on every tool start/finish; the visual engine polls it.
+TOOL_STATE_FILE = "/tmp/starlight_tool_state.json"
+
+
+def _tool_state(name, status, detail="", started=None, dur_ms=None):
+    """Record tool execution state for the Visual Core. Best-effort."""
+    try:
+        state = {
+            "tool": name,
+            "status": status,          # running | done | error
+            "detail": str(detail)[:80],
+            "started": started or time.time(),
+            "finished": time.time() if status in ("done", "error") else None,
+            "dur_ms": dur_ms,
+            "ts": time.time(),
+        }
+        tmp = TOOL_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, TOOL_STATE_FILE)
+    except Exception:
+        pass
+
 
 def _run(cmd, timeout=8):
     """Run a shell command, return (rc, stdout)."""
@@ -1659,14 +1683,18 @@ def run_tool(text):
             idx = low.find(trig)
             args = text[idx + len(trig):].strip() or text
         try:
+            _t0 = time.time()
+            _tool_state(name, "running", args)
             reply = handler(args)
             if reply is None:  # handler declined — try the next candidate
                 continue
             logger.info(f"[TOOLS] {name} -> {reply[:60]!r}")
+            _tool_state(name, "done", args, _t0, (time.time() - _t0) * 1000)
             _evo_hit()
             return _speakable(reply)
         except Exception as e:
             logger.warning(f"[TOOLS] {name} failed: {e}")
+            _tool_state(name, "error", str(e))
             continue
 
     # 2) Direct tool-name invocation: "time", "weather jaipur", "read ~/x.md"
@@ -1675,10 +1703,15 @@ def run_tool(text):
         handler, _, _ = TOOLS[first]
         args = text[len(first):].strip()
         try:
+            _t0 = time.time()
+            _tool_state(first, "running", args)
             _evo_hit()
-            return _speakable(handler(args))
+            reply = handler(args)
+            _tool_state(first, "done", args, _t0, (time.time() - _t0) * 1000)
+            return _speakable(reply)
         except Exception as e:
             logger.warning(f"[TOOLS] {first} failed: {e}")
+            _tool_state(first, "error", str(e))
             return f"The {first} tool hit an error."
 
     # 3) Miss — but first, hot-load any tools she forged since startup

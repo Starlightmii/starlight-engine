@@ -22,11 +22,11 @@ class VisualState:
 
     __slots__ = ("mode", "stage", "energy", "speaking", "listening",
                  "thinking", "rms", "wake_score", "vram_pct", "gpu_util",
-                 "ram_pct", "health", "persona", "active", "ts")
+                 "ram_pct", "health", "persona", "active", "tool", "ts")
 
     def __init__(self):
         self.mode = "both"
-        self.stage = "IDLE"      # IDLE LISTENING THINKING SPEAKING ERROR
+        self.stage = "IDLE"      # IDLE LISTENING THINKING SPEAKING ERROR TOOL
         self.energy = 0.0        # 0–1 mic energy
         self.speaking = False
         self.listening = False
@@ -41,6 +41,8 @@ class VisualState:
         # subsystem activity flags for the WORLD scene / HUD
         self.active = {"MIC": False, "ASR": False, "LLM": False,
                        "TTS": False, "GPU": False, "NET": False}
+        # tool execution state (spec §18) — dict or None
+        self.tool = None
         self.ts = time.time()
 
 
@@ -94,6 +96,17 @@ class BusAdapter:
             s.ram_pct = snap.get("ram_pct") or 0.0
             s.active["GPU"] = s.gpu_util > 15
             s.active["NET"] = bool(sm.get("network", {}).get("connected", True))
+        # tool execution state (spec §18) — recent running/finished tool
+        try:
+            with open("/tmp/starlight_tool_state.json") as f:
+                ts_state = json.load(f)
+            age = time.time() - (ts_state.get("ts") or 0)
+            if age < 6.0:  # only show fresh tool activity
+                s.tool = ts_state
+                if ts_state.get("status") == "running":
+                    s.stage = "TOOL"
+        except Exception:
+            pass
         # mode
         try:
             with open("/tmp/starlight_voice_mode") as f:

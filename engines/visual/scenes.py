@@ -14,7 +14,34 @@ import math
 from . import primitives as P
 from .emotions import EmotionState
 
-SCENES = ("BOOT", "IDLE", "LISTENING", "THINKING", "SPEAKING", "ERROR", "WORLD")
+SCENES = ("BOOT", "IDLE", "LISTENING", "THINKING", "SPEAKING", "ERROR",
+          "WORLD", "TOOL")
+
+# tool name → workflow category (spec §18 tool-execution scenes)
+TOOL_CATEGORY = {
+    "FILE": {"files", "read", "find", "filesize", "copy_file", "move_file",
+             "rename_file", "delete_file", "make_dir", "open_path"},
+    "NETWORK": {"fetch", "ip", "ping", "weather", "wifi", "wifi_scan",
+                "network_scan", "web_search", "open_website", "search_on_site",
+                "trends", "market"},
+    "AGENT": {"agent", "forge_status", "self_build", "collect",
+              "draft_proposals", "proposals"},
+    "SYSTEM": {"cpu", "ram", "gpu", "disk", "uptime", "battery", "sysstatus",
+               "services", "processes", "sys", "ports", "security",
+               "crash_forecast", "growth", "kernel_version", "load_average"},
+    "MEDIA": {"playing", "spotify_open", "spotify_play", "spotify_pause",
+              "spotify_resume", "spotify_next", "spotify_prev",
+              "spotify_shuffle", "recommend_music", "media", "volume",
+              "brightness", "screenshot"},
+}
+
+
+def tool_category(name):
+    """Map a tool name to its workflow category for scene rendering."""
+    for cat, tools in TOOL_CATEGORY.items():
+        if name in tools:
+            return cat
+    return "GENERIC"
 
 
 class SceneEngine:
@@ -58,6 +85,8 @@ class SceneEngine:
 
         if stage == "BOOT":
             self._boot(t, state, cx, cy, base_r, emo)
+        elif stage == "TOOL":
+            self._tool(t, state, cx, cy, base_r, emo)
         elif stage == "WORLD":
             self._world(t, state, cx, cy, base_r, blend, emo)
         elif stage == "IDLE":
@@ -148,6 +177,67 @@ class SceneEngine:
         # core dot growing
         core = 2 + int(prog * 6)
         P.ring(self.cv, cx, cy, core, t * sp)
+
+    def _tool(self, t, state, cx, cy, r, emo):
+        """Tool-execution scene (spec §18): workflow chain with traveling pulse.
+
+        FILE    SEARCH → INDEX → RESULT
+        NETWORK FETCH  → PARSE  → RESULT
+        AGENT   PLAN   → EDIT   → TEST → PASS
+        SYSTEM  SCAN   → READ   → REPORT
+        MEDIA   QUERY  → PLAY
+        """
+        cv = self.cv
+        sp = emo["speed"]
+        tool = state.tool or {}
+        name = tool.get("tool", "tool")
+        status = tool.get("status", "running")
+        cat = tool_category(name)
+        steps = {
+            "FILE": 3, "NETWORK": 3, "AGENT": 4,
+            "SYSTEM": 3, "MEDIA": 2, "GENERIC": 2,
+        }[cat]
+        # horizontal workflow chain across the middle
+        w = cv.w
+        y = cy
+        x0, x1 = int(w * 0.12), int(w * 0.88)
+        xs = [x0 + (x1 - x0) * i / max(1, steps - 1) for i in range(steps)]
+        # connecting lines
+        for i in range(steps - 1):
+            cv.line(xs[i] + 3, y, xs[i + 1] - 3, y)
+        # progress: running → animated sweep; done → full; error → partial + X
+        if status == "running":
+            prog = (t * 0.7 * sp) % 1.2
+            prog = min(1.0, prog)
+        elif status == "done":
+            prog = 1.0
+        else:
+            prog = 0.5
+        lit = prog * (steps - 1)
+        for i, x in enumerate(xs):
+            if i <= lit:
+                # completed/active node: diamond
+                cv.set_dot(x, y - 2)
+                cv.set_dot(x - 2, y)
+                cv.set_dot(x + 2, y)
+                cv.set_dot(x, y + 2)
+                cv.set_dot(x, y)
+            else:
+                cv.set_dot(x, y)
+                cv.set_dot(x + 1, y)
+        # traveling pulse along the chain while running
+        if status == "running":
+            ph = (t * 1.2 * sp) % 1.0
+            px = x0 + (x1 - x0) * ph
+            cv.set_dot(px, y - 1)
+            cv.set_dot(px, y + 1)
+        # orbit ring around the workflow (containment field)
+        P.ring(cv, cx, cy, int(r * 0.85), t * 0.2 * sp, dash=0.1)
+        # error marker
+        if status == "error":
+            ex = xs[min(steps - 1, int(lit) + 1)] if lit < steps - 1 else xs[-1]
+            cv.line(ex - 2, y - 6, ex + 2, y - 2)
+            cv.line(ex - 2, y - 2, ex + 2, y - 6)
 
     def _world(self, t, state, cx, cy, r, blend=1.0, emo=None):
         """JARVIS-style radial interface: AI CORE + orbiting subsystem nodes.

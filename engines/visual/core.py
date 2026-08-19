@@ -83,7 +83,8 @@ class VisualCore:
             import select
             scene_keys = {"1": "IDLE", "2": "LISTENING", "3": "THINKING",
                           "4": "SPEAKING", "5": "ERROR", "w": "WORLD",
-                          "W": "WORLD", "b": "BOOT", "B": "BOOT"}
+                          "W": "WORLD", "b": "BOOT", "B": "BOOT",
+                          "t": "TOOL", "T": "TOOL"}
             emo_keys = {"c": "calm", "y": "happy", "x": "excited",
                         "f": "focused", "s": "sad", "a": "alert"}
             while True:
@@ -126,7 +127,7 @@ class VisualCore:
                 emo_tag = emo_name if (self.engine and not self.engine.emotion.auto) else "auto"
                 status = (f" {auto:<9} emo={emo_tag:<7} mode={state.mode}  "
                           f"rms={state.rms:.3f}  {self.renderer}   "
-                          f"[1-5/w/b]scene [0]auto [c y x f s a]emo [e]auto-emo [h]hud [q]uit")
+                          f"[1-5/w/b/t]scene [0]auto [c y x f s a]emo [e]auto-emo [h]hud [q]uit")
                 out.append(status[:cols])
                 sys.stdout.write("\n".join(out) + "\x1b[J")
                 sys.stdout.flush()
