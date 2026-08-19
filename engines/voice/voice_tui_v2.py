@@ -638,6 +638,9 @@ CHAT = {
     "palette_sel": 0,
     "panel_sel": 0,                 # Tab-cycled panel selection index
     "focus": None,                  # focused panel name (None = dashboard)
+    # §107 command safety — pending destructive-action confirmation
+    "confirm": None,                # (original_text, prompt) awaiting y/n
+    "confirmed": None,              # one-shot bypass for the re-dispatched cmd
     # Phase 3: §51 saved layouts + §35/§148 debug overlay + §102 turn inspector
     "layout": load_layout_name(),
     "debug_overlay": False,
@@ -697,10 +700,12 @@ def save_history_entry(text):
 load_history()
 
 NOTIFY = deque(maxlen=8)  # §95 bottom notifications
+TOAST_HISTORY = deque(maxlen=200)  # §96 full toast history for F9
 
 
 def notify(msg, level="info"):
     NOTIFY.append((time.time(), level, msg))
+    TOAST_HISTORY.append((time.time(), level, msg))
 
 
 def send_chat(text):
@@ -1376,9 +1381,22 @@ FOCUS_PANELS = {
     "timeline": ("SESSION TIMELINE", lambda: make_session_timeline()),
     "snapshot": ("PERFORMANCE SNAPSHOT", lambda: make_snapshot_panel()),
     "caps": ("TERMINAL CAPABILITIES", lambda: make_caps_panel()),
+    "toasts": ("NOTIFICATIONS", lambda: make_toast_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
-               "tts", "sess", "turn", "timeline", "snapshot", "caps"]
+               "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
+
+# §42 F-key workspaces — F1..F8 jump straight to a focused view
+FKEY_WORKSPACE = {
+    "\x1bOP": "resp",      # F1  HOME → conversation
+    "\x1bOQ": "asr",       # F2  VOICE → live ASR
+    "\x1bOR": "sys",       # F3  SYSTEM
+    "\x1bOS": "act",       # F4  LOGS → activity
+    "\x1b[15~": "sess",    # F5  MEMORY → session
+    "\x1b[17~": "svc",     # F6  AGENTS → services
+    "\x1b[18~": "svc",     # F7  SERVICES
+    "\x1b[19~": "caps",    # F8  SETTINGS → capabilities
+}
 
 
 def _set_focus(name):
@@ -1654,6 +1672,24 @@ def make_caps_panel():
     return Panel(Group(*rows), title=f"[bold {T['info']}]TERMINAL[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
                  width=34, padding=panel_pad())
+
+
+def make_toast_panel():
+    """§96 toast history — recent notifications with timestamps, newest first."""
+    rows = []
+    if not TOAST_HISTORY:
+        rows.append(Text("  no notifications yet", style=T["dim"]))
+    else:
+        for ts, level, msg in reversed(list(TOAST_HISTORY)[-40:]):
+            hh = time.strftime("%H:%M:%S", time.localtime(ts))
+            sym = {"ok": "✓", "warn": "▲", "error": "✕", "info": "●"}.get(level, "→")
+            col = {"ok": T["accent"], "warn": T["warning"],
+                   "error": T["error"], "info": T["info"]}.get(level, T["dim"])
+            rows.append(Text.assemble(
+                (f" {hh} ", T["dim"]), (f"{sym} ", col), (msg[:60], T["text"])))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]NOTIFICATIONS[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -2209,9 +2245,30 @@ def bugreport():
 
 def handle_command(text):
     """§44 slash commands. Returns True if handled."""
+    # §107 command safety — pending confirmation for destructive actions
+    if CHAT.get("confirm"):
+        pending, prompt = CHAT["confirm"]
+        CHAT["confirm"] = None
+        if text.strip().lower() in ("y", "yes"):
+            CHAT["confirmed"] = pending   # one-shot bypass for the re-dispatch
+            notify(f"confirmed: {prompt}", "warn")
+            return handle_command(pending)
+        notify("cancelled", "info")
+        return True
+    # §154 command aliases — power-user shortcuts expanded before dispatch
+    ALIASES = {"r": "restart", "m": "mute", "s": "summary",
+               "g": "gpu", "l": "logs"}
     parts = text[1:].strip().split(None, 1)
     cmd = parts[0].lower() if parts else ""
     arg = parts[1].strip() if len(parts) > 1 else ""
+    if cmd in ALIASES:
+        cmd = ALIASES[cmd]
+    if cmd == "gpu":
+        _set_focus("gpu")
+        return True
+    if cmd == "logs":
+        _set_focus("act")
+        return True
     if cmd in ("q", "mute", "unmute"):
         CHAT["speak"] = not CHAT["speak"]
         notify(f"mic {'unmuted' if CHAT['speak'] else 'muted'}", "ok")
@@ -2290,6 +2347,13 @@ def handle_command(text):
                "ok" if UI["mouse"] else "info")
         return True
     if cmd == "clear":
+        # §107 destructive — confirm unless already confirmed
+        if CHAT.get("confirmed") == text:
+            CHAT["confirmed"] = None
+        else:
+            CHAT["confirm"] = (text, "clear chat + notifications?")
+            notify("clear chat + notifications? [y/n]", "warn")
+            return True
         CHAT["log"].clear()
         NOTIFY.clear()
         return True
@@ -2307,6 +2371,12 @@ def handle_command(text):
         FOCUS_PANELS["summary"] = ("SESSION SUMMARY", make_summary)
         return True
     if cmd == "restart":
+        # §107 destructive — 'restart all' needs confirmation
+        if arg == "all" and CHAT.get("confirmed") != text:
+            CHAT["confirm"] = (text, "restart ALL services?")
+            notify("restart ALL services? [y/n]", "warn")
+            return True
+        CHAT["confirmed"] = None
         restart_service(arg)
         return True
     if cmd == "export":
@@ -2423,6 +2493,12 @@ def _input_thread():
                 if seq == "\x1b[23~":        # F11 → §188 performance snapshot
                     take_snapshot("F11")
                     continue
+                if seq == "\x1b[20~":        # F9 → §96 toast history
+                    _set_focus("toasts")
+                    continue
+                if seq in FKEY_WORKSPACE:    # F1–F8 → §42 workspaces
+                    _set_focus(FKEY_WORKSPACE[seq])
+                    continue
                 # §46 up/down arrows → history recall
                 if seq == "\x1b[A":  # up
                     if CHAT["history"]:
@@ -2475,8 +2551,8 @@ def _input_thread():
                 if not text:
                     continue
                 save_history_entry(text)
-                if text.startswith("/"):
-                    handle_command(text)
+                if CHAT.get("confirm") or text.startswith("/"):
+                    handle_command(text)   # §107 bare y/n answers a pending confirm
                 else:
                     send_chat(text)
                 continue
