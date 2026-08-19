@@ -110,7 +110,7 @@ def _high_contrast(theme):
 
 # §51 saved layouts — persisted like the theme
 LAYOUT_FILE = os.path.expanduser("~/.config/starlight/tui_layout")
-LAYOUTS = ("default", "voice", "debug", "performance", "minimal")
+LAYOUTS = ("default", "voice", "debug", "performance", "minimal", "auto")
 
 
 def load_layout_name():
@@ -2102,7 +2102,44 @@ _COL_LEFT = {
         Layout(make_system_left(), name="sys", size=10),
         Layout(make_memory_panel(), name="sess", size=11),
     ],
+    # §112 contextual — same panels, emphasis follows the pipeline stage
+    "auto": lambda: [
+        Layout(make_gpu_panel(), name="gpu"),
+        Layout(make_latency_stats(), name="lat", size=7),
+        Layout(make_services_panel(), name="svc", size=8),
+        Layout(make_system_left(), name="sys", size=10),
+        Layout(make_memory_panel(), name="sess", size=11),
+    ],
 }
+def _ctx_center():
+    """§112 contextual layout — center emphasis follows the active stage.
+
+    IDLE/MIC  → balanced (ASR + wake + response)
+    ASR       → live ASR grows, wake shrinks
+    LLM       → response grows (streaming), ASR/wake shrink
+    SPEAK     → response grows, TTS-relevant stays visible
+    """
+    stage = STATE.stage_now()
+    if stage == "ASR":
+        return [
+            Layout(make_live_asr(), name="asr", size=13),
+            Layout(make_wake_panel(), name="wake", size=5),
+            Layout(make_response_panel(), name="resp"),
+        ]
+    if stage in ("LLM", "SPEAK"):
+        return [
+            Layout(make_live_asr(), name="asr", size=6),
+            Layout(make_wake_panel(), name="wake", size=5),
+            Layout(make_response_panel(), name="resp"),
+        ]
+    # MIC / VERIFY / idle → balanced default
+    return [
+        Layout(make_live_asr(), name="asr", size=9),
+        Layout(make_wake_panel(), name="wake", size=7),
+        Layout(make_response_panel(), name="resp"),
+    ]
+
+
 _COL_CENTER = {
     "voice": lambda: [
         Layout(make_response_panel(), name="resp"),
@@ -2125,6 +2162,8 @@ _COL_CENTER = {
         Layout(make_wake_panel(), name="wake", size=7),
         Layout(make_response_panel(), name="resp"),
     ],
+    # §112 contextual — center emphasis follows the active pipeline stage
+    "auto": lambda: _ctx_center(),
 }
 _COL_RIGHT = {
     "voice": lambda: [
@@ -2309,9 +2348,10 @@ def _build_base(console):
         _fill_center(layout, lo)
         _fill_right(layout, lo)
     else:
-        _fill_left(layout, "default")
-        _fill_center(layout, "default")
-        _fill_right(layout, "default")
+        # default + auto (§112 contextual) — .get() falls back to default
+        _fill_left(layout, lo)
+        _fill_center(layout, lo)
+        _fill_right(layout, lo)
     return layout
 
 
