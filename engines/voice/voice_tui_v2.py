@@ -198,6 +198,7 @@ UI = {
     "high_contrast": bool(_ui.get("high_contrast", False)),   # §197
     "reduced_motion": bool(_ui.get("reduced_motion", False)),  # §196
     "density": _ui.get("density", "normal"),                   # §199 compact|normal|spacious
+    "mouse": bool(_ui.get("mouse", True)),                     # §48 mouse support
 }
 
 # apply §197 high-contrast now that UI settings are known
@@ -651,6 +652,7 @@ CHAT = {
     "col_left": False,              # left column collapsed
     "col_right": False,             # right column collapsed
     "action_bar": False,            # §157 quick action bar visible
+    "scroll": {},                   # §48 per-panel wheel scroll offsets
 }
 
 # §148/§149 render diagnostics (F12 overlay)
@@ -1067,8 +1069,16 @@ def make_wake_panel():
 def make_response_panel():
     """§16 streaming response + §15 chat viewport + last voice turn."""
     rows = []
-    # last few chat messages, newest at bottom
-    msgs = list(CHAT["log"])[-5:]
+    # last few chat messages, newest at bottom; §48 wheel scrolls back
+    log = list(CHAT["log"])
+    off = min(CHAT["scroll"].get("resp", 0), max(0, len(log) - 1))
+    if off:
+        msgs = log[-(5 + off):-off]
+    else:
+        msgs = log[-5:]
+    if off:
+        rows.append(Text(f"↑ scrolled back {off} (wheel ↓ to return)",
+                         style=T["dim"]))
     for who, text in msgs:
         if who == "you":
             rows.append(Text.assemble(Text("YOU ", style=f"bold {T['info']}"),
@@ -1329,6 +1339,7 @@ PALETTE_COMMANDS = [
     ("replay latest turn", "DEBUG", lambda: handle_command("/replay")),
     ("toggle high contrast", "UI", lambda: handle_command("/contrast")),
     ("toggle reduced motion", "UI", lambda: handle_command("/motion")),
+    ("toggle mouse support", "UI", lambda: handle_command("/mouse")),
     ("density → compact", "UI", lambda: handle_command("/density compact")),
     ("density → normal", "UI", lambda: handle_command("/density normal")),
     ("density → spacious", "UI", lambda: handle_command("/density spacious")),
@@ -1379,6 +1390,65 @@ def _set_focus(name):
 def _toggle_debug():
     CHAT["debug_overlay"] = not CHAT["debug_overlay"]
     notify(f"debug overlay {'ON' if CHAT['debug_overlay'] else 'off'}", "info")
+
+
+# ════════════════════════════════════════════════════════════
+# §48 MOUSE SUPPORT — SGR (1006) click-to-focus + wheel scroll
+# ════════════════════════════════════════════════════════════
+MOUSE_HITS = []   # [(x0, y0, x1, y1, panel_name)] rebuilt every frame
+
+
+def _rebuild_hitmap(layout):
+    """§48 — after Rich renders a frame, layout.map holds region per Layout."""
+    global MOUSE_HITS
+    try:
+        mp = layout.map
+    except Exception:
+        return
+    hits = []
+    for lay, lr in mp.items():
+        r = getattr(lr, "region", None)
+        if r is not None and lay.name in FOCUS_PANELS:
+            hits.append((r.x, r.y, r.x + r.width, r.y + r.height, lay.name))
+    MOUSE_HITS = hits
+
+
+def _parse_mouse(seq):
+    """\x1b[<btn;x;yM (press) / ...m (release) → (btn, x, y, release)."""
+    if not seq.startswith("\x1b[<") or seq[-1] not in "Mm":
+        return None
+    try:
+        btn, x, y = (int(p) for p in seq[3:-1].split(";"))
+    except ValueError:
+        return None
+    return btn, x, y, seq[-1] == "m"
+
+
+def _handle_mouse(btn, x, y, release):
+    if release:
+        return
+    if btn in (64, 65):            # wheel up / down
+        if CHAT["palette_open"]:
+            d = -1 if btn == 64 else 1
+            res = palette_results()
+            if res:
+                CHAT["palette_sel"] = max(0, min(len(res) - 1,
+                                                 CHAT["palette_sel"] + d))
+            return
+        tgt = CHAT["focus"] or "resp"
+        sc = CHAT["scroll"].setdefault(tgt, 0)
+        # wheel up (64) → scroll back into history; down (65) → toward newest
+        CHAT["scroll"][tgt] = max(0, sc + (1 if btn == 64 else -1))
+        return
+    if btn != 0:                   # left click only
+        return
+    for x0, y0, x1, y1, name in MOUSE_HITS:
+        if x0 <= x < x1 and y0 <= y < y1:
+            if CHAT["focus"] == name:
+                CHAT["focus"] = None     # click focused panel again → back
+            else:
+                _set_focus(name)
+            return
 
 
 def _fuzzy_match(query, label):
@@ -2201,13 +2271,23 @@ def handle_command(text):
         notify(f"reduced motion {'ON' if UI['reduced_motion'] else 'off'}", "ok")
         return True
     if cmd == "density":
-        name = arg or "normal"
-        if name in ("compact", "normal", "spacious"):
-            UI["density"] = name
+        d = arg or "normal"
+        if d in ("compact", "normal", "spacious"):
+            UI["density"] = d
             save_ui()
-            notify(f"density → {name}", "ok")
+            notify(f"density → {d}", "ok")
         else:
-            notify("usage: /density compact|normal|spacious", "warn")
+            notify("density: compact | normal | spacious", "warn")
+        return True
+    if cmd == "mouse":
+        UI["mouse"] = not UI["mouse"]
+        save_ui()
+        if sys.stdin.isatty():
+            sys.stdout.write("\x1b[?1000h\x1b[?1006h" if UI["mouse"]
+                             else "\x1b[?1000l\x1b[?1006l")
+            sys.stdout.flush()
+        notify(f"mouse {'ON — click panels, wheel scrolls' if UI['mouse'] else 'off'}",
+               "ok" if UI["mouse"] else "info")
         return True
     if cmd == "clear":
         CHAT["log"].clear()
@@ -2247,7 +2327,7 @@ def _drain_escape(fd):
     garbage into the input buffer. (kept from v1)"""
     import select
     seq = ["\x1b"]
-    for _ in range(6):
+    for _ in range(24):   # 24: long enough for SGR mouse \x1b[<btn;x;yM
         r, _, _ = select.select([fd], [], [], 0.02)
         if not r:
             if len(seq) > 1:
@@ -2328,6 +2408,11 @@ def _input_thread():
                 continue
             if ch == "\x1b":
                 seq = _drain_escape(fd)
+                # §48 mouse — SGR 1006 click/wheel events
+                mev = _parse_mouse(seq) if UI["mouse"] else None
+                if mev:
+                    _handle_mouse(*mev)
+                    continue
                 if seq == "\x1b":            # bare Esc → exit focus mode
                     if CHAT["focus"]:
                         CHAT["focus"] = None
@@ -2377,7 +2462,7 @@ def _input_thread():
                             "/doctor", "/summary", "/restart", "/export",
                             "/bugreport", "/clear", "/health", "/help",
                             "/snapshot", "/baseline", "/record", "/replay",
-                            "/contrast", "/motion", "/density"]
+                            "/contrast", "/motion", "/density", "/mouse"]
                     matches = [c for c in cmds if c.startswith(buf)]
                     if len(matches) == 1:
                         CHAT["buffer"] = matches[0] + " "
@@ -2478,6 +2563,10 @@ def main():
         threading.Thread(target=_input_thread, daemon=True).start()
 
     from rich.live import Live
+    # §48 mouse — enable SGR (1006) + button-event tracking when supported
+    if UI["mouse"] and interactive:
+        sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+        sys.stdout.flush()
     try:
         with Live(build_dashboard(console), console=console,
                   refresh_per_second=7, screen=True) as live:
@@ -2485,7 +2574,10 @@ def main():
                 # §196 reduced motion → slower refresh cadence
                 time.sleep(0.5 if UI["reduced_motion"] else 0.15)
                 t0 = time.time()
-                live.update(build_dashboard(console))
+                frame = build_dashboard(console)
+                live.update(frame)
+                if UI["mouse"]:
+                    _rebuild_hitmap(frame)   # §48 click targets
                 dt = (time.time() - t0) * 1000
                 DEBUG["frames"] += 1
                 DEBUG["last_frame_ms"] = dt
@@ -2496,6 +2588,9 @@ def main():
                     DEBUG["frames"] = 0
                     DEBUG["fps_t0"] = now
     except KeyboardInterrupt:
+        if UI["mouse"] and interactive:
+            sys.stdout.write("\x1b[?1000l\x1b[?1006l")  # §48 mouse off
+            sys.stdout.flush()
         console.print(f"\n  [{T['primary']}]★ Dashboard closed. Voice loop still running.[/]")
 
 
