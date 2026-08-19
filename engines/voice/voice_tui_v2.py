@@ -641,6 +641,14 @@ CHAT = {
     # §107 command safety — pending destructive-action confirmation
     "confirm": None,                # (original_text, prompt) awaiting y/n
     "confirmed": None,              # one-shot bypass for the re-dispatched cmd
+    # §94/§45 unified search overlay (Ctrl+F chat/logs, Ctrl+R history)
+    "search_open": False,
+    "search_mode": "all",           # "all" | "history"
+    "search_query": "",
+    "search_sel": 0,
+    # §155 macro recording — /macro <name> records, /macro stop ends
+    "macro_rec": None,              # name currently being recorded
+    "macro_buf": [],                # commands captured this recording
     # Phase 3: §51 saved layouts + §35/§148 debug overlay + §102 turn inspector
     "layout": load_layout_name(),
     "debug_overlay": False,
@@ -695,6 +703,35 @@ def save_history_entry(text):
             f.writelines(lines)
     except Exception:
         pass
+
+
+# §155 macros + §156 favorites — persisted together
+MACRO_FILE = os.path.expanduser("~/.config/starlight/tui_macros.json")
+MACROS = {}      # name → [command, ...]
+FAVORITES = []   # pinned command strings
+
+
+def load_macros():
+    global MACROS, FAVORITES
+    try:
+        with open(MACRO_FILE) as f:
+            data = json.load(f)
+        MACROS = data.get("macros", {})
+        FAVORITES = data.get("favorites", [])
+    except Exception:
+        pass
+
+
+def save_macros():
+    try:
+        os.makedirs(os.path.dirname(MACRO_FILE), exist_ok=True)
+        with open(MACRO_FILE, "w") as f:
+            json.dump({"macros": MACROS, "favorites": FAVORITES}, f, indent=1)
+    except Exception:
+        pass
+
+
+load_macros()
 
 
 load_history()
@@ -1480,8 +1517,18 @@ def _fuzzy_match(query, label):
 
 def palette_results():
     q = CHAT["palette_query"]
-    return [(lbl, grp, act) for lbl, grp, act in PALETTE_COMMANDS
-            if _fuzzy_match(q, lbl + " " + grp)]
+    out = []
+    # §156 favorites pinned first, §155 macros runnable from the palette
+    for fav in FAVORITES:
+        if _fuzzy_match(q, fav + " FAVORITES"):
+            out.append((fav, "FAVORITES", lambda f=fav: handle_command(f)))
+    for name in MACROS:
+        if _fuzzy_match(q, name + " MACRO"):
+            out.append((f"macro {name}", "MACRO",
+                        lambda n=name: handle_command(f"/macro {n}")))
+    out.extend((lbl, grp, act) for lbl, grp, act in PALETTE_COMMANDS
+               if _fuzzy_match(q, lbl + " " + grp))
+    return out
 
 
 def make_palette(width):
@@ -1510,6 +1557,67 @@ def make_palette(width):
     rows.append(Text(" ↑↓ select · Enter run · Esc close", style=T["dim"]))
     w = min(52, width - 6)
     return Panel(Group(*rows), title=f"[bold {T['accent']}]COMMAND PALETTE[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 width=w, padding=panel_pad())
+
+
+# ════════════════════════════════════════════════════════════
+# §94 UNIFIED SEARCH (Ctrl+F) + §45 HISTORY SEARCH (Ctrl+R)
+# ════════════════════════════════════════════════════════════
+
+def search_results():
+    """§94 — search chat, notifications, transcripts; §45 history mode."""
+    q = CHAT["search_query"].lower().strip()
+    out = []
+    if CHAT["search_mode"] == "history":
+        for i, line in enumerate(reversed(list(CHAT["history"]))):
+            if not q or q in line.lower():
+                out.append(("HISTORY", line, ("hist", line)))
+        return out
+    for who, msg in reversed(list(CHAT["log"])):
+        if q and q in msg.lower():
+            out.append(("CHAT", f"{who}: {msg}", ("noop", None)))
+    for ts, lvl, msg in reversed(list(TOAST_HISTORY)):
+        if q and q in msg.lower():
+            hh = time.strftime("%H:%M:%S", time.localtime(ts))
+            out.append(("NOTIF", f"{hh} {msg}", ("noop", None)))
+    for t in reversed((STATE.perf.get("turns") or [])[-50:]):
+        tr = t.get("transcript") or ""
+        if q and q in tr.lower():
+            out.append(("TURN", tr, ("noop", None)))
+    if not q:
+        for i, line in enumerate(reversed(list(CHAT["history"]))):
+            out.append(("HISTORY", line, ("hist", line)))
+    return out
+
+
+def make_search_overlay(width):
+    """§94/§45 search modal — same interaction model as the palette."""
+    res = search_results()
+    sel = min(CHAT["search_sel"], max(0, len(res) - 1))
+    title = "HISTORY SEARCH" if CHAT["search_mode"] == "history" else "SEARCH"
+    rows = [Text.assemble(
+        Text(" ❯ ", style=f"bold {T['accent']}"),
+        Text(CHAT["search_query"] or "type to search…",
+             style=T["text"] if CHAT["search_query"] else T["dim"]))]
+    rows.append(Text("─" * min(46, width - 4), style=T["border"]))
+    shown = 0
+    for i, (src, text, _act) in enumerate(res):
+        if shown >= 12:
+            rows.append(Text(f"   … {len(res) - 12} more", style=T["dim"]))
+            break
+        marker = "▸ " if i == sel else "  "
+        rows.append(Text.assemble(
+            Text(marker, style=f"bold {T['accent']}" if i == sel else T["dim"]),
+            Text(f"[{src}] ", style=T["dim"]),
+            Text(text[:60], style=f"bold {T['text']}" if i == sel else T["text"])))
+        shown += 1
+    if not res:
+        rows.append(Text("   no matches", style=T["dim"]))
+    rows.append(Text("─" * min(46, width - 4), style=T["border"]))
+    rows.append(Text(" ↑↓ select · Enter load · Esc close", style=T["dim"]))
+    w = min(60, width - 6)
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]{title}[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
                  width=w, padding=panel_pad())
 
@@ -2022,6 +2130,23 @@ def _build_base(console):
         )
         return layout
 
+    # §94/§45 SEARCH OVERLAY — centered modal replaces the body
+    if CHAT["search_open"]:
+        layout = Layout()
+        layout.split_column(
+            Layout(make_topbar(width), name="top", size=3),
+            Layout(name="srch"),
+            Layout(make_input(), name="input", size=1),
+            Layout(make_footer(), name="footer", size=1),
+        )
+        layout["srch"].split_row(
+            Layout(name="l"),
+            Layout(Align.center(make_search_overlay(width), vertical="middle"),
+                   name="center", ratio=2),
+            Layout(name="r"),
+        )
+        return layout
+
     layout = Layout()
     if width < 100:
         # §40 COMPACT MODE — pipeline + ASR + input only
@@ -2261,6 +2386,9 @@ def handle_command(text):
     parts = text[1:].strip().split(None, 1)
     cmd = parts[0].lower() if parts else ""
     arg = parts[1].strip() if len(parts) > 1 else ""
+    # §155 macro recording — capture every command except /macro itself
+    if CHAT["macro_rec"] and cmd != "macro":
+        CHAT["macro_buf"].append(text)
     if cmd in ALIASES:
         cmd = ALIASES[cmd]
     if cmd == "gpu":
@@ -2388,6 +2516,57 @@ def handle_command(text):
     if cmd in ("h", "help"):
         notify(HELP_TEXT[:90], "info")
         return True
+    if cmd == "macro":
+        # §155 — /macro <name> start · /macro stop · /macro <name> run · /macro list
+        if not arg:
+            names = ", ".join(MACROS) if MACROS else "none"
+            notify(f"macros: {names} — /macro <name> | stop | list", "info")
+            return True
+        if arg == "stop":
+            if CHAT["macro_rec"]:
+                MACROS[CHAT["macro_rec"]] = list(CHAT["macro_buf"])
+                save_macros()
+                notify(f"macro '{CHAT['macro_rec']}' saved "
+                       f"({len(CHAT['macro_buf'])} cmds)", "ok")
+                CHAT["macro_rec"], CHAT["macro_buf"] = None, []
+            else:
+                notify("not recording", "warn")
+            return True
+        if arg == "list":
+            for n, steps in MACROS.items():
+                notify(f"  {n}: {' → '.join(steps)[:70]}", "info")
+            return True
+        if arg in MACROS and not CHAT["macro_rec"]:
+            notify(f"running macro '{arg}' ({len(MACROS[arg])} cmds)", "info")
+            for step in MACROS[arg]:
+                handle_command(step)
+            return True
+        if CHAT["macro_rec"]:
+            notify(f"already recording '{CHAT['macro_rec']}' — /macro stop", "warn")
+            return True
+        CHAT["macro_rec"], CHAT["macro_buf"] = arg, []
+        notify(f"recording macro '{arg}' — run commands, then /macro stop", "ok")
+        return True
+    if cmd == "fav":
+        # §156 — /fav <command> pin · /fav list · /fav rm <command>
+        if not arg or arg == "list":
+            favs = ", ".join(FAVORITES) if FAVORITES else "none"
+            notify(f"favorites: {favs}", "info")
+            return True
+        if arg.startswith("rm "):
+            target = arg[3:].strip()
+            if target in FAVORITES:
+                FAVORITES.remove(target)
+                save_macros()
+                notify(f"unpinned '{target}'", "ok")
+            else:
+                notify(f"'{target}' not pinned", "warn")
+            return True
+        if arg not in FAVORITES:
+            FAVORITES.append(arg)
+            save_macros()
+        notify(f"pinned '{arg}' — see palette FAVORITES group", "ok")
+        return True
     notify(f"unknown command /{cmd} — /help", "warn")
     return True
 
@@ -2470,11 +2649,59 @@ def _input_thread():
                     CHAT["palette_sel"] = 0
                 continue
 
+            # ── §94/§45 SEARCH OVERLAY MODE ───────────────
+            if CHAT["search_open"]:
+                if ch == "\x1b":
+                    seq = _drain_escape(fd)
+                    if seq == "\x1b[A":      # up
+                        CHAT["search_sel"] = max(0, CHAT["search_sel"] - 1)
+                    elif seq == "\x1b[B":    # down
+                        CHAT["search_sel"] = min(len(search_results()) - 1,
+                                                 CHAT["search_sel"] + 1)
+                    elif seq == "\x1b":      # bare Esc → close
+                        CHAT["search_open"] = False
+                        CHAT["search_query"] = ""
+                        CHAT["search_sel"] = 0
+                    continue
+                if ch in ("\r", "\n"):       # load selected history entry
+                    res = search_results()
+                    if res:
+                        sel = min(CHAT["search_sel"], len(res) - 1)
+                        _src, _txt, act = res[sel]
+                        if act[0] == "hist":
+                            CHAT["buffer"] = act[1]
+                        CHAT["search_open"] = False
+                        CHAT["search_query"] = ""
+                        CHAT["search_sel"] = 0
+                    continue
+                if ch == "\x7f" or ch == "\x08":   # backspace
+                    CHAT["search_query"] = CHAT["search_query"][:-1]
+                    CHAT["search_sel"] = 0
+                    continue
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch.isprintable():
+                    CHAT["search_query"] += ch
+                    CHAT["search_sel"] = 0
+                continue
+
             # ── NORMAL MODE ───────────────────────────────
             if ch == "\x10":                 # Ctrl+P → open palette
                 CHAT["palette_open"] = True
                 CHAT["palette_query"] = ""
                 CHAT["palette_sel"] = 0
+                continue
+            if ch == "\x06":                 # Ctrl+F → §94 unified search
+                CHAT["search_open"] = True
+                CHAT["search_mode"] = "all"
+                CHAT["search_query"] = ""
+                CHAT["search_sel"] = 0
+                continue
+            if ch == "\x12":                 # Ctrl+R → §45 history search
+                CHAT["search_open"] = True
+                CHAT["search_mode"] = "history"
+                CHAT["search_query"] = ""
+                CHAT["search_sel"] = 0
                 continue
             if ch == "\x1b":
                 seq = _drain_escape(fd)
