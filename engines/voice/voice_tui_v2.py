@@ -647,6 +647,10 @@ CHAT = {
     "record_n": 0,
     "baseline": None,               # §190 baseline stage latencies (dict)
     "regressions": deque(maxlen=8), # recent regression alerts
+    # Phase 5: §38 panel collapsing + §157 quick action bar
+    "col_left": False,              # left column collapsed
+    "col_right": False,             # right column collapsed
+    "action_bar": False,            # §157 quick action bar visible
 }
 
 # §148/§149 render diagnostics (F12 overlay)
@@ -1269,6 +1273,28 @@ def make_footer():
     return t
 
 
+# §157 QUICK ACTION BAR — keyboard-triggered one-row action strip
+ACTIONS = [
+    ("1", "MUTE", lambda: handle_command("/q")),
+    ("2", "RST ASR", lambda: handle_command("/restart asr")),
+    ("3", "RST TTS", lambda: handle_command("/restart tts")),
+    ("4", "HEALTH", lambda: handle_command("/health")),
+    ("5", "SUMMARY", lambda: handle_command("/summary")),
+    ("6", "CLEAR", lambda: handle_command("/clear")),
+]
+
+
+def make_action_bar():
+    """§157 bottom quick-action row; number keys fire, ` toggles the bar."""
+    t = Text()
+    t.append(" ⚡", style=f"bold {T['primary']}")
+    for key, label, _fn in ACTIONS:
+        t.append(f" {key}", style=f"bold {T['accent']}")
+        t.append(f":{label} ", style=T["dim"])
+    t.append(" ` hide", style=T["dim"])
+    return t
+
+
 # ════════════════════════════════════════════════════════════
 # Phase 2 — §43 COMMAND PALETTE + §36/§37 FOCUS MODE + §64 SUMMARY
 # ════════════════════════════════════════════════════════════
@@ -1761,6 +1787,100 @@ def cmd_replay(arg):
 # §39 RESPONSIVE LAYOUT + §200 screen assembly
 # ════════════════════════════════════════════════════════════
 
+# §38 panel collapsing — per-layout column content, so a collapsed side
+# can be swapped for a thin rail without duplicating the 5 layout bodies.
+_COL_LEFT = {
+    "voice": lambda: [
+        Layout(make_live_asr(), name="asr"),
+        Layout(make_wake_panel(), name="wake", size=7),
+        Layout(make_tts_panel(), name="tts", size=8),
+    ],
+    "debug": lambda: [
+        Layout(make_turn_inspector(), name="turn"),
+        Layout(make_latency_stats(), name="lat", size=7),
+    ],
+    "performance": lambda: [
+        Layout(make_gpu_panel(), name="gpu"),
+        Layout(make_system_left(), name="sys"),
+    ],
+    "minimal": lambda: [
+        Layout(make_system_left(), name="sys"),
+        Layout(make_services_panel(), name="svc", size=8),
+    ],
+    "default": lambda: [
+        Layout(make_gpu_panel(), name="gpu"),
+        Layout(make_latency_stats(), name="lat", size=7),
+        Layout(make_services_panel(), name="svc", size=8),
+        Layout(make_system_left(), name="sys", size=10),
+        Layout(make_memory_panel(), name="sess", size=11),
+    ],
+}
+_COL_CENTER = {
+    "voice": lambda: [
+        Layout(make_response_panel(), name="resp"),
+        Layout(make_latency_stats(), name="lat", size=7),
+    ],
+    "debug": lambda: [
+        Layout(make_session_timeline(), name="timeline"),
+        Layout(make_activity_panel(), name="act"),
+    ],
+    "performance": lambda: [
+        Layout(make_latency_stats(), name="lat", size=7),
+        Layout(make_turn_inspector(), name="turn"),
+    ],
+    "minimal": lambda: [
+        Layout(make_live_asr(), name="asr", size=9),
+        Layout(make_response_panel(), name="resp"),
+    ],
+    "default": lambda: [
+        Layout(make_live_asr(), name="asr", size=9),
+        Layout(make_wake_panel(), name="wake", size=7),
+        Layout(make_response_panel(), name="resp"),
+    ],
+}
+_COL_RIGHT = {
+    "voice": lambda: [
+        Layout(make_gpu_panel(), name="gpu", size=9),
+        Layout(make_activity_panel(), name="act"),
+    ],
+    "debug": lambda: [
+        Layout(make_services_panel(), name="svc", size=8),
+        Layout(make_gpu_panel(), name="gpu"),
+    ],
+    "performance": lambda: [
+        Layout(make_tts_panel(), name="tts", size=8),
+        Layout(make_session_timeline(), name="timeline"),
+    ],
+    "minimal": lambda: [
+        Layout(make_activity_panel(), name="act"),
+    ],
+    "default": lambda: [
+        Layout(make_tts_panel(), name="tts", size=8),
+        Layout(make_activity_panel(), name="act"),
+    ],
+}
+
+
+def _fill_left(layout, lo):
+    layout["left"].split_column(*_COL_LEFT.get(lo, _COL_LEFT["default"])())
+
+
+def _fill_center(layout, lo):
+    layout["center"].split_column(*_COL_CENTER.get(lo, _COL_CENTER["default"])())
+
+
+def _fill_right(layout, lo):
+    layout["right"].split_column(*_COL_RIGHT.get(lo, _COL_RIGHT["default"])())
+
+
+def _rail(glyph):
+    """§38 thin vertical rail shown where a column is collapsed."""
+    t = Text(justify="center")
+    t.append(glyph if UNICODE_OK else "|", style=f"bold {T['dim']}")
+    return Panel(t, border_style=T["border"], box=box.ROUNDED, padding=(0, 0),
+                 width=3)
+
+
 def _build_base(console):
     width, height = console.size
     mode = STATE.mode
@@ -1810,15 +1930,18 @@ def _build_base(console):
         )
         return layout
 
-    layout.split_column(
+    _rows = [
         Layout(make_topbar(width), name="top", size=3),
         Layout(Panel(make_pipeline_strip(), border_style=T["border"],
                      box=box.SQUARE, padding=0), name="pipe", size=3),
         Layout(name="body"),
         Layout(make_perf_strip(width), name="perf", size=1),
         Layout(make_input(), name="input", size=1),
-        Layout(make_footer(), name="footer", size=1),
-    )
+    ]
+    if CHAT["action_bar"]:                      # §157 quick action bar
+        _rows.append(Layout(make_action_bar(), name="actions", size=1))
+    _rows.append(Layout(make_footer(), name="footer", size=1))
+    layout.split_column(*_rows)
 
     # 3-column main (§200): SYSTEM | CURRENT INTERACTION | ACTIVITY
     if width >= 180:
@@ -1829,85 +1952,61 @@ def _build_base(console):
         lr, cr, rr = 10, 13, 11   # normal
 
     lo = CHAT["layout"]
-    layout["body"].split_row(
-        Layout(name="left", ratio=lr),
-        Layout(name="center", ratio=cr),
-        Layout(name="right", ratio=rr),
-    )
-    if lo == "voice":
-        # §51 VOICE — large voice/ASR, compact GPU + logs
-        layout["left"].split_column(
-            Layout(make_live_asr(), name="asr"),
-            Layout(make_wake_panel(), name="wake", size=7),
-            Layout(make_tts_panel(), name="tts", size=8),
+    # §38 panel collapsing — collapsed side becomes a thin rail, ratio → center
+    cl, cr_collapse = CHAT["col_left"], CHAT["col_right"]
+    if cl and cr_collapse:
+        layout["body"].split_row(
+            Layout(_rail("▶"), name="left", size=3),
+            Layout(name="center", ratio=1),
+            Layout(_rail("◀"), name="right", size=3),
         )
-        layout["center"].split_column(
-            Layout(make_response_panel(), name="resp"),
-            Layout(make_latency_stats(), name="lat", size=7),
+    elif cl:
+        layout["body"].split_row(
+            Layout(_rail("▶"), name="left", size=3),
+            Layout(name="center", ratio=cr + lr),
+            Layout(name="right", ratio=rr),
         )
-        layout["right"].split_column(
-            Layout(make_gpu_panel(), name="gpu", size=9),
-            Layout(make_activity_panel(), name="act"),
-        )
-    elif lo == "debug":
-        # §51 DEBUG — large logs, event bus, latency, turn inspector
-        layout["left"].split_column(
-            Layout(make_turn_inspector(), name="turn"),
-            Layout(make_latency_stats(), name="lat", size=7),
-        )
-        layout["center"].split_column(
-            Layout(make_session_timeline(), name="timeline"),
-            Layout(make_activity_panel(), name="act"),
-        )
-        layout["right"].split_column(
-            Layout(make_services_panel(), name="svc", size=8),
-            Layout(make_gpu_panel(), name="gpu"),
-        )
-    elif lo == "performance":
-        # §51 PERFORMANCE — GPU, VRAM, CPU, RAM, timing, graphs
-        layout["left"].split_column(
-            Layout(make_gpu_panel(), name="gpu"),
-            Layout(make_system_left(), name="sys"),
-        )
-        layout["center"].split_column(
-            Layout(make_latency_stats(), name="lat", size=7),
-            Layout(make_turn_inspector(), name="turn"),
-        )
-        layout["right"].split_column(
-            Layout(make_tts_panel(), name="tts", size=8),
-            Layout(make_session_timeline(), name="timeline"),
-        )
-    elif lo == "minimal":
-        # §51 MINIMAL — pipeline + conversation + health only
-        layout["left"].split_column(
-            Layout(make_system_left(), name="sys"),
-            Layout(make_services_panel(), name="svc", size=8),
-        )
-        layout["center"].split_column(
-            Layout(make_live_asr(), name="asr", size=9),
-            Layout(make_response_panel(), name="resp"),
-        )
-        layout["right"].split_column(
-            Layout(make_activity_panel(), name="act"),
+    elif cr_collapse:
+        layout["body"].split_row(
+            Layout(name="left", ratio=lr),
+            Layout(name="center", ratio=cr + rr),
+            Layout(_rail("◀"), name="right", size=3),
         )
     else:
-        # DEFAULT (§200)
-        layout["left"].split_column(
-            Layout(make_gpu_panel(), name="gpu"),
-            Layout(make_latency_stats(), name="lat", size=7),
-            Layout(make_services_panel(), name="svc", size=8),
-            Layout(make_system_left(), name="sys", size=10),
-            Layout(make_memory_panel(), name="sess", size=11),
+        layout["body"].split_row(
+            Layout(name="left", ratio=lr),
+            Layout(name="center", ratio=cr),
+            Layout(name="right", ratio=rr),
         )
-        layout["center"].split_column(
-            Layout(make_live_asr(), name="asr", size=9),
-            Layout(make_wake_panel(), name="wake", size=7),
-            Layout(make_response_panel(), name="resp"),
-        )
-        layout["right"].split_column(
-            Layout(make_tts_panel(), name="tts", size=8),
-            Layout(make_activity_panel(), name="act"),
-        )
+    if cl:
+        _fill_center(layout, lo)
+        if not cr_collapse:
+            _fill_right(layout, lo)
+        return layout
+    if cr_collapse:
+        _fill_left(layout, lo)
+        _fill_center(layout, lo)
+        return layout
+    if lo == "voice":
+        _fill_left(layout, lo)
+        _fill_center(layout, lo)
+        _fill_right(layout, lo)
+    elif lo == "debug":
+        _fill_left(layout, lo)
+        _fill_center(layout, lo)
+        _fill_right(layout, lo)
+    elif lo == "performance":
+        _fill_left(layout, lo)
+        _fill_center(layout, lo)
+        _fill_right(layout, lo)
+    elif lo == "minimal":
+        _fill_left(layout, lo)
+        _fill_center(layout, lo)
+        _fill_right(layout, lo)
+    else:
+        _fill_left(layout, "default")
+        _fill_center(layout, "default")
+        _fill_right(layout, "default")
     return layout
 
 
@@ -2303,6 +2402,25 @@ def _input_thread():
                 raise KeyboardInterrupt
             if ch == "\x15":  # Ctrl+U clear line
                 CHAT["buffer"] = ""
+                continue
+            # §157 quick action bar — ` toggles; number keys fire when bar
+            # is visible and the input buffer is empty
+            if ch == "`" and not CHAT["buffer"]:
+                CHAT["action_bar"] = not CHAT["action_bar"]
+                notify(f"action bar {'ON' if CHAT['action_bar'] else 'off'}", "info")
+                continue
+            if CHAT["action_bar"] and not CHAT["buffer"] and ch in "123456":
+                for key, label, fn in ACTIONS:
+                    if key == ch:
+                        fn()
+                        break
+                continue
+            # §38 panel collapsing — [ / ] collapse left / right column
+            if ch == "[" and not CHAT["buffer"]:
+                CHAT["col_left"] = not CHAT["col_left"]
+                continue
+            if ch == "]" and not CHAT["buffer"]:
+                CHAT["col_right"] = not CHAT["col_right"]
                 continue
             if ch.isprintable():
                 CHAT["buffer"] += ch
