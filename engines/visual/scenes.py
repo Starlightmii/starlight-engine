@@ -13,6 +13,7 @@ import math
 
 from . import primitives as P
 from .emotions import EmotionState
+from .faces import get_face
 
 SCENES = ("BOOT", "IDLE", "LISTENING", "THINKING", "SPEAKING", "ERROR",
           "WORLD", "TOOL")
@@ -50,6 +51,7 @@ class SceneEngine:
         self.persona = persona
         self.field = P.ParticleField(canvas.w, canvas.h, n=36)
         self.emotion = EmotionState("calm")
+        self.face = get_face(persona)
         self.reactions = []          # transient event reactions (spec §19)
         self._boot_t0 = None
         self._last_stage = None
@@ -108,6 +110,22 @@ class SceneEngine:
             self._error(t, state, cx, cy, base_r, emo)
         else:
             self._idle(t, state, cx, cy, base_r, emo)
+
+        # persona face at the core (spec §1/§8) — emotion + mood driven.
+        # Sized per scene: full in voice scenes, small inside WORLD's core
+        # ring, skipped in BOOT/TOOL (center belongs to the animation).
+        # A clean zone is cleared behind the face so scene geometry
+        # (rings/waves) doesn't clutter the expression.
+        if stage == "ERROR":
+            self.face.draw_glitch(cv, cx, cy, base_r, t)
+        elif stage == "WORLD":
+            fr = base_r * 0.24
+            cv.clear_rect(cx - fr * 0.7, cy - fr * 0.7, cx + fr * 0.7, cy + fr * 0.7)
+            self.face.draw(cv, cx, cy, fr, t, self.emotion.current, state)
+        elif stage not in ("BOOT", "TOOL"):
+            fr = base_r
+            cv.clear_rect(cx - fr * 0.62, cy - fr * 0.55, cx + fr * 0.62, cy + fr * 0.55)
+            self.face.draw(cv, cx, cy, fr, t, self.emotion.current, state)
 
         # transient event reactions on top (spec §19)
         self._draw_reactions(t, cx, cy, base_r)

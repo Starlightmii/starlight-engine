@@ -50,6 +50,14 @@ class PixelCanvas:
         if 0 <= x < self.w and 0 <= y < self.h:
             self.dots.add((x, y))
 
+    def clear_dot(self, x, y, color=None):
+        self.dots.discard((int(x), int(y)))
+
+    def clear_rect(self, x0, y0, x1, y1):
+        for y in range(int(y0), int(y1) + 1):
+            for x in range(int(x0), int(x1) + 1):
+                self.dots.discard((x, y))
+
     def line(self, x0, y0, x1, y1):
         """Bresenham line in dot coordinates."""
         x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)

@@ -40,6 +40,18 @@ class BrailleCanvas:
             cx, cy = x // 2, y // 4
             self.grid[cy][cx] |= _BRAILLE_BITS[y % 4][x % 2]
 
+    def clear_dot(self, x, y):
+        x, y = int(x), int(y)
+        if 0 <= x < self.w and 0 <= y < self.h:
+            cx, cy = x // 2, y // 4
+            self.grid[cy][cx] &= ~_BRAILLE_BITS[y % 4][x % 2]
+
+    def clear_rect(self, x0, y0, x1, y1):
+        """Erase all dots in a rectangle (dot coords, inclusive)."""
+        for y in range(int(y0), int(y1) + 1):
+            for x in range(int(x0), int(x1) + 1):
+                self.clear_dot(x, y)
+
     def line(self, x0, y0, x1, y1):
         """Bresenham line in dot coordinates."""
         x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
@@ -87,6 +99,17 @@ class HalfBlockCanvas:
         if 0 <= x < self.w and 0 <= y < self.h:
             cy, half = y // 2, y % 2
             self.grid[cy][x] |= (1 if half == 0 else 2)
+
+    def clear_dot(self, x, y):
+        x, y = int(x), int(y)
+        if 0 <= x < self.w and 0 <= y < self.h:
+            cy, half = y // 2, y % 2
+            self.grid[cy][x] &= ~(1 if half == 0 else 2)
+
+    def clear_rect(self, x0, y0, x1, y1):
+        for y in range(int(y0), int(y1) + 1):
+            for x in range(int(x0), int(x1) + 1):
+                self.clear_dot(x, y)
 
     def line(self, x0, y0, x1, y1):
         x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
