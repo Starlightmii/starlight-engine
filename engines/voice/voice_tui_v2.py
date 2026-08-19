@@ -96,6 +96,18 @@ def load_theme_name():
 THEME_NAME = load_theme_name()
 T = THEMES[THEME_NAME]
 
+
+def _high_contrast(theme):
+    """§197 — brighter text/borders, stronger status legibility without color."""
+    hc = dict(theme)
+    hc["text"] = "#FFFFFF"
+    hc["dim"] = "#9CA3AF"          # lift dim so metadata stays readable
+    hc["border"] = "#6B7280"       # visible borders
+    hc["border_active"] = "#FFFFFF"
+    hc["warning"] = "#FDE047"
+    hc["error"] = "#FF6B6B"
+    return hc
+
 # §51 saved layouts — persisted like the theme
 LAYOUT_FILE = os.path.expanduser("~/.config/starlight/tui_layout")
 LAYOUTS = ("default", "voice", "debug", "performance", "minimal")
@@ -143,6 +155,69 @@ SYM = {
 SPARK_CHARS = "▁▂▃▄▅▆▇█" if UNICODE_OK else "._-~*#%@"
 BAR_FULL = "█" if UNICODE_OK else "#"
 BAR_EMPTY = "░" if UNICODE_OK else "-"
+
+# ════════════════════════════════════════════════════════════
+# §77/§151 TERMINAL CAPABILITY DETECTION
+# ════════════════════════════════════════════════════════════
+
+def _detect_caps():
+    """Probe terminal capabilities once at startup (§77)."""
+    term = os.environ.get("TERM", "")
+    colorterm = os.environ.get("COLORTERM", "")
+    caps = {
+        "term": term or "unknown",
+        "truecolor": colorterm in ("truecolor", "24bit") or "24bit" in term,
+        "unicode": UNICODE_OK,
+        "mouse": False,       # set True if we enable mouse input later
+        "sync_output": False, # synchronized-update support (best-effort)
+        "alt_screen": True,   # Rich Live uses the alternate screen
+    }
+    # terminals known to support synchronized output (BSU/ESU)
+    if any(k in term for k in ("kitty", "wezterm", "foot")) or \
+       os.environ.get("TERM_PROGRAM") in ("WezTerm", "iTerm.app"):
+        caps["sync_output"] = True
+    return caps
+
+
+CAPS = _detect_caps()
+
+# §195–§199 UI accessibility settings (persisted)
+UI_FILE = os.path.expanduser("~/.config/starlight/tui_ui.json")
+
+
+def _load_ui():
+    try:
+        with open(UI_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+_ui = _load_ui()
+UI = {
+    "high_contrast": bool(_ui.get("high_contrast", False)),   # §197
+    "reduced_motion": bool(_ui.get("reduced_motion", False)),  # §196
+    "density": _ui.get("density", "normal"),                   # §199 compact|normal|spacious
+}
+
+# apply §197 high-contrast now that UI settings are known
+if UI["high_contrast"]:
+    T = _high_contrast(T)
+
+
+def save_ui():
+    try:
+        os.makedirs(os.path.dirname(UI_FILE), exist_ok=True)
+        with open(UI_FILE, "w") as f:
+            json.dump(UI, f, indent=1)
+    except Exception:
+        pass
+
+
+def panel_pad():
+    """§199 density → panel padding tuple."""
+    return {"compact": (0, 0), "normal": (0, 1), "spacious": (0, 2)}.get(
+        UI["density"], (0, 1))
 
 # ════════════════════════════════════════════════════════════
 # §58 NUMBER FORMATTING + §177/§179 data age & N/A
@@ -806,7 +881,7 @@ def make_gpu_panel():
                 Text(BAR_FULL * w, style=T["system"]),
                 Text(f" {fmt_mb(mb)}", style=T["text"])))
     return Panel(Group(*rows), title=f"[bold {T['system']}]GPU[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_services_panel():
@@ -835,7 +910,7 @@ def make_services_panel():
         Text(fmt_age(STATE.ts_sysmon) if STATE.ts_sysmon else "N/A",
              style=T["dim"])))
     return Panel(Group(*rows), title=f"[bold {T['system']}]SERVICES[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_system_left():
@@ -861,7 +936,7 @@ def make_system_left():
            vstyle=_pct_color(snap.get("disk_pct") or 0, warn=80, crit=92)),
     ]
     return Panel(Group(*rows), title=f"[bold {T['system']}]SYSTEM[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_latency_stats():
@@ -892,7 +967,7 @@ def make_latency_stats():
                 st.append("  ")
         rows.append(st)
     return Panel(Group(*rows), title=f"[bold {T['info']}]VOICE LATENCY[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -935,7 +1010,7 @@ def make_live_asr():
     rows.append(f)
     return Panel(Group(*rows), title=f"[bold {T['info']}]LIVE ASR[/]",
                  border_style=T["info"] if active else T["border"],
-                 box=box.ROUNDED, padding=(0, 1))
+                 box=box.ROUNDED, padding=panel_pad())
 
 
 def make_wake_panel():
@@ -982,7 +1057,7 @@ def make_wake_panel():
             Text(f"  thr {v.get('threshold', 0.02):.3f}", style=T["dim"]),
             Text("  OFF" if not v.get("enabled") else "", style=T["warning"])))
     return Panel(Group(*rows), title=f"[bold {T['primary']}]WAKE[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_response_panel():
@@ -1020,7 +1095,7 @@ def make_response_panel():
     if not rows:
         rows.append(Text("Say 'Moonlight' or type below…", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['primary']}]CONVERSATION[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -1047,7 +1122,7 @@ def make_tts_panel():
                       Text(f"  ints {b.get('interrupt_count', 0)}", style=T["dim"])),
     ]
     return Panel(Group(*rows), title=f"[bold {T['primary']}]TTS[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_activity_panel():
@@ -1080,7 +1155,7 @@ def make_activity_panel():
     if not rows:
         rows.append(Text("no recent events", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]ACTIVITY[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_memory_panel():
@@ -1106,7 +1181,7 @@ def make_memory_panel():
         rows.append(kv("Persona", mp))
         rows.append(kv("Log", mem.get("log_entries", "N/A"), vstyle=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['system']}]SESSION[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -1226,6 +1301,12 @@ PALETTE_COMMANDS = [
     ("record metrics start", "DEBUG", lambda: handle_command("/record start")),
     ("record metrics stop", "DEBUG", lambda: handle_command("/record stop")),
     ("replay latest turn", "DEBUG", lambda: handle_command("/replay")),
+    ("toggle high contrast", "UI", lambda: handle_command("/contrast")),
+    ("toggle reduced motion", "UI", lambda: handle_command("/motion")),
+    ("density → compact", "UI", lambda: handle_command("/density compact")),
+    ("density → normal", "UI", lambda: handle_command("/density normal")),
+    ("density → spacious", "UI", lambda: handle_command("/density spacious")),
+    ("terminal capabilities", "UI", lambda: _set_focus("caps")),
     ("focus GPU panel", "UI", lambda: _set_focus("gpu")),
     ("focus ASR panel", "UI", lambda: _set_focus("asr")),
     ("focus conversation", "UI", lambda: _set_focus("resp")),
@@ -1257,9 +1338,10 @@ FOCUS_PANELS = {
     "turn": ("TURN INSPECTOR", lambda: make_turn_inspector()),
     "timeline": ("SESSION TIMELINE", lambda: make_session_timeline()),
     "snapshot": ("PERFORMANCE SNAPSHOT", lambda: make_snapshot_panel()),
+    "caps": ("TERMINAL CAPABILITIES", lambda: make_caps_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
-               "tts", "sess", "turn", "timeline", "snapshot"]
+               "tts", "sess", "turn", "timeline", "snapshot", "caps"]
 
 
 def _set_focus(name):
@@ -1315,7 +1397,7 @@ def make_palette(width):
     w = min(52, width - 6)
     return Panel(Group(*rows), title=f"[bold {T['accent']}]COMMAND PALETTE[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
-                 width=w, padding=(0, 1))
+                 width=w, padding=panel_pad())
 
 
 def make_focus_view(width, height):
@@ -1354,7 +1436,7 @@ def make_summary():
     ]
     return Panel(Group(*rows), title=f"[bold {T['accent']}]SESSION SUMMARY[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
-                 width=44, padding=(0, 1))
+                 width=44, padding=panel_pad())
 
 
 # ── Phase 3: §102 TURN INSPECTOR + §101 SESSION TIMELINE ──
@@ -1375,7 +1457,7 @@ def make_turn_inspector():
     if not turns:
         return Panel(Text("no voice turns yet", style=T["dim"]),
                      title=f"[bold {T['accent']}]TURN INSPECTOR[/]",
-                     border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+                     border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
     idx = CHAT["turn_sel"] if 0 <= CHAT["turn_sel"] < len(turns) else len(turns) - 1
     turn = turns[idx]
     stages = turn.get("stage_ms") or {}
@@ -1407,7 +1489,7 @@ def make_turn_inspector():
     rows.append(Text(""))
     rows.append(Text("↑↓ select turn · Esc back", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]TURN INSPECTOR[/]",
-                 border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_session_timeline():
@@ -1434,7 +1516,7 @@ def make_session_timeline():
             Text(f"  {fmt_ms(total)}", style=T["accent"]),
             Text(mark, style=T["warning"])))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]SESSION TIMELINE[/]",
-                 border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
 
 
 def make_debug_overlay():
@@ -1453,7 +1535,29 @@ def make_debug_overlay():
         kv("Chat log", len(CHAT["log"])),
     ]
     return Panel(Group(*rows), title=f"[bold {T['warning']}]DEBUG[/]",
-                 border_style=T["warning"], box=box.ROUNDED, width=30, padding=(0, 1))
+                 border_style=T["warning"], box=box.ROUNDED, width=30, padding=panel_pad())
+
+
+def make_caps_panel():
+    """§151 terminal capability panel — TERM, colors, unicode, sync, mouse."""
+    def on(v):
+        return Text("yes" if v else "no",
+                    style=T["accent"] if v else T["dim"])
+    rows = [
+        kv("TERM", CAPS["term"]),
+        Group(Text("  truecolor  ", style=T["dim"]), on(CAPS["truecolor"])),
+        Group(Text("  unicode    ", style=T["dim"]), on(CAPS["unicode"])),
+        Group(Text("  sync out   ", style=T["dim"]), on(CAPS["sync_output"])),
+        Group(Text("  alt screen ", style=T["dim"]), on(CAPS["alt_screen"])),
+        Group(Text("  mouse      ", style=T["dim"]), on(CAPS["mouse"])),
+        Text("", style=T["dim"]),
+        kv("Contrast", "ON" if UI["high_contrast"] else "off"),
+        kv("Motion", "reduced" if UI["reduced_motion"] else "normal"),
+        kv("Density", UI["density"]),
+    ]
+    return Panel(Group(*rows), title=f"[bold {T['info']}]TERMINAL[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 width=34, padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -1587,7 +1691,7 @@ def make_snapshot_panel():
     if not rows:
         rows.append(Text("  no data", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]PERFORMANCE SNAPSHOT[/]",
-                 border_style=T["border_active"], box=box.ROUNDED, padding=(0, 1))
+                 border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
 
 
 def cmd_record(arg):
@@ -1958,6 +2062,8 @@ def handle_command(text):
             global T, THEME_NAME
             THEME_NAME = name
             T = THEMES[name]
+            if UI["high_contrast"]:
+                T = _high_contrast(T)
             os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
             with open(THEME_FILE, "w") as f:
                 f.write(name)
@@ -1984,6 +2090,26 @@ def handle_command(text):
         return cmd_record(arg)
     if cmd == "replay":
         return cmd_replay(arg)
+    if cmd == "contrast":
+        UI["high_contrast"] = not UI["high_contrast"]
+        T = _high_contrast(THEMES[THEME_NAME]) if UI["high_contrast"] else THEMES[THEME_NAME]
+        save_ui()
+        notify(f"high contrast {'ON' if UI['high_contrast'] else 'off'}", "ok")
+        return True
+    if cmd == "motion":
+        UI["reduced_motion"] = not UI["reduced_motion"]
+        save_ui()
+        notify(f"reduced motion {'ON' if UI['reduced_motion'] else 'off'}", "ok")
+        return True
+    if cmd == "density":
+        name = arg or "normal"
+        if name in ("compact", "normal", "spacious"):
+            UI["density"] = name
+            save_ui()
+            notify(f"density → {name}", "ok")
+        else:
+            notify("usage: /density compact|normal|spacious", "warn")
+        return True
     if cmd == "clear":
         CHAT["log"].clear()
         NOTIFY.clear()
@@ -2151,7 +2277,8 @@ def _input_thread():
                     cmds = ["/q", "/privacy", "/persona", "/theme", "/layout",
                             "/doctor", "/summary", "/restart", "/export",
                             "/bugreport", "/clear", "/health", "/help",
-                            "/snapshot", "/baseline", "/record", "/replay"]
+                            "/snapshot", "/baseline", "/record", "/replay",
+                            "/contrast", "/motion", "/density"]
                     matches = [c for c in cmds if c.startswith(buf)]
                     if len(matches) == 1:
                         CHAT["buffer"] = matches[0] + " "
@@ -2237,7 +2364,8 @@ def main():
         with Live(build_dashboard(console), console=console,
                   refresh_per_second=7, screen=True) as live:
             while True:
-                time.sleep(0.15)
+                # §196 reduced motion → slower refresh cadence
+                time.sleep(0.5 if UI["reduced_motion"] else 0.15)
                 t0 = time.time()
                 live.update(build_dashboard(console))
                 dt = (time.time() - t0) * 1000
