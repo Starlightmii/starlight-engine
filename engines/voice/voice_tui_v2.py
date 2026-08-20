@@ -1511,6 +1511,7 @@ FOCUS_PANELS = {
     "procs": ("PROCESSES", lambda: make_process_panel()),
     "deps": ("DEPENDENCIES", lambda: make_dep_graph_panel()),
     "jobs": ("JOBS", lambda: make_jobs_panel()),
+    "audio": ("AUDIO", lambda: make_audio_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -2099,6 +2100,70 @@ def make_jobs_panel():
     rows.append(Text(""))
     rows.append(Text(" /record · /snapshot · /baseline manage jobs", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]JOBS[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+def make_audio_panel():
+    """§97 audio device panel — PipeWire input/output via pactl."""
+    rows = []
+    try:
+        # default source + sink
+        src = subprocess.run(["pactl", "get-default-source"],
+                             capture_output=True, text=True, timeout=3).stdout.strip()
+        sink = subprocess.run(["pactl", "get-default-sink"],
+                              capture_output=True, text=True, timeout=3).stdout.strip()
+
+        def short(name):
+            return name.replace("alsa_input.", "").replace("alsa_output.", "") \
+                       .replace(".analog-stereo", "").replace(".pci-", "pci")[:34]
+
+        rows.append(Text.assemble(
+            Text(" INPUT  ", style=f"bold {T['info']}"),
+            Text(short(src) if src else "N/A", style=T["primary"])))
+        rows.append(Text.assemble(
+            Text(" OUTPUT ", style=f"bold {T['info']}"),
+            Text(short(sink) if sink else "N/A", style=T["primary"])))
+        # source spec (sample rate / channels)
+        if src:
+            info = subprocess.run(["pactl", "list", "sources"],
+                                  capture_output=True, text=True, timeout=3).stdout
+            block = ""
+            for b in info.split("Source #"):
+                if b.splitlines() and b.splitlines()[0].strip().isdigit():
+                    pass
+                if f"Name: {src}" in b:
+                    block = b
+                    break
+            rate = ch = ""
+            for ln in block.splitlines():
+                ln = ln.strip()
+                if ln.startswith("Sample Specification:"):
+                    spec = ln.split(":", 1)[1].strip()
+                    parts = spec.split()
+                    ch = parts[1] if len(parts) > 1 else ""
+                    rate = parts[2].replace("Hz", "") if len(parts) > 2 else ""
+            rows.append(Text.assemble(
+                Text(" RATE   ", style=f"bold {T['info']}"),
+                Text(f"{rate or 'N/A'} Hz", style=T["primary"]),
+                Text(f"   {ch or ''}", style=T["dim"])))
+        # mic capture level from voice loop if available
+        cap = STATE.capture
+        if cap.get("running"):
+            rms = cap.get("rms", 0)
+            bars = min(10, int(rms * 40)) if isinstance(rms, (int, float)) else 0
+            rows.append(Text.assemble(
+                Text(" LEVEL  ", style=f"bold {T['info']}"),
+                Text("█" * bars + "░" * (10 - bars), style=T["accent"])))
+        else:
+            rows.append(Text.assemble(
+                Text(" LEVEL  ", style=f"bold {T['info']}"),
+                Text("mic idle", style=T["dim"])))
+    except Exception as e:
+        rows.append(Text(f" unavailable: {e}", style=T["error"]))
+    rows.append(Text(""))
+    rows.append(Text(" starlight mic use <dev> to switch", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]AUDIO[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
                  padding=panel_pad())
 
@@ -2857,6 +2922,25 @@ def handle_command(text):
             os.environ.pop("STARLIGHT_TUI_ASCII", None)
         notify(f"safe mode {'ON — restart TUI to apply ASCII' if UI['safe_mode'] else 'off'}", "ok")
         return True
+    if cmd == "reload":
+        # §193 service reload — graceful reload with visual confirmation
+        target = arg or ""
+        valid = {"asr": "starlight-asr", "tts": "moonlight-tts",
+                 "llm": "starlight-llm", "voice": "starlight-voice-loop"}
+        unit = valid.get(target)
+        if not unit:
+            notify(f"reload: unknown '{target}' — try asr|tts|llm|voice", "warn")
+            return True
+        notify(f"reloading {unit}…", "info")
+
+        def _w():
+            r = _run(f"systemctl --user reload {unit} 2>/dev/null || "
+                     f"systemctl --user restart {unit}", timeout=30)
+            active = _run(f"systemctl --user is-active {unit}") == "active"
+            notify(f"{unit}: {'reloaded ✓' if active else 'FAILED'}",
+                   "ok" if active else "error")
+        threading.Thread(target=_w, daemon=True).start()
+        return True
     if cmd == "snapshot":
         take_snapshot(arg or "manual")
         return True
@@ -3230,16 +3314,47 @@ def _input_thread():
                     _set_focus(nxt)
                     continue
                 if buf.startswith("/"):
+                    # §46 autocomplete — full command set + subcommands
                     cmds = ["/q", "/privacy", "/persona", "/theme", "/layout",
                             "/doctor", "/summary", "/restart", "/export",
                             "/bugreport", "/clear", "/health", "/help",
                             "/snapshot", "/baseline", "/record", "/replay",
-                            "/contrast", "/motion", "/density", "/mouse"]
-                    matches = [c for c in cmds if c.startswith(buf)]
-                    if len(matches) == 1:
-                        CHAT["buffer"] = matches[0] + " "
-                    elif matches:
-                        notify("  ".join(matches), "info")
+                            "/contrast", "/motion", "/density", "/mouse",
+                            "/config", "/copy", "/fav", "/macro", "/logs",
+                            "/gpu", "/loglevel", "/safemode", "/autoprofile",
+                            "/reload"]
+                    parts = buf.split()
+                    if len(parts) == 1 and not buf.endswith(" "):
+                        # completing the command word
+                        matches = [c for c in cmds if c.startswith(buf)]
+                        if len(matches) == 1:
+                            CHAT["buffer"] = matches[0] + " "
+                        elif matches:
+                            notify("  ".join(matches[:8]), "info")
+                    elif parts and parts[0] == "/restart":
+                        # §46 subcommand completion for /restart
+                        subs = ["asr", "tts", "llm", "voice", "all"]
+                        prefix = parts[1] if len(parts) > 1 else ""
+                        sm = [s for s in subs if s.startswith(prefix)]
+                        if len(sm) == 1:
+                            CHAT["buffer"] = "/restart " + sm[0]
+                        elif sm:
+                            notify("  ".join(sm), "info")
+                    elif parts and parts[0] == "/theme":
+                        subs = list(THEMES) + ["preview"]
+                        prefix = parts[1] if len(parts) > 1 else ""
+                        sm = [s for s in subs if s.startswith(prefix)]
+                        if len(sm) == 1:
+                            CHAT["buffer"] = "/theme " + sm[0]
+                        elif sm:
+                            notify("  ".join(sm), "info")
+                    elif parts and parts[0] == "/layout":
+                        prefix = parts[1] if len(parts) > 1 else ""
+                        sm = [s for s in LAYOUTS if s.startswith(prefix)]
+                        if len(sm) == 1:
+                            CHAT["buffer"] = "/layout " + sm[0]
+                        elif sm:
+                            notify("  ".join(sm), "info")
                 continue
             if ch in ("\r", "\n"):
                 text = CHAT["buffer"].strip()
