@@ -589,6 +589,166 @@ class Switchboard:
         time.sleep(1)
         self.start(name)
 
+    # ── § POWER OFF/ON — free the machine / restore the stack ──────────────
+    # Order matters: auto-restarters (guardian timer, engine watchdog,
+    # gpu-manager) go down FIRST or they respawn what we just stopped.
+
+    _AUTORESTARTERS = [
+        "moonlight-guardian.timer",
+        "moonlight-guardian.service",
+        "starlight-engine.service",       # watchdog restarts asr/tts/kokoro
+        "starlight-gpu-manager.timer",    # keeps voices resident
+    ]
+    _AI_STACK = [
+        "starlight-voice-loop.service",
+        "moonlight-tts.service",          # the big GPU holder
+        "starlight-asr.service",
+        "kokoro-tts.service",
+        "starlight-llm.service",
+        "starlight-llm-qwen15b.service",
+        "starlight-visual-core.service",
+    ]
+    _EXTRAS = [
+        "starlight-dashboard.service",
+        "starlight-ui.service",
+        "starlight-discovery-beacon.service",
+        "starlight-holo.service",
+        "starlight-tg-companion.service",
+        "understory.service",
+    ]
+
+    def _unit_active(self, unit):
+        out, _, _ = self._run(f"systemctl --user is-active {unit} 2>/dev/null")
+        return out in ("active", "activating", "waiting")
+
+    def _stop_unit(self, unit, quiet=False):
+        if not self._unit_active(unit):
+            return False
+        self._run(f"systemctl --user stop {unit} 2>/dev/null", timeout=30)
+        if not quiet:
+            print(f"  ✋ stopped {unit}")
+        return True
+
+    def _kill_stray_gpu_procs(self):
+        """Kill model processes NOT owned by systemd (orphaned servers).
+
+        NEVER touches llama-server / llm-rack.sh — those are the user's own
+        local LLM rack (may be running a test) and are not part of the
+        Moonlight stack.
+        """
+        out, _, _ = self._run(
+            "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null")
+        killed = []
+        for pid in [p.strip() for p in out.splitlines() if p.strip().isdigit()]:
+            cmdl, _, _ = self._run(f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null")
+            # user's own LLM rack — always leave alone
+            if "llama-server" in cmdl or "llm-rack" in cmdl:
+                continue
+            # cgroup tells us if systemd still owns it
+            cg, _, _ = self._run(f"cat /proc/{pid}/cgroup 2>/dev/null")
+            if ".service" in cg:
+                continue  # owned by a unit — leave it to systemd
+            self._run(f"kill {pid} 2>/dev/null")
+            killed.append((pid, cmdl.strip()[:70]))
+        time.sleep(2)
+        # escalate anything still alive
+        for pid, _ in killed:
+            alive, _, _ = self._run(f"kill -0 {pid} 2>/dev/null; echo $?")
+            if alive == "0":
+                self._run(f"kill -9 {pid} 2>/dev/null")
+        return killed
+
+    def power_off(self, full=False):
+        """starlight off — stop Moonlight + unload all models, free the GPU.
+
+        Leaves pi-telegram (your Telegram link) and lightweight timers alone
+        unless full=True (--all).
+        """
+        print(f"\n{'='*72}")
+        print("  🌙 STARLIGHT POWER OFF — unloading models, freeing Arch")
+        print(f"{'='*72}\n")
+
+        print("  [1/4] stopping auto-restarters (guardian, watchdog, gpu-manager)")
+        for unit in self._AUTORESTARTERS:
+            self._stop_unit(unit)
+
+        print("\n  [2/4] stopping the AI stack (voice loop, TTS, ASR, LLM, visual)")
+        for unit in self._AI_STACK:
+            self._stop_unit(unit)
+
+        extras = self._EXTRAS + (["pi-telegram.service"] if full else [])
+        print("\n  [3/4] stopping companion services" +
+              (" + telegram (--all)" if full else " (pi-telegram stays up)"))
+        for unit in extras:
+            self._stop_unit(unit)
+
+        print("\n  [4/4] killing stray GPU processes not owned by systemd")
+        killed = self._kill_stray_gpu_procs()
+        if killed:
+            for pid, cmd in killed:
+                print(f"  💀 killed pid {pid}: {cmd}")
+        else:
+            print("  ✓ no strays")
+
+        # verify
+        time.sleep(1)
+        mem, _, _ = self._run(
+            "nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader,nounits 2>/dev/null")
+        apps, _, _ = self._run(
+            "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null")
+        # llama-server/llm-rack are the user's own rack — not "still held"
+        rack_held = False
+        moonlight_held = False
+        for pid in [p.strip() for p in apps.splitlines() if p.strip().isdigit()]:
+            cmdl, _, _ = self._run(f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null")
+            if "llama-server" in cmdl or "llm-rack" in cmdl:
+                rack_held = True
+            else:
+                moonlight_held = True
+        ports, _, _ = self._run(
+            "ss -tlnp 2>/dev/null | grep -E ':(9880|8765|8766|8760|8081|8771|9881)' | wc -l")
+        print(f"\n{'='*72}")
+        if mem and "," in mem:
+            used, free = [x.strip() for x in mem.split(",")[:2]]
+            note = ("  ✓ Moonlight freed" if not moonlight_held else "  ⚠ still held")
+            if rack_held:
+                note += "  (your llama-server rack left running)"
+            print(f"  GPU   {used} MiB used / {free} MiB free{note}")
+        print(f"  Ports {ports.strip() or '0'} AI ports still listening")
+        still = [u for u in self._AUTORESTARTERS + self._AI_STACK if self._unit_active(u)]
+        if still:
+            print(f"  {self.COLOR_FAILED}⚠ still active: {', '.join(still)}{self.COLOR_RESET}")
+        else:
+            print(f"  {self.COLOR_HEALTHY}✓ Arch is yours — Moonlight fully unloaded{self.COLOR_RESET}")
+        print(f"  Bring her back:  starlight on")
+        print(f"{'='*72}\n")
+
+    def power_on(self):
+        """starlight on — restore the full stack in dependency order."""
+        print(f"\n{'='*72}")
+        print("  🌙 STARLIGHT POWER ON — waking the stack")
+        print(f"{'='*72}\n")
+        order = [
+            "moonlight-tts.service",       # voices first (dep of everything)
+            "starlight-asr.service",
+            "starlight-voice-loop.service",
+            "starlight-engine.service",    # watchdog back on duty
+        ]
+        for unit in order:
+            name = unit.replace(".service", "")
+            if name in self.services:
+                self._start_service(name)
+            else:
+                self._run(f"systemctl --user reset-failed {unit} 2>/dev/null")
+                self._run(f"systemctl --user start {unit} 2>/dev/null")
+                print(f"  → started {unit}")
+        # timers last
+        for unit in ("moonlight-guardian.timer", "starlight-gpu-manager.timer"):
+            self._run(f"systemctl --user start {unit} 2>/dev/null")
+            print(f"  → armed {unit}")
+        print(f"\n  Verify:  starlight status   ·   starlight health\n")
+
+
     def logs(self, name, lines=50, follow=False):
         """Show logs for a service."""
         if name == "all":
@@ -1852,6 +2012,10 @@ def show_usage():
     health              Check TTS/ASR/LLM/pipeline health
     start [svc|all]     Start a specific service or all
     stop  [svc|all]     Stop a specific service or all
+    off   [--all]       POWER OFF: stop Moonlight + unload all models,
+                        free GPU/RAM so you can use Arch freely
+                        (pi-telegram stays up unless --all)
+    on                  POWER ON: restore the full stack in dep order
     restart [svc|all]   Restart a specific service or all
     restart-failed      Reset failed state for all failed services
     enable  <svc>       Enable a service/timer to start on boot
@@ -2017,6 +2181,12 @@ def main():
     elif cmd == "restart":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         sb.restart(svc)
+    elif cmd == "off":
+        # starlight off [--all] — stop Moonlight + unload all models, free GPU
+        sb.power_off(full="--all" in sys.argv[2:])
+    elif cmd == "on":
+        # starlight on — restore the full stack
+        sb.power_on()
     elif cmd == "logs":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         lines = 50

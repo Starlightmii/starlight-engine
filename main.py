@@ -83,6 +83,7 @@ if __name__ == "__main__":
         "switchboard", "status", "health",
         "tts-say", "llm-chat", "chat", "metrics",
         "start", "stop", "restart", "restart-failed",
+        "off", "on",
         "enable", "disable",
         "logs", "fix", "watch",
         "test", "diagnose",
