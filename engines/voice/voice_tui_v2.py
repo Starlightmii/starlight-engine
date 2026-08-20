@@ -907,6 +907,13 @@ def make_topbar(width):
         r1.append("PRIVACY ", style=f"bold {T['warning']}")
     if CHAT.get("recording"):
         r1.append(f"● REC {CHAT.get('record_n', 0)} ", style=f"bold {T['error']}")
+    # §108 background task counter — running tasks visible in the top bar
+    try:
+        n_running = sum(1 for t in TASKS if t["status"] == "RUNNING")
+        if n_running:
+            r1.append(f"TASKS {n_running} ", style=f"bold {T['info']}")
+    except NameError:
+        pass
     mic = "ON" if CHAT["speak"] else "MUTED"  # §158 mute always visible
     r1.append(f"🎙 {mic}", style=T["accent"] if CHAT["speak"] else T["error"])
 
@@ -1680,6 +1687,7 @@ FOCUS_PANELS = {
     "perfhist": ("PERF HISTORY", lambda: make_perf_history_panel()),
     "ports": ("PORTS", lambda: make_ports_panel()),
     "agents": ("AGENTS", lambda: make_agents_panel()),
+    "tasks": ("TASKS", lambda: make_tasks_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -2241,6 +2249,52 @@ def make_dep_graph_panel():
     else:
         rows.append(Text(" ✓ all dependencies healthy", style=T["accent"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]DEPENDENCIES[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+# ════════════════════════════════════════════════════════════
+# §22/§108/§109 TASK QUEUE — tracked background tasks
+# ════════════════════════════════════════════════════════════
+TASKS = deque(maxlen=20)   # each: {name, status, t0, t1}
+
+
+def spawn_task(name, fn):
+    """§108/§109 run fn in a thread, tracking QUEUED→RUNNING→SUCCESS/FAILED."""
+    task = {"name": name, "status": "RUNNING", "t0": time.time(), "t1": None}
+    TASKS.appendleft(task)
+
+    def _wrap():
+        try:
+            ok = fn()
+            task["status"] = "SUCCESS" if ok is not False else "FAILED"
+        except Exception:
+            task["status"] = "FAILED"
+        task["t1"] = time.time()
+    threading.Thread(target=_wrap, daemon=True).start()
+    return task
+
+
+def make_tasks_panel():
+    """§22 task queue — background tasks with status + duration."""
+    rows = []
+    if not TASKS:
+        rows.append(Text(" no background tasks", style=T["dim"]))
+    for t in list(TASKS)[:10]:
+        st = t["status"]
+        sym = {"RUNNING": SYM["running"], "SUCCESS": SYM["complete"],
+               "FAILED": SYM["error"], "QUEUED": SYM["idle"]}.get(st, SYM["idle"])
+        col = {"RUNNING": T["info"], "SUCCESS": T["accent"],
+               "FAILED": T["error"], "QUEUED": T["dim"]}.get(st, T["dim"])
+        dur = (t["t1"] or time.time()) - t["t0"]
+        rows.append(Text.assemble(
+            Text(f"{sym} ", style=col),
+            Text(f"{t['name']:<26}", style=T["text"]),
+            Text(f"{st:<8}", style=col),
+            Text(f"{dur:.1f}s", style=T["dim"])))
+    rows.append(Text(""))
+    rows.append(Text(" restart/reload run as tracked background tasks", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]TASKS[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
                  padding=panel_pad())
 
@@ -2983,7 +3037,8 @@ def restart_service(unit):
         active = _run(f"systemctl --user is-active {target}") == "active"
         notify(f"{target}: {'restarted ✓' if active else 'FAILED'}",
                "ok" if active else "error")
-    threading.Thread(target=_w, daemon=True).start()
+        return active
+    spawn_task(f"restart {target}", _w)
 
 
 def export_report():
@@ -3209,7 +3264,8 @@ def handle_command(text):
             active = _run(f"systemctl --user is-active {unit}") == "active"
             notify(f"{unit}: {'reloaded ✓' if active else 'FAILED'}",
                    "ok" if active else "error")
-        threading.Thread(target=_w, daemon=True).start()
+            return active
+        spawn_task(f"reload {unit}", _w)
         return True
     if cmd == "snapshot":
         take_snapshot(arg or "manual")
