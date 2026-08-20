@@ -202,6 +202,10 @@ UI = {
     # §128 resolution auto-profile — layout remembered per size bucket
     "auto_profile": bool(_ui.get("auto_profile", True)),
     "size_profiles": dict(_ui.get("size_profiles", {})),
+    # §175 log level control — activity panel event filter
+    "log_level": _ui.get("log_level", "info"),   # error|warn|info|debug
+    # §198 safe terminal mode — ASCII borders/symbols, no mouse/sync
+    "safe_mode": bool(_ui.get("safe_mode", False)),
 }
 
 
@@ -657,6 +661,8 @@ CHAT = {
     "confirmed": None,              # one-shot bypass for confirmed command
     # §167 safe exit — Ctrl+C twice within 3s to quit
     "last_ctrl_c": 0.0,
+    # §106 command mode vs chat mode — Ctrl+Space toggles
+    "cmd_mode": False,
     # §94/§45 unified search overlay (Ctrl+F chat/logs, Ctrl+R history)
     "search_open": False,
     "search_mode": "all",           # "all" | "history"
@@ -1248,11 +1254,18 @@ def make_tts_panel():
 
 
 def make_activity_panel():
-    """§31 event bus + §62 sysmon alerts with severity symbols (§32)."""
+    """§31 event bus + §62 sysmon alerts with severity symbols (§32).
+
+    §175 log level control — events below the configured level are hidden.
+    """
+    _LVL_RANK = {"error": 3, "warn": 2, "info": 1, "debug": 0}
+    min_rank = _LVL_RANK.get(UI.get("log_level", "info"), 1)
     rows = []
     # sysmon alerts (crash predictions etc.) — most recent first
     for a in STATE.sysmon.get("alerts", [])[-2:]:
         lvl = a.get("level", "info")
+        if _LVL_RANK.get(lvl if lvl != "critical" else "error", 1) < min_rank:
+            continue
         sym = {"warn": SYM["warning"], "critical": SYM["error"]}.get(lvl, SYM["idle"])
         col = {"warn": T["warning"], "critical": T["error"]}.get(lvl, T["info"])
         rows.append(Text.assemble(
@@ -1260,6 +1273,8 @@ def make_activity_panel():
             Text(a.get("message", "")[:58], style=col)))
     now = time.time()
     for ts, level, msg in list(NOTIFY)[-5:]:
+        if _LVL_RANK.get(level if level != "ok" else "info", 1) < min_rank:
+            continue
         sym = {"info": SYM["idle"], "ok": SYM["complete"],
                "warn": SYM["warning"], "error": SYM["error"]}.get(level, SYM["idle"])
         col = {"info": T["info"], "ok": T["accent"],
@@ -1357,8 +1372,12 @@ def make_perf_strip(width):
 def make_input():
     buf = CHAT["buffer"]
     t = Text()
-    t.append(" ❯ " if UNICODE_OK else " > ", style=f"bold {T['accent']}")
-    t.append(buf if buf else "type to talk · /help · /q mute · /theme jarvis",
+    if CHAT.get("cmd_mode"):
+        # §106 COMMAND mode — plain text runs as a command
+        t.append(" cmd ❯ " if UNICODE_OK else " cmd > ", style=f"bold {T['warning']}")
+    else:
+        t.append(" ❯ " if UNICODE_OK else " > ", style=f"bold {T['accent']}")
+    t.append(buf if buf else "type to talk · /help · /q mute · Ctrl+Space cmd mode",
              style=T["text"] if buf else T["dim"])
     if CHAT["status"]:
         t.append(f"   {CHAT['status']}", style=T["dim"])
@@ -2817,6 +2836,27 @@ def handle_command(text):
         save_ui()
         notify(f"auto-profile {'ON' if UI['auto_profile'] else 'off'}", "ok")
         return True
+    if cmd == "loglevel":
+        # §175 log level control — filter activity panel events
+        lvl = arg.lower() if arg else ""
+        if lvl in ("error", "warn", "info", "debug"):
+            UI["log_level"] = lvl
+            save_ui()
+            notify(f"log level → {lvl}", "ok")
+        else:
+            notify(f"log level is '{UI['log_level']}' — set: error|warn|info|debug", "info")
+        return True
+    if cmd == "safemode":
+        # §198 safe terminal mode — ASCII borders/symbols, no mouse/sync
+        UI["safe_mode"] = not UI["safe_mode"]
+        save_ui()
+        if UI["safe_mode"]:
+            os.environ["STARLIGHT_TUI_ASCII"] = "1"
+            UI["mouse"] = False
+        else:
+            os.environ.pop("STARLIGHT_TUI_ASCII", None)
+        notify(f"safe mode {'ON — restart TUI to apply ASCII' if UI['safe_mode'] else 'off'}", "ok")
+        return True
     if cmd == "snapshot":
         take_snapshot(arg or "manual")
         return True
@@ -3207,7 +3247,10 @@ def _input_thread():
                 if not text:
                     continue
                 save_history_entry(text)
-                if CHAT.get("confirm") or text.startswith("/"):
+                if CHAT.get("cmd_mode") and not text.startswith("/"):
+                    # §106 COMMAND mode — plain text runs as a slash command
+                    handle_command("/" + text)
+                elif CHAT.get("confirm") or text.startswith("/"):
                     handle_command(text)   # §107 bare y/n answers a pending confirm
                 else:
                     send_chat(text)
@@ -3225,6 +3268,10 @@ def _input_thread():
                 continue
             if ch == "\x15":  # Ctrl+U clear line
                 CHAT["buffer"] = ""
+                continue
+            if ch == "\x00":  # Ctrl+Space → §106 toggle command/chat mode
+                CHAT["cmd_mode"] = not CHAT["cmd_mode"]
+                notify(f"mode → {'COMMAND' if CHAT['cmd_mode'] else 'CHAT'}", "info")
                 continue
             # §157 quick action bar — ` toggles; number keys fire when bar
             # is visible and the input buffer is empty
