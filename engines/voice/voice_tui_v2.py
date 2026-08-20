@@ -388,6 +388,7 @@ class State:
         self.mode = "both"
         self.ts_stats = 0.0      # freshness stamps (§177)
         self.ts_sysmon = 0.0
+        self.heartbeat = {}      # §144/§145 last-seen per service leg
         self.ts_gpu = 0.0
         # voice (fast)
         self.stats = {}
@@ -566,17 +567,26 @@ class State:
             _run(f"systemctl --user is-active {name}") == "active"
 
     def pipeline_ok(self):
-        """Which core legs are up, for health + pipeline strip."""
+        """Which core legs are up, for health + pipeline strip.
+
+        §144/§145 — also records a heartbeat timestamp per leg so the UI can
+        show last-seen age and detect 'not responding' before a hard crash.
+        """
         mode = self.mode
         llm_up = (self.svc_active("starlight-llm") if mode == "local"
                   else _curl_json("http://127.0.0.1:20128/v1/models", timeout=1) is not None
                   if mode == "omni" else True)
-        return {
+        legs = {
             "voice_loop": self.svc_active("starlight-voice-loop"),
             "asr": self.svc_active("starlight-asr"),
             "tts": self.svc_active("moonlight-tts"),
             "llm": llm_up,
         }
+        now = time.time()
+        for k, up in legs.items():
+            if up:
+                self.heartbeat[k] = now
+        return legs
 
     def health(self):
         """§4: NOMINAL / DEGRADED / WARNING / CRITICAL / OFFLINE + reasons."""
@@ -1022,18 +1032,30 @@ def make_services_panel():
     legs = STATE.pipeline_ok()
     rows = []
     items = [
-        ("Voice Loop", legs["voice_loop"], "starlight-voice-loop"),
-        ("ASR", legs["asr"], "starlight-asr"),
-        ("LLM", legs["llm"], "starlight-llm"),
-        ("TTS", legs["tts"], "moonlight-tts"),
+        ("Voice Loop", legs["voice_loop"], "starlight-voice-loop", "voice_loop"),
+        ("ASR", legs["asr"], "starlight-asr", "asr"),
+        ("LLM", legs["llm"], "starlight-llm", "llm"),
+        ("TTS", legs["tts"], "moonlight-tts", "tts"),
     ]
-    for name, ok, unit in items:
+    now = time.time()
+    for name, ok, unit, key in items:
+        # §144/§145 heartbeat — ♥ + last-seen age; stale > 15s flagged
+        beat = STATE.heartbeat.get(key)
+        if ok and beat:
+            age = now - beat
+            hb = Text(f" ♥ {fmt_age(beat)}",
+                      style=T["accent"] if age < 15 else T["warning"])
+        elif ok:
+            hb = Text(" ♥", style=T["accent"])
+        else:
+            hb = Text(" ▲ not responding", style=T["error"]) if beat else Text("", style=T["dim"])
         rows.append(Text.assemble(
             Text(f"{SYM['running'] if ok else SYM['error']} ",
                  style=T["accent"] if ok else T["error"]),
             Text(f"{name:<11}", style=T["text"] if ok else T["error"]),
             Text("RUNNING" if ok else "DOWN",
-                 style=T["dim"] if ok else f"bold {T['error']}")))
+                 style=T["dim"] if ok else f"bold {T['error']}"),
+            hb))
     # §97 stale detection — data freshness, "updated Xs ago" never silent 0
     age = time.time() - STATE.ts_stats if STATE.ts_stats else None
     rows.append(Text.assemble(
@@ -3649,21 +3671,48 @@ def render_once(console):
     return cap.get()
 
 
+def startup_diagnostic(console):
+    """§65/§165 startup diagnostic — probe each subsystem, show a clean
+    checklist, then transition into the dashboard. No wall of boot logs."""
+    console.print(f"\n  [bold {T['primary']}]★ STARLIGHT VOICE[/]\n")
+    checks = [
+        ("GPU", lambda: STATE.gpu_util is not None or STATE.vram_used is not None),
+        ("VRAM", lambda: STATE.vram_used is not None),
+        ("ASR", lambda: STATE.svc_active("starlight-asr")),
+        ("LLM", lambda: STATE.pipeline_ok()["llm"]),
+        ("TTS", lambda: STATE.svc_active("moonlight-tts")),
+        ("Voice Loop", lambda: STATE.svc_active("starlight-voice-loop")),
+    ]
+    ok_all = True
+    for i, (name, probe) in enumerate(checks, 1):
+        try:
+            ok = bool(probe())
+        except Exception:
+            ok = False
+        ok_all = ok_all and ok
+        sym = SYM["complete"] if ok else SYM["error"]
+        col = T["accent"] if ok else T["error"]
+        console.print(f"  [{col}]{sym}[/] [{T['text']}]{name}[/]")
+        time.sleep(0.08)
+    console.print()
+    if ok_all:
+        console.print(f"  [bold {T['accent']}]ALL SYSTEMS READY[/]\n")
+    else:
+        console.print(f"  [bold {T['warning']}]▲ some services offline — "
+                      f"dashboard will show status[/]\n")
+    time.sleep(0.5)
+
+
 def main():
     console = Console()
     console.clear()
 
-    if not STATE.svc_active("starlight-voice-loop"):
-        console.print(f"\n  [bold {T['error']}]⚠ Voice loop is not running![/]")
-        console.print(f"  [{T['dim']}]Start it: [white]starlight voice start[/]\n")
-        time.sleep(1.5)
-
-    console.print(f"  [{T['primary']}]★ Starlight Voice TUI v2 — theme '{THEME_NAME}'[/]")
-    console.print(f"  [{T['dim']}]type to talk · /help · /theme jarvis|ultron|amber|mono · Ctrl+C exit[/]")
-    time.sleep(0.8)
-
+    # give the pollers one beat to populate state before the diagnostic
     threading.Thread(target=_poll_fast_loop, daemon=True).start()
     threading.Thread(target=_poll_slow_loop, daemon=True).start()
+    time.sleep(1.2)
+
+    startup_diagnostic(console)
 
     interactive = sys.stdin.isatty()
     if interactive:
