@@ -1167,6 +1167,81 @@ def make_agents_panel():
                  padding=panel_pad())
 
 
+def make_connections_panel():
+    """§174 connection counters — active connections per Starlight port."""
+    ports = {8760: "voice loop", 8765: "ASR", 8766: "ASR admin",
+             9880: "TTS", 8081: "local LLM", 20128: "OmniRouter"}
+    counts = {p: 0 for p in ports}
+    try:
+        out = subprocess.run(["ss", "-tn"], capture_output=True,
+                             text=True, timeout=3).stdout
+        for ln in out.splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) < 5:
+                continue
+            local = parts[3]
+            port = local.rsplit(":", 1)[-1]
+            try:
+                p = int(port)
+            except ValueError:
+                continue
+            if p in counts:
+                counts[p] += 1
+    except Exception:
+        pass
+    rows = []
+    total = 0
+    for p, label in ports.items():
+        n = counts[p]
+        total += n
+        rows.append(Text.assemble(
+            Text(f"{p:<6}", style=T["text"] if n else T["dim"]),
+            Text(f"{label:<14}", style=T["primary"] if n else T["dim"]),
+            Text(f"{n} conn", style=T["accent"] if n else T["dim"])))
+    rows.append(Text(""))
+    rows.append(Text(f" {total} active connections", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['system']}]CONNECTIONS[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+def make_model_panel():
+    """§87 model information — LLM backend/model/context from env + live probe."""
+    import urllib.request
+    model = os.environ.get("MOONLIGHT_LLM_MODEL", "Fastest")
+    mode = STATE.mode
+    rows = [
+        kv("Model", model),
+        kv("Mode", mode),
+        kv("Backend", "OmniRouter" if mode == "omni" else
+           ("llama.cpp" if mode == "local" else "hybrid")),
+    ]
+    # probe OmniRouter for the live model list
+    if mode == "omni":
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:20128/v1/models", timeout=1) as r:
+                data = json.loads(r.read())
+            ids = [m.get("id", "?") for m in data.get("data", [])][:6]
+            rows.append(kv("Available", f"{len(ids)} models"))
+            for mid in ids:
+                rows.append(Text(f"   {mid[:34]}", style=T["dim"]))
+        except Exception:
+            rows.append(kv("Available", "N/A (router down)"))
+    # token/latency stats from the last turn if present
+    turns = STATE.perf.get("turns") or []
+    if turns:
+        last = turns[-1]
+        sm = last.get("stage_ms") or {}
+        if sm.get("llm_ttft_ms"):
+            rows.append(kv("TTFT", fmt_ms(sm["llm_ttft_ms"])))
+    rows.append(Text(""))
+    rows.append(Text(" advanced settings via /model when router is up", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]MODEL[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
 def make_system_left():
     snap = STATE.sysmon.get("snapshot", {})
     cpu = STATE.h_cpu[-1] if STATE.h_cpu else None
@@ -1688,6 +1763,8 @@ FOCUS_PANELS = {
     "ports": ("PORTS", lambda: make_ports_panel()),
     "agents": ("AGENTS", lambda: make_agents_panel()),
     "tasks": ("TASKS", lambda: make_tasks_panel()),
+    "conns": ("CONNECTIONS", lambda: make_connections_panel()),
+    "model": ("MODEL", lambda: make_model_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
