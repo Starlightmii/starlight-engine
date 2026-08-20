@@ -206,6 +206,20 @@ UI = {
     "log_level": _ui.get("log_level", "info"),   # error|warn|info|debug
     # §198 safe terminal mode — ASCII borders/symbols, no mouse/sync
     "safe_mode": bool(_ui.get("safe_mode", False)),
+    # §127 profile system — named bundles of layout/density/theme
+    "profile": _ui.get("profile", "default"),
+    # §187 chat retention — live|session|persistent
+    "chat_retention": _ui.get("chat_retention", "session"),
+}
+
+# §127 profile system — each profile bundles layout + density + theme
+PROFILES = {
+    "default":     {"layout": "default",     "density": "normal",   "theme": None},
+    "laptop":      {"layout": "minimal",     "density": "compact",  "theme": None},
+    "performance": {"layout": "performance", "density": "compact",  "theme": None},
+    "debugging":   {"layout": "debug",       "density": "normal",   "theme": None},
+    "voice":       {"layout": "voice",       "density": "normal",   "theme": None},
+    "minimal":     {"layout": "minimal",     "density": "spacious", "theme": "mono"},
 }
 
 
@@ -1033,6 +1047,53 @@ def make_services_panel():
                  border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
 
 
+def make_ports_panel():
+    """§173 port inspector — every Starlight port, listener state + owner."""
+    ports = [
+        (8760, "voice loop HTTP"),
+        (8765, "ASR websocket"),
+        (8766, "ASR admin"),
+        (9880, "TTS GPT-SoVITS"),
+        (8081, "local LLM"),
+        (20128, "OmniRouter"),
+    ]
+    # parse ss once for listeners
+    listeners = {}
+    try:
+        out = subprocess.run(["ss", "-tlnp"], capture_output=True,
+                             text=True, timeout=3).stdout
+        for ln in out.splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) < 4:
+                continue
+            local = parts[3]
+            port = local.rsplit(":", 1)[-1]
+            proc = ""
+            for p in parts:
+                if p.startswith("users:"):
+                    proc = p.split('"')[1] if '"' in p else ""
+                    break
+            listeners[port] = proc
+    except Exception:
+        pass
+    rows = []
+    for port, desc in ports:
+        proc = listeners.get(str(port))
+        up = proc is not None
+        rows.append(Text.assemble(
+            Text(f" {SYM['running'] if up else SYM['idle']} ",
+                 style=T["accent"] if up else T["dim"]),
+            Text(f"{port:<6}", style=f"bold {T['text']}" if up else T["dim"]),
+            Text(f"{desc:<18}", style=T["primary"] if up else T["dim"]),
+            Text(proc or "—", style=T["dim"])))
+    rows.append(Text(""))
+    rows.append(Text(" listener state via ss · Enter a port in /audio for devices",
+                     style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['system']}]PORTS[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
 def make_system_left():
     snap = STATE.sysmon.get("snapshot", {})
     cpu = STATE.h_cpu[-1] if STATE.h_cpu else None
@@ -1299,17 +1360,28 @@ def make_activity_panel():
             Text(f"{sym} ", style=col),
             Text(a.get("message", "")[:58], style=col)))
     now = time.time()
-    for ts, level, msg in list(NOTIFY)[-5:]:
+    # §143 smart log dedup — consecutive identical events collapse to ×N
+    deduped = []
+    for ts, level, msg in list(NOTIFY)[-8:]:
+        if deduped and deduped[-1][2] == msg and deduped[-1][1] == level:
+            deduped[-1][3] += 1
+            deduped[-1][0] = ts          # keep newest timestamp
+        else:
+            deduped.append([ts, level, msg, 1])
+    for ts, level, msg, count in deduped[-5:]:
         if _LVL_RANK.get(level if level != "ok" else "info", 1) < min_rank:
             continue
         sym = {"info": SYM["idle"], "ok": SYM["complete"],
                "warn": SYM["warning"], "error": SYM["error"]}.get(level, SYM["idle"])
         col = {"info": T["info"], "ok": T["accent"],
                "warn": T["warning"], "error": T["error"]}.get(level, T["dim"])
-        rows.append(Text.assemble(
+        line = Text.assemble(
             Text(f"{datetime.fromtimestamp(ts).strftime('%H:%M:%S')} ", style=T["dim"]),
             Text(f"{sym} ", style=col),
-            Text(msg[:56], style=T["text"])))
+            Text(msg[:52], style=T["text"]))
+        if count > 1:
+            line.append(f" ×{count}", style=f"bold {T['warning']}")
+        rows.append(line)
     # pipeline state changes as pseudo-events
     s = STATE.stats
     if s.get("post_wake"):
@@ -1540,6 +1612,7 @@ FOCUS_PANELS = {
     "jobs": ("JOBS", lambda: make_jobs_panel()),
     "audio": ("AUDIO", lambda: make_audio_panel()),
     "perfhist": ("PERF HISTORY", lambda: make_perf_history_panel()),
+    "ports": ("PORTS", lambda: make_ports_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -2960,6 +3033,48 @@ def handle_command(text):
             notify(f"theme → {name}", "ok")
         else:
             notify(f"unknown theme '{name}' — try: {', '.join(THEMES)}", "warn")
+        return True
+    if cmd == "profile":
+        # §127 profile system — apply a named bundle of layout/density/theme
+        name = arg or ""
+        if not name:
+            cur = UI["profile"]
+            opts = "  ".join(f"[{p}]" if p == cur else p for p in PROFILES)
+            notify(f"profile: {opts}", "info")
+            return True
+        if name not in PROFILES:
+            notify(f"unknown profile '{name}' — try: {', '.join(PROFILES)}", "warn")
+            return True
+        prof = PROFILES[name]
+        if prof["layout"] in LAYOUTS:
+            CHAT["layout"] = prof["layout"]
+            save_layout_name(prof["layout"])
+        if prof["density"] in ("compact", "normal", "spacious"):
+            UI["density"] = prof["density"]
+        if prof.get("theme") in THEMES:
+            THEME_NAME = prof["theme"]
+            T = THEMES[prof["theme"]]
+            if UI["high_contrast"]:
+                T = _high_contrast(T)
+            try:
+                os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
+                with open(THEME_FILE, "w") as f:
+                    f.write(prof["theme"])
+            except Exception:
+                pass
+        UI["profile"] = name
+        save_ui()
+        notify(f"profile → {name} ({prof['layout']}/{prof['density']})", "ok")
+        return True
+    if cmd == "retention":
+        # §187 chat retention control — live|session|persistent
+        mode = arg.lower() if arg else ""
+        if mode in ("live", "session", "persistent"):
+            UI["chat_retention"] = mode
+            save_ui()
+            notify(f"chat retention → {mode}", "ok")
+        else:
+            notify(f"retention is '{UI['chat_retention']}' — set: live|session|persistent", "info")
         return True
     if cmd == "layout":
         name = arg or "default"
