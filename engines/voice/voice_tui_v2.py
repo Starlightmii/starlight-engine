@@ -210,6 +210,10 @@ UI = {
     "profile": _ui.get("profile", "default"),
     # §187 chat retention — live|session|persistent
     "chat_retention": _ui.get("chat_retention", "session"),
+    # §195 animation level — off|subtle|full
+    "animation": _ui.get("animation", "subtle"),
+    # §55 borderless mode — minimal chrome, no panel boxes
+    "borderless": bool(_ui.get("borderless", False)),
 }
 
 # §127 profile system — each profile bundles layout + density + theme
@@ -251,6 +255,11 @@ def panel_pad():
     """§199 density → panel padding tuple."""
     return {"compact": (0, 0), "normal": (0, 1), "spacious": (0, 2)}.get(
         UI["density"], (0, 1))
+
+
+def pbox():
+    """§55 borderless mode — minimal chrome (SIMPLE_HEAD) vs ROUNDED boxes."""
+    return box.SIMPLE_HEAD if UI.get("borderless") else box.ROUNDED
 
 # ════════════════════════════════════════════════════════════
 # §58 NUMBER FORMATTING + §177/§179 data age & N/A
@@ -410,6 +419,9 @@ class State:
         self.h_ram = deque(maxlen=HIST)
         self.h_temp = deque(maxlen=HIST)
         self.h_rms = deque(maxlen=HIST)
+        self.h_tts = deque(maxlen=HIST)   # §13 TTS speaking activity history
+        self.h_turns = deque(maxlen=HIST)  # §20 conversation activity timeline
+        self._turns_prev = 0
         self.h_latency = deque(maxlen=HIST)  # total turn latency
         self.h_cpu = deque(maxlen=HIST)
         self.h_net = deque(maxlen=HIST)      # net kB/s
@@ -480,6 +492,13 @@ class State:
             self.ts_stats = time.time()
             cap = d.get("capture", {})
             self.h_rms.append(cap.get("rms", 0.0))
+            # §13 TTS speaking activity — 1 while playing, decays to 0
+            playing = bool(self.barge.get("is_playing"))
+            self.h_tts.append(1.0 if playing else 0.0)
+            # §20 conversation activity — turns completed since last poll
+            delta = self.turns - self._turns_prev
+            self.h_turns.append(float(max(0, delta)))
+            self._turns_prev = self.turns
             # §10 wake trigger edge-detection (count real triggers)
             pw = bool(d.get("post_wake"))
             if pw and not self._post_wake_prev:
@@ -948,6 +967,20 @@ def make_topbar(width):
 PIPE_STAGES = ["MIC", "WAKE", "VERIFY", "ASR", "LLM", "TTS", "SPEAK"]
 
 
+def _pulse():
+    """§195 animation level — time-based pulse char for the active stage.
+
+    off → static ●, subtle → static SYM['active'], full → rotating pulse.
+    """
+    lvl = UI.get("animation", "subtle")
+    if lvl == "off":
+        return "●"
+    if lvl == "full":
+        frames = ["◐", "◓", "◑", "◒"]
+        return frames[int(time.time() * 4) % len(frames)]
+    return SYM["active"]
+
+
 def make_pipeline_strip():
     active = STATE.stage_now()
     legs = STATE.pipeline_ok()
@@ -968,7 +1001,7 @@ def make_pipeline_strip():
         if is_active:
             t.append(f" {st} ", style=f"bold white on {T['border_active']}")
             t.append(" ", style=T["dim"])
-            t.append(f"{SYM['active']}", style=T["border_active"])
+            t.append(_pulse(), style=T["border_active"])
             t.append(" ", style=T["dim"])
         elif ok:
             t.append(f" {st} ", style=f"bold {T['dim']}")
@@ -1032,7 +1065,7 @@ def make_gpu_panel():
                 Text(BAR_FULL * w, style=T["system"]),
                 Text(f" {fmt_mb(mb)}", style=T["text"])))
     return Panel(Group(*rows), title=f"[bold {T['system']}]GPU[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 def make_services_panel():
@@ -1073,7 +1106,7 @@ def make_services_panel():
         Text(fmt_age(STATE.ts_sysmon) if STATE.ts_sysmon else "N/A",
              style=T["dim"])))
     return Panel(Group(*rows), title=f"[bold {T['system']}]SERVICES[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 def make_ports_panel():
@@ -1119,7 +1152,7 @@ def make_ports_panel():
     rows.append(Text(" listener state via ss · Enter a port in /audio for devices",
                      style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['system']}]PORTS[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -1163,7 +1196,7 @@ def make_agents_panel():
     rows.append(Text(""))
     rows.append(Text(" agent processes detected via pgrep", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]AGENTS[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -1201,7 +1234,7 @@ def make_connections_panel():
     rows.append(Text(""))
     rows.append(Text(f" {total} active connections", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['system']}]CONNECTIONS[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -1238,7 +1271,46 @@ def make_model_panel():
     rows.append(Text(""))
     rows.append(Text(" advanced settings via /model when router is up", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]MODEL[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
+                 padding=panel_pad())
+
+
+def make_profile_health_panel():
+    """§164 profile health — readiness check of the active profile + stack."""
+    prof = PROFILES.get(UI["profile"], PROFILES["default"])
+    rows = [kv("Profile", UI["profile"]),
+            kv("Layout", prof.get("layout", "default")),
+            kv("Density", prof.get("density", "normal")),
+            kv("Theme", prof.get("theme") or THEME_NAME)]
+    rows.append(Text("─" * 8, style=T["border"]))
+    legs = STATE.pipeline_ok()
+    checks = [
+        ("Voice Loop", legs["voice_loop"]),
+        ("ASR", legs["asr"]),
+        ("LLM", legs["llm"]),
+        ("TTS", legs["tts"]),
+        ("Mic capture", STATE.capture.get("running", False)),
+    ]
+    ok_n = 0
+    for name, ok in checks:
+        ok_n += 1 if ok else 0
+        rows.append(Text.assemble(
+            Text(f"{SYM['complete'] if ok else SYM['error']} ",
+                 style=T["accent"] if ok else T["error"]),
+            Text(f"{name:<14}", style=T["text"] if ok else T["error"]),
+            Text("ready" if ok else "not ready",
+                 style=T["dim"] if ok else f"bold {T['error']}")))
+    rows.append(Text("─" * 8, style=T["border"]))
+    if ok_n == len(checks):
+        rows.append(Text(f" {SYM['complete']} FULLY READY", style=f"bold {T['accent']}"))
+    elif ok_n == 0:
+        rows.append(Text(f" {SYM['error']} OFFLINE — run 'starlight on'",
+                         style=f"bold {T['error']}"))
+    else:
+        rows.append(Text(f" ▲ PARTIAL — {ok_n}/{len(checks)} ready",
+                         style=f"bold {T['warning']}"))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]READINESS[/]",
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -1265,7 +1337,7 @@ def make_system_left():
            vstyle=_pct_color(snap.get("disk_pct") or 0, warn=80, crit=92)),
     ]
     return Panel(Group(*rows), title=f"[bold {T['system']}]SYSTEM[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 def make_latency_stats():
@@ -1296,7 +1368,7 @@ def make_latency_stats():
                 st.append("  ")
         rows.append(st)
     return Panel(Group(*rows), title=f"[bold {T['info']}]VOICE LATENCY[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -1366,7 +1438,7 @@ def make_live_asr():
     rows.append(f)
     return Panel(Group(*rows), title=f"[bold {T['info']}]LIVE ASR[/]",
                  border_style=T["info"] if active else T["border"],
-                 box=box.ROUNDED, padding=panel_pad())
+                 box=pbox(), padding=panel_pad())
 
 
 def make_wake_panel():
@@ -1413,7 +1485,7 @@ def make_wake_panel():
             Text(f"  thr {v.get('threshold', 0.02):.3f}", style=T["dim"]),
             Text("  OFF" if not v.get("enabled") else "", style=T["warning"])))
     return Panel(Group(*rows), title=f"[bold {T['primary']}]WAKE[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 def make_response_panel():
@@ -1459,7 +1531,7 @@ def make_response_panel():
     if not rows:
         rows.append(Text("Say 'Moonlight' or type below…", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['primary']}]CONVERSATION[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -1484,9 +1556,13 @@ def make_tts_panel():
                            style=T["accent"] if b.get("enabled") else T["dim"]),
                       Text(f"  thr {b.get('effective_threshold', 0):.3f}", style=T["dim"]),
                       Text(f"  ints {b.get('interrupt_count', 0)}", style=T["dim"])),
+        # §13 TTS audio visualizer — subtle speaking-activity sparkline
+        Text.assemble(Text("Speaking ", style=T["dim"]),
+                      sparkline(STATE.h_tts, 20) if any(STATE.h_tts)
+                      else Text("▁" * 20, style=T["dim"])),
     ]
     return Panel(Group(*rows), title=f"[bold {T['primary']}]TTS[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 def make_activity_panel():
@@ -1539,7 +1615,7 @@ def make_activity_panel():
     if not rows:
         rows.append(Text("no recent events", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]ACTIVITY[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 def make_memory_panel():
@@ -1564,8 +1640,14 @@ def make_memory_panel():
         mp = "  ".join(f"{k[:4]} {v}" for k, v in tpp.items()) if tpp else "—"
         rows.append(kv("Persona", mp))
         rows.append(kv("Log", mem.get("log_entries", "N/A"), vstyle=T["dim"]))
+    # §20 memory timeline — conversation activity over time
+    rows.append(Text("─" * 8, style=T["border"]))
+    rows.append(Text.assemble(
+        Text("Activity ", style=T["dim"]),
+        sparkline(STATE.h_turns, 20) if any(STATE.h_turns)
+        else Text("▁" * 20, style=T["dim"])))
     return Panel(Group(*rows), title=f"[bold {T['system']}]SESSION[/]",
-                 border_style=T["border"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
 # ════════════════════════════════════════════════════════════
@@ -1765,6 +1847,7 @@ FOCUS_PANELS = {
     "tasks": ("TASKS", lambda: make_tasks_panel()),
     "conns": ("CONNECTIONS", lambda: make_connections_panel()),
     "model": ("MODEL", lambda: make_model_panel()),
+    "ready": ("READINESS", lambda: make_profile_health_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -1909,7 +1992,7 @@ def make_palette(width):
     rows.append(Text(" ↑↓ select · Enter run · Esc close", style=T["dim"]))
     w = min(52, width - 6)
     return Panel(Group(*rows), title=f"[bold {T['accent']}]COMMAND PALETTE[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  width=w, padding=panel_pad())
 
 
@@ -1970,7 +2053,7 @@ def make_search_overlay(width):
     rows.append(Text(" ↑↓ select · Enter load · Esc close", style=T["dim"]))
     w = min(60, width - 6)
     return Panel(Group(*rows), title=f"[bold {T['accent']}]{title}[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  width=w, padding=panel_pad())
 
 
@@ -1990,7 +2073,7 @@ def make_focus_view(width, height):
     return Panel(Group(*rows),
                  title=f"[bold {T['accent']}]◉ {title}[/]",
                  subtitle=f"[{T['dim']}]focused — Esc to return[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=(1, 2))
 
 
@@ -2009,7 +2092,7 @@ def make_summary():
         kv("Uptime", f"{(time.time()-STATE.started)/60:.0f}m"),
     ]
     return Panel(Group(*rows), title=f"[bold {T['accent']}]SESSION SUMMARY[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  width=44, padding=panel_pad())
 
 
@@ -2031,7 +2114,7 @@ def make_turn_inspector():
     if not turns:
         return Panel(Text("no voice turns yet", style=T["dim"]),
                      title=f"[bold {T['accent']}]TURN INSPECTOR[/]",
-                     border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
+                     border_style=T["border_active"], box=pbox(), padding=panel_pad())
     idx = CHAT["turn_sel"] if 0 <= CHAT["turn_sel"] < len(turns) else len(turns) - 1
     turn = turns[idx]
     stages = turn.get("stage_ms") or {}
@@ -2063,7 +2146,7 @@ def make_turn_inspector():
     rows.append(Text(""))
     rows.append(Text("↑↓ select turn · Esc back", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]TURN INSPECTOR[/]",
-                 border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border_active"], box=pbox(), padding=panel_pad())
 
 
 def make_session_timeline():
@@ -2090,7 +2173,7 @@ def make_session_timeline():
             Text(f"  {fmt_ms(total)}", style=T["accent"]),
             Text(mark, style=T["warning"])))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]SESSION TIMELINE[/]",
-                 border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border_active"], box=pbox(), padding=panel_pad())
 
 
 def make_debug_overlay():
@@ -2109,7 +2192,7 @@ def make_debug_overlay():
         kv("Chat log", len(CHAT["log"])),
     ]
     return Panel(Group(*rows), title=f"[bold {T['warning']}]DEBUG[/]",
-                 border_style=T["warning"], box=box.ROUNDED, width=30, padding=panel_pad())
+                 border_style=T["warning"], box=pbox(), width=30, padding=panel_pad())
 
 
 def make_caps_panel():
@@ -2130,7 +2213,7 @@ def make_caps_panel():
         kv("Density", UI["density"]),
     ]
     return Panel(Group(*rows), title=f"[bold {T['info']}]TERMINAL[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  width=34, padding=panel_pad())
 
 
@@ -2148,7 +2231,7 @@ def make_toast_panel():
             rows.append(Text.assemble(
                 (f" {hh} ", T["dim"]), (f"{sym} ", col), (msg[:60], T["text"])))
     return Panel(Group(*rows), title=f"[bold {T['info']}]NOTIFICATIONS[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2170,7 +2253,7 @@ def make_theme_preview():
         rows.append(Text(""))
     rows.append(Text(" /theme <name> to apply · Esc to close", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]THEMES[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2220,7 +2303,7 @@ def make_help_panel():
         rows.append(Text(""))
     rows.append(Text(" ? or Esc to close", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]HELP[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2255,7 +2338,7 @@ def make_api_health_panel():
     rows.append(Text(f" {up}/{len(endpoints)} connected",
                      style=f"bold {T['accent'] if up == len(endpoints) else T['warning']}"))
     return Panel(Group(*rows), title=f"[bold {T['info']}]API HEALTH[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2290,7 +2373,7 @@ def make_process_panel():
     rows.append(Text(""))
     rows.append(Text(" sorted by CPU · AI stack highlighted", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]PROCESSES[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2326,7 +2409,7 @@ def make_dep_graph_panel():
     else:
         rows.append(Text(" ✓ all dependencies healthy", style=T["accent"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]DEPENDENCIES[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2372,7 +2455,7 @@ def make_tasks_panel():
     rows.append(Text(""))
     rows.append(Text(" restart/reload run as tracked background tasks", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]TASKS[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2405,7 +2488,7 @@ def make_jobs_panel():
     rows.append(Text(""))
     rows.append(Text(" /record · /snapshot · /baseline manage jobs", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]JOBS[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2417,7 +2500,7 @@ def make_perf_history_panel():
     if not totals:
         rows.append(Text(" no turns yet — history builds as you talk", style=T["dim"]))
         return Panel(Group(*rows), title=f"[bold {T['info']}]PERF HISTORY[/]",
-                     border_style=T["border_active"], box=box.ROUNDED,
+                     border_style=T["border_active"], box=pbox(),
                      padding=panel_pad())
 
     # §60 per-stage AVG / P95 / BEST / WORST over the session
@@ -2459,7 +2542,7 @@ def make_perf_history_panel():
     rows.append(Text(""))
     rows.append(Text(f" {len(totals)} turns this session", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]PERF HISTORY[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2523,7 +2606,7 @@ def make_audio_panel():
     rows.append(Text(""))
     rows.append(Text(" starlight mic use <dev> to switch", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]AUDIO[/]",
-                 border_style=T["border_active"], box=box.ROUNDED,
+                 border_style=T["border_active"], box=pbox(),
                  padding=panel_pad())
 
 
@@ -2658,7 +2741,7 @@ def make_snapshot_panel():
     if not rows:
         rows.append(Text("  no data", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]PERFORMANCE SNAPSHOT[/]",
-                 border_style=T["border_active"], box=box.ROUNDED, padding=panel_pad())
+                 border_style=T["border_active"], box=pbox(), padding=panel_pad())
 
 
 def cmd_record(arg):
@@ -2857,7 +2940,7 @@ def _rail(glyph):
     """§38 thin vertical rail shown where a column is collapsed."""
     t = Text(justify="center")
     t.append(glyph if UNICODE_OK else "|", style=f"bold {T['dim']}")
-    return Panel(t, border_style=T["border"], box=box.ROUNDED, padding=(0, 0),
+    return Panel(t, border_style=T["border"], box=pbox(), padding=(0, 0),
                  width=3)
 
 
@@ -3025,7 +3108,7 @@ def build_dashboard(console):
             Text.assemble(
                 Text(" 🔒 SESSION LOCKED ", style=f"bold {T['warning']}"),
                 Text("  services keep running · Ctrl+L to unlock", style=T["dim"])),
-            border_style=T["warning"], box=box.ROUNDED, width=min(56, width - 4))
+            border_style=T["warning"], box=pbox(), width=min(56, width - 4))
         root = Layout()
         root.split_column(
             Layout(name="main"),
@@ -3364,6 +3447,22 @@ def handle_command(text):
         UI["reduced_motion"] = not UI["reduced_motion"]
         save_ui()
         notify(f"reduced motion {'ON' if UI['reduced_motion'] else 'off'}", "ok")
+        return True
+    if cmd == "animation":
+        # §195 animation level — off|subtle|full
+        lvl = arg or "subtle"
+        if lvl in ("off", "subtle", "full"):
+            UI["animation"] = lvl
+            save_ui()
+            notify(f"animation → {lvl}", "ok")
+        else:
+            notify("animation: try off|subtle|full", "warn")
+        return True
+    if cmd == "borderless":
+        # §55 borderless mode — minimal chrome, no panel boxes
+        UI["borderless"] = not UI["borderless"]
+        save_ui()
+        notify(f"borderless {'ON' if UI['borderless'] else 'off'}", "ok")
         return True
     if cmd == "density":
         d = arg or "normal"
