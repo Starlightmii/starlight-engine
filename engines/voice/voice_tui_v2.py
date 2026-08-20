@@ -199,7 +199,21 @@ UI = {
     "reduced_motion": bool(_ui.get("reduced_motion", False)),  # §196
     "density": _ui.get("density", "normal"),                   # §199 compact|normal|spacious
     "mouse": bool(_ui.get("mouse", True)),                     # §48 mouse support
+    # §128 resolution auto-profile — layout remembered per size bucket
+    "auto_profile": bool(_ui.get("auto_profile", True)),
+    "size_profiles": dict(_ui.get("size_profiles", {})),
 }
+
+
+def size_bucket(width):
+    """§39/§128 breakpoint buckets."""
+    if width < 100:
+        return "compact"
+    if width < 140:
+        return "normal"
+    if width < 180:
+        return "wide"
+    return "expanded"
 
 # apply §197 high-contrast now that UI settings are known
 if UI["high_contrast"]:
@@ -1475,6 +1489,9 @@ FOCUS_PANELS = {
     "toasts": ("NOTIFICATIONS", lambda: make_toast_panel()),
     "help": ("HELP", lambda: make_help_panel()),
     "api": ("API HEALTH", lambda: make_api_health_panel()),
+    "procs": ("PROCESSES", lambda: make_process_panel()),
+    "deps": ("DEPENDENCIES", lambda: make_dep_graph_panel()),
+    "jobs": ("JOBS", lambda: make_jobs_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -1963,6 +1980,110 @@ def make_api_health_panel():
                  padding=panel_pad())
 
 
+def make_process_panel():
+    """§70 process table — top processes by CPU/RAM, AI stack highlighted."""
+    rows = []
+    try:
+        out = subprocess.run(
+            ["ps", "-eo", "pid,pcpu,pmem,rss,comm", "--sort=-pcpu"],
+            capture_output=True, text=True, timeout=3).stdout
+        lines = out.strip().splitlines()[1:]
+        ai_keys = ("python", "llama", "node", "foot", "starlight")
+        shown = 0
+        for ln in lines:
+            parts = ln.split(None, 4)
+            if len(parts) < 5:
+                continue
+            pid, cpu, mem, rss, comm = parts
+            is_ai = any(k in comm.lower() for k in ai_keys)
+            if shown >= 14 and not is_ai:
+                continue
+            style = f"bold {T['voice']}" if is_ai else T["primary"]
+            rss_gb = int(rss) / 1024 / 1024
+            rows.append(Text.assemble(
+                Text(f" {pid:>7} ", style=T["dim"]),
+                Text(f"{comm[:18]:<18} ", style=style),
+                Text(f"{float(cpu):5.1f}% ", style=T["info"]),
+                Text(f"{rss_gb:5.2f}G", style=T["dim"])))
+            shown += 1
+    except Exception as e:
+        rows.append(Text(f" unavailable: {e}", style=T["error"]))
+    rows.append(Text(""))
+    rows.append(Text(" sorted by CPU · AI stack highlighted", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]PROCESSES[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+def make_dep_graph_panel():
+    """§24 service dependency graph — failures visible at a glance."""
+    legs = STATE.pipeline_ok()
+    mic = STATE.capture.get("running", False)
+
+    def node(name, ok):
+        sym = "●" if ok else "✕"
+        col = T["accent"] if ok else T["error"]
+        return Text.assemble(Text(f"{sym} ", style=col),
+                             Text(name, style=T["primary"]))
+
+    rows = [
+        node("Voice Loop", legs["voice_loop"]),
+        Text("  │", style=T["dim"]),
+        Text.assemble(Text("  ├── ", style=T["dim"]),
+                      node("Wake / Mic", mic)),
+        Text.assemble(Text("  ├── ", style=T["dim"]),
+                      node("ASR :8765", legs["asr"])),
+        Text("  │", style=T["dim"]),
+        Text.assemble(Text("  ├── ", style=T["dim"]),
+                      node("LLM", legs["llm"])),
+        Text("  │", style=T["dim"]),
+        Text.assemble(Text("  └── ", style=T["dim"]),
+                      node("TTS :9880", legs["tts"])),
+    ]
+    down = [k for k, v in legs.items() if not v]
+    rows.append(Text(""))
+    if down:
+        rows.append(Text(f" ▲ broken: {', '.join(down)}", style=T["warning"]))
+    else:
+        rows.append(Text(" ✓ all dependencies healthy", style=T["accent"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]DEPENDENCIES[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+def make_jobs_panel():
+    """§110 job center (F10) — background work: recording, snapshots, baseline."""
+    rows = []
+    jobs = []
+    if CHAT.get("record_n"):
+        jobs.append(("metric recording", "RUNNING",
+                     f"{CHAT['record_n']} samples"))
+    base = CHAT.get("baseline") or load_baseline()
+    if base:
+        jobs.append(("baseline pinned", "ACTIVE",
+                     f"asr {base.get('asr_ms', '?')}ms"))
+    try:
+        n_snaps = len([f for f in os.listdir(SNAP_DIR) if f.endswith(".json")])
+    except Exception:
+        n_snaps = 0
+    if n_snaps:
+        jobs.append(("snapshots", "IDLE", f"{n_snaps} on disk"))
+    if not jobs:
+        rows.append(Text(" no background jobs", style=T["dim"]))
+    for name, status, detail in jobs:
+        sym = {"RUNNING": "●", "ACTIVE": "●", "IDLE": "○"}.get(status, "○")
+        col = T["accent"] if status in ("RUNNING", "ACTIVE") else T["dim"]
+        rows.append(Text.assemble(
+            Text(f" {sym} ", style=col),
+            Text(f"{name:<20}", style=T["primary"]),
+            Text(detail, style=T["dim"])))
+    rows.append(Text(""))
+    rows.append(Text(" /record · /snapshot · /baseline manage jobs", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]JOBS[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
 # ════════════════════════════════════════════════════════════
 # PHASE 4 — §188 F11 snapshot · §105 /record · §104 /replay · §190 regression
 # ════════════════════════════════════════════════════════════
@@ -2385,6 +2506,13 @@ def _build_base(console):
         lr, cr, rr = 10, 13, 11   # normal
 
     lo = CHAT["layout"]
+    # §128 resolution auto-profile — per-size-bucket layout overrides the
+    # global default when the user has picked one for this bucket
+    if UI["auto_profile"]:
+        bucket = size_bucket(width)
+        prof = UI["size_profiles"].get(bucket)
+        if prof in LAYOUTS:
+            lo = prof
     # §38 panel collapsing — collapsed side becomes a thin rail, ratio → center
     cl, cr_collapse = CHAT["col_left"], CHAT["col_right"]
     if cl and cr_collapse:
@@ -2672,9 +2800,22 @@ def handle_command(text):
         if name in LAYOUTS:
             CHAT["layout"] = name
             save_layout_name(name)
-            notify(f"layout → {name}", "ok")
+            # §128 learn this choice for the current terminal-size bucket
+            try:
+                w = os.get_terminal_size().columns
+            except OSError:
+                w = 120
+            UI["size_profiles"][size_bucket(w)] = name
+            save_ui()
+            notify(f"layout → {name} (saved for {size_bucket(w)} terminals)", "ok")
         else:
             notify(f"unknown layout '{name}' — try: {', '.join(LAYOUTS)}", "warn")
+        return True
+    if cmd == "autoprofile":
+        # §128 toggle resolution auto-profile
+        UI["auto_profile"] = not UI["auto_profile"]
+        save_ui()
+        notify(f"auto-profile {'ON' if UI['auto_profile'] else 'off'}", "ok")
         return True
     if cmd == "snapshot":
         take_snapshot(arg or "manual")
@@ -3007,6 +3148,9 @@ def _input_thread():
                     continue
                 if seq == "\x1b[20~":        # F9 → §96 toast history
                     _set_focus("toasts")
+                    continue
+                if seq == "\x1b[21~":        # F10 → §110 job center
+                    _set_focus("jobs")
                     continue
                 if seq in FKEY_WORKSPACE:    # F1–F8 → §42 workspaces
                     _set_focus(FKEY_WORKSPACE[seq])
