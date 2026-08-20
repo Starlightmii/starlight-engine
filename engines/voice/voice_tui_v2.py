@@ -1116,6 +1116,50 @@ def make_ports_panel():
                  padding=panel_pad())
 
 
+def make_agents_panel():
+    """§21 agent panel — live agent processes with status + CPU."""
+    # (label, pgrep pattern)
+    agents = [
+        ("Hermes", "hermes_cli.main"),
+        ("Moonlight TTS", "mcp_server.py"),
+        ("llama-server", "llama-server"),
+        ("pi-telegram", "pi-telegram"),
+    ]
+    rows = []
+    for label, pat in agents:
+        try:
+            r = subprocess.run(["pgrep", "-f", pat], capture_output=True,
+                               text=True, timeout=3)
+            pids = [p for p in r.stdout.split() if p]
+        except Exception:
+            pids = []
+        if pids:
+            # CPU% of the first matching pid
+            cpu = ""
+            try:
+                c = subprocess.run(["ps", "-o", "pcpu=", "-p", pids[0]],
+                                   capture_output=True, text=True, timeout=3)
+                cpu = f"{float(c.stdout.strip()):.0f}%"
+            except Exception:
+                pass
+            rows.append(Text.assemble(
+                Text(f"{SYM['running']} ", style=T["accent"]),
+                Text(f"{label:<16}", style=T["text"]),
+                Text("LIVE", style=f"bold {T['accent']}"),
+                Text(f"  {cpu}" if cpu else "", style=T["dim"]),
+                Text(f"  pid {pids[0]}", style=T["dim"])))
+        else:
+            rows.append(Text.assemble(
+                Text(f"{SYM['idle']} ", style=T["dim"]),
+                Text(f"{label:<16}", style=T["dim"]),
+                Text("offline", style=T["dim"])))
+    rows.append(Text(""))
+    rows.append(Text(" agent processes detected via pgrep", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]AGENTS[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
 def make_system_left():
     snap = STATE.sysmon.get("snapshot", {})
     cpu = STATE.h_cpu[-1] if STATE.h_cpu else None
@@ -1635,6 +1679,7 @@ FOCUS_PANELS = {
     "audio": ("AUDIO", lambda: make_audio_panel()),
     "perfhist": ("PERF HISTORY", lambda: make_perf_history_panel()),
     "ports": ("PORTS", lambda: make_ports_panel()),
+    "agents": ("AGENTS", lambda: make_agents_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
