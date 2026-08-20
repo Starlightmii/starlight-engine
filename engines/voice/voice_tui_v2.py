@@ -1728,6 +1728,7 @@ def palette_results():
 def make_palette(width):
     """§43 command palette overlay — fuzzy search over grouped commands."""
     res = palette_results()
+    q = CHAT["palette_query"]
     sel = min(CHAT["palette_sel"], max(0, len(res) - 1))
     rows = [Text.assemble(
         Text(" ❯ ", style=f"bold {T['accent']}"),
@@ -1735,10 +1736,15 @@ def make_palette(width):
              style=T["text"] if CHAT["palette_query"] else T["dim"]))]
     rows.append(Text("─" * min(40, width - 4), style=T["border"]))
     shown = 0
+    last_grp = None
     for i, (lbl, grp, _act) in enumerate(res):
         if shown >= 12:
             rows.append(Text(f"   … {len(res) - 12} more", style=T["dim"]))
             break
+        # §152 action group headers when browsing (no query)
+        if not q and grp != last_grp:
+            rows.append(Text(f"   {grp}", style=f"bold {T['info']}"))
+            last_grp = grp
         marker = "▸ " if i == sel else "  "
         rows.append(Text.assemble(
             Text(marker, style=f"bold {T['accent']}" if i == sel else T["dim"]),
@@ -3689,10 +3695,24 @@ def main():
                     DEBUG["frames"] = 0
                     DEBUG["fps_t0"] = now
     except KeyboardInterrupt:
+        # §166 shutdown handling — save session, flush state, say goodbye
         if UI["mouse"] and interactive:
             sys.stdout.write("\x1b[?1000l\x1b[?1006l")  # §48 mouse off
             sys.stdout.flush()
-        console.print(f"\n  [{T['primary']}]★ Dashboard closed. Voice loop still running.[/]")
+        console.print(f"\n  [{T['dim']}]saving session…[/]")
+        try:
+            save_ui()
+            save_layout_name(CHAT["layout"])
+        except Exception:
+            pass
+        try:
+            with open(HIST_FILE, "w") as f:
+                for h in list(CHAT["history"])[-200:]:
+                    f.write(h + "\n")
+        except Exception:
+            pass
+        console.print(f"  [{T['dim']}]flushing logs… done[/]")
+        console.print(f"  [{T['primary']}]★ GOODBYE — voice loop still running.[/]\n")
 
 
 if __name__ == "__main__":
