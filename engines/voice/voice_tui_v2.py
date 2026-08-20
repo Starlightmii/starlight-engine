@@ -1512,6 +1512,7 @@ FOCUS_PANELS = {
     "deps": ("DEPENDENCIES", lambda: make_dep_graph_panel()),
     "jobs": ("JOBS", lambda: make_jobs_panel()),
     "audio": ("AUDIO", lambda: make_audio_panel()),
+    "perfhist": ("PERF HISTORY", lambda: make_perf_history_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -2100,6 +2101,60 @@ def make_jobs_panel():
     rows.append(Text(""))
     rows.append(Text(" /record · /snapshot · /baseline manage jobs", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['info']}]JOBS[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+def make_perf_history_panel():
+    """§60 historical metrics + §61 latency histogram from /perf turns."""
+    turns = STATE.perf.get("turns") or []
+    rows = []
+    totals = [t.get("total_ms", 0) for t in turns if t.get("total_ms")]
+    if not totals:
+        rows.append(Text(" no turns yet — history builds as you talk", style=T["dim"]))
+        return Panel(Group(*rows), title=f"[bold {T['info']}]PERF HISTORY[/]",
+                     border_style=T["border_active"], box=box.ROUNDED,
+                     padding=panel_pad())
+
+    # §60 per-stage AVG / P95 / BEST / WORST over the session
+    rows.append(Text(" STAGE      AVG     P95     BEST    WORST", style=T["dim"]))
+    for k in STAGE_KEYS:
+        vals = []
+        for t in turns:
+            v = (t.get("stage_ms") or {}).get(k)
+            if isinstance(v, (int, float)) and v > 0:
+                vals.append(v)
+        if not vals:
+            continue
+        label = STAGE_LABELS.get(k, k)[:9]
+        rows.append(Text.assemble(
+            Text(f" {label:<10}", style=T["primary"]),
+            Text(f"{fmt_ms(sum(vals)/len(vals)):>7} ", style=T["text"]),
+            Text(f"{fmt_ms(percentile(vals, 95)):>7} ", style=T["warning"]),
+            Text(f"{fmt_ms(min(vals)):>7} ", style=T["accent"]),
+            Text(f"{fmt_ms(max(vals)):>7}", style=T["error"])))
+
+    # §61 latency histogram — bucket total latency
+    rows.append(Text(""))
+    lo, hi = min(totals), max(totals)
+    nb = 8
+    span = max(hi - lo, 1)
+    buckets = [0] * nb
+    for v in totals:
+        idx = min(nb - 1, int((v - lo) / span * nb))
+        buckets[idx] += 1
+    peak = max(buckets) or 1
+    rows.append(Text(f" RESPONSE LATENCY  {fmt_ms(lo)} – {fmt_ms(hi)}", style=T["dim"]))
+    for i, cnt in enumerate(buckets):
+        edge = lo + span * i / nb
+        bar = "█" * max(1, int(cnt / peak * 18)) if cnt else "·"
+        rows.append(Text.assemble(
+            Text(f" {fmt_ms(edge):>7} ", style=T["dim"]),
+            Text(bar, style=T["accent"] if cnt == peak else T["info"]),
+            Text(f" {cnt}", style=T["dim"])))
+    rows.append(Text(""))
+    rows.append(Text(f" {len(totals)} turns this session", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]PERF HISTORY[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
                  padding=panel_pad())
 
