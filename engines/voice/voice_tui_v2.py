@@ -640,7 +640,9 @@ CHAT = {
     "focus": None,                  # focused panel name (None = dashboard)
     # §107 command safety — pending destructive-action confirmation
     "confirm": None,                # (original_text, prompt) awaiting y/n
-    "confirmed": None,              # one-shot bypass for the re-dispatched cmd
+    "confirmed": None,              # one-shot bypass for confirmed command
+    # §167 safe exit — Ctrl+C twice within 3s to quit
+    "last_ctrl_c": 0.0,
     # §94/§45 unified search overlay (Ctrl+F chat/logs, Ctrl+R history)
     "search_open": False,
     "search_mode": "all",           # "all" | "history"
@@ -1471,6 +1473,8 @@ FOCUS_PANELS = {
     "snapshot": ("PERFORMANCE SNAPSHOT", lambda: make_snapshot_panel()),
     "caps": ("TERMINAL CAPABILITIES", lambda: make_caps_panel()),
     "toasts": ("NOTIFICATIONS", lambda: make_toast_panel()),
+    "help": ("HELP", lambda: make_help_panel()),
+    "api": ("API HEALTH", lambda: make_api_health_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -1870,6 +1874,91 @@ def make_theme_preview():
         rows.append(Text(""))
     rows.append(Text(" /theme <name> to apply · Esc to close", style=T["dim"]))
     return Panel(Group(*rows), title=f"[bold {T['accent']}]THEMES[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+def make_help_panel():
+    """§123 help system — grouped shortcuts, context-aware when focused."""
+    focus = CHAT.get("focus")
+    rows = []
+    if focus:
+        # §124 context-sensitive help for the focused panel
+        ctx = {
+            "gpu": [("↑↓", "scroll process list"), ("Esc", "back to dashboard")],
+            "resp": [("wheel", "scroll history"), ("Ctrl+F", "search chat"),
+                     ("Esc", "back to dashboard")],
+            "act": [("wheel", "scroll events"), ("Ctrl+F", "search"),
+                    ("Esc", "back to dashboard")],
+            "svc": [("r", "restart selected"), ("Esc", "back to dashboard")],
+            "timeline": [("↑↓", "select turn"), ("Enter", "inspect turn"),
+                         ("Esc", "back to dashboard")],
+            "turn": [("↑↓", "older/newer turn"), ("Esc", "back to dashboard")],
+        }.get(focus, [("Esc", "back to dashboard")])
+        rows.append(Text(f" focused: {focus.upper()}", style=f"bold {T['accent']}"))
+        for key, desc in ctx:
+            rows.append(Text.assemble(
+                Text(f"  {key:<10}", style=f"bold {T['primary']}"),
+                Text(desc, style=T["dim"])))
+        rows.append(Text(""))
+    groups = [
+        ("NAVIGATION", [("Tab", "cycle focus panels"), ("Esc", "back / close"),
+                        ("F1–F8", "workspaces"), ("F9", "toasts"),
+                        ("F11", "snapshot"), ("F12", "debug overlay")]),
+        ("INPUT", [("Ctrl+P", "command palette"), ("Ctrl+F", "search"),
+                   ("Ctrl+R", "history search"), ("↑↓", "history"),
+                   ("Ctrl+U", "clear line"), ("Ctrl+L", "lock session")]),
+        ("COMMANDS", [("/help", "this help"), ("/health", "health report"),
+                      ("/doctor", "diagnostics"), ("/summary", "session stats"),
+                      ("/restart <svc>", "restart service"), ("/theme", "themes"),
+                      ("/layout", "layouts"), ("/export", "export data")]),
+        ("PANELS", [("[ / ]", "collapse columns"), ("`", "action bar"),
+                    ("1–6", "fire action (bar on)"), ("/mouse", "toggle mouse")]),
+    ]
+    for title, items in groups:
+        rows.append(Text(f" {title}", style=f"bold {T['info']}"))
+        for key, desc in items:
+            rows.append(Text.assemble(
+                Text(f"  {key:<12}", style=f"bold {T['primary']}"),
+                Text(desc, style=T["dim"])))
+        rows.append(Text(""))
+    rows.append(Text(" ? or Esc to close", style=T["dim"]))
+    return Panel(Group(*rows), title=f"[bold {T['accent']}]HELP[/]",
+                 border_style=T["border_active"], box=box.ROUNDED,
+                 padding=panel_pad())
+
+
+def make_api_health_panel():
+    """§172 API health — connectivity of every backend endpoint."""
+    import urllib.request
+    endpoints = [
+        ("voice loop", "http://127.0.0.1:8760/stats"),
+        ("ASR admin", "http://127.0.0.1:8766/health"),
+        ("TTS", "http://127.0.0.1:9880/health"),
+        ("OmniRouter", "http://127.0.0.1:20128/v1/models"),
+        ("local LLM", "http://127.0.0.1:8081/health"),
+    ]
+    rows = []
+    up = 0
+    for name, url in endpoints:
+        ok = False
+        try:
+            with urllib.request.urlopen(url, timeout=1) as r:
+                ok = r.status == 200
+        except Exception:
+            ok = False
+        if ok:
+            up += 1
+        sym = "●" if ok else "✕"
+        col = T["accent"] if ok else T["error"]
+        rows.append(Text.assemble(
+            Text(f" {sym} ", style=col),
+            Text(f"{name:<12}", style=T["primary"]),
+            Text(url.split("//")[1], style=T["dim"])))
+    rows.append(Text(""))
+    rows.append(Text(f" {up}/{len(endpoints)} connected",
+                     style=f"bold {T['accent'] if up == len(endpoints) else T['warning']}"))
+    return Panel(Group(*rows), title=f"[bold {T['info']}]API HEALTH[/]",
                  border_style=T["border_active"], box=box.ROUNDED,
                  padding=panel_pad())
 
@@ -2396,6 +2485,25 @@ HELP_TEXT = ("commands: /q mute · /persona moonlight|zero_two · /theme "
              "/export · /bugreport · /clear · /health · /help · Ctrl+P palette · F11 snap · F12 debug")
 
 
+def copy_to_clipboard(text):
+    """§140 copy support — OSC 52 (foot/kitty native), wl-copy fallback."""
+    import base64
+    try:
+        payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        if sys.stdout.isatty():
+            sys.stdout.write(f"\x1b]52;c;{payload}\x07")
+            sys.stdout.flush()
+            return True
+    except Exception:
+        pass
+    try:
+        subprocess.run(["wl-copy", text], timeout=3,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
 def run_doctor():
     """§100 /doctor — quick self-diagnostic across the pipeline."""
     checks = []
@@ -2623,6 +2731,26 @@ def handle_command(text):
         level, reasons = STATE.health()
         notify(f"health: {level} {'; '.join(reasons)[:60]}",
                "ok" if level == "NOMINAL" else "warn")
+        return True
+    if cmd == "copy":
+        # §140 — /copy chat|last|metrics → clipboard (OSC 52 / wl-copy)
+        what = arg or "last"
+        if what == "chat":
+            text = "\n".join(f"{m.get('who','?')}: {m.get('text','')}"
+                             for m in CHAT["log"])
+        elif what == "metrics":
+            turns = STATE.perf.get("turns", []) if isinstance(STATE.perf, dict) else []
+            text = json.dumps(turns[-10:], indent=1, default=str)
+        else:  # last response
+            text = CHAT.get("response_stream") or ""
+            if not text and CHAT["log"]:
+                text = CHAT["log"][-1].get("text", "")
+        if not text:
+            notify("nothing to copy", "warn")
+            return True
+        ok = copy_to_clipboard(text)
+        notify(f"copied {len(text)} chars" if ok else "copy failed",
+               "ok" if ok else "error")
         return True
     if cmd == "config":
         # §191 config validation — show persisted-config status
@@ -2943,8 +3071,14 @@ def _input_thread():
             if ch == "\x7f" or ch == "\x08":  # backspace
                 CHAT["buffer"] = CHAT["buffer"][:-1]
                 continue
-            if ch == "\x03":  # Ctrl+C
-                raise KeyboardInterrupt
+            if ch == "\x03":  # Ctrl+C — §167 safe exit: first press warns,
+                # second within 3s quits
+                now = time.time()
+                if now - CHAT.get("last_ctrl_c", 0) < 3:
+                    raise KeyboardInterrupt
+                CHAT["last_ctrl_c"] = now
+                notify("press Ctrl+C again to quit", "warn")
+                continue
             if ch == "\x15":  # Ctrl+U clear line
                 CHAT["buffer"] = ""
                 continue
@@ -2966,6 +3100,10 @@ def _input_thread():
                 continue
             if ch == "]" and not CHAT["buffer"]:
                 CHAT["col_right"] = not CHAT["col_right"]
+                continue
+            # §123 help overlay — ? opens focused help panel
+            if ch == "?" and not CHAT["buffer"]:
+                CHAT["focus"] = "help" if CHAT.get("focus") != "help" else None
                 continue
             if ch.isprintable():
                 CHAT["buffer"] += ch
