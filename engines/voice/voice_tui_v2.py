@@ -1095,23 +1095,50 @@ def make_latency_stats():
 # ════════════════════════════════════════════════════════════
 
 def make_live_asr():
-    """§8: STATE / AUDIO / PARTIAL / FINAL — the star of the show."""
+    """§8: STATE / AUDIO / PARTIAL / FINAL — the star of the show.
+
+    §160 voice activity state (SILENCE/LISTENING/SPEECH/PROCESSING/SPEAKING)
+    and §161 end-of-speech indicator derived from VAD + RMS.
+    """
     la = STATE.live_asr
     vad = STATE.vad
     active = la.get("active", False)
+    cap = STATE.capture
+    rms = cap.get("rms", 0) or 0
+    silence = vad.get("silence_duration", 0) or 0
+
+    # §160 derive a single voice-activity state
+    if STATE.barge.get("is_playing"):
+        va_state, va_col = "SPEAKING", T["primary"]
+    elif CHAT["busy"]:
+        va_state, va_col = "PROCESSING", T["warning"]
+    elif active and rms > 0.02:
+        va_state, va_col = "SPEECH", T["accent"]
+    elif active:
+        va_state, va_col = "LISTENING", T["info"]
+    else:
+        va_state, va_col = "SILENCE", T["dim"]
 
     rows = []
     st = Text()
-    if active:
-        st.append(f"{SYM['running']} STREAMING", style=f"bold {T['info']}")
-    else:
-        st.append(f"{SYM['idle']} IDLE", style=T["dim"])
-    st.append(f"   silence {vad.get('silence_duration', 0):.1f}s", style=T["dim"])
+    st.append(f"{SYM['running'] if active else SYM['idle']} ", style=va_col)
+    st.append(va_state, style=f"bold {va_col}")
+    st.append(f"   silence {silence:.1f}s", style=T["dim"])
     if la.get("first_partial_ms") is not None:
         st.append(f"   first {fmt_ms(la['first_partial_ms'])}", style=T["dim"])
     if la.get("finish_latency_ms") is not None:
         st.append(f"   final {fmt_ms(la['finish_latency_ms'])}", style=T["dim"])
     rows.append(st)
+
+    # §161 end-of-speech indicator — energy bar that drains into silence
+    energy = min(1.0, rms * 20)
+    if silence > 0.3 and not active:
+        energy = max(0.0, energy - min(1.0, silence / 2.0))
+    filled = int(energy * 12)
+    rows.append(Text.assemble(
+        Text("SPEECH ", style=T["dim"]),
+        Text("█" * filled + "░" * (12 - filled),
+             style=va_col if filled else T["dim"])))
 
     rows.append(Text.assemble(Text("AUDIO ", style=T["dim"]),
                               sparkline(STATE.h_rms, 24)))
