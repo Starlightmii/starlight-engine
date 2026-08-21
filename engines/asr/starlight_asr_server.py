@@ -26,8 +26,14 @@ os.environ['NEMO_LOG_LEVEL'] = 'ERROR'
 os.environ['HYDRA_FULL_ERROR'] = '0'
 os.environ['NEMO_ONELOGGER_DISABLE'] = '1'
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
-os.environ['TMPDIR'] = '/home/starlight/tmp'
-os.makedirs('/home/starlight/tmp', exist_ok=True)
+# §cleanup — dedicated ASR scratch dir, wiped at startup so NeMo checkpoint
+# extractions (~2.4GB each) never accumulate across restarts.
+_ASR_SCRATCH = '/home/starlight/tmp/asr-scratch'
+import shutil as _shutil
+if os.path.isdir(_ASR_SCRATCH):
+    _shutil.rmtree(_ASR_SCRATCH, ignore_errors=True)
+os.makedirs(_ASR_SCRATCH, exist_ok=True)
+os.environ['TMPDIR'] = _ASR_SCRATCH
 
 sys.path.insert(0, "/run/media/starlight/Data Storage/MOONLIGHT V2/.venv/lib/python3.11/site-packages")
 sys.path.insert(0, "/run/media/starlight/Data Storage/MOONLIGHT V2/Moonlight")
