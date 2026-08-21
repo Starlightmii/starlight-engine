@@ -881,6 +881,7 @@ validate_config()
 load_history()
 
 NOTIFY = deque(maxlen=8)  # §95 bottom notifications
+EVENT_LOG = deque(maxlen=1000)     # §34/§139 full log stream, 1000 live events
 TOAST_HISTORY = deque(maxlen=200)  # §96 full toast history for F9
 _ALERT_COUNT = {}  # §142 msg → [count, first_ts, last_ts] for suppression
 
@@ -900,6 +901,13 @@ def notify(msg, level="info"):
     _ALERT_COUNT.pop(msg, None)
     NOTIFY.append((now, level, msg))
     TOAST_HISTORY.append((now, level, msg))
+    EVENT_LOG.append((now, level, msg))   # §34/§139 full log stream (1000)
+
+
+# §34 log stream state — follow/pause + search over the full event log
+LOG_FOLLOW = True
+LOG_QUERY = ""
+LOG_SCROLL = 0
 
 
 def send_chat(text):
@@ -1733,6 +1741,40 @@ def make_activity_panel():
                  border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
+def make_logstream_panel():
+    """§34 dedicated log stream — full 1000-event history (§139) with
+    substring search, follow/pause, and level coloring. /log opens it."""
+    rows = []
+    events = list(EVENT_LOG)
+    if LOG_QUERY:
+        q = LOG_QUERY.lower()
+        events = [e for e in events if q in e[2].lower()]
+        rows.append(Text(f"search: '{LOG_QUERY}' — {len(events)} matches",
+                         style=T["accent"]))
+    shown = events[-14:] if LOG_FOLLOW else events[LOG_SCROLL:LOG_SCROLL + 14]
+    _LVL_RANK = {"error": 3, "warn": 2, "info": 1, "debug": 0}
+    min_rank = _LVL_RANK.get(UI.get("log_level", "info"), 1)
+    for ts, level, msg in shown:
+        if _LVL_RANK.get(level if level != "ok" else "info", 1) < min_rank:
+            continue
+        col = {"info": T["info"], "ok": T["accent"],
+               "warn": T["warning"], "error": T["error"]}.get(level, T["dim"])
+        sym = {"info": SYM["idle"], "ok": SYM["complete"],
+               "warn": SYM["warning"], "error": SYM["error"]}.get(level, SYM["idle"])
+        rows.append(Text.assemble(
+            Text(f"{datetime.fromtimestamp(ts).strftime('%H:%M:%S')} ", style=T["dim"]),
+            Text(f"{sym} ", style=col),
+            Text(msg[:60], style=T["text"])))
+    if not rows:
+        rows.append(Text("no matching events" if LOG_QUERY else "log empty",
+                         style=T["dim"]))
+    mode = "FOLLOW" if LOG_FOLLOW else f"PAUSED @-{len(events) - LOG_SCROLL}"
+    return Panel(Group(*rows),
+                 title=f"[bold {T['system']}]LOG STREAM · {mode}[/]",
+                 subtitle="p pause · n search · j/k scroll · Esc back",
+                 border_style=T["border"], box=pbox(), padding=panel_pad())
+
+
 def make_memory_panel():
     snap = STATE.sysmon.get("snapshot", {})
     mem = STATE.memory
@@ -1964,6 +2006,7 @@ FOCUS_PANELS = {
     "model": ("MODEL", lambda: make_model_panel()),
     "ready": ("READINESS", lambda: make_profile_health_panel()),
     "vram": ("VRAM", lambda: make_vram_panel()),
+    "log": ("LOG STREAM", lambda: make_logstream_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
@@ -3522,6 +3565,18 @@ def handle_command(text):
         else:
             notify(f"event filter is '{UI.get('event_filter', 'all')}' — set: all|audio|llm|tts|system", "info")
         return True
+    if cmd == "log":
+        # §34 log stream — open the full-history panel
+        _set_focus("log")
+        return True
+    if cmd == "logsearch":
+        # §34 search inside the log stream
+        global LOG_QUERY, LOG_SCROLL, LOG_FOLLOW
+        LOG_QUERY = arg or ""
+        LOG_SCROLL = 0
+        _set_focus("log")
+        notify(f"log search: '{LOG_QUERY}'" if LOG_QUERY else "log search cleared", "info")
+        return True
     if cmd == "safemode":
         # §198 safe terminal mode — ASCII borders/symbols, no mouse/sync
         UI["safe_mode"] = not UI["safe_mode"]
@@ -4047,6 +4102,25 @@ def _input_thread():
                 save_ui()
                 notify(f"event filter: {UI['event_filter']}", "info")
                 continue
+            # §34 log stream keys — active while the LOG STREAM panel is focused
+            if CHAT.get("focus") == "log" and not CHAT["buffer"]:
+                global LOG_FOLLOW, LOG_QUERY, LOG_SCROLL
+                if ch == "p":
+                    LOG_FOLLOW = not LOG_FOLLOW
+                    notify(f"log stream {'following' if LOG_FOLLOW else 'paused'}", "info")
+                    continue
+                if ch == "j":  # scroll up (older)
+                    LOG_SCROLL = max(0, LOG_SCROLL - 5)
+                    LOG_FOLLOW = False
+                    continue
+                if ch == "k":  # scroll down (newer)
+                    LOG_SCROLL = min(max(0, len(EVENT_LOG) - 14), LOG_SCROLL + 5)
+                    if LOG_SCROLL >= len(EVENT_LOG) - 14:
+                        LOG_FOLLOW = True
+                    continue
+                if ch == "n":  # search prompt in the input buffer
+                    CHAT["buffer"] = "/logsearch "
+                    continue
             if ch.isprintable():
                 CHAT["buffer"] += ch
     except KeyboardInterrupt:
