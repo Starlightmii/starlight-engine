@@ -243,6 +243,14 @@ def llm_call_local(user_text, persona, max_tokens=200):
     msg = result["choices"][0]["message"]
     text = msg.get("content", "").strip()
     reasoning = msg.get("reasoning_content", "").strip()
+
+    # THINKING (2026-08-21): surface the reasoning in the live thinking buffer
+    if reasoning:
+        try:
+            import thinking as _thinking
+            _thinking.append(reasoning)
+        except Exception:
+            pass
     
     # MiniCPM5 often leaks chain-of-thought into content
     # If content starts with reasoning patterns, try to extract just the final answer
@@ -329,7 +337,18 @@ def llm_call_omni(user_text, persona, max_tokens=200):
             raise
     if result is None:
         raise RuntimeError("omni LLM: no response after retries")
-    text = result["choices"][0]["message"]["content"].strip()
+    _msg = result["choices"][0]["message"]
+    text = _msg.get("content", "").strip()
+
+    # THINKING (2026-08-21): capture reasoning_content if the router/model
+    # returned it (some cloud models expose chain-of-thought here).
+    _rc = (_msg.get("reasoning_content") or "").strip()
+    if _rc:
+        try:
+            import thinking as _thinking
+            _thinking.append(_rc)
+        except Exception:
+            pass
     
     # Strip Hindi/Devanagari if leaked — English only
     if _is_hindi(text):

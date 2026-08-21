@@ -942,6 +942,23 @@ class DebugHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        elif path == "/thinking":
+            # THINKING (2026-08-21): live view of Moonlight's reasoning while
+            # a turn generates (reasoning_content from the LLM stream).
+            # ?tail=N returns only the last N chars of the current thought.
+            try:
+                import thinking
+                snap = thinking.snapshot()
+                tail = self._query_param("tail")
+                if tail and snap.get("text"):
+                    try:
+                        snap["text"] = snap["text"][-int(tail):]
+                    except ValueError:
+                        pass
+                self._send_json(200, snap)
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
         elif path == "/body":
             # Organism self-model — cells/heart/brain living report (GOAL.md M)
             try:
@@ -1499,7 +1516,7 @@ def main():
 
     server = ThreadingHTTPServer(("0.0.0.0", port), DebugHandler)
     logger.info(f"Debug server on http://0.0.0.0:{port}")
-    logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing")
+    logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing /thinking")
     logger.info("POST: /tts/playing /transcript /wake/test /chat")
 
     try:

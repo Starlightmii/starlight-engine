@@ -204,6 +204,8 @@ UI = {
     "size_profiles": dict(_ui.get("size_profiles", {})),
     # §175 log level control — activity panel event filter
     "log_level": _ui.get("log_level", "info"),   # error|warn|info|debug
+    # §33 event category filter — keys 1..8: all/info/warn/error/audio/llm/tts/system
+    "event_filter": _ui.get("event_filter", "all"),
     # §198 safe terminal mode — ASCII borders/symbols, no mouse/sync
     "safe_mode": bool(_ui.get("safe_mode", False)),
     # §127 profile system — named bundles of layout/density/theme
@@ -405,6 +407,7 @@ class State:
         self.sysmon = {}
         self.memory = {}          # §19 /memory endpoint
         self.last_result = {}     # §16 /last_result (streaming response source)
+        self.thinking = {}        # /thinking — live LLM reasoning buffer
         self.perf = {}            # §7 /perf — real per-stage voice-turn latencies
         self.gpu_util = None
         self.gpu_temp = None
@@ -425,6 +428,9 @@ class State:
         self.h_latency = deque(maxlen=HIST)  # total turn latency
         self.h_cpu = deque(maxlen=HIST)
         self.h_net = deque(maxlen=HIST)      # net kB/s
+        self.h_disk_r = deque(maxlen=HIST)   # §30 disk read kB/s
+        self.h_disk_w = deque(maxlen=HIST)   # §30 disk write kB/s
+        self._disk_prev = None               # (sectors_read, sectors_written, t)
         self._cpu_prev = None                # (idle, total) jiffies
         self._net_prev = None                # (bytes, ts)
         # session metrics (§64/§99)
@@ -484,6 +490,36 @@ class State:
         except Exception:
             pass
 
+    def sample_disk(self):
+        """§30 disk I/O — read/write kB/s from /proc/diskstats delta."""
+        try:
+            rd = wr = 0
+            with open("/proc/diskstats") as f:
+                for line in f:
+                    cols = line.split()
+                    if len(cols) < 14:
+                        continue
+                    name = cols[2]
+                    # whole physical disks only (skip partitions/loop/ram)
+                    if name.startswith(("loop", "ram", "zram")):
+                        continue
+                    if name[-1].isdigit() and not name.startswith(("nvme", "mmcblk")):
+                        continue  # sda1 etc.
+                    if name.startswith("nvme") and "p" in name[4:]:
+                        continue  # nvme0n1p1
+                    rd += int(cols[5])
+                    wr += int(cols[9])
+            now = time.time()
+            if self._disk_prev:
+                prd, pwr, pts = self._disk_prev
+                dt = now - pts
+                if dt > 0:
+                    self.h_disk_r.append(max(0.0, (rd - prd) * 512 / dt / 1024.0))
+                    self.h_disk_w.append(max(0.0, (wr - pwr) * 512 / dt / 1024.0))
+            self._disk_prev = (rd, wr, now)
+        except Exception:
+            pass
+
     def poll_fast(self):
         """/stats — voice pipeline state (~6Hz)."""
         d = _curl_json("http://127.0.0.1:8760/stats", timeout=1)
@@ -517,11 +553,17 @@ class State:
         lr = _curl_json("http://127.0.0.1:8760/last_result", timeout=1)
         if lr:
             self.last_result = lr
+        # Live thinking buffer — only poll while a turn is generating
+        if self.stats.get("state") in ("thinking", "responding") or CHAT["busy"]:
+            th = _curl_json("http://127.0.0.1:8760/thinking", timeout=1)
+            if th:
+                self.thinking = th
 
     def poll_slow(self):
         """/sysmon + nvidia-smi + services (~0.5Hz)."""
         self.sample_cpu()
         self.sample_net()
+        self.sample_disk()
         # §7 real per-stage voice-turn latencies
         pf = _curl_json("http://127.0.0.1:8760/perf", timeout=1)
         if pf:
@@ -1068,6 +1110,46 @@ def make_gpu_panel():
                  border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
+def make_vram_panel():
+    """§90 VRAM reservation — FREE/RESERVED/IN USE + SAFE TO LOAD verdict."""
+    tot = STATE.vram_total or 0
+    used = STATE.vram_used or 0
+    free = max(0, tot - used)
+    # rough reservation estimate: OS/driver overhead ~300MB + safety margin 512MB
+    reserved = 812
+    safe_free = max(0, free - reserved)
+    rows = [
+        kv("Total", fmt_mb(tot) if tot else "N/A"),
+        kv("In use", fmt_mb(used), vstyle=_pct_color(used / tot * 100 if tot else 0)),
+        kv("Reserved", f"~{fmt_mb(reserved)} (driver+margin)", vstyle=T["dim"]),
+        kv("Free", fmt_mb(free), vstyle=T["accent"] if free else T["error"]),
+        kv("Safe to load", fmt_mb(safe_free),
+           vstyle=T["accent"] if safe_free > 512 else T["warning"]),
+    ]
+    rows.append(Text("─" * 8, style=T["border"]))
+    if not tot:
+        rows.append(Text(" N/A — GPU not readable", style=T["dim"]))
+    elif safe_free > 2048:
+        rows.append(Text(f" {SYM['complete']} SAFE TO LOAD — plenty of headroom",
+                         style=f"bold {T['accent']}"))
+    elif safe_free > 512:
+        rows.append(Text(f" ▲ LOW HEADROOM — {fmt_mb(safe_free)} usable",
+                         style=f"bold {T['warning']}"))
+    else:
+        rows.append(Text(f" {SYM['error']} NOT SAFE — load would OOM",
+                         style=f"bold {T['error']}"))
+    # per-process consumers (§26 detail)
+    if STATE.gpu_procs:
+        rows.append(Text("─" * 8, style=T["border"]))
+        for name, mb in STATE.gpu_procs[:5]:
+            rows.append(Text.assemble(
+                Text(f" {name[:16]:<16}", style=T["dim"]),
+                Text(f"{fmt_mb(mb)}", style=T["text"])))
+    return Panel(Group(*rows), title=f"[bold {T['system']}]VRAM[/]",
+                 border_style=T["border_active"], box=pbox(),
+                 padding=panel_pad())
+
+
 def make_services_panel():
     legs = STATE.pipeline_ok()
     rows = []
@@ -1330,6 +1412,15 @@ def make_system_left():
                       Text(f"{net:.0f}kB/s" if net is not None else "N/A",
                            style=T["text"]),
                       Text("  "), sparkline(STATE.h_net, 10)),
+        # §30 disk I/O — read/write rates + sparklines
+        Text.assemble(Text("DISK R   ", style=T["dim"]),
+                      Text(f"{STATE.h_disk_r[-1]:.0f}kB/s" if STATE.h_disk_r else "N/A",
+                           style=T["text"]),
+                      Text("  "), sparkline(STATE.h_disk_r, 10)),
+        Text.assemble(Text("DISK W   ", style=T["dim"]),
+                      Text(f"{STATE.h_disk_w[-1]:.0f}kB/s" if STATE.h_disk_w else "N/A",
+                           style=T["text"]),
+                      Text("  "), sparkline(STATE.h_disk_w, 10)),
         kv("Load", f"{snap.get('load', 'N/A')}"),
         kv("Swap", fmt_pct(snap.get("swap_pct")),
            vstyle=_pct_color(snap.get("swap_pct") or 0)),
@@ -1848,6 +1939,7 @@ FOCUS_PANELS = {
     "conns": ("CONNECTIONS", lambda: make_connections_panel()),
     "model": ("MODEL", lambda: make_model_panel()),
     "ready": ("READINESS", lambda: make_profile_health_panel()),
+    "vram": ("VRAM", lambda: make_vram_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
                "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]

@@ -1005,6 +1005,16 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
                     try:
                         chunk = json.loads(line[6:])
                         delta = chunk["choices"][0].get("delta", {})
+                        # THINKING (2026-08-21): capture reasoning_content into
+                        # the shared buffer for the live /thinking view — it
+                        # never goes to TTS, only to the thinking panel.
+                        _rc = delta.get("reasoning_content", "")
+                        if _rc:
+                            try:
+                                import thinking as _thinking
+                                _thinking.append(_rc)
+                            except Exception:
+                                pass
                         # Skip reasoning_content — only collect actual content
                         text = delta.get("content", "")
                         # Filter out reasoning_content — only collect actual content
@@ -1058,6 +1068,14 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
                             try:
                                 chunk = json.loads(line[6:])
                                 delta = chunk["choices"][0].get("delta", {})
+                                # THINKING (2026-08-21): capture reasoning here too
+                                _rc = delta.get("reasoning_content", "")
+                                if _rc:
+                                    try:
+                                        import thinking as _thinking
+                                        _thinking.append(_rc)
+                                    except Exception:
+                                        pass
                                 text = delta.get("content", "")
                                 if text:
                                     text = _re.sub(r'[\U0001F000-\U0001FAFF\U00002700-\U000027BF]', '', text)
@@ -1742,7 +1760,15 @@ class VoiceLoop:
         try:
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             from realtime_voice import llm_complete as _llm_complete, get_mode
-            
+
+            # THINKING (2026-08-21): open the shared reasoning buffer so the
+            # TUI /thinking view goes live while she generates.
+            try:
+                import thinking as _thinking
+                _thinking.begin(persona)
+            except Exception:
+                pass
+
             # Try streaming mode first — generates sentences while TTS speaks
             try:
                 from voice_loop import llm_stream
@@ -1863,7 +1889,15 @@ class VoiceLoop:
             logger.error(f"[LLM] failed: {e}", exc_info=True)
             response = "I'm sorry, I couldn't generate a response right now."
             sentences = [response]
-        
+        finally:
+            # THINKING (2026-08-21): close the reasoning buffer — archives the
+            # thought so /thinking shows the last completed turn's reasoning.
+            try:
+                import thinking as _thinking
+                _thinking.end()
+            except Exception:
+                pass
+
         result["response"] = response
 
         # Store conversation history (emotion tokens stripped — keep memory clean,
