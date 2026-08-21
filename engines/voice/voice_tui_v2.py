@@ -2009,7 +2009,10 @@ FOCUS_PANELS = {
     "log": ("LOG STREAM", lambda: make_logstream_panel()),
 }
 FOCUS_ORDER = ["gpu", "asr", "resp", "act", "svc", "sys", "lat", "wake",
-               "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts"]
+               "tts", "sess", "turn", "timeline", "snapshot", "caps", "toasts",
+               # §34/§97/§110/§172/§173/§174 + perf/procs/tasks/etc — full cycle
+               "log", "perfhist", "procs", "tasks", "jobs", "ports", "conns",
+               "api", "model", "ready", "vram", "audio", "deps", "agents"]
 
 # §42 F-key workspaces — F1..F8 jump straight to a focused view
 FKEY_WORKSPACE = {
@@ -2432,6 +2435,8 @@ def make_help_panel():
             "timeline": [("↑↓", "select turn"), ("Enter", "inspect turn"),
                          ("Esc", "back to dashboard")],
             "turn": [("↑↓", "older/newer turn"), ("Esc", "back to dashboard")],
+            "log": [("p", "pause/follow stream"), ("n", "search the log"),
+                    ("j/k", "scroll older/newer"), ("Esc", "back to dashboard")],
         }.get(focus, [("Esc", "back to dashboard")])
         rows.append(Text(f" focused: {focus.upper()}", style=f"bold {T['accent']}"))
         for key, desc in ctx:
@@ -2442,14 +2447,28 @@ def make_help_panel():
     groups = [
         ("NAVIGATION", [("Tab", "cycle focus panels"), ("Esc", "back / close"),
                         ("F1–F8", "workspaces"), ("F9", "toasts"),
-                        ("F11", "snapshot"), ("F12", "debug overlay")]),
+                        ("F11", "snapshot"), ("F12", "debug overlay"),
+                        ("f", "cycle event filter"), ("?", "this help")]),
         ("INPUT", [("Ctrl+P", "command palette"), ("Ctrl+F", "search"),
                    ("Ctrl+R", "history search"), ("↑↓", "history"),
                    ("Ctrl+U", "clear line"), ("Ctrl+L", "lock session")]),
         ("COMMANDS", [("/help", "this help"), ("/health", "health report"),
                       ("/doctor", "diagnostics"), ("/summary", "session stats"),
-                      ("/restart <svc>", "restart service"), ("/theme", "themes"),
-                      ("/layout", "layouts"), ("/export", "export data")]),
+                      ("/restart <svc>", "restart service"), ("/reload <svc>", "reload service"),
+                      ("/theme", "themes"), ("/layout", "layouts"),
+                      ("/profile", "layout profiles"), ("/export", "export data"),
+                      ("/loglevel", "min log level"), ("/filter", "event category"),
+                      ("/log + /logsearch", "log stream panel"),
+                      ("/animation /motion", "motion levels"),
+                      ("/safemode /borderless", "display modes"),
+                      ("/density /contrast", "rendering"),
+                      ("/mouse /copy /fav /macro", "input & misc"),
+                      ("/persona", "switch persona"), ("/privacy", "privacy mode"),
+                      ("/gpu", "GPU power states"), ("/clear", "clear chat"),
+                      ("/snapshot /replay /record", "captures"),
+                      ("/baseline /autoprofile", "layout memory"),
+                      ("/retention", "log retention"), ("/config", "config check"),
+                      ("/bugreport", "diagnostics bundle")]),
         ("PANELS", [("[ / ]", "collapse columns"), ("`", "action bar"),
                     ("1–6", "fire action (bar on)"), ("/mouse", "toggle mouse")]),
     ]
@@ -4005,7 +4024,8 @@ def _input_thread():
                             "/contrast", "/motion", "/density", "/mouse",
                             "/config", "/copy", "/fav", "/macro", "/logs",
                             "/gpu", "/loglevel", "/safemode", "/autoprofile",
-                            "/reload"]
+                            "/reload", "/animation", "/borderless", "/profile",
+                            "/filter", "/log", "/logsearch"]
                     parts = buf.split()
                     if len(parts) == 1 and not buf.endswith(" "):
                         # completing the command word
