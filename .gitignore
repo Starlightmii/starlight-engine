@@ -26,3 +26,17 @@ engines/tts/*/weights/__pycache__/
 engines/tts/*/logs/
 engines/tts/*/output/
 engines/tts/*/GPT_SoVITS/
+
+# TTS voice trees — live copies at ~/.hermes/moonlight-tts/, symlinked here (2026-08-21)
+engines/tts/qiqi_tts/
+engines/tts/mi_tts/
+# Never commit model weights/binaries
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.gguf
+# Node
+node_modules/
