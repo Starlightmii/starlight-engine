@@ -1660,14 +1660,33 @@ def make_activity_panel():
     """§31 event bus + §62 sysmon alerts with severity symbols (§32).
 
     §175 log level control — events below the configured level are hidden.
+    §33 event category filter — only the chosen category is shown.
     """
     _LVL_RANK = {"error": 3, "warn": 2, "info": 1, "debug": 0}
     min_rank = _LVL_RANK.get(UI.get("log_level", "info"), 1)
+    cat = UI.get("event_filter", "all")
+
+    def _cat_of(msg):
+        m = msg.lower()
+        # service ops first — "restart asr" etc. are system events
+        if any(k in m for k in ("svc", "service", "restart", "reload", "unit")):
+            return "system"
+        if any(k in m for k in ("asr", "transcri", "wake", "mic", "capture")):
+            return "audio"
+        if any(k in m for k in ("llm", "router", "model", "token", "omni")):
+            return "llm"
+        if any(k in m for k in ("tts", "speak", "qiqi")):
+            return "tts"
+        return "info"
+
     rows = []
     # sysmon alerts (crash predictions etc.) — most recent first
     for a in STATE.sysmon.get("alerts", [])[-2:]:
         lvl = a.get("level", "info")
         if _LVL_RANK.get(lvl if lvl != "critical" else "error", 1) < min_rank:
+            continue
+        acat = a.get("category") or _cat_of(a.get("message", ""))
+        if cat != "all" and acat != cat:
             continue
         sym = {"warn": SYM["warning"], "critical": SYM["error"]}.get(lvl, SYM["idle"])
         col = {"warn": T["warning"], "critical": T["error"]}.get(lvl, T["info"])
@@ -1686,6 +1705,9 @@ def make_activity_panel():
     for ts, level, msg, count in deduped[-5:]:
         if _LVL_RANK.get(level if level != "ok" else "info", 1) < min_rank:
             continue
+        ncat = _cat_of(msg)
+        if cat != "all" and ncat != cat:
+            continue
         sym = {"info": SYM["idle"], "ok": SYM["complete"],
                "warn": SYM["warning"], "error": SYM["error"]}.get(level, SYM["idle"])
         col = {"info": T["info"], "ok": T["accent"],
@@ -1697,15 +1719,17 @@ def make_activity_panel():
         if count > 1:
             line.append(f" ×{count}", style=f"bold {T['warning']}")
         rows.append(line)
-    # pipeline state changes as pseudo-events
+    # pipeline state changes as pseudo-events (always shown, not filtered)
     s = STATE.stats
-    if s.get("post_wake"):
+    if s.get("post_wake") and cat in ("all", "audio"):
         rows.append(Text.assemble(Text(f"{SYM['active']} ", style=T["accent"]),
                                   Text(f"wake: {s.get('last_wake_persona', '?')}",
                                        style=T["text"])))
     if not rows:
-        rows.append(Text("no recent events", style=T["dim"]))
-    return Panel(Group(*rows), title=f"[bold {T['info']}]ACTIVITY[/]",
+        rows.append(Text("no recent events" if cat == "all" else
+                         f"no {cat} events", style=T["dim"]))
+    ttl = "ACTIVITY" if cat == "all" else f"ACTIVITY · {cat.upper()}"
+    return Panel(Group(*rows), title=f"[bold {T['info']}]{ttl}[/]",
                  border_style=T["border"], box=pbox(), padding=panel_pad())
 
 
@@ -3488,6 +3512,16 @@ def handle_command(text):
         else:
             notify(f"log level is '{UI['log_level']}' — set: error|warn|info|debug", "info")
         return True
+    if cmd == "filter":
+        # §33 event category filter for the activity panel
+        c = arg.lower() if arg else ""
+        if c in ("all", "audio", "llm", "tts", "system"):
+            UI["event_filter"] = c
+            save_ui()
+            notify(f"event filter → {c}", "ok")
+        else:
+            notify(f"event filter is '{UI.get('event_filter', 'all')}' — set: all|audio|llm|tts|system", "info")
+        return True
     if cmd == "safemode":
         # §198 safe terminal mode — ASCII borders/symbols, no mouse/sync
         UI["safe_mode"] = not UI["safe_mode"]
@@ -4004,6 +4038,14 @@ def _input_thread():
             # §123 help overlay — ? opens focused help panel
             if ch == "?" and not CHAT["buffer"]:
                 CHAT["focus"] = "help" if CHAT.get("focus") != "help" else None
+                continue
+            # §33 event category filter — f cycles all→audio→llm→tts→system
+            if ch == "f" and not CHAT["buffer"]:
+                _cats = ["all", "audio", "llm", "tts", "system"]
+                cur = UI.get("event_filter", "all")
+                UI["event_filter"] = _cats[(_cats.index(cur) + 1) % len(_cats)]
+                save_ui()
+                notify(f"event filter: {UI['event_filter']}", "info")
                 continue
             if ch.isprintable():
                 CHAT["buffer"] += ch
