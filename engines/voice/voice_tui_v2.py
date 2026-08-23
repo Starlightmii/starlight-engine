@@ -1948,6 +1948,9 @@ PALETTE_COMMANDS = [
     ("toggle debug overlay (F12)", "DEBUG", lambda: _toggle_debug()),
     ("performance snapshot (F11)", "DEBUG", lambda: take_snapshot("palette")),
     ("open snapshot panel", "DEBUG", lambda: _set_focus("snapshot")),
+    ("visual core → moonlight face", "UI", lambda: _launch_core("moonlight")),
+    ("visual core → zero_two face", "UI", lambda: _launch_core("zero_two")),
+    ("visual core → nebula face", "UI", lambda: _launch_core("nebula")),
     ("pin regression baseline", "DEBUG", lambda: handle_command("/baseline")),
     ("record metrics start", "DEBUG", lambda: handle_command("/record start")),
     ("record metrics stop", "DEBUG", lambda: handle_command("/record stop")),
@@ -2095,6 +2098,20 @@ def _handle_mouse(btn, x, y, release):
             else:
                 _set_focus(name)
             return
+
+
+def _launch_core(persona):
+    """§new Open the Visual Core face window with the chosen persona."""
+    import subprocess
+    try:
+        subprocess.Popen(
+            ["foot", "--title", f"Starlight Visual Core · {persona}",
+             "starlight", "core", persona],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        notify(f"visual core → {persona}", "ok")
+    except FileNotFoundError:
+        notify("foot not found — cannot open visual core", "error")
 
 
 def _fuzzy_match(query, label):
@@ -3476,7 +3493,7 @@ def handle_command(text):
         notify(f"privacy mode {'ON — transcripts masked' if CHAT['privacy'] else 'off'}",
                "ok" if CHAT["privacy"] else "info")
         return True
-    if cmd == "persona" and arg in ("moonlight", "zero_two"):
+    if cmd == "persona" and arg in ("moonlight", "zero_two", "nebula"):
         CHAT["persona"] = arg
         notify(f"persona → {arg}", "ok")
         return True
