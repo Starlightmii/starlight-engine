@@ -22,6 +22,29 @@ from .scenes import SceneEngine
 # §new Ctrl+P switcher — personas + visualizer renderers, live-applied
 RENDERERS = ("auto", "kitty", "sixel", "braille", "halfblock")
 
+_CFG = os.path.expanduser("~/.config/starlight/visual_core.json")
+
+
+def _load_viz_prefs():
+    """§new Persisted persona/visualizer from the last session."""
+    try:
+        import json
+        with open(_CFG) as f:
+            d = json.load(f)
+        return d.get("persona"), d.get("renderer")
+    except Exception:
+        return None, None
+
+
+def _save_viz_prefs(persona, renderer):
+    try:
+        import json
+        os.makedirs(os.path.dirname(_CFG), exist_ok=True)
+        with open(_CFG, "w") as f:
+            json.dump({"persona": persona, "renderer": renderer}, f)
+    except Exception:
+        pass
+
 
 def _probe(timeout=0.5):
     """Query terminal capabilities via escape queries on the real TTY.
@@ -101,7 +124,10 @@ class VisualCore:
 
     def __init__(self, persona_name="moonlight"):
         self.bus = BusAdapter()
-        self.persona = get_persona(persona_name)
+        # §new restore last-session persona/visualizer (CLI arg wins)
+        _p, _r = _load_viz_prefs()
+        self.persona = get_persona(persona_name if persona_name != "moonlight"
+                                   else (_p or persona_name))
         self.events = EventAdapter()
         self.renderer = detect_renderer()
         self.canvas = None
@@ -115,6 +141,9 @@ class VisualCore:
         self.palette_open = False
         self.palette_sel = 0
         self.renderer_override = None   # None = auto-detect
+        if _r and _r in RENDERERS and _r != "auto":
+            self.renderer_override = _r
+            self.renderer = _r
 
     def _fit(self, cols, rows):
         if self._size != (cols, rows):
@@ -146,6 +175,8 @@ class VisualCore:
         """§new Live persona switch — new skin + face, scene engine rebuilt."""
         self.persona = get_persona(name)
         self._size = (0, 0)          # force _fit rebuild (new canvas + engine)
+        _save_viz_prefs(self.persona.name,
+                        self.renderer_override or "auto")
 
     def _switch_renderer(self, mode):
         """§new Visualizer switch — auto/kitty/sixel/braille/halfblock."""
@@ -160,6 +191,8 @@ class VisualCore:
             _, _, cell_px = _probe()
             self.cell_px = cell_px
         self._size = (0, 0)          # rebuild canvas on next frame
+        _save_viz_prefs(self.persona.name,
+                        self.renderer_override or "auto")
 
     def frame(self, cols, rows, t, state):
         """Render one frame → list of row strings (text renderers)."""
