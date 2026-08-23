@@ -15,9 +15,12 @@ from .bus import BusAdapter
 from .canvas import BrailleCanvas, HalfBlockCanvas
 from .events import EventAdapter
 from . import hud
-from .personas import get as get_persona
+from .personas import get as get_persona, PERSONAS
 from .pixel import KittyCanvas, SixelCanvas
 from .scenes import SceneEngine
+
+# §new Ctrl+P switcher — personas + visualizer renderers, live-applied
+RENDERERS = ("auto", "kitty", "sixel", "braille", "halfblock")
 
 
 def _probe(timeout=0.5):
@@ -108,6 +111,10 @@ class VisualCore:
         self.show_hud = True
         self.cell_px = None          # (cell_h, cell_w) in pixels, if probed
         self._last_ev_poll = 0.0
+        # §new Ctrl+P switcher state
+        self.palette_open = False
+        self.palette_sel = 0
+        self.renderer_override = None   # None = auto-detect
 
     def _fit(self, cols, rows):
         if self._size != (cols, rows):
@@ -134,6 +141,25 @@ class VisualCore:
     @property
     def pixel_mode(self):
         return self.renderer in ("kitty", "sixel")
+
+    def _switch_persona(self, name):
+        """§new Live persona switch — new skin + face, scene engine rebuilt."""
+        self.persona = get_persona(name)
+        self._size = (0, 0)          # force _fit rebuild (new canvas + engine)
+
+    def _switch_renderer(self, mode):
+        """§new Visualizer switch — auto/kitty/sixel/braille/halfblock."""
+        if mode == "auto":
+            self.renderer_override = None
+            self.renderer = detect_renderer()
+        else:
+            self.renderer_override = mode
+            self.renderer = mode
+        self.cell_px = None
+        if self.pixel_mode and sys.stdin.isatty():
+            _, _, cell_px = _probe()
+            self.cell_px = cell_px
+        self._size = (0, 0)          # rebuild canvas on next frame
 
     def frame(self, cols, rows, t, state):
         """Render one frame → list of row strings (text renderers)."""
@@ -180,27 +206,104 @@ class VisualCore:
                           "t": "TOOL", "T": "TOOL"}
             emo_keys = {"c": "calm", "y": "happy", "x": "excited",
                         "f": "focused", "s": "sad", "a": "alert"}
+
+            def _drain(first):
+                """Read the rest of an escape sequence (20ms window)."""
+                seq = first
+                while True:
+                    r2, _, _ = select.select([fd], [], [], 0.02)
+                    if not r2:
+                        return seq
+                    seq += os.read(fd, 1)
+
+            def _palette_items():
+                items = [("persona", n) for n in PERSONAS]
+                items += [("visualizer", r) for r in RENDERERS]
+                return items
+
+            def _apply_item(it):
+                kind, name = it
+                if kind == "persona":
+                    self._switch_persona(name)
+                    note = f"persona → {name}"
+                else:
+                    self._switch_renderer(name)
+                    note = f"visualizer → {name}"
+                sys.stdout.write(f"\x1b[{rows + 2};1H\x1b[K {note}   ")
+                sys.stdout.flush()
+
             while True:
                 # keys: q quit · 1-5/w/b/t scene · 0 auto · h HUD · e unpins
-                # emotion · c/y/x/f/s/a pin emotion
+                # emotion · c/y/x/f/s/a pin emotion · p persona · v visualizer
+                # Ctrl+P switcher menu
                 r, _, _ = select.select([fd], [], [], 0)
                 if r:
                     ch = os.read(fd, 1)
                     if ch in (b"q", b"Q", b"\x03"):
                         break
-                    key = ch.decode("utf-8", "ignore")
-                    if key in scene_keys:
-                        self.scene_override = scene_keys[key]
-                    elif key == "0":
-                        self.scene_override = None
-                    elif key in ("h", "H"):
-                        self.show_hud = not self.show_hud
-                    elif key == "e":
-                        if self.engine:
-                            self.engine.emotion.auto = True
-                    elif key in emo_keys and self.engine:
-                        self.engine.emotion.auto = False
-                        self.engine.emotion.set(emo_keys[key])
+
+                    # ── Ctrl+P SWITCHER MODE ──────────────────────
+                    if self.palette_open:
+                        done = False
+                        if ch == b"\x1b":
+                            seq = _drain(ch)
+                            if seq == b"\x1b[A":
+                                self.palette_sel = max(0, self.palette_sel - 1)
+                            elif seq == b"\x1b[B":
+                                self.palette_sel = min(
+                                    len(_palette_items()) - 1,
+                                    self.palette_sel + 1)
+                            else:                      # bare Esc → close
+                                self.palette_open = False
+                                done = True
+                        elif ch in (b"\r", b"\n"):
+                            items = _palette_items()
+                            if items:
+                                _apply_item(items[min(self.palette_sel,
+                                                      len(items) - 1)])
+                            self.palette_open = False
+                            done = True
+                        elif ch == b"\x10":
+                            self.palette_open = False
+                            done = True
+                        elif ch in b"jk":
+                            d = -1 if ch == b"k" else 1
+                            n = len(_palette_items())
+                            self.palette_sel = max(0, min(n - 1,
+                                                          self.palette_sel + d))
+                        if done:
+                            sys.stdout.write("\x1b[2J\x1b[H")  # clear menu
+                        # fall through: palette screen drawn below
+
+                    # ── NORMAL KEYS ───────────────────────────────
+                    elif True:
+                        key = ch.decode("utf-8", "ignore")
+                        if ch == b"\x10":          # Ctrl+P → switcher
+                            self.palette_open = True
+                            self.palette_sel = 0
+                        elif key in ("p", "P"):     # quick persona cycle
+                            names = list(PERSONAS)
+                            cur = self.persona.name
+                            nxt = names[(names.index(cur) + 1) % len(names)] \
+                                if cur in names else names[0]
+                            self._switch_persona(nxt)
+                        elif key in ("v", "V"):     # quick visualizer cycle
+                            modes = list(RENDERERS)
+                            cur = self.renderer_override or "auto"
+                            nxt = modes[(modes.index(cur) + 1) % len(modes)]
+                            self._switch_renderer(nxt)
+                        elif key in scene_keys:
+                            self.scene_override = scene_keys[key]
+                        elif key == "0":
+                            self.scene_override = None
+                        elif key in ("h", "H"):
+                            self.show_hud = not self.show_hud
+                        elif key == "e":
+                            if self.engine:
+                                self.engine.emotion.auto = True
+                        elif key in emo_keys and self.engine:
+                            self.engine.emotion.auto = False
+                            self.engine.emotion.set(emo_keys[key])
                 cols, rows = shutil.get_terminal_size((80, 24))
                 rows -= 2  # status line + margin
                 state = self.bus.poll()
@@ -217,7 +320,29 @@ class VisualCore:
                 emo_tag = emo_name if (self.engine and not self.engine.emotion.auto) else "auto"
                 status = (f" {auto:<9} emo={emo_tag:<7} mode={state.mode}  "
                           f"rms={state.rms:.3f}  {self.renderer}   "
-                          f"[1-5/w/b/t]scene [0]auto [c y x f s a]emo [e]auto-emo [h]hud [q]uit")
+                          f"[1-5/w/b/t]scene [0]auto [c y x f s a]emo [e]auto-emo "
+                          f"[p]persona [v]visualizer [Ctrl+P]menu [h]hud [q]uit")
+                # §new Ctrl+P switcher overlay replaces the frame while open
+                if self.palette_open:
+                    items = _palette_items()
+                    lines = ["", "  ❯ switch persona / visualizer",
+                             "  ──────────────────────────────────"]
+                    for i, (kind, name) in enumerate(items):
+                        is_cur = ((kind == "persona"
+                                   and name == self.persona.name)
+                                  or (kind == "visualizer"
+                                      and name == (self.renderer_override
+                                                   or "auto")))
+                        mark = " ●" if is_cur else ""
+                        sel = "❯" if i == self.palette_sel else " "
+                        lines.append(f" {sel} {kind:<11} {name}{mark}")
+                    lines += ["", "  ↑↓/jk move · Enter apply · Esc close"]
+                    sys.stdout.write("\x1b[2J\x1b[H" + "\n".join(lines)
+                                     + "\x1b[J")
+                    sys.stdout.flush()
+                    time.sleep(1.0 / fps)
+                    continue
+
                 if self.pixel_mode:
                     # image + text overlay (labels + status line)
                     img = self.frame_pixel(cols, rows, t, state)

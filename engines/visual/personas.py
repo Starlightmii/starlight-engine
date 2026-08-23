@@ -52,9 +52,24 @@ class ZeroTwo(Persona):
     pulse = 0.9
 
 
+class Nebula(Persona):
+    """Nebula — ice cyan/blue, slow drifting motion, cool presence."""
+    name = "nebula"
+    primary = "#67E8F9"
+    accent = "#38BDF8"
+    wave_color = "#7DD3FC"
+    dim = "#5B6B7C"
+    wave_freq = 1.4
+    wave_speed = 0.4
+    ring_dash = 0.08
+    particle_drift = 0.15
+    pulse = 0.3
+
+
 PERSONAS = {
     "moonlight": Moonlight(),
     "zero_two": ZeroTwo(),
+    "nebula": Nebula(),
 }
 
 
