@@ -739,6 +739,8 @@ CHAT = {
     "palette_open": False,
     "palette_query": "",
     "palette_sel": 0,
+    "palette_scroll": 0,            # §new scroll window top index
+    "palette_recents": deque(maxlen=8),   # §new last-run labels, pinned
     "panel_sel": 0,                 # Tab-cycled panel selection index
     "focus": None,                  # focused panel name (None = dashboard)
     # §107 command safety — pending destructive-action confirmation
@@ -2123,53 +2125,152 @@ def _fuzzy_match(query, label):
     return all(ch in it for ch in q)
 
 
+def _fuzzy_score(query, label):
+    """§new Fuzzy relevance score — higher = better match.
+
+    Rewards: prefix match, word-boundary hits, consecutive runs,
+    short labels. Returns (score, [match_positions]) or (None, []) if
+    no match.
+    """
+    q = query.lower().replace(" ", "")
+    if not q:
+        return 0, []
+    lab = label.lower()
+    pos, positions = 0, []
+    for ch in q:
+        idx = lab.find(ch, pos)
+        if idx < 0:
+            return None, []
+        positions.append(idx)
+        pos = idx + 1
+    score = 0.0
+    # prefix bonus — strongest signal
+    if lab.startswith(q):
+        score += 100
+    # word-boundary bonus (after space / _ / -)
+    for p in positions:
+        if p == 0 or lab[p - 1] in " _-/":
+            score += 12
+    # consecutive-run bonus
+    for a, b in zip(positions, positions[1:]):
+        if b == a + 1:
+            score += 8
+    # compactness — prefer short labels
+    score -= len(lab) * 0.3
+    return score, positions
+
+
+def _palette_group_filter(query):
+    """§new '@group' prefix filters results to one action group."""
+    q = query.strip()
+    if q.startswith("@"):
+        grp = q[1:].split()[0].upper() if q[1:].split() else ""
+        rest = q[len("@" + q[1:].split()[0]) if q[1:].split() else 1:]
+        return grp, rest.strip()
+    return None, query
+
+
 def palette_results():
-    q = CHAT["palette_query"]
+    """§new Ranked palette results — recents pinned, fuzzy-scored, @group
+    filtered. Returns [(label, group, action, positions)]."""
+    grp_filter, q = _palette_group_filter(CHAT["palette_query"])
     out = []
-    # §156 favorites pinned first, §155 macros runnable from the palette
+
+    def _add(lbl, grp, act):
+        if grp_filter and grp != grp_filter:
+            return
+        score, positions = _fuzzy_score(q, lbl + " " + grp)
+        if score is None:
+            return
+        out.append((score, lbl, grp, act, positions))
+
+    # §new RECENTS pinned first (session memory of what you just ran)
+    if not q and not grp_filter:
+        for lbl in CHAT["palette_recents"]:
+            hit = next(((l2, g2, a2) for l2, g2, a2 in PALETTE_COMMANDS
+                        if l2 == lbl), None)
+            if hit is None and lbl in FAVORITES:
+                hit = (lbl, "FAVORITES", lambda f=lbl: handle_command(f))
+            if hit is None and lbl in MACROS:
+                hit = (lbl, "MACRO", lambda n=lbl: handle_command(f"/macro {n}"))
+            if hit:
+                out.append((1000.0, lbl, "RECENT", hit[2], []))
+    # §156 favorites pinned, §155 macros runnable from the palette
     for fav in FAVORITES:
-        if _fuzzy_match(q, fav + " FAVORITES"):
-            out.append((fav, "FAVORITES", lambda f=fav: handle_command(f)))
+        _add(fav, "FAVORITES", lambda f=fav: handle_command(f))
     for name in MACROS:
-        if _fuzzy_match(q, name + " MACRO"):
-            out.append((f"macro {name}", "MACRO",
-                        lambda n=name: handle_command(f"/macro {n}")))
-    out.extend((lbl, grp, act) for lbl, grp, act in PALETTE_COMMANDS
-               if _fuzzy_match(q, lbl + " " + grp))
-    return out
+        _add(f"macro {name}", "MACRO",
+             lambda n=name: handle_command(f"/macro {n}"))
+    for lbl, grp, act in PALETTE_COMMANDS:
+        _add(lbl, grp, act)
+
+    out.sort(key=lambda t: -t[0])
+    return [(lbl, grp, act, pos) for _s, lbl, grp, act, pos in out]
 
 
 def make_palette(width):
-    """§43 command palette overlay — fuzzy search over grouped commands."""
+    """§43 command palette overlay — §new ranked fuzzy search with match
+    highlighting, scroll window, @group filters, recents pinning."""
     res = palette_results()
     q = CHAT["palette_query"]
     sel = min(CHAT["palette_sel"], max(0, len(res) - 1))
+
+    def _hl(lbl, positions):
+        """§new Highlight matched chars in the label."""
+        if not positions:
+            return Text(lbl, style=T["text"])
+        ps = set(positions)
+        parts = []
+        for i, ch in enumerate(lbl):
+            if i in ps:
+                parts.append(Text(ch, style=f"bold underline {T['accent']}"))
+            else:
+                parts.append(Text(ch, style=T["text"]))
+        return Text.assemble(*parts)
+
     rows = [Text.assemble(
         Text(" ❯ ", style=f"bold {T['accent']}"),
-        Text(CHAT["palette_query"] or "type to search…",
+        Text(CHAT["palette_query"] or "type to search…  (@ filters group)",
              style=T["text"] if CHAT["palette_query"] else T["dim"]))]
-    rows.append(Text("─" * min(40, width - 4), style=T["border"]))
-    shown = 0
-    last_grp = None
-    for i, (lbl, grp, _act) in enumerate(res):
-        if shown >= 12:
-            rows.append(Text(f"   … {len(res) - 12} more", style=T["dim"]))
-            break
-        # §152 action group headers when browsing (no query)
-        if not q and grp != last_grp:
-            rows.append(Text(f"   {grp}", style=f"bold {T['info']}"))
-            last_grp = grp
-        marker = "▸ " if i == sel else "  "
-        rows.append(Text.assemble(
-            Text(marker, style=f"bold {T['accent']}" if i == sel else T["dim"]),
-            Text(lbl, style=f"bold {T['text']}" if i == sel else T["text"]),
-            Text(f"  {grp}", style=T["dim"])))
-        shown += 1
+
+    rows.append(Text("─" * min(46, width - 4), style=T["border"]))
     if not res:
         rows.append(Text("   no matches", style=T["dim"]))
-    rows.append(Text("─" * min(40, width - 4), style=T["border"]))
-    rows.append(Text(" ↑↓ select · Enter run · Esc close", style=T["dim"]))
-    w = min(52, width - 6)
+    else:
+        # §new scroll window keeps the selection visible
+        visible = 12
+        scr = CHAT.get("palette_scroll", 0)
+        if sel < scr:
+            scr = sel
+        if sel >= scr + visible:
+            scr = sel - visible + 1
+        CHAT["palette_scroll"] = scr
+        last_grp = None
+        for i in range(scr, min(len(res), scr + visible)):
+            lbl, grp, _act, pos = res[i]
+            marker = "▸ " if i == sel else "  "
+            mstyle = f"bold {T['accent']}" if i == sel else T["dim"]
+            # §152 group headers when browsing (no query)
+            if not q and grp != last_grp:
+                rows.append(Text(f"   {grp}", style=f"bold {T['info']}"))
+                last_grp = grp
+            disp = _hl(lbl, pos) if q else Text(
+                lbl, style=f"bold {T['text']}" if i == sel else T["text"])
+            rows.append(Text.assemble(
+                Text(marker, style=mstyle),
+                disp,
+                Text(f"  {grp}", style=T["dim"])))
+        if len(res) > visible:
+            rows.append(Text(
+                f"   … {len(res) - visible} more ({sel + 1}/{len(res)})",
+                style=T["dim"]))
+        else:
+            rows.append(Text(f"   {len(res)} item{'s' if len(res) != 1 else ''}",
+                             style=T["dim"]))
+    rows.append(Text("─" * min(46, width - 4), style=T["border"]))
+    rows.append(Text(" ↑↓/PgUp·PgDn select · Enter run · Esc close",
+                     style=T["dim"]))
+    w = min(56, width - 6)
     return Panel(Group(*rows), title=f"[bold {T['accent']}]COMMAND PALETTE[/]",
                  border_style=T["border_active"], box=pbox(),
                  width=w, padding=panel_pad())
@@ -3884,34 +3985,55 @@ def _input_thread():
                     elif seq == "\x1b[B":    # down
                         CHAT["palette_sel"] = min(len(palette_results()) - 1,
                                                   CHAT["palette_sel"] + 1)
+                    elif seq == "\x1b[5~":   # §new PgUp — page up
+                        CHAT["palette_sel"] = max(
+                            0, CHAT["palette_sel"] - 12)
+                    elif seq == "\x1b[6~":   # §new PgDn — page down
+                        CHAT["palette_sel"] = min(
+                            len(palette_results()) - 1,
+                            CHAT["palette_sel"] + 12)
+                    elif seq == "\x1b[H":    # §new Home → first
+                        CHAT["palette_sel"] = 0
+                    elif seq in ("\x1b[F", "\x1bOF"):   # §new End → last
+                        CHAT["palette_sel"] = max(0,
+                                                  len(palette_results()) - 1)
                     elif seq == "\x1b":      # bare Esc → close
                         CHAT["palette_open"] = False
                         CHAT["palette_query"] = ""
                         CHAT["palette_sel"] = 0
+                        CHAT["palette_scroll"] = 0
                     continue
                 if ch in ("\r", "\n"):       # run selected
                     res = palette_results()
                     if res:
                         sel = min(CHAT["palette_sel"], len(res) - 1)
-                        _lbl, _grp, act = res[sel]
+                        _lbl, _grp, act, _pos = res[sel]
                         CHAT["palette_open"] = False
                         CHAT["palette_query"] = ""
                         CHAT["palette_sel"] = 0
+                        CHAT["palette_scroll"] = 0
+                        # §new remember for RECENTS pinning
+                        if _lbl in CHAT["palette_recents"]:
+                            CHAT["palette_recents"].remove(_lbl)
+                        CHAT["palette_recents"].appendleft(_lbl)
                         act()
                     continue
                 if ch == "\x7f" or ch == "\x08":   # backspace
                     CHAT["palette_query"] = CHAT["palette_query"][:-1]
                     CHAT["palette_sel"] = 0
+                    CHAT["palette_scroll"] = 0
                     continue
                 if ch == "\x10":             # Ctrl+P toggles off
                     CHAT["palette_open"] = False
                     CHAT["palette_query"] = ""
+                    CHAT["palette_scroll"] = 0
                     continue
                 if ch == "\x03":
                     raise KeyboardInterrupt
                 if ch.isprintable():
                     CHAT["palette_query"] += ch
                     CHAT["palette_sel"] = 0
+                    CHAT["palette_scroll"] = 0
                 continue
 
             # ── §94/§45 SEARCH OVERLAY MODE ───────────────
