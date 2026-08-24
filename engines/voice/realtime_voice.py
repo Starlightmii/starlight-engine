@@ -357,25 +357,52 @@ def llm_call_omni(user_text, persona, max_tokens=200):
     return text
 
 
+# ── §new OmniRouter circuit breaker state (2026-08-24) ──
+_OMNI_BREAK_TRIP = 3          # consecutive failures before opening
+_OMNI_BREAK_COOLDOWN_S = 60   # local-only window after trip
+_omni_break_failures = 0
+_omni_break_open_until = 0.0
+
+
 def llm_complete(user_text, persona, max_tokens=200):
-    """Call LLM based on current mode. Falls back on failure."""
+    """Call LLM based on current mode. Falls back on failure.
+
+    §new CIRCUIT BREAKER (2026-08-24): 3 consecutive omni failures trip the
+    breaker → skip omni entirely (no 10–24s hangs) and go straight local for
+    a 60s cooldown, then allow one half-open probe. Any omni success resets.
+    """
     mode = get_mode()
     logger.info(f"[LLM] mode={mode}, persona={persona}, text={user_text[:60]}")
 
     if mode == "local":
         return llm_call_local(user_text, persona, max_tokens)
-    elif mode == "omni":
-        try:
-            return llm_call_omni(user_text, persona, max_tokens)
-        except Exception as e:
-            logger.warning(f"[LLM] Omni failed ({e}), falling back to local")
-            return llm_call_local(user_text, persona, max_tokens)
-    else:  # both (default)
-        try:
-            return llm_call_omni(user_text, persona, max_tokens)
-        except Exception as e:
-            logger.warning(f"[LLM] Omni failed ({e}), falling back to local")
-            return llm_call_local(user_text, persona, max_tokens)
+
+    # ── §new breaker gate ──
+    global _omni_break_failures, _omni_break_open_until
+    if _omni_break_failures >= _OMNI_BREAK_TRIP and \
+            time.time() < _omni_break_open_until:
+        logger.info("[LLM] circuit OPEN — omni skipped, using local "
+                    f"(cooldown {int(_omni_break_open_until - time.time())}s)")
+        return llm_call_local(user_text, persona, max_tokens)
+    half_open = _omni_break_failures >= _OMNI_BREAK_TRIP  # probing after cooldown
+
+    try:
+        out = llm_call_omni(user_text, persona, max_tokens)
+        if half_open or _omni_break_failures:
+            logger.info("[LLM] circuit CLOSED — omni healthy again")
+        _omni_break_failures = 0
+        return out
+    except Exception as e:
+        _omni_break_failures += 1
+        if _omni_break_failures >= _OMNI_BREAK_TRIP:
+            _omni_break_open_until = time.time() + _OMNI_BREAK_COOLDOWN_S
+            logger.warning(f"[LLM] circuit TRIPPED after {_omni_break_failures} "
+                           f"consecutive omni failures ({e}) — local for "
+                           f"{_OMNI_BREAK_COOLDOWN_S}s")
+        else:
+            logger.warning(f"[LLM] Omni failed ({e}) [{_omni_break_failures}/"
+                           f"{_OMNI_BREAK_TRIP}] — trying local")
+        return llm_call_local(user_text, persona, max_tokens)
 
 
 # ── GPU Control ──────────────────────────────────────────
