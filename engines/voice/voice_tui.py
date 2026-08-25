@@ -207,13 +207,13 @@ def make_vram_bar():
             seen_pids.add(pid)
             name_lower = name.lower()
             # Match by process path — TTS runs from ~/.hermes/moonlight-tts/
-            # ASR runs from /run/media/starlight/Data Storage/MOONLIGHT V2/
+            # ASR/TTS run from /opt/starlight-venvs/moonlight-v2 (ext4 venv)
             # LLM is /usr/bin/llama-server
             if ".hermes/moonlight-tts" in name_lower or "moonlight-tts" in name_lower:
-                label = "TTS (Qiqi+Mi FP16)"
+                label = "TTS (Qiqi FP16)"
             elif "llama-server" in name_lower or "llama_server" in name_lower:
-                label = "LLM (Qwen2.5-3B GPU)"
-            elif "moonlight v2" in name_lower:
+                label = "LLM (Qwen3.5-0.8B GPU)"
+            elif "starlight-venvs" in name_lower or "moonlight v2" in name_lower:
                 # Both ASR and TTS use MOONLIGHT V2 venv — check actual cmdline
                 cmdline = run(f"ps -p {pid} -o args= 2>/dev/null")
                 if "moonlight_server" in cmdline or "tts" in cmdline.lower():
@@ -245,7 +245,7 @@ def make_services():
         ("starlight-asr", "ASR Nemotron", "8765"),
         ("moonlight-tts", "TTS Qiqi+Mi FP16", "9880"),
         ("kokoro-tts", "TTS Kokoro (emerg)", "9881"),
-        ("starlight-llm", "LLM Qwen2.5-3B", "8081"),
+        ("starlight-llm", "LLM Qwen3.5-0.8B", "8081"),
         ("starlight-engine", "Engine", "8771"),
     ]
 
@@ -456,7 +456,7 @@ def make_pipeline_flow():
     tts_f = is_active("kokoro-tts")
 
     mode = get_mode()
-    # Which LLM is active? (Qwen2.5-3B local primary, cloud fallback)
+    # Which LLM is active? (Qwen3.5-0.8B local primary, cloud fallback)
     if mode == "local":
         llm_active = llm_local
         llm_label = "LLM LOCAL"
@@ -500,13 +500,13 @@ def make_pipeline_flow():
 
 
 def make_llm_mode():
-    """Current LLM mode panel — Qwen2.5-3B local primary, cloud fallback."""
+    """Current LLM mode panel — Qwen3.5-0.8B local primary, cloud fallback."""
     mode = get_mode()
     content = Text()
 
     mode_info = {
-        "both": ("LOCAL PRIMARY", C_MOONLIGHT, "Qwen2.5-3B GPU (:8081) → OmniRouter cloud fallback"),
-        "local": ("LOCAL ONLY", C_HEALTHY, "Qwen2.5-3B-Instruct Q4_K_M, full GPU, ~42 tok/s, zero cloud"),
+        "both": ("LOCAL PRIMARY", C_MOONLIGHT, "Qwen3.5-0.8B GPU (:8081) → OmniRouter cloud fallback"),
+        "local": ("LOCAL ONLY", C_HEALTHY, "Qwen3.5-0.8B-Instruct Q4_K_M, full GPU, ~200 tok/s, zero cloud"),
         "omni": ("CLOUD ONLY", C_ACCENT, "OmniRouter 'Fastest', zero VRAM"),
     }
     label, color, desc = mode_info.get(mode, ("???", C_WAITING, "unknown"))
