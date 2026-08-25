@@ -31,11 +31,17 @@ def draw(cv, t, state, persona):
     P.arc(cv, 6, 6, 4, -3.14, -3.14 + 6.28 * (0.25 + state.energy * 0.75),
           segments=12)
 
-    # ── top-right: GPU / VRAM / RAM gauges ────────────────
+    # ── top-right: GPU / VRAM / RAM / SWAP gauges ─────────
     gx = w - 26
     _hbar(cv, gx, 2, 22, state.gpu_util / 100.0)
     _hbar(cv, gx, 6, 22, state.vram_pct / 100.0)
     _hbar(cv, gx, 10, 22, state.ram_pct / 100.0)
+    # swap gauge: dim below 40%, drawn only when meaningful (>=40%)
+    if state.swap_pct >= 40.0:
+        _hbar(cv, gx, 14, 22, min(state.swap_pct, 100.0) / 100.0)
+        # alert ticks (double) when swap is high — silent killer indicator
+        for i in range(2):
+            cv.set_dot(gx - 3 + i, 14)
     # gauge ticks
     for i, yy in enumerate((2, 6, 10)):
         cv.set_dot(gx - 2, yy)

@@ -22,7 +22,7 @@ class VisualState:
 
     __slots__ = ("mode", "stage", "energy", "speaking", "listening",
                  "thinking", "rms", "wake_score", "vram_pct", "gpu_util",
-                 "ram_pct", "health", "persona", "active", "tool", "mood", "ts")
+                 "ram_pct", "swap_pct", "health", "persona", "active", "tool", "mood", "ts")
 
     def __init__(self):
         self.mode = "both"
@@ -36,6 +36,7 @@ class VisualState:
         self.vram_pct = 0.0
         self.gpu_util = 0.0
         self.ram_pct = 0.0
+        self.swap_pct = 0.0
         self.health = "NOMINAL"
         self.persona = "moonlight"
         # subsystem activity flags for the WORLD scene / HUD
@@ -96,6 +97,7 @@ class BusAdapter:
             v_tot = gpu.get("vram_total_mb") or 0
             s.vram_pct = (v_used / v_tot * 100.0) if v_tot else 0.0
             s.ram_pct = snap.get("ram_pct") or 0.0
+            s.swap_pct = snap.get("swap_pct") or 0.0
             s.active["GPU"] = s.gpu_util > 15
             s.active["NET"] = bool(sm.get("network", {}).get("connected", True))
         # tool execution state (spec §18) — recent running/finished tool
