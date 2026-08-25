@@ -92,16 +92,24 @@ def is_active(svc):
 
 
 def svc_uptime(svc):
-    """Return (uptime_str, n_restarts) for a user service, ('—', 0) if unknown."""
+    """Return (uptime_str, n_restarts) for a user service, ('—', 0) if unknown.
+
+    One systemctl call per refresh cycle (results cached ~5s per svc).
+    """
+    now = time.time()
+    cached = _UPTIME_CACHE.get(svc)
+    if cached and now - cached[0] < 5:
+        return cached[1], cached[2]
     out = run(
         f"systemctl --user show {svc} -p ActiveEnterTimestamp -p NRestarts --value"
     )
     parts = out.splitlines()
     if not parts or not parts[0]:
         return "—", 0
-    ts_out = run(f"date -d '{parts[0]}' +%s 2>/dev/null")
+    # Parse "Tue 2026-08-25 19:15:50 IST" without forking `date`
     try:
-        started = int(ts_out)
+        from datetime import datetime as _dt
+        started = int(_dt.strptime(parts[0], "%a %Y-%m-%d %H:%M:%S %Z").timestamp())
         secs = max(0, int(time.time()) - started)
         if secs < 90:
             up = f"{secs}s"
@@ -115,14 +123,21 @@ def svc_uptime(svc):
         n = int(parts[1])
     except (IndexError, ValueError):
         n = 0
+    _UPTIME_CACHE[svc] = (now, up, n)
     return up, n
+
+
+_UPTIME_CACHE = {}
 
 
 RMS_HISTORY = deque(maxlen=48)  # rolling RMS for the waveform sparkline
 
 
 def get_swap_pressure():
-    """(swap_used_gb, swap_total_gb, top_swapped_proc:str|None)."""
+    """(swap_used_gb, swap_total_gb, top_swapped_proc:str|None).
+
+    Pure-/proc implementation — zero subprocesses (safe to call every frame).
+    """
     try:
         with open("/proc/meminfo") as f:
             info = {ln.split(":")[0]: int(ln.split()[1]) for ln in f if ":" in ln}
@@ -131,17 +146,28 @@ def get_swap_pressure():
     except Exception:
         return 0.0, 0.0, None
     top = None
-    best = 0
-    for pid in run("ps -eo pid --no-headers").split():
-        s = run(f"awk '/^VmSwap/{{print $2}}' /proc/{pid}/status 2>/dev/null")
-        try:
-            kb = int(s or 0)
-        except ValueError:
-            continue
-        if kb > best + 200_000:  # >~200MB
-            best = kb
-            name = run(f"ps -p {pid} -o comm=").strip() or pid
+    best_kb = 200_000  # ignore <~200MB
+    try:
+        for pid_s in os.listdir("/proc"):
+            if not pid_s.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid_s}/status") as f:
+                    kb = name = None
+                    for ln in f:
+                        if ln.startswith("VmSwap:"):
+                            kb = int(ln.split()[1])
+                            break
+                if not kb or kb <= best_kb:
+                    continue
+                with open(f"/proc/{pid_s}/comm") as f:
+                    name = f.read().strip()
+            except (OSError, ValueError, IndexError):
+                continue
+            best_kb = kb
             top = f"{name} {kb // 1024}MB"
+    except OSError:
+        pass
     return round(used, 1), round(total, 1), top
 
 
