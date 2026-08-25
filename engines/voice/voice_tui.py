@@ -204,7 +204,7 @@ def get_engine_metrics():
 # ── UI Components ────────────────────────────────────────
 
 def make_header(mode):
-    """Title bar with mode + clock."""
+    """Title bar with mode + clock + live VRAM/swap health."""
     now = datetime.now().strftime("%H:%M:%S")
     title = Text()
     title.append("🌙 ", style="bold white")
@@ -213,6 +213,18 @@ def make_header(mode):
     title.append(f"  │  Mode: ", style=C_DIM)
     mode_color = {"local": C_HEALTHY, "omni": C_ACCENT, "both": C_MOONLIGHT}.get(mode, C_WAITING)
     title.append(mode.upper(), style=f"bold {mode_color}")
+    # Live GPU/swap glance
+    used, total = get_vram()
+    if total:
+        pct = used / total * 100
+        gcol = C_HEALTHY if pct < 80 else (C_WAITING if pct < 90 else C_FAILED)
+        title.append("  │  GPU ", style=C_DIM)
+        title.append(f"{pct:.0f}%", style=f"bold {gcol}")
+    su, st, _ = get_swap_pressure()
+    if st:
+        scol = C_HEALTHY if su < 6 else (C_WAITING if su < 12 else C_FAILED)
+        title.append("  Swap ", style=C_DIM)
+        title.append(f"{su:.0f}G", style=f"bold {scol}")
     title.append(f"  │  ", style=C_DIM)
     title.append(now, style=C_DIM)
     return Panel(Align.center(title), border_style=C_MOONLIGHT, box=box.DOUBLE)
@@ -1088,6 +1100,18 @@ def make_perf_panel():
     content.append("  total avg ", style=C_DIM)
     content.append(f"{tot}ms", style=f"bold {tcol}")
     content.append(f"  best {best}  worst {worst}\n", style=C_DIM)
+
+    # Per-turn total latency sparkline (recent turns at a glance)
+    turns = perf.get("turns") or []
+    totals = [t.get("total_ms") for t in turns if isinstance(t, dict) and t.get("total_ms")]
+    totals = [v for v in totals if v]
+    if len(totals) >= 3:
+        blocks = " ▁▂▃▄▅▆▇█"
+        tmax = max(max(totals), 1)
+        spark = "".join(blocks[min(int(v / tmax * 7.999), 7)] for v in totals[-40:])
+        lcol = C_HEALTHY if tmax < 4000 else C_WAITING
+        content.append("  trend     ", style=C_DIM)
+        content.append(spark + "\n", style=lcol)
 
     sysinfo = perf.get("system", {})
     if sysinfo:
