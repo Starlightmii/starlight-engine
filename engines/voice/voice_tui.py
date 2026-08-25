@@ -91,6 +91,60 @@ def is_active(svc):
     return run(f"systemctl --user is-active {svc}") == "active"
 
 
+def svc_uptime(svc):
+    """Return (uptime_str, n_restarts) for a user service, ('—', 0) if unknown."""
+    out = run(
+        f"systemctl --user show {svc} -p ActiveEnterTimestamp -p NRestarts --value"
+    )
+    parts = out.splitlines()
+    if not parts or not parts[0]:
+        return "—", 0
+    ts_out = run(f"date -d '{parts[0]}' +%s 2>/dev/null")
+    try:
+        started = int(ts_out)
+        secs = max(0, int(time.time()) - started)
+        if secs < 90:
+            up = f"{secs}s"
+        elif secs < 5400:
+            up = f"{secs // 60}m"
+        else:
+            up = f"{secs // 3600}h{secs % 3600 // 60:02d}m"
+    except Exception:
+        up = "—"
+    try:
+        n = int(parts[1])
+    except (IndexError, ValueError):
+        n = 0
+    return up, n
+
+
+RMS_HISTORY = deque(maxlen=48)  # rolling RMS for the waveform sparkline
+
+
+def get_swap_pressure():
+    """(swap_used_gb, swap_total_gb, top_swapped_proc:str|None)."""
+    try:
+        with open("/proc/meminfo") as f:
+            info = {ln.split(":")[0]: int(ln.split()[1]) for ln in f if ":" in ln}
+        used = (info.get("SwapTotal", 0) - info.get("SwapFree", 0)) / (1024 * 1024)
+        total = info.get("SwapTotal", 0) / (1024 * 1024)
+    except Exception:
+        return 0.0, 0.0, None
+    top = None
+    best = 0
+    for pid in run("ps -eo pid --no-headers").split():
+        s = run(f"awk '/^VmSwap/{{print $2}}' /proc/{pid}/status 2>/dev/null")
+        try:
+            kb = int(s or 0)
+        except ValueError:
+            continue
+        if kb > best + 200_000:  # >~200MB
+            best = kb
+            name = run(f"ps -p {pid} -o comm=").strip() or pid
+            top = f"{name} {kb // 1024}MB"
+    return round(used, 1), round(total, 1), top
+
+
 def get_vram():
     """Return (used_mb, total_mb, pct)."""
     out = run("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits")
@@ -239,20 +293,21 @@ def make_services():
     table.add_column("Status", justify="center", no_wrap=True)
     table.add_column("Port", justify="center", style=C_DIM, no_wrap=True)
     table.add_column("VRAM", justify="right", no_wrap=True)
+    table.add_column("Uptime", justify="right", no_wrap=True)
 
     services = [
         ("starlight-voice-loop", "Voice Loop", "bg"),
         ("starlight-asr", "ASR Nemotron", "8765"),
-        ("moonlight-tts", "TTS Qiqi+Mi FP16", "9880"),
-        ("kokoro-tts", "TTS Kokoro (emerg)", "9881"),
+        ("moonlight-tts", "TTS Qiqi FP16", "9880"),
         ("starlight-llm", "LLM Qwen3.5-0.8B", "8081"),
         ("starlight-engine", "Engine", "8771"),
     ]
 
     for svc, label, port in services:
         active = is_active(svc)
+        up, nrestarts = svc_uptime(svc)
         if svc == "starlight-llm" and not active:
-            status = Text("◌ OFFLINE", style=C_DIM)
+            status = Text("◌ on-demand", style=C_DIM)
         else:
             status = Text("● RUNNING", style=f"bold {C_HEALTHY}") if active else Text("○ STOPPED", style=C_DIM)
         vram = ""
@@ -261,8 +316,21 @@ def make_services():
         elif active and svc == "moonlight-tts":
             vram = "~2900 MB"
         elif active and "llm" in svc:
-            vram = "~2100 MB"
-        table.add_row(label, status, port, vram)
+            vram = "~700 MB"
+        # Uptime + restart warning (crash-loop detector)
+        if active:
+            up_col = C_DIM
+            up_txt = f"up {up}"
+            if nrestarts >= 3:
+                up_txt += f" ↻{nrestarts}!"
+                up_col = C_FAILED
+            elif nrestarts >= 1:
+                up_txt += f" ↻{nrestarts}"
+                up_col = C_WAITING
+        else:
+            up_txt, up_col = "", C_DIM
+        row = Text(f"{label:<20}", style="white")
+        table.add_row(row, status, port, Text(vram), Text(up_txt, style=up_col))
 
     # OmniRouter (check by port, not systemd)
     omni = curl_json("http://127.0.0.1:20128/v1/models")
@@ -329,6 +397,7 @@ def make_mic_meter():
         content.append("\n")
 
     # Mic RMS bar — animate by scaling to visible range
+    RMS_HISTORY.append(float(rms) if rms else 0.0)
     content.append("  Mic:    ", style=C_DIM)
     # Scale: 0 to 0.15 (normal ambient ~0.01-0.03, speaking ~0.1+)
     rms_scaled = min(float(rms) / 0.15, 1.0) if rms else 0
@@ -344,6 +413,16 @@ def make_mic_meter():
     content.append("░" * (bar_width - filled), style=C_DIM)
     content.append(f"  {rms:.4f}", style="white" if rms > 0.02 else C_DIM)
     content.append(f" (peak {peak:.3f})\n", style=C_DIM)
+
+    # Waveform sparkline — rolling RMS history (braille, 8 levels)
+    if len(RMS_HISTORY) >= 4:
+        blocks = " ▁▂▃▄▅▆▇█"
+        hist = list(RMS_HISTORY)
+        # auto-scale to recent max so quiet rooms still show shape
+        hmax = max(max(hist), 0.02)
+        spark = "".join(blocks[min(int(v / hmax * 7.999), 7)] for v in hist[-40:])
+        content.append("  Wave:  ", style=C_DIM)
+        content.append(spark + "\n", style=mic_color)
 
     # Wake word scores — animate the bars
     content.append("  Wake:\n", style=C_DIM)
@@ -1023,6 +1102,15 @@ def make_perf_panel():
         content.append(f"\n  RAM {sysinfo.get('ram_used_gb','?')}/{sysinfo.get('ram_total_gb','?')}GB", style=C_DIM)
         content.append(f"  load {sysinfo.get('load_1m','?')}", style=C_DIM)
         content.append(f"  disk {sysinfo.get('disk_free_gb','?')}GB free", style=C_DIM)
+
+    # Swap pressure — AI procs silently ballooning in swap = latency killer
+    su, st, stop_proc = get_swap_pressure()
+    if st > 0:
+        s_pct = su / st * 100
+        scol = C_HEALTHY if su < 6 else (C_WAITING if su < 12 else C_FAILED)
+        content.append(f"\n  Swap {su:.1f}/{st:.0f}GB", style=scol)
+        if stop_proc and su >= 6:
+            content.append(f"  ⚠ {stop_proc} swapped — restart it", style=f"bold {scol}")
 
     return Panel(content, title="[bold]PERF[/]", border_style=C_ACCENT, box=box.ROUNDED)
 
