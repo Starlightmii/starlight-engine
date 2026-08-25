@@ -12,7 +12,7 @@
 
 LLM_UNIT="starlight-llm"
 SERVER="/home/starlight/.hermes/moonlight-tts/moonlight_server.py"
-PY="/run/media/starlight/Data Storage/MOONLIGHT V2/.venv/bin/python"
+PY="/opt/starlight-venvs/moonlight-v2/bin/python"
 HEALTH_URL="http://127.0.0.1:9880/health"
 LLM_MODE_FILE="$HOME/.hermes/moonlight-voice/llm_mode"
 
