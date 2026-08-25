@@ -12,4 +12,4 @@ export MALLOC_ARENA_MAX=2
 
 # §debug faulthandler: dump ALL python thread stacks to stderr on fatal
 # signals (SIGABRT/SIGSEGV) so the corrupting thread is identified.
-exec "/run/media/starlight/Data Storage/MOONLIGHT V2/.venv/bin/python3" -u -X faulthandler /home/starlight/Projects/starlight/engines/voice/main.py "$@"
+exec "/opt/starlight-venvs/moonlight-v2/bin/python3" -u -X faulthandler /home/starlight/Projects/starlight/engines/voice/main.py "$@"
