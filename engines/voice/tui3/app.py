@@ -26,7 +26,7 @@ from . import motion
 from .data import Poller, SpectrumFeed
 from .commands import Commands
 from .panels import EventStream, LatencyTimeline, PhaseTracker, event_category, LEVEL_COLOR
-from .extras import MacroManager, Recents, ThinkingPanel, MouseHandler
+from .extras import MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai
 
 
 class App:
@@ -120,6 +120,9 @@ class App:
         # v3.16 (wave-2 #6): aurora wash — deepest backdrop layer
         self._aurora = fx.AuroraWash(coarse=4)
         self.enable_aurora = True      # /aurora toggles
+        # v3.17 (wave-2 #7): bonsai companion — grows one branch per turn
+        self.bonsai = Bonsai()
+        self._last_turn_count = None   # set on first snapshot (no catch-up)
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -527,6 +530,17 @@ class App:
                 self._glitch_until = now_m + 0.6
         self._last_stage = stage
         self._last_health = health
+
+        # v3.17 (wave-2 #7): bonsai grows one branch per completed voice
+        # turn. Baseline on first snapshot so a restart never causes a
+        # growth catch-up storm.
+        tc = (snap.get("perf") or {}).get("turn_count")
+        if tc is not None:
+            if self._last_turn_count is None:
+                self._last_turn_count = tc
+            elif tc > self._last_turn_count:
+                self.bonsai.grow(tc - self._last_turn_count)
+                self._last_turn_count = tc
 
         self._draw_topbar(maxx, stage, health)
 

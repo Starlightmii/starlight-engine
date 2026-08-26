@@ -263,6 +263,22 @@ class Commands:
         self.app.notify(
             f"aurora {'on' if self.app.enable_aurora else 'off'}", "ok")
 
+    def cmd_bonsai(self, arg):
+        """v3.17 (wave-2 #7): view the bonsai companion (grows per turn)."""
+        a = arg.strip().lower()
+        if a in ("reset", "replant"):
+            import os as _os
+            try:
+                _os.unlink(self.app.bonsai.path)
+            except Exception:
+                pass
+            from .extras import Bonsai
+            self.app.bonsai = Bonsai()
+            self.app.notify("bonsai replanted 🌱", "ok")
+            return
+        lines = self.app.bonsai.overlay_lines()
+        self.app.overlay_text = ("BONSAI COMPANION", lines)
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -360,5 +376,7 @@ class Commands:
             ("screensaver → toggle", "UI", "/screensaver"),
             ("starfield → toggle", "UI", "/starfield"),
             ("aurora → toggle", "UI", "/aurora"),
+            ("bonsai → view companion", "UI", "/bonsai"),
+            ("bonsai → replant", "UI", "/bonsai reset"),
             ("replay boot sequence", "UI", "/boot"),
         ]

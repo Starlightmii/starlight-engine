@@ -15,6 +15,7 @@ All disk I/O is best-effort: a full/unwritable HOME must never kill the TUI.
 import curses
 import json
 import os
+import random
 import re
 import textwrap
 import time
@@ -22,11 +23,12 @@ import time
 from . import theme as T
 from . import widgets as W
 
-__all__ = ["MacroManager", "Recents", "ThinkingPanel", "MouseHandler"]
+__all__ = ["MacroManager", "Recents", "ThinkingPanel", "MouseHandler", "Bonsai"]
 
 # Raw tilde paths — expanded per-instance so tests can redirect HOME.
 MACRO_FILE = "~/.hermes/starlight/tui3_macros.json"
 RECENTS_FILE = "~/.hermes/starlight/tui3_recents.json"
+BONSAI_FILE = "~/.hermes/starlight/tui3_bonsai.json"
 
 
 # ── shared json helpers ──────────────────────────────────────────────────
@@ -534,3 +536,164 @@ class MouseHandler:
                 self.on_scroll_down()
             except Exception:
                 pass
+
+
+# ── Bonsai companion (v3.17, wave-2 #7) ──────────────────────────────────
+
+# seasonal leaf glyphs by (month range) — date-derived like cbonsai --season
+_SEASONS = (
+    ((12, 1, 2), "❄", "winter"),
+    ((3, 4, 5), "❀", "spring"),
+    ((6, 7, 8), "✿", "summer"),
+    ((9, 10, 11), "✾", "autumn"),
+)
+
+
+def _season(now=None):
+    m = (now or time.localtime()).tm_mon
+    for months, leaf, name in _SEASONS:
+        if m in months:
+            return leaf, name
+    return "❀", "spring"
+
+
+class Bonsai:
+    """A living procedural tree that grows one branch per completed voice
+    turn, persists across restarts, and leafs by the real season.
+
+    Model: a set of segments [(x1, y1, x2, y2, depth)] plus a frontier of
+    growing tips. Each .grow() extends one or two tips (up/diagonal),
+    occasionally splitting — a deterministic structure seeded at planting,
+    so the same tree re-renders identically every session. State is JSON
+    at ~/.hermes/starlight/tui3_bonsai.json; all I/O is best-effort.
+
+    Render with .draw(win, y, x, w, h, a) — static cells, zero per-frame
+    cost beyond the blit. Use .overlay_lines() for the /bonsai viewer.
+    """
+
+    MAX_TURNS = 400   # fully grown
+
+    def __init__(self, path=BONSAI_FILE):
+        self.path = os.path.expanduser(path)
+        self.seed = None
+        self.turns = 0
+        self.segments = []     # [x1, y1, x2, y2, depth]
+        self.tips = []         # [x, y, depth]
+        self._rng = None
+        self._load()
+
+    # ── persistence ─────────────────────────────────────────────────────
+    def _load(self):
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            self.seed = d.get("seed", random.randrange(1 << 30))
+            self.turns = int(d.get("turns", 0))
+            self.segments = [list(s) for s in d.get("segments", [])]
+            self.tips = [list(t) for t in d.get("tips", [])]
+        except Exception:
+            self.seed = random.randrange(1 << 30)
+            self.turns = 0
+            self.segments = []
+            self.tips = []
+        self._rng = random.Random(self.seed)
+        if not self.tips and not self.segments:
+            self._plant()
+
+    def _save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "w") as f:
+                json.dump({"seed": self.seed, "turns": self.turns,
+                           "segments": self.segments, "tips": self.tips}, f)
+        except Exception:
+            pass
+
+    def _plant(self):
+        # origin in a normalized 40×24 growing space; trunk grows up (-y)
+        self.segments = []
+        self.tips = [[20, 23, 0]]   # x, y, depth
+
+    # ── growth ──────────────────────────────────────────────────────────
+    def grow(self, n=1):
+        """Advance n growth ticks (one per completed voice turn)."""
+        changed = False
+        for _ in range(n):
+            if self.turns >= self.MAX_TURNS or not self.tips:
+                break
+            self.turns += 1
+            changed = True
+            # extend a subset of tips this tick
+            new_tips = []
+            for tip in self.tips:
+                x, y, depth = tip
+                if depth > 6:            # terminal branch → leaf it
+                    continue
+                # direction: mostly up, drifting sideways with depth
+                dx = self._rng.choice((-1, 0, 0, 1)) if depth else 0
+                dy = -1
+                nx, ny = x + dx, y + dy
+                if not (0 <= nx < 40 and 0 <= ny < 24):
+                    continue             # out of the pot — stop this tip
+                self.segments.append([x, y, nx, ny, depth])
+                # occasionally split into two branches
+                if depth < 5 and self._rng.random() < 0.30:
+                    new_tips.append([nx, ny, depth + 1])
+                    new_tips.append([nx, ny, depth + 1])
+                else:
+                    new_tips.append([nx, ny, depth])
+            self.tips = new_tips or self.tips
+        if changed:
+            self._save()
+        return changed
+
+    # ── rendering ───────────────────────────────────────────────────────
+    def _cells(self):
+        """Rasterize segments into a {(x, y): glyph} map in 40×24 space."""
+        grid = {}
+        for x1, y1, x2, y2, depth in self.segments:
+            if x1 == x2:
+                grid[(x2, y2)] = "│"
+            else:
+                # diagonal step: pick a slant glyph by direction
+                grid[(x2, y2)] = "╱" if x2 > x1 else "╲"
+        # leaf the terminal tips
+        leaf, _ = _season()
+        for x, y, depth in self.tips:
+            if depth >= 1:
+                grid[(x, y)] = leaf
+        return grid
+
+    def draw(self, win, y, x, w, h, a_trunk, a_leaf):
+        """Blit the tree scaled into a w×h box (best-effort, clipped)."""
+        cells = self._cells()
+        if not cells:
+            return
+        leaf, _ = _season()
+        # map the 40×24 growing space into the box
+        for (cx, cy), ch in cells.items():
+            sx = x + int(cx * w / 40)
+            sy = y + int(cy * h / 24)
+            if not (y <= sy < y + h and x <= sx < x + w):
+                continue
+            try:
+                win.addch(sy, sx, ch, a_leaf if ch == leaf else a_trunk)
+            except Exception:
+                pass
+
+    def overlay_lines(self):
+        """ASCII art for the /bonsai viewer (fixed 40-wide picture)."""
+        cells = self._cells()
+        leaf, season = _season()
+        lines = []
+        for y in range(24):
+            row = []
+            for x in range(40):
+                row.append(cells.get((x, y), " "))
+            lines.append("".join(row).rstrip())
+        # trim empty top rows
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        lines.append("")
+        lines.append(f"  🌱 turns grown: {self.turns}/{self.MAX_TURNS}  ·  {season} leaves {leaf}")
+        return lines
