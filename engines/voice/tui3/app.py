@@ -178,6 +178,9 @@ class App:
         self.commentary.muted = not self._settings.get("commentary", True)
         self._last_gpu_util = 0.0
         self._wake_prev_stage = None
+        # v4.1 (wave-4 #2): Lumi — tiny light-spirit companion mascot
+        self._lumi = fx.Lumi()
+        self.enable_lumi = self._settings.get("enable_lumi", True)
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -600,6 +603,7 @@ class App:
             "mode": self.mode,
             "calm_mode": self.calm_mode,
             "commentary": not self.commentary.muted,
+            "enable_lumi": self.enable_lumi,
         })
         S.save(self._settings)
 
@@ -1134,6 +1138,18 @@ class App:
             rr = max(4, min(w // 4, h // 3))
             fx.radar_sweep(self.stdscr, x + w - rr - 3, y + rr + 2, rr, ang,
                            self._a("primary", curses.A_BOLD), self._a("chrome"))
+
+        # v4.1 (wave-4 #2): Lumi — the light-spirit lives inside the
+        # reactor's glass case, bottom-left corner. She reacts to the
+        # voice stage: sleeps idle, perks when listening, orbits a spark
+        # while thinking, bounces with ♪ while speaking. Skipped when the
+        # toggle is off, animation is off, or the case is too small.
+        if self.enable_lumi and anim != "off" and w > 24 and h > 8:
+            try:
+                self._lumi.tick(self.stdscr, y + h - 3, x + 2, stage,
+                                self.persona, dt=0.05, a=self._a)
+            except Exception:
+                pass
 
         # v3.22 (wave-3 #4): focus protocol countdown ring around the reactor
         ft = self.focus_timer

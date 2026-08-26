@@ -807,3 +807,98 @@ class AuroraWash:
                     _puts(stdscr, y0 + gy * c + dy, x0 + gx * c, seg, a)
                 gx = gx2
 
+
+# ── 12. Lumi — tiny light-spirit companion (v4.1, wave-4 #2) ───────────
+
+class Lumi:
+    """A 2-row light-spirit that lives on the glass and reacts to the
+    voice loop's state — the HUD's mascot.
+
+    States (mapped from the voice stage):
+      IDLE      → sleeps: closed eyes, slow bob, drifting 'z'
+      LISTENING → perks up: wide eyes, '!' antenna, quick bob
+      THINKING  → focuses: flat mouth, an orbiting ✦ spark above
+      SPEAKING  → happy: bounce to a beat, ♪ notes
+      ERROR     → dizzy: ×_× with a small ✕
+
+    Persona flavor: moonlight is a soft crescent spirit (‿ curves, ✧
+    sparkles); zero_two is a magenta imp — heart eyes while speaking,
+    a '~' antenna. Kept to ~9×2 cells: a sticker on the glass, never
+    clutter. Sparkles twinkle around her while she's awake.
+    """
+
+    W = 9   # sprite width
+    H = 2   # sprite rows
+
+    def __init__(self, seed=None):
+        self._rng = random.Random(seed)
+        self._t = 0.0
+        self._sparkles = []       # (dx, dy, age)
+
+    def _face(self, stage, persona):
+        """Return (top_row, face_row) strings for stage+persona."""
+        zt = persona == "zero_two"
+        if stage == "LISTENING":
+            top = "  !  " if not zt else "  ~  "
+            face = "( ° ▽ ° )"
+        elif stage == "THINKING":
+            top = "  ✦  "
+            face = "( · _ · )" if not zt else "( · ω · )"
+        elif stage == "SPEAKING":
+            top = "  ♪  "
+            face = "( ^ ▽ ^ )" if not zt else "( ♥ ▽ ♥ )"
+        elif stage == "ERROR":
+            top = "  ✕  "
+            face = "( × _ × )"
+        else:                                   # IDLE → asleep
+            top = "  z  "
+            face = "( - ‿ - )" if not zt else "( - ω - )"
+        return top, face
+
+    def tick(self, stdscr, y, x, stage, persona, dt=0.05, a=None):
+        """Draw Lumi anchored at (y, x) = top-left of her 2×9 cell.
+
+        `a` is the app's attr helper (name, extra) → curses attr.
+        Best-effort: any draw failure is swallowed by _puts.
+        """
+        self._t += dt
+        if a is None:
+            a = lambda name, extra=0: _A(name, extra)
+        sleeping = stage == "IDLE"
+        # bob: slow breathe while asleep, lively otherwise; speak = bounce
+        if stage == "SPEAKING":
+            bob = int(abs(math.sin(self._t * 6.0)) * 1.6)
+        elif sleeping:
+            bob = int((math.sin(self._t * 0.8) + 1) * 0.49)
+        else:
+            bob = int((math.sin(self._t * 2.2) + 1) * 0.99)
+        top, face = self._face(stage, persona)
+        primary = a("primary", curses.A_BOLD)
+        soft = a("muted")
+        # antenna / mood row (dimmer), then the face (persona-bright)
+        _puts(stdscr, y - bob, x + 2, top.strip(), soft)
+        _puts(stdscr, y + 1 - bob, x, face, primary)
+        # orbiting spark for thinking: circles above her head
+        if stage == "THINKING":
+            ang = self._t * 3.0
+            ox = x + 4 + int(math.cos(ang) * 3)
+            oy = y - 1 - bob + int(math.sin(ang) * 0.6)
+            _puts(stdscr, oy, ox, "✦", primary)
+        # ambient sparkles while awake — spawn near her, drift up, fade
+        if not sleeping and self._rng.random() < 0.15 and len(self._sparkles) < 4:
+            self._sparkles.append([
+                self._rng.randint(0, self.W - 1),
+                self._rng.randint(-1, 1),
+                0.0,
+            ])
+        alive = []
+        for sp in self._sparkles:
+            sp[2] += dt
+            if sp[2] > 0.9:
+                continue
+            alive.append(sp)
+            sx = x + sp[0]
+            sy = y + sp[1] - int(sp[2] * 3)      # drift upward as they age
+            glyph = "✧" if sp[2] < 0.45 else "·"
+            _puts(stdscr, sy, sx, glyph, soft)
+        self._sparkles = alive

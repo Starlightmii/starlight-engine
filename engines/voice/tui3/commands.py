@@ -430,6 +430,12 @@ class Commands:
         self.app.notify(
             "commentary muted" if c.muted else "commentary on — she'll talk", "ok")
 
+    def cmd_lumi(self, arg):
+        """v4.1 (wave-4 #2): toggle Lumi, the light-spirit mascot."""
+        self.app.enable_lumi = not self.app.enable_lumi
+        self.app.notify(
+            "Lumi is awake ✧" if self.app.enable_lumi else "Lumi went to sleep", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -541,5 +547,6 @@ class Commands:
             ("mode → cycle mission modes", "UI", "/mode [reactor|ops|comms|zen]"),
             ("calm → accessibility mode", "UI", "/calm"),
             ("commentary → toggle suit quips", "UI", "/commentary"),
+            ("lumi → toggle mascot", "UI", "/lumi"),
             ("replay boot sequence", "UI", "/boot"),
         ]

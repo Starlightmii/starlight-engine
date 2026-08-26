@@ -35,6 +35,7 @@ DEFAULTS = {
     "mode": "",
     "calm_mode": False,
     "commentary": True,
+    "enable_lumi": True,
 }
 
 _VALID = {
