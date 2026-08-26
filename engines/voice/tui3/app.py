@@ -108,6 +108,9 @@ class App:
         self._screensaver_on = False
         self.idle_screensaver = True   # /screensaver toggles
         self.idle_after = 45.0         # seconds of no input → screensaver
+        # v3.13 (wave-2 #5): Lorenz attractor while thinking
+        self._lorenz = fx.LorenzThought()
+        self._lorenz_active = False
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -774,11 +777,21 @@ class App:
         W.text(self.stdscr, y + h - 3, cx - len(label) // 2, f"{glyph} {label}",
                self._a(color, curses.A_BOLD))
 
-        # thinking indicator
+        # thinking indicator — v3.13 (wave-2 #5): Lorenz strange-attractor
+        # "deep thought" bloom over the reactor instead of a plain spinner
         thinking = snap.get("thinking") or {}
         if thinking.get("active"):
+            if anim != "off":
+                if not self._lorenz_active:
+                    self._lorenz.reset()
+                    self._lorenz_active = True
+                # scale the attractor to fit the reactor box
+                lscale = max(0.4, min(w, h * 2) * 0.02)
+                self._lorenz.tick(self.stdscr, cx, cy - 1, lscale)
             W.text(self.stdscr, y + h - 2, cx - 5, "◈ thinking…",
                    self._a("thinking"))
+        else:
+            self._lorenz_active = False
 
     # ── PERF panel ──────────────────────────────────────────────────────
     def _draw_perf_panel(self, y, x, w, h, snap, t):

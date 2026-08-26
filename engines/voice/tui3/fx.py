@@ -562,3 +562,73 @@ class CircuitPipes:
         # walker heads glow
         for y, x, _d in self.walkers:
             _puts(stdscr, y, x, "●", bright | curses.A_BOLD)
+
+
+# ── 8. Lorenz attractor "deep thought" (v3.13, wave-2 #5) ────────────────
+
+class LorenzThought:
+    """A slowly rotating Lorenz strange-attractor with a fading trail.
+
+    Rendered while the AI is thinking — generative math instead of a
+    spinner. Stateful: call .tick(stdscr, cx, cy, scale) once per frame.
+    Integrates the classic Lorenz system (σ=10, ρ=28, β=8/3) a few RK-ish
+    Euler substeps per frame, keeps a ring-buffer of recent 3D points,
+    rotates them about the vertical axis by a slow phase, projects to 2D
+    (x, z) with a mild perspective divide, and draws the trail with
+    age-based brightness (head bright persona → tail dim).
+    """
+
+    SIGMA = 10.0
+    RHO = 28.0
+    BETA = 8.0 / 3.0
+
+    def __init__(self, trail=90):
+        self.trail = trail
+        self.reset()
+
+    def reset(self):
+        # start near (but not on) the attractor so it blooms outward
+        self.x, self.y, self.z = 0.1, 0.0, 0.0
+        self.pts = []          # ring buffer of (x, y, z)
+        self.phase = 0.0       # slow rotation about vertical (y) axis
+
+    def _step(self, dt):
+        x, y, z = self.x, self.y, self.z
+        dx = self.SIGMA * (y - x)
+        dy = x * (self.RHO - z) - y
+        dz = x * y - self.BETA * z
+        self.x += dx * dt
+        self.y += dy * dt
+        self.z += dz * dt
+
+    def tick(self, stdscr, cx, cy, scale, dt=0.006, substeps=6):
+        for _ in range(substeps):
+            self._step(dt)
+        self.pts.append((self.x, self.y, self.z))
+        if len(self.pts) > self.trail:
+            self.pts.pop(0)
+        self.phase += 0.012     # slow yaw
+
+        bright = _A("thinking", curses.A_BOLD)
+        mid = _A("thinking")
+        dim = _A("chrome")
+        cos_p, sin_p = math.cos(self.phase), math.sin(self.phase)
+        n = len(self.pts)
+        for i, (px, py, pz) in enumerate(self.pts):
+            # center z around the attractor mean (~25) for a balanced frame
+            zx, zy, zz = px, py, pz - 25.0
+            # rotate about the vertical (zy) axis
+            rx = zx * cos_p - zy * sin_p
+            ry = zx * sin_p + zy * cos_p
+            # mild perspective: nearer (larger ry) → slightly bigger
+            persp = 1.0 / (1.0 + 0.012 * (ry + 20.0))
+            sx = int(cx + rx * scale * persp)
+            sy = int(cy + zz * scale * 0.5 * persp)   # squash vertical
+            age = (n - 1 - i) / max(1, n - 1)          # 0=head … 1=tail
+            if age < 0.15:
+                a, ch = bright, "●"
+            elif age < 0.5:
+                a, ch = mid, "·"
+            else:
+                a, ch = dim, "·"
+            _puts(stdscr, sy, sx, ch, a)
