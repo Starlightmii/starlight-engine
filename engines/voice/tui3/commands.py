@@ -74,6 +74,9 @@ class Commands:
         if arg in ("moonlight", "zero_two", "nebula"):
             self.app.persona = arg
             self.app.apply_persona_theme(arg)
+            # v3.2: suit-up splash on switch
+            import time as _t
+            self.app._splash = (_t.monotonic(), arg)
             self.app.notify(f"persona → {arg}", "ok")
         else:
             self.app.notify("usage: /persona moonlight|zero_two|nebula", "warn")

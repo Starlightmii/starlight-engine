@@ -64,6 +64,7 @@ __all__ = [
     "BOOT_SECONDS",
     "boot_progress",
     "boot_overlay",
+    "persona_splash",
     "grid_backdrop",
     "scanlines",
     "radar_sweep",
@@ -243,6 +244,67 @@ def boot_overlay(stdscr, progress):
             _puts(stdscr, by, m, T.GLYPH.get("block", "█") * fill, prim)
         if fill < w:
             _put(stdscr, by, m + fill, T.GLYPH.get("half", "▌"), bright)
+
+
+# ── 1b. persona splash (v3.2 — the "suit-up" moment) ────────────────────
+
+SPLASH_SECONDS = 1.2
+
+def persona_splash(stdscr, progress, persona):
+    """Short full-screen splash announcing a persona switch.
+
+    progress 0..1: name types in over the first 60%, a double ring pulses
+    around it, then everything holds bright until 1.0. Stateless like
+    boot_overlay — caller erases/refreshes and drives fps.
+
+    Example:
+        t0 = time.monotonic()
+        while (p := fx.boot_progress(t0, SPLASH_SECONDS)) < 1.0:
+            stdscr.erase()
+            fx.persona_splash(stdscr, p, "zero_two")
+            stdscr.refresh()
+            time.sleep(0.03)
+    """
+    maxy, maxx = stdscr.getmaxyx()
+    if maxy < 4 or maxx < 4:
+        return
+    p = max(0.0, min(1.0, progress))
+    if p <= 0.0:
+        return
+
+    prim = _A("primary") | curses.A_BOLD
+    dim = _A("chrome") | curses.A_DIM
+    bright = _A("bright") | curses.A_BOLD
+
+    cy, cx = maxy // 2, maxx // 2
+    name = persona.upper().replace("_", " ")
+    tag = "PERSONA ONLINE"
+
+    # ring pulse around the name (grows + fades with progress)
+    rows_r, cols_r = maxy - 4, maxx - 4
+    if rows_r >= 4 and cols_r >= 8:
+        g = BrailleGrid(stdscr, 2, 2, cols_r, rows_r)
+        pcx, pcy = cols_r, rows_r * 2
+        R = int(min(cols_r * 2, rows_r * 4) * (0.30 + 0.25 * p))
+        for i in range(110):
+            if (i % 7) < 5:                       # dashed ring
+                a = (i / 110) * 2 * math.pi + p * 1.8
+                g.set(int(pcx + math.cos(a) * R),
+                      int(pcy + math.sin(a) * R * 0.5))
+        g.blit(dim if p < 0.8 else prim)
+
+    # name types in (first 60% of the splash)
+    reveal = min(len(name), int(math.ceil(min(1.0, p / 0.6) * len(name))))
+    if reveal:
+        _puts(stdscr, cy, max(0, cx - len(name) // 2), name[:reveal],
+              bright if p >= 0.6 else prim)
+        if p < 0.6 and reveal < len(name):
+            _put(stdscr, cy, max(0, cx - len(name) // 2) + reveal,
+                 T.GLYPH.get("block", "█"), dim)
+
+    # tagline fades in underneath
+    if p > 0.5:
+        _puts(stdscr, cy + 2, max(0, cx - len(tag) // 2), tag, dim)
 
 
 # ── 2. hive floor ────────────────────────────────────────────────────────

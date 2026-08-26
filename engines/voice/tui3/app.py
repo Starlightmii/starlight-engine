@@ -82,6 +82,7 @@ class App:
         )
         self.boot_t0 = time.monotonic()
         self._booted = False           # set once boot overlay finishes
+        self._splash = None            # (t0, persona) while suit-up splash runs
         self.panel_rects = {}          # key -> (y, x, w, h) for click-focus
         self._glitch_until = 0.0       # monotonic ts while ERROR glitch runs
         self._last_health = "NOMINAL"
@@ -404,6 +405,16 @@ class App:
         if not self._booted:
             self._booted = True
             self.notify(T.persona_line(self.persona, "boot"), "ok")
+
+        # persona suit-up splash (v3.2) — brief full-screen moment
+        if self._splash is not None and self.animation != "off":
+            st0, sp_persona = self._splash
+            sp = fx.boot_progress(st0, fx.SPLASH_SECONDS)
+            if sp < 1.0:
+                fx.persona_splash(self.stdscr, sp, sp_persona)
+                self.stdscr.refresh()
+                return
+            self._splash = None
 
         snap = self.poller.get()
         stage = self.poller.stage()
