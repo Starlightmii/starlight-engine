@@ -32,6 +32,7 @@ DEFAULTS = {
     "idle_after": 45.0,
     "notify_enabled": True,
     "notify_when": "unfocused",
+    "mode": "",
 }
 
 _VALID = {

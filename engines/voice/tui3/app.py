@@ -33,6 +33,7 @@ from .notify import AttentionBridge
 from .briefing import Briefing
 from .report import MissionReport
 from .threats import ThreatBoard
+from . import modes as M
 
 
 class App:
@@ -155,6 +156,15 @@ class App:
         self.threats = ThreatBoard()
         self.threats_open = False
         self._threat_confirm = False   # awaiting kill confirmation
+        # v3.25 (wave-3 #7): mission modes — named layout presets
+        self.mode = self._settings.get("mode", "")
+        # re-apply the persisted mode so the HUD comes back in the same
+        # mode (overrides the individual layout/toggle settings above)
+        if self.mode:
+            try:
+                M.apply_mode(self, self.mode)
+            except Exception:
+                pass
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -530,6 +540,7 @@ class App:
             "idle_after": self.idle_after,
             "notify_enabled": self.attention.enabled,
             "notify_when": self.attention.when,
+            "mode": self.mode,
         })
         S.save(self._settings)
 

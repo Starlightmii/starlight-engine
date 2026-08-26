@@ -394,6 +394,25 @@ class Commands:
         self.app.threats._last = 0.0
         self.app.threats.maybe_refresh()
 
+    def cmd_mode(self, arg):
+        """v3.25 (wave-3 #7): mission modes — named layout presets.
+
+        /mode            → cycle REACTOR → OPS → COMMS → ZEN
+        /mode reactor    → jump to a specific mode
+        """
+        from . import modes as M
+        a = arg.strip()
+        if a:
+            name = a.upper()
+            if M.apply_mode(self.app, name):
+                self.app.notify(f"◈ {name} — {M.mode_line(name)}", "ok")
+            else:
+                self.app.notify(f"unknown mode: {a} ({'/'.join(M.MODE_ORDER)})", "warn")
+        else:
+            name = M.next_mode(self.app.mode)
+            M.apply_mode(self.app, name)
+            self.app.notify(f"◈ {name} — {M.mode_line(name)}", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -502,5 +521,6 @@ class Commands:
             ("timer → focus protocol", "UI", "/timer [min|pause|skip|stop]"),
             ("debrief → mission report", "UI", "/debrief"),
             ("threats → process board", "UI", "/threats"),
+            ("mode → cycle mission modes", "UI", "/mode [reactor|ops|comms|zen]"),
             ("replay boot sequence", "UI", "/boot"),
         ]
