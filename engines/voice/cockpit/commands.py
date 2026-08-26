@@ -170,6 +170,21 @@ class CommandSystem:
         on = self.st.toggle_debug()
         return f"debug {'ON' if on else 'off'}"
 
+    def cmd_freeze(self, arg):
+        """Toggle animation OFF (frozen frame) for visual inspection."""
+        fn = self.hooks.get("freeze")
+        if fn:
+            on = fn()
+            return f"animation {'FROZEN' if on else 'running'}"
+        return "freeze: n/a"
+
+    def cmd_state(self, arg):
+        """Force a state manually for visual testing (IDLE/LISTENING/...)."""
+        if not arg:
+            return f"state is {self.st.state.value}"
+        s = self.st.set_state(arg)
+        return f"state forced → {s.value}"
+
     def cmd_health(self, arg):
         fn = self.hooks.get("health")
         return fn() if fn else "health: n/a"

@@ -106,9 +106,12 @@ class VisualField:
         self.t = 0.0
         self.energy = 0.0        # 0..1 audio energy (RMS or spectrum mean)
         self._smooth_energy = 0.0
+        self.freeze = False      # animation OFF — frozen frame for inspection
 
     def advance(self, dt, state, energy=0.0):
         """Advance field time by dt, modulated by the current state."""
+        if self.freeze:
+            return
         params = STATE_FIELD.get(state, STATE_FIELD[State.IDLE])
         # ERROR decays turbulence over its window (instability -> recovery)
         self.t += dt * (0.5 + params["speed"])
@@ -147,3 +150,22 @@ class VisualField:
         base = max(0.0, 1.0 - r * 0.8)
         n = self.noise.noise3(x * 1.5, y * 1.5, self.t * 0.2)
         return max(0.0, min(1.0, base * 0.7 + n * 0.3))
+
+    def radial_scale(self, state):
+        """State-driven radial scale for the whole entity.
+
+        LISTENING pulls inward (attentive), SPEAKING pushes outward
+        (projecting), BUILDING converges. Applied by every renderer so a
+        forced state visibly reshapes the object even in a frozen frame.
+        """
+        p = self.params(state)
+        pull = p.get("pull", 0.0)
+        # pull>0 -> contract, pull<0 -> expand; audio energy amplifies.
+        # Coefficient tuned so LISTENING vs SPEAKING differ by ~15% diameter
+        # — clearly visible even in a frozen frame.
+        scale = 1.0 - pull * 0.16 + self.energy * p.get("pulse", 0.0) * 0.10
+        return max(0.80, min(1.15, scale))
+
+    def rim_jitter(self, state):
+        """High-frequency rim disturbance — ERROR shakes the silhouette."""
+        return self.params(state).get("turb", 0.0)

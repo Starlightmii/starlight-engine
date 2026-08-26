@@ -62,9 +62,12 @@ def draw_frame(win, reg, title, border, title_level=2):
 
 
 def _putline(win, x, y, text, level, maxw):
-    for k, ch in enumerate(text[:maxw]):
+    # pad to the allocated width so a shrinking value erases its stale tail
+    s = text[:maxw]
+    s = s + " " * (maxw - len(s))
+    for k, ch in enumerate(s):
         try:
-            win.put(x + k, y, ch, level)
+            win.put(x + k, y, ch, level if ch != " " else 0)
         except Exception:
             pass
 

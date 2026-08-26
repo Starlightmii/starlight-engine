@@ -13,6 +13,10 @@ _ORDER = {name: i for i, name in enumerate(PIPELINE)}
 
 def draw_pipeline(win, reg, app_state, connected):
     x, y, w = reg.x, reg.y, reg.w
+    # clear the whole strip first so switching between the OFFLINE text and
+    # the centered stage boxes never leaves stale glyphs behind
+    for k in range(w):
+        win.put(x + k, y, " ", 0)
     active = app_state.stage_active
     done = app_state.stage_done
     failed = app_state.stage_failed

@@ -107,10 +107,22 @@ class TermWin:
             pass
 
     def put(self, x, y, ch, level):
-        if level <= 0 or not ch:
+        if not ch:
+            return
+        if ch == " " or level <= 0:
+            # writing a space (or clearing) erases the cell so shrinking
+            # values don't leave stale trailing glyphs
+            self.clear_cell(x, y)
             return
         try:
             self.s.addstr(y, x, ch[:1], self.attrs.get(level, 0))
+        except curses.error:
+            pass
+
+    def clear_cell(self, x, y):
+        """Erase one cell (used when a dirty cell becomes empty)."""
+        try:
+            self.s.addstr(y, x, " ")
         except curses.error:
             pass
 
@@ -123,8 +135,11 @@ class TermWin:
     def text(self, x, y, s, level, maxw=None):
         if maxw is not None:
             s = s[:maxw]
+            # pad to the allocated width so a shrinking value erases its
+            # stale tail (prevents ghost chars like "0%0%" / "upwn")
+            s = s + " " * (maxw - len(s))
         for k, ch in enumerate(s):
-            self.put(x + k, y, ch, level)
+            self.put(x + k, y, ch, level if ch != " " else 0)
 
 
 # ── the app ──────────────────────────────────────────────────────────────
@@ -140,6 +155,7 @@ class CockpitApp:
             "health": self._health_line,
             "gpu": self._gpu_line,
             "logs": self._logs_line,
+            "freeze": self._toggle_freeze,
         })
         self.poller = Poller(interval=0.4)
         self.layout = None
@@ -362,11 +378,15 @@ class CockpitApp:
             seg += f"  GPU:{util:.0f}%"
         if vram_u is not None and vram_t:
             seg += f"  VRAM:{vram_u/1024:.2f}/{vram_t/1024:.2f}G"
-        win.text(len(left) + 2, 0, seg, 2)
         # right side: connection + persona
         right = f"{self.st.persona.value}  " + ("● ONLINE" if connected else "○ OFFLINE")
         rlevel = 3 if connected else 1
-        win.text(max(0, w - len(right) - 1), 0, right, rlevel)
+        right_x = max(0, w - len(right) - 1)
+        # pad the middle segment up to the right label so a shrinking value
+        # (e.g. FPS:106 -> FPS:99) erases its stale tail instead of ghosting
+        mid_w = max(0, right_x - (len(left) + 2))
+        win.text(len(left) + 2, 0, seg, 2, maxw=mid_w)
+        win.text(right_x, 0, right, rlevel)
 
     def _draw_panels(self, snap):
         L = self.layout
@@ -430,7 +450,10 @@ class CockpitApp:
         changed = 0
         nbytes = 0
         for x, y, ch, level in frame.diff(self._prev_frame):
-            self.win.put(reg.x + x, reg.y + y, ch, level)
+            if level <= 0:
+                self.win.clear_cell(reg.x + x, reg.y + y)   # erase ghosts
+            else:
+                self.win.put(reg.x + x, reg.y + y, ch, level)
             changed += 1
             nbytes += len(ch.encode("utf-8")) + 4   # glyph + escape overhead
         self._prev_frame = frame
@@ -481,6 +504,9 @@ class CockpitApp:
         L = self.layout
         win = self.win
         reg = L.input
+        # clear the line so toggling input mode / changing text leaves no ghosts
+        for k in range(reg.w):
+            win.put(reg.x + k, reg.y, " ", 0)
         prompt = ">" if self._input_mode else "/"
         win.text(reg.x, reg.y, prompt, 4, 1)
         text = self._input_buf if self._input_mode else ""
@@ -500,6 +526,9 @@ class CockpitApp:
             hints = "a add · d dup · x del · h hide · u undo · r redo · s save · l load"
         else:
             hints = "Ctrl+P palette · / cmd · Tab focus · Enter zoom · Esc back · F12 debug · q quit"
+        # clear then write so mode-switching hint text never ghosts
+        for k in range(reg.w):
+            win.put(reg.x + k, reg.y, " ", 0)
         win.text(reg.x + 1, reg.y, hints, 1, reg.w - 2)
 
     def _draw_status(self):
@@ -686,6 +715,10 @@ class CockpitApp:
     def _notify(self, msg):
         self._status_msg = str(msg)[:120]
         self._status_until = time.time() + 2.5
+
+    def _toggle_freeze(self):
+        self.field.freeze = not self.field.freeze
+        return self.field.freeze
 
     def _health_line(self):
         snap = self.poller.get() or {}
