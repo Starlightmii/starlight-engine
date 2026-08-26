@@ -11,6 +11,7 @@ Endpoints (all GET unless noted):
   :8081 /health                (local LLM, optional)
 """
 import json
+import os
 import subprocess
 import threading
 import time
@@ -186,3 +187,113 @@ class Poller:
         if any(a.get("level") == "warn" for a in alerts):
             return "DEGRADED"
         return "NOMINAL"
+
+
+# ── FFT spectrum feed (v3.14, wave-2 #2) ────────────────────────────────
+
+_CAVA_CONFIG = """\
+[general]
+framerate = 20
+bars = {bars}
+[input]
+method = pulse
+source = auto
+[output]
+method = raw
+raw_target = /dev/stdout
+data_format = ascii
+ascii_max_range = 8
+"""
+
+
+class SpectrumFeed:
+    """Real frequency-domain bars via a `cava` subprocess (raw ASCII mode).
+
+    Distinct from the RMS waveform: this is a true FFT, so it dances to
+    both the mic and TTS output. Runs cava at 20fps with N bars, parses
+    the semicolon-separated 0-8 ASCII lines on a reader thread, and
+    exposes the latest bar heights as floats in [0, 1]. Degrades to an
+    empty list if cava is missing or dies — never raises into the TUI.
+
+    Usage:
+        spec = SpectrumFeed(bars=16); spec.start()
+        heights = spec.bars()      # [0..1] * N, [] if unavailable
+        spec.stop()
+    """
+
+    def __init__(self, bars=16):
+        self.bars_n = bars
+        self._proc = None
+        self._thread = None
+        self._cfg_path = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._heights = []
+
+    def start(self):
+        if self._proc is not None:
+            return
+        try:
+            import tempfile
+            cfg = _CAVA_CONFIG.format(bars=self.bars_n)
+            # cava -p needs a real file path (not /dev/stdin)
+            fd, self._cfg_path = tempfile.mkstemp(prefix="sl_cava_", suffix=".cfg")
+            with os.fdopen(fd, "w") as f:
+                f.write(cfg)
+            self._proc = subprocess.Popen(
+                ["cava", "-p", self._cfg_path],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, bufsize=1,
+            )
+        except Exception:
+            self._proc = None
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+
+    def _read(self):
+        proc = self._proc
+        while not self._stop.is_set() and proc and proc.poll() is None:
+            try:
+                line = proc.stdout.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                vals = [int(v) for v in line.split(";") if v != ""]
+            except ValueError:
+                continue
+            if vals:
+                norm = [min(1.0, max(0.0, v / 8.0)) for v in vals]
+                with self._lock:
+                    self._heights = norm
+
+    def bars(self):
+        with self._lock:
+            return list(self._heights)
+
+    def stop(self):
+        self._stop.set()
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        # clean up the temp config
+        p = getattr(self, "_cfg_path", None)
+        if p:
+            try:
+                os.unlink(p)
+            except Exception:
+                pass
+            self._cfg_path = None

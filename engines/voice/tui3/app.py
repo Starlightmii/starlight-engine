@@ -23,7 +23,7 @@ from . import theme as T
 from . import widgets as W
 from . import fx
 from . import motion
-from .data import Poller
+from .data import Poller, SpectrumFeed
 from .commands import Commands
 from .panels import EventStream, LatencyTimeline, PhaseTracker, event_category, LEVEL_COLOR
 from .extras import MacroManager, Recents, ThinkingPanel, MouseHandler
@@ -111,6 +111,9 @@ class App:
         # v3.13 (wave-2 #5): Lorenz attractor while thinking
         self._lorenz = fx.LorenzThought()
         self._lorenz_active = False
+        # v3.14 (wave-2 #2): FFT spectrum feed (cava subprocess)
+        self.spectrum = None
+        self.enable_spectrum = True    # /spectrum toggles
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -127,6 +130,13 @@ class App:
         if self.mouse:
             self.mouse_h.enable(self.stdscr)
         self.poller.start()
+        # v3.14: start the cava FFT feed (degrades silently if cava missing)
+        if self.enable_spectrum:
+            try:
+                self.spectrum = SpectrumFeed(bars=16)
+                self.spectrum.start()
+            except Exception:
+                self.spectrum = None
         try:
             while self.running:
                 # Per-frame guards: ANY draw/input error (odd geometry,
@@ -146,6 +156,11 @@ class App:
                 # getch timeout(50) paces the loop at ~20fps; no extra sleep
         finally:
             self.poller.stop()
+            if self.spectrum is not None:
+                try:
+                    self.spectrum.stop()
+                except Exception:
+                    pass
 
     def _log_crash(self, where):
         """Append tracebacks to ~/.hermes/starlight/tui3_crash.log; survive."""
@@ -728,6 +743,16 @@ class App:
             W.text(self.stdscr, row, ix + iw - 5, f"{sc:.2f}",
                    self._a("ok" if hot else "muted"))
             row += 1
+
+        # v3.14 (wave-2 #2): FFT spectrum analyzer (cava) at the panel foot.
+        # Real frequency domain — dances to mic AND TTS, unlike the RMS wave.
+        spec_h = 4
+        spec_y = y + h - 1 - spec_h
+        if spec_y > row + 1:
+            W.text(self.stdscr, spec_y - 1, ix, "SPECTRUM", self._a("muted"))
+            bars = self.spectrum.bars() if self.spectrum else []
+            W.spectrum_bars(self.stdscr, ix, spec_y, max(4, iw), spec_h,
+                            bars, self._a("primary"), self._a("chrome"))
 
     # ── ARC REACTOR (center) ────────────────────────────────────────────
     def _draw_reactor(self, y, x, w, h, snap, stage, t):

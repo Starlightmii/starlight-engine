@@ -215,6 +215,49 @@ def vu_meter(win, x, y, width, level, peak, attrs, dim_attr=0):
             pass
 
 
+def spectrum_bars(win, x, y, width, height, bars, attr=0, dim_attr=0):
+    """FFT spectrum analyzer (v3.14, wave-2 #2). Vertical bars from a list
+    of 0..1 heights, one column per bar, drawn bottom-up with block glyphs.
+    Peak caps (▔) sit above each bar. Degrades to a flat baseline if bars
+    is empty. Fits `width`×`height`; bars are spaced 1 cell apart."""
+    if width < 3 or height < 2:
+        return
+    n = len(bars)
+    if n == 0:
+        # idle baseline
+        try:
+            win.addstr(y + height - 1, x, "▁" * min(width, 40), dim_attr)
+        except Exception:
+            pass
+        return
+    # map bars into the available width (1 col each, skip if too many)
+    step = max(1, n // max(1, width))
+    cols = []
+    for i in range(0, n, step):
+        cols.append(bars[i])
+        if len(cols) >= width:
+            break
+    blocks = " ▁▂▃▄▅▆▇█"
+    for cx, v in enumerate(cols):
+        v = max(0.0, min(1.0, v))
+        full = int(v * height)
+        col_x = x + cx
+        # draw from the bottom up
+        for row in range(height):
+            from_bottom = height - 1 - row
+            if from_bottom < full:
+                ch = "█"
+            elif from_bottom == full and v > 0.02:
+                ch = "▔"   # peak cap
+            else:
+                ch = " "
+            if ch != " ":
+                try:
+                    win.addch(y + row, col_x, ch, attr if ch == "█" else dim_attr)
+                except Exception:
+                    pass
+
+
 def radial_gauge(win, cx, cy, radius, pct, t=0.0, attr=0, dim_attr=0):
     """Small arc gauge (for GPU/RAM/VRAM) drawn in braille."""
     cols = radius // 2 + 2
