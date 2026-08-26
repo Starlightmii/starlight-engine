@@ -3,13 +3,45 @@
 Color system is restrained: one primary hue per persona, amber for warn,
 red for crit, dim grey for chrome. Glow is conveyed with braille density
 and brightness steps, not rainbow noise.
+
+v3.6 (research #4): on truecolor terminals (foot ✓) the persona palette
+is defined in RGB and persona switches MORPH live — every frame lerps the
+custom color indices toward the target persona over ~0.8s ("suit-up
+crossfade"). Non-truecolor terminals fall back to instant ANSI swaps.
 """
 import curses
+import time
 
 # ── palette slots (initialized in init_colors) ──────────────────────────
 # We register pairs by name so panels never hard-code numbers.
 PAIRS = {}
 _next = [1]
+_PAIRS_DONE = False
+_TRUECOLOR = False
+_bg = -1
+
+# Custom color indices reserved for the lerped persona tokens.
+_CUSTOM = {"primary": 16, "accent": 17, "thinking": 18}
+
+# Truecolor anchors per persona (RGB 0-255). Calm cyan vs playful magenta.
+PERSONA_RGB = {
+    "moonlight": {"primary": (80, 200, 255), "accent": (80, 200, 255),
+                  "thinking": (95, 125, 255)},
+    "zero_two":  {"primary": (255, 85, 180), "accent": (255, 85, 180),
+                  "thinking": (205, 95, 255)},
+    "nebula":    {"primary": (110, 135, 255), "accent": (110, 135, 255),
+                  "thinking": (145, 105, 255)},
+}
+_current_rgb = {}
+_fade = None   # {"from": {name:rgb}, "to": {name:rgb}, "t0": mono, "dur": s}
+
+
+def truecolor_available():
+    """True when the terminal can redefine colors (foot truecolor ✓)."""
+    try:
+        return bool(curses.can_change_color()) and curses.COLORS >= 256
+    except Exception:
+        return False
 
 
 def _reg(name, fg, bg=-1):
@@ -21,35 +53,128 @@ def _reg(name, fg, bg=-1):
     return idx
 
 
+def _rgb_to_curses(rgb):
+    return tuple(v * 1000 // 255 for v in rgb)
+
+
+def set_persona_colors(persona):
+    """Instant palette set: RGB via init_color on truecolor, else ANSI hue."""
+    global _current_rgb
+    if _TRUECOLOR:
+        rgb = PERSONA_RGB.get(persona) or PERSONA_RGB["moonlight"]
+        for name, idx in _CUSTOM.items():
+            try:
+                curses.init_color(idx, *_rgb_to_curses(rgb[name]))
+            except Exception:
+                pass
+        _current_rgb = {k: tuple(v) for k, v in rgb.items()}
+    else:
+        hue = {
+            "moonlight": curses.COLOR_CYAN,
+            "zero_two": curses.COLOR_MAGENTA,
+            "nebula": curses.COLOR_BLUE,
+        }.get(persona, curses.COLOR_CYAN)
+        for name in ("primary", "primary_dim", "accent"):
+            if name in PAIRS:
+                try:
+                    curses.init_pair(PAIRS[name], hue, _bg)
+                except Exception:
+                    pass
+        if "sel" in PAIRS:
+            try:
+                curses.init_pair(PAIRS["sel"], curses.COLOR_BLACK, hue)
+            except Exception:
+                pass
+
+
 def init_colors(persona="moonlight"):
+    global _PAIRS_DONE, _TRUECOLOR, _bg
     curses.start_color()
     try:
         curses.use_default_colors()
-        bg = -1
+        _bg = -1
     except Exception:
-        bg = curses.COLOR_BLACK
+        _bg = curses.COLOR_BLACK
+    _TRUECOLOR = truecolor_available()
 
-    # Persona primary hue
-    hue = {
-        "moonlight": curses.COLOR_CYAN,
-        "zero_two": curses.COLOR_MAGENTA,
-        "nebula": curses.COLOR_BLUE,
-    }.get(persona, curses.COLOR_CYAN)
+    if not _PAIRS_DONE:
+        if _TRUECOLOR:
+            # persona tokens point at custom indices — crossfade rewrites
+            # the indices, so every pair morphs live.
+            _reg("primary", _CUSTOM["primary"], _bg)
+            _reg("primary_dim", _CUSTOM["primary"], _bg)
+            _reg("bright", curses.COLOR_WHITE, _bg)
+            _reg("text", curses.COLOR_WHITE, _bg)
+            _reg("muted", curses.COLOR_WHITE, _bg)
+            _reg("chrome", curses.COLOR_WHITE, _bg)
+            _reg("ok", curses.COLOR_GREEN, _bg)
+            _reg("warn", curses.COLOR_YELLOW, _bg)
+            _reg("crit", curses.COLOR_RED, _bg)
+            _reg("accent", _CUSTOM["accent"], _bg)
+            _reg("input", curses.COLOR_WHITE, _bg)
+            _reg("sel", curses.COLOR_BLACK, _CUSTOM["primary"])
+            _reg("thinking", _CUSTOM["thinking"], _bg)
+        else:
+            _reg("primary", curses.COLOR_CYAN, _bg)
+            _reg("primary_dim", curses.COLOR_CYAN, _bg)
+            _reg("bright", curses.COLOR_WHITE, _bg)
+            _reg("text", curses.COLOR_WHITE, _bg)
+            _reg("muted", curses.COLOR_WHITE, _bg)
+            _reg("chrome", curses.COLOR_WHITE, _bg)
+            _reg("ok", curses.COLOR_GREEN, _bg)
+            _reg("warn", curses.COLOR_YELLOW, _bg)
+            _reg("crit", curses.COLOR_RED, _bg)
+            _reg("accent", curses.COLOR_CYAN, _bg)
+            _reg("input", curses.COLOR_WHITE, _bg)
+            _reg("sel", curses.COLOR_BLACK, curses.COLOR_CYAN)
+            _reg("thinking", curses.COLOR_BLUE, _bg)
+        _PAIRS_DONE = True
 
-    _reg("primary", hue, bg)
-    _reg("primary_dim", hue, bg)          # same hue; dimmed via A_DIM at draw
-    _reg("bright", curses.COLOR_WHITE, bg)
-    _reg("text", curses.COLOR_WHITE, bg)
-    _reg("muted", curses.COLOR_WHITE, bg)  # drawn A_DIM
-    _reg("chrome", curses.COLOR_WHITE, bg)  # frame lines, A_DIM
-    _reg("ok", curses.COLOR_GREEN, bg)
-    _reg("warn", curses.COLOR_YELLOW, bg)
-    _reg("crit", curses.COLOR_RED, bg)
-    _reg("accent", hue, bg)
-    _reg("input", curses.COLOR_WHITE, bg)
-    _reg("sel", curses.COLOR_BLACK, hue)   # selection highlight (inverted)
-    _reg("thinking", curses.COLOR_BLUE, bg)
+    set_persona_colors(persona)
     return PAIRS
+
+
+# ── live crossfade (v3.6) ───────────────────────────────────────────────
+def start_crossfade(to_persona, dur=0.8):
+    """Begin lerping the palette toward `to_persona`. Instant on non-truecolor."""
+    global _fade
+    if not _TRUECOLOR:
+        set_persona_colors(to_persona)
+        return False
+    to = PERSONA_RGB.get(to_persona) or PERSONA_RGB["moonlight"]
+    _fade = {"from": dict(_current_rgb), "to": to,
+             "t0": time.monotonic(), "dur": dur}
+    return True
+
+
+def tick_crossfade():
+    """Advance the crossfade one frame; call from the draw loop.
+    Returns True while a fade is active."""
+    global _fade, _current_rgb
+    if _fade is None:
+        return False
+    p = min(1.0, (time.monotonic() - _fade["t0"]) / _fade["dur"])
+    e = 1.0 - (1.0 - p) ** 3                      # ease-out cubic
+    for name, idx in _CUSTOM.items():
+        f = _fade["from"].get(name, (128, 128, 128))
+        t = _fade["to"][name]
+        rgb = tuple(int(f[i] + (t[i] - f[i]) * e) for i in range(3))
+        try:
+            curses.init_color(idx, *_rgb_to_curses(rgb))
+        except Exception:
+            pass
+        _current_rgb[name] = rgb
+    if p >= 1.0:
+        _fade = None
+    return True
+
+
+def switch_persona(persona):
+    """Public entry: crossfade on truecolor, instant swap otherwise."""
+    if _TRUECOLOR:
+        start_crossfade(persona)
+    else:
+        set_persona_colors(persona)
 
 
 def A(name):

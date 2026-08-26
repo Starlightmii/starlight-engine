@@ -138,7 +138,8 @@ class App:
     # ── theming ─────────────────────────────────────────────────────────
     def apply_persona_theme(self, persona):
         self.persona = persona
-        T.init_colors(persona)
+        # v3.6: live RGB crossfade on truecolor, instant ANSI swap otherwise
+        T.switch_persona(persona)
 
     def _a(self, name, extra=0):
         attr = T.A(name)
@@ -432,6 +433,9 @@ class App:
         stage = self.poller.stage()
         health = self.poller.health()
         t = time.time() - self.t0
+
+        # v3.6: advance the persona palette crossfade (no-op when idle)
+        T.tick_crossfade()
 
         # glitch trigger: entering ERROR stage or CRITICAL health
         now_m = time.monotonic()
