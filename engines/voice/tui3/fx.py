@@ -1,0 +1,410 @@
+"""Cinematic visual FX for Starlight TUI v3 (Jarvis/Ultron HUD layer).
+
+Self-contained overlay/effects module. Every function DRAWS INTO an existing
+curses window and returns immediately — no sleeps, no refresh, no erase.
+The caller owns the frame loop (~20fps in app.py) and decides when each
+effect runs. All effects respect the `.animation` gate implicitly: pass a
+time value of 0.0 (or a frozen phase) when animation == "off".
+
+    # house gating pattern (mirrors app._draw_reactor)
+    tt = t if anim != "off" else 0.0
+    if anim == "subtle":
+        tt = t * 0.3
+
+Effects and where they belong:
+
+    boot_overlay()   startup, before first real frame      (progress-driven)
+    grid_backdrop()  IDLE/LISTENING backdrop, panel voids  (t-driven)
+    scanlines()      any stage, faint CRT texture          (phase-driven)
+    radar_sweep()    LISTENING/TOOL side panel             (angle-driven)
+    glitch_burst()   ERROR stage / CRITICAL health moments (seed-driven)
+
+Perf contract: no allocation heavier than O(region) per call; grid_backdrop
+is O(rows*cols/16); nothing ever blocks. Every write is guarded so effects
+degrade gracefully on tiny regions (< 4 cells → no-op) and never raise at
+screen edges.
+
+Integration sketch (inside a Tui.draw method):
+
+    from . import fx
+
+    # boot, once at startup
+    self.boot_t0 = time.monotonic()
+    ...
+    p = fx.boot_progress(self.boot_t0)
+    if p < 1.0:
+        self.stdscr.erase()
+        fx.boot_overlay(self.stdscr, p)
+        self.stdscr.refresh()
+        return
+
+    # ambient layers (after panels, before refresh)
+    if self.animation != "off":
+        fx.grid_backdrop(self.stdscr, y, x, h, w, tt, self._a("chrome"))
+        fx.scanlines(self.stdscr, 0, 0, maxy, maxx, t * 2.0)
+
+    # listening instrument
+    fx.radar_sweep(self.stdscr, cx, cy, radius_cells,
+                   math.sin(tt * 1.3) * math.pi,
+                   self._a("primary", curses.A_BOLD), self._a("chrome"))
+
+    # on transition into ERROR / CRITICAL
+    fx.glitch_burst(self.stdscr, maxy, maxx, int(time.monotonic() * 1000))
+"""
+import math
+import random
+import time
+
+import curses
+
+from . import theme as T
+from .widgets import BrailleGrid
+
+__all__ = [
+    "BOOT_SECONDS",
+    "boot_progress",
+    "boot_overlay",
+    "grid_backdrop",
+    "scanlines",
+    "radar_sweep",
+    "glitch_burst",
+]
+
+
+# ── internals ────────────────────────────────────────────────────────────
+
+def _hash2(a, b):
+    """Stable integer hash — pseudo-random positions with zero state."""
+    h = ((a * 0x9E3779B1) ^ (b * 0x85EBCA77)) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * 0xC2B2AE3D) & 0xFFFFFFFF
+    h ^= h >> 16
+    return h
+
+
+def _put(win, y, x, ch, attr):
+    """addch that never raises (edges / bottom-right corner)."""
+    try:
+        win.addch(y, x, ch, attr)
+    except Exception:
+        pass
+
+
+def _puts(win, y, x, s, attr):
+    """addstr truncated to the window; never raises."""
+    try:
+        maxy, maxx = win.getmaxyx()
+        if y < 0 or y >= maxy or x >= maxx:
+            return
+        if x < 0:
+            s = s[-x:]
+            x = 0
+        win.addstr(y, x, s[: maxx - x], attr)
+    except Exception:
+        pass
+
+
+def _blit_dense(grid, attr):
+    """Like BrailleGrid.blit but skips empty cells, preserving what is
+    already underneath — lets a bright layer stack over a dim layer."""
+    for cy in range(grid.rows):
+        row = grid.grid[cy]
+        for cx in range(grid.cols):
+            bits = row[cx]
+            if bits:
+                _put(grid.win, grid.y0 + cy, grid.x0 + cx,
+                     chr(0x2800 + bits), attr)
+
+
+def _A(name, *mods):
+    """theme.A() that survives being called before curses.initscr()
+    (e.g. unit tests, early boot): falls back to modifiers only."""
+    try:
+        return T.A(name) | _or_all(mods)
+    except curses.error:
+        return _or_all(mods) if mods else 0
+
+
+def _or_all(mods):
+    m = 0
+    for x in mods:
+        m |= x
+    return m
+
+
+# ── 1. boot sequence ─────────────────────────────────────────────────────
+
+BOOT_SECONDS = 1.8
+
+
+def boot_progress(t0, duration=BOOT_SECONDS):
+    """Convenience: normalized progress for boot_overlay. Pure math.
+
+    Example:
+        p = fx.boot_progress(t0)          # 0.0 .. 1.0, clamped
+        if p < 1.0:
+            ...draw boot_overlay...
+    """
+    return max(0.0, min(1.0, (time.monotonic() - t0) / duration))
+
+
+def boot_overlay(stdscr, progress):
+    """Full-screen power-on: expanding double rings + filling bottom bar +
+    left-to-right reveal of 'STARLIGHT ENGINE ONLINE'.
+
+    Call repeatedly with rising progress (0..1) from the caller's loop;
+    draws the whole sequence statelessly — no internal state, safe at any
+    progress value, no-op below 4 cells. Caller erases + refreshes.
+
+    Example:
+        t0 = time.monotonic()
+        while (p := fx.boot_progress(t0)) < 1.0:
+            stdscr.erase()
+            fx.boot_overlay(stdscr, p)
+            stdscr.refresh()
+            time.sleep(0.03)           # caller drives fps
+    """
+    maxy, maxx = stdscr.getmaxyx()
+    if maxy < 4 or maxx < 4:
+        return
+    p = max(0.0, min(1.0, progress))
+    if p <= 0.0:
+        return
+
+    prim = _A("primary") | curses.A_BOLD
+    dim = _A("chrome") | curses.A_DIM
+    bright = _A("bright") | curses.A_BOLD
+    muted = _A("muted") | curses.A_DIM
+
+    # ── expanding double rings (upper region, above text/bar) ────────────
+    top, bottom = 2, maxy - 5
+    rows_r, cols_r = bottom - top, maxx - 6
+    if rows_r >= 4 and cols_r >= 4:
+        x0, y0 = 3, top
+        pcx, pcy = cols_r, rows_r * 2          # grid center in sub-pixels
+        R = int(min(cols_r * 2, rows_r * 4) * 0.94)
+        ease = 1.0 - (1.0 - p) ** 3            # decelerating expansion
+
+        g_dim = BrailleGrid(stdscr, x0, y0, cols_r, rows_r)
+        # static target ring — the rings expand toward this
+        for i in range(96):
+            a = (i / 96) * 2 * math.pi
+            g_dim.set(int(pcx + math.cos(a) * R),
+                      int(pcy + math.sin(a) * R * 0.5))
+        g_dim.blit(dim)
+
+        g_hot = BrailleGrid(stdscr, x0, y0, cols_r, rows_r)
+        r1 = R * (0.10 + 0.90 * ease)          # outer ring, solid
+        for i in range(120):
+            a = (i / 120) * 2 * math.pi
+            g_hot.set(int(pcx + math.cos(a) * r1),
+                      int(pcy + math.sin(a) * r1 * 0.5))
+        r2 = r1 * 0.62                          # inner ring, dashed + rotating
+        ph = p * 2.4
+        for i in range(84):
+            if (i % 5) < 3:
+                a = (i / 84) * 2 * math.pi + ph
+                g_hot.set(int(pcx + math.cos(a) * r2),
+                          int(pcy + math.sin(a) * r2 * 0.5))
+        # core spark grows with progress
+        cr = R * 0.05 * (0.4 + ease)
+        for i in range(12):
+            a = (i / 12) * 2 * math.pi
+            g_hot.set(int(pcx + math.cos(a) * cr),
+                      int(pcy + math.sin(a) * cr * 0.5))
+        _blit_dense(g_hot, prim)
+
+    # ── title reveal ─────────────────────────────────────────────────────
+    title = "STARLIGHT ENGINE ONLINE"
+    ty = maxy - 5
+    if ty > 0:
+        tx = max(0, (maxx - len(title)) // 2)
+        shown = min(len(title), int(math.ceil(p * len(title))))
+        if shown:
+            _puts(stdscr, ty, tx, title[:shown],
+                  bright if shown == len(title) else prim)
+        if shown < len(title):
+            _put(stdscr, ty, tx + shown, T.GLYPH.get("block", "█"), dim)
+
+    # ── percent readout ──────────────────────────────────────────────────
+    py_ = maxy - 4
+    if py_ > ty:
+        pct = "%3d%%" % int(p * 100)
+        _puts(stdscr, py_, max(0, (maxx - len(pct)) // 2), pct, muted)
+
+    # ── filling bottom bar ───────────────────────────────────────────────
+    by = maxy - 2
+    m = min(8, maxx // 6)
+    w = maxx - 2 * m
+    if by > 0 and w >= 4:
+        _puts(stdscr, by, m, T.GLYPH.get("h", "─") * w, dim)
+        fill = int(p * w)
+        if fill:
+            _puts(stdscr, by, m, T.GLYPH.get("block", "█") * fill, prim)
+        if fill < w:
+            _put(stdscr, by, m + fill, T.GLYPH.get("half", "▌"), bright)
+
+
+# ── 2. hive floor ────────────────────────────────────────────────────────
+
+_GRID_STEP = 4  # dot every 4th cell, both axes → rows*cols/16 dots
+
+
+def grid_backdrop(stdscr, y0, x0, rows, cols, t, attr):
+    """Faint Ultron-hive floor: dim dots every 4 cells drifting slowly
+    down-right, checker-alternated between `attr` and attr|A_DIM for depth.
+
+    Cost is O(rows*cols/16) addch calls — safe to run full-screen at 20fps.
+
+    Example:
+        # behind the reactor, inside a panel's inner area
+        fx.grid_backdrop(stdscr, y + 1, x + 1, h - 2, w - 2,
+                         tt, self._a("chrome"))
+    """
+    if rows < 4 or cols < 4:
+        return
+    maxy, maxx = stdscr.getmaxyx()
+    step = _GRID_STEP
+    dx = int(t * 1.1) % step                 # cells/sec — slow crawl
+    dy = int(t * 0.7) % step
+    dot = T.GLYPH.get("dot", "·")
+    dim_attr = attr | curses.A_DIM
+    y_end = min(y0 + rows, maxy)
+    x_end = min(x0 + cols, maxx)
+    gy = 0
+    y = y0 + dy - step
+    while y < y_end:
+        gx = 0
+        x = x0 + dx - step
+        while x < x_end:
+            if y >= max(0, y0) and x >= max(0, x0):
+                a = attr if (gx + gy) & 1 else dim_attr
+                _put(stdscr, y, x, dot, a)
+            gx += 1
+            x += step
+        gy += 1
+        y += step
+
+
+# ── 3. CRT texture ───────────────────────────────────────────────────────
+
+def scanlines(stdscr, y0, x0, rows, cols, phase):
+    """CRT scanline shimmer: every 3rd row carries a single dim '·' at a
+    pseudo-random-but-stable column, drifting sideways as `phase` advances.
+    Deterministic — same inputs, same pixels; zero state.
+
+    Example:
+        fx.scanlines(stdscr, 0, 0, maxy, maxx, t * 2.0)   # subtle: *0.6
+    """
+    if rows < 4 or cols < 4:
+        return
+    maxy, maxx = stdscr.getmaxyx()
+    dot = T.GLYPH.get("dot", "·")
+    attr = _A("muted") | curses.A_DIM
+    step = int(phase)
+    y_end = min(y0 + rows, maxy)
+    for row in range(max(0, y0), y_end, 3):
+        base = _hash2(row, 0x5EED)
+        speed = 1 + (base % 3)                # rows crawl at different rates
+        x = x0 + (base // 7 + step * speed) % cols
+        if 0 <= x < maxx:
+            _put(stdscr, row, x, dot, attr)
+
+
+# ── 4. radar ─────────────────────────────────────────────────────────────
+
+_TRAIL_RAYS = 8       # fading lines behind the sweep
+_TRAIL_SPAN = 0.42    # radians covered by the whole trail
+
+
+def radar_sweep(stdscr, cx, cy, radius_cells, angle, attr, dim_attr):
+    """Braille radar: range rings + bright sweep ray at `angle` (radians)
+    + a trail of 8 progressively shorter dim rays behind it, plus a lit
+    center blip. `radius_cells` is the radius in terminal CELLS; the ring
+    is rendered via BrailleGrid at 2x4 sub-pixel resolution using the same
+    aspect handling as widgets.arc_reactor.
+
+    Example:
+        ang = (time.monotonic() * 1.6) % (2 * math.pi)
+        fx.radar_sweep(stdscr, cx, cy, 9, ang,
+                       self._a("primary", curses.A_BOLD),
+                       self._a("chrome"))
+    """
+    if radius_cells < 2:
+        return
+    cols = radius_cells + 2                  # bounding box, arc_reactor-style
+    rows = radius_cells // 2 + 2
+    if rows < 4 or cols < 4:
+        return
+    maxy, maxx = stdscr.getmaxyx()
+    x0, y0 = cx - cols // 2, cy - rows // 2
+    if x0 < 0 or y0 < 0 or x0 + cols >= maxx or y0 + rows >= maxy:
+        return
+
+    R = radius_cells * 2                     # radius in sub-pixels
+    pcx, pcy = cols, rows * 2                # grid center in sub-pixels
+
+    def ray(g, a, length, density=1.4):
+        n = max(2, int(length / density))
+        ca, sa = math.cos(a), math.sin(a) * 0.5
+        for i in range(n + 1):
+            f = i / n
+            g.set(int(pcx + ca * length * f), int(pcy + sa * length * f))
+
+    # dim layer: rings + trail
+    g_dim = BrailleGrid(stdscr, x0, y0, cols, rows)
+    for i in range(72):                      # outer range ring
+        a = (i / 72) * 2 * math.pi
+        g_dim.set(int(pcx + math.cos(a) * R),
+                  int(pcy + math.sin(a) * R * 0.5))
+    for i in range(44):                      # mid range ring
+        a = (i / 44) * 2 * math.pi
+        g_dim.set(int(pcx + math.cos(a) * R * 0.55),
+                  int(pcy + math.sin(a) * R * 0.55 * 0.5))
+    for k in range(1, _TRAIL_RAYS + 1):      # fading trail
+        ray(g_dim, angle - k * (_TRAIL_SPAN / _TRAIL_RAYS),
+            R * (1.0 - k * 0.105), density=1.1)
+    g_dim.blit(dim_attr)
+
+    # bright layer: sweep ray + center blip (dense blit preserves dim layer)
+    g_hot = BrailleGrid(stdscr, x0, y0, cols, rows)
+    ray(g_hot, angle, R, density=0.9)
+    g_hot.set(pcx, pcy)
+    g_hot.set(pcx - 1, pcy)
+    _blit_dense(g_hot, attr)
+
+
+# ── 5. glitch ────────────────────────────────────────────────────────────
+
+def glitch_burst(stdscr, maxy, maxx, seed):
+    """~150ms signal-loss jitter: 3-5 horizontal slices redrawn offset by
+    1-2 columns, filled with characters from GLYPH['tick'] in crit red.
+    Fully deterministic per `seed` — pass a new integer per burst (e.g.
+    ms-resolution clock or an incrementing counter); hold the same seed to
+    freeze the frame. No sleeps: show it for ~3 frames, then let the next
+    normal paint clear it.
+
+    Example:
+        # on entering ERROR stage / CRITICAL health
+        if stage == "ERROR" and self.animation != "off":
+            fx.glitch_burst(stdscr, maxy, maxx, self._glitch_seed)
+            self._glitch_seed += 1
+    """
+    if maxy < 4 or maxx < 4:
+        return
+    rng = random.Random((seed * 0x9E3779B1) & 0x7FFFFFFF)
+    crit = _A("crit")
+    hot = _A("bright") | curses.A_BOLD
+    variants = (crit, crit, crit | curses.A_REVERSE, hot)
+    ticks = T.GLYPH.get("tick", "▁▂▃▄▅▆▇█")
+
+    for _ in range(rng.randint(3, 5)):
+        y = rng.randrange(1, maxy - 1)
+        h = 1 if rng.random() < 0.7 else 2
+        w = rng.randint(max(4, maxx // 4), max(5, maxx // 2))
+        x = rng.randint(0, max(0, maxx - w - 1))
+        dx = rng.choice((-2, -1, 1, 2))
+        a = variants[rng.randrange(len(variants))]
+        for ry in range(y, min(y + h, maxy - 1)):
+            line = "".join(rng.choice(ticks) for _ in range(w))
+            _puts(stdscr, ry, x + dx, line, a)

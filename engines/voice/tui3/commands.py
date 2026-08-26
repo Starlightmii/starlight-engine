@@ -159,7 +159,57 @@ class Commands:
 
     def cmd_mouse(self, arg):
         self.app.mouse = not self.app.mouse
+        # v3.1: actually (de)activate terminal mouse reporting
+        if self.app.mouse:
+            self.app.mouse_h.enable(self.app.stdscr)
+        else:
+            self.app.mouse_h.disable()
         self.app.notify(f"mouse {'on' if self.app.mouse else 'off'}", "ok")
+
+    # ── macros + favorites (v3.1) ───────────────────────────────────────
+    def cmd_macro(self, arg):
+        a = self.app
+        parts = arg.split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub == "rec":
+            name = a.macros.start(rest or "macro")
+            a.notify(f"● recording '{name}' — run commands, /macro stop", "info")
+        elif sub == "stop":
+            name = a.macros.stop()
+            a.notify(f"macro saved → /macro run {name}" if name else "nothing recorded",
+                     "ok" if name else "warn")
+        elif sub == "run":
+            steps = a.macros.play(rest)
+            if not steps:
+                a.notify(f"unknown macro: {rest or '?'}", "warn")
+                return
+            for step in steps:
+                a.commands.handle(step)
+            a.notify(f"macro '{rest}' · {len(steps)} steps", "ok")
+        elif sub in ("list", "ls", ""):
+            store = a.macros.list()
+            lines = ["MACROS", ""]
+            if not store:
+                lines.append("  — none yet —  (/macro rec <name> to record)")
+            for n in sorted(store):
+                lines.append(f"  ▸ {n}  ({len(store[n])} steps)")
+            lines.append("")
+            lines.append("/macro run <name> · /macro rec <name> · /macro stop")
+            a.overlay_text = ("MACROS", lines)
+        else:
+            a.notify("usage: /macro [rec <name>|stop|run <name>|list]", "warn")
+
+    def cmd_fav(self, arg):
+        a = self.app
+        if not arg:
+            favs = a.recents.favs(16)
+            lines = ["FAVORITE COMMANDS", ""]
+            lines += [f"  ★ {c}" for c in favs] or ["  — none yet —  (/fav /some-cmd)"]
+            a.overlay_text = ("FAVORITES", lines)
+            return
+        now_fav = a.recents.toggle_fav(arg if arg.startswith("/") else "/" + arg)
+        a.notify(f"{'★ pinned' if now_fav else '☆ unpinned'}: {arg}", "ok")
 
     def cmd_theme(self, arg):
         self.app.notify("theme follows persona — use /persona", "info")
@@ -251,4 +301,8 @@ class Commands:
             ("copy last response", "SYSTEM", "/copy"),
             ("clear transcript", "SYSTEM", "/clear"),
             ("help", "SYSTEM", "/help"),
+            ("macro → record", "MACRO", "/macro rec "),
+            ("macro → stop recording", "MACRO", "/macro stop"),
+            ("macro → list", "MACRO", "/macro list"),
+            ("favorites → list", "MACRO", "/fav"),
         ]

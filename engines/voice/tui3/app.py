@@ -21,9 +21,11 @@ from datetime import datetime
 
 from . import theme as T
 from . import widgets as W
+from . import fx
 from .data import Poller
 from .commands import Commands
 from .panels import EventStream, LatencyTimeline, event_category, LEVEL_COLOR
+from .extras import MacroManager, Recents, ThinkingPanel, MouseHandler
 
 
 class App:
@@ -67,20 +69,61 @@ class App:
         self.log_search_mode = False   # typing into event search
         self.log_search_buf = ""
 
+        # v3.1: macros, recents, mouse, cinematic fx
+        self.macros = MacroManager()
+        self.recents = Recents()
+        self.mouse_h = MouseHandler(
+            on_click=self._on_mouse_click,
+            on_scroll_up=self._on_scroll_up,
+            on_scroll_down=self._on_scroll_down,
+        )
+        self.boot_t0 = time.monotonic()
+        self.panel_rects = {}          # key -> (y, x, w, h) for click-focus
+        self._glitch_until = 0.0       # monotonic ts while ERROR glitch runs
+        self._last_health = "NOMINAL"
+
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
-        curses.curs_set(0)
+        # nodelay BEFORE keypad/getch — a blocking first getch() can eat the
+        # terminal's post-reset input and leave termios in a state that makes
+        # wrapper's cleanup nocbreak() fail (observed under foot).
         self.stdscr.nodelay(True)
         self.stdscr.keypad(True)
+        curses.curs_set(0)
         T.init_colors(self.persona)
+        if self.mouse:
+            self.mouse_h.enable(self.stdscr)
         self.poller.start()
         try:
             while self.running:
-                self._handle_input()
-                self._draw()
+                # Per-frame guards: ANY draw/input error (odd geometry,
+                # resize races, terminfo quirks) must never kill the TUI.
+                try:
+                    self._handle_input()
+                except Exception:
+                    self._log_crash("input")
+                try:
+                    self._draw()
+                except Exception:
+                    self._log_crash("draw")
+                    try:
+                        self.stdscr.erase()
+                    except Exception:
+                        pass
                 time.sleep(0.05)  # ~20fps
         finally:
             self.poller.stop()
+
+    def _log_crash(self, where):
+        """Append tracebacks to ~/.hermes/starlight/tui3_crash.log; survive."""
+        import traceback
+        try:
+            os.makedirs(os.path.expanduser("~/.hermes/starlight"), exist_ok=True)
+            with open(os.path.expanduser("~/.hermes/starlight/tui3_crash.log"), "a") as f:
+                f.write(f"\n[{time.strftime('%m-%d %H:%M:%S')}] {where}\n")
+                f.write(traceback.format_exc())
+        except Exception:
+            pass
 
     # ── theming ─────────────────────────────────────────────────────────
     def apply_persona_theme(self, persona):
@@ -102,6 +145,9 @@ class App:
         if ch == -1:
             return
         if ch == curses.KEY_RESIZE:
+            return
+        if ch == getattr(curses, "KEY_MOUSE", -2) and self.mouse_h.enabled:
+            self.mouse_h.handle(ch)
             return
 
         # overlays capture keys first
@@ -193,7 +239,9 @@ class App:
 
     def _submit(self, text):
         if text.startswith("/"):
-            self.commands.handle(text)
+            self.recents.add(text)
+            if self.commands.handle(text):
+                self.macros.record(text)   # no-op unless recording
         else:
             self.send_chat(text)
 
@@ -244,7 +292,16 @@ class App:
             self.palette_sel = 0
 
     def _palette_filtered(self):
-        entries = self.commands.palette_entries()
+        entries = list(self.commands.palette_entries())
+        # v3.1: recents, favorites and macros float to the top of the palette
+        extra = []
+        for name, cmds in sorted(self.macros.list().items()):
+            extra.append((f"macro ▸ {name} ({len(cmds)} steps)", "MACRO", f"/macro run {name}"))
+        for c in self.recents.favs(8):
+            extra.append((c, "FAV", c))
+        for c in self.recents.recent(6):
+            extra.append((c, "RECENT", c))
+        entries = extra + entries
         q = self.palette_query.lower().strip()
         if not q:
             return entries
@@ -273,6 +330,22 @@ class App:
     def toggle_help(self):
         self.help_open = not self.help_open
 
+    # ── mouse callbacks (v3.1) ──────────────────────────────────────────
+    def _on_mouse_click(self, y, x):
+        for key, (py, px, pw, ph) in self.panel_rects.items():
+            if py <= y < py + ph and px <= x < px + pw:
+                self.set_focus(key)
+                return
+
+    def _on_scroll_up(self):
+        self.events.scroll += 1
+        self.events.follow = False
+
+    def _on_scroll_down(self):
+        self.events.scroll = max(0, self.events.scroll - 1)
+        if self.events.scroll == 0:
+            self.events.follow = True
+
     # ── notifications ───────────────────────────────────────────────────
     def notify(self, msg, level="info"):
         self.notifications.append((time.time(), msg, level))
@@ -288,10 +361,26 @@ class App:
             self.stdscr.refresh()
             return
 
+        # cinematic boot sequence (v3.1) — runs once, ~1.8s
+        if self.animation != "off":
+            p = fx.boot_progress(self.boot_t0)
+            if p < 1.0:
+                fx.boot_overlay(self.stdscr, p)
+                self.stdscr.refresh()
+                return
+
         snap = self.poller.get()
         stage = self.poller.stage()
         health = self.poller.health()
         t = time.time() - self.t0
+
+        # glitch trigger: entering ERROR stage or CRITICAL health
+        now_m = time.monotonic()
+        if (stage == "ERROR" or health == "CRITICAL") and self.animation != "off":
+            if stage != self._last_stage or health != self._last_health:
+                self._glitch_until = now_m + 0.6
+        self._last_stage = stage
+        self._last_health = health
 
         self._draw_topbar(maxx, stage, health)
 
@@ -303,6 +392,10 @@ class App:
         self._draw_input(maxy, maxx)
         self._draw_keybar(maxy, maxx)
         self._draw_notifications(maxy, maxx)
+
+        # ambient fx layers (v3.1) — faint, behind overlays
+        if self.animation == "full":
+            fx.scanlines(self.stdscr, 0, 0, maxy, maxx, t * 2.0)
 
         # overlays on top
         if self.palette_open:
@@ -317,6 +410,10 @@ class App:
             if int(t * 2) % 2 == 0:
                 self._flash_border(maxy, maxx)
 
+        # glitch burst while the window is live (v3.1)
+        if now_m < self._glitch_until:
+            fx.glitch_burst(self.stdscr, maxy, maxx, int(now_m * 1000))
+
         self.stdscr.refresh()
 
     def _draw_topbar(self, maxx, stage, health):
@@ -328,6 +425,10 @@ class App:
         W.text(self.stdscr, 0, 20, f"· {self.persona}", self._a("muted"))
         W.text(self.stdscr, 0, 20 + len(self.persona) + 4, f"{glyph} {label}",
                self._a(color, curses.A_BOLD))
+        # macro recording badge (v3.1)
+        if self.macros.recording:
+            W.text(self.stdscr, 0, maxx // 2 - 3, "● REC",
+                   self._a("crit", curses.A_BOLD))
         # right side: health + clock
         right = f"{hlabel} · {clock} "
         W.text(self.stdscr, 0, max(0, maxx - len(right) - 1), right, self._a(hcolor))
@@ -359,7 +460,13 @@ class App:
             tl_w = int(maxx * 0.55)
             self.timeline.draw(self.stdscr, ty, 0, tl_w, bottom_h,
                                self.poller, snap.get("perf") or {}, self._a)
-            self._draw_convo_strip(ty, tl_w, maxx - tl_w, bottom_h, snap)
+            # v3.1: reasoning stream takes the corner when the model thinks
+            thinking = snap.get("thinking") or {}
+            if thinking.get("active") or thinking.get("text") or thinking.get("last_text"):
+                ThinkingPanel.draw(self.stdscr, ty, tl_w, maxx - tl_w, bottom_h,
+                                   thinking, self._a)
+            else:
+                self._draw_convo_strip(ty, tl_w, maxx - tl_w, bottom_h, snap)
             return
 
         # column split: voice | reactor | perf
@@ -389,6 +496,7 @@ class App:
         tattr = self._a("primary", curses.A_BOLD) if focused else self._a("muted")
         if not self.borderless:
             W.frame(self.stdscr, x, y, w, h, title, attr, tattr)
+        self.panel_rects[key] = (y, x, w, h)   # click-focus map (v3.1)
         return y + 1, x + 2, w - 4, h - 2
 
     # ── VOICE panel ─────────────────────────────────────────────────────
@@ -456,8 +564,21 @@ class App:
         if anim == "subtle":
             tt = t * 0.3
 
+        # hive-floor backdrop behind the reactor (v3.1, full anim only)
+        if anim == "full" and not self.borderless:
+            fx.grid_backdrop(self.stdscr, y + 1, x + 1, h - 2, w - 2, tt,
+                             self._a("chrome"))
+
         W.arc_reactor(self.stdscr, cx, cy - 1, radius, tt, energy, stage,
                       self._a("primary", curses.A_BOLD), self._a("chrome"))
+
+        # radar sweep while listening / tool-running (v3.1)
+        if stage in ("LISTENING", "TOOL") and anim != "off":
+            import math
+            ang = math.sin(tt * 1.3) * math.pi
+            rr = max(4, min(w // 4, h // 3))
+            fx.radar_sweep(self.stdscr, x + w - rr - 3, y + rr + 2, rr, ang,
+                           self._a("primary", curses.A_BOLD), self._a("chrome"))
 
         # stage label under reactor
         label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
@@ -695,6 +816,7 @@ class App:
             "  /filter /logsearch /doctor /summary /snapshot /baseline",
             "  /health /core <persona> /density /contrast /borderless",
             "  /copy /export /bugreport /clear /help",
+            "  /macro rec|stop|run|list · /fav <cmd> · /mouse",
             "",
             "press ? / q / Esc to close",
         ]
@@ -807,6 +929,13 @@ def main():
         curses.wrapper(_app)
     except KeyboardInterrupt:
         pass
+    except curses.error as e:
+        # Don't let a teardown quirk (e.g. nocbreak() under some foot/terminfo
+        # combinations) mask the fact that the session ran fine.
+        if os.environ.get("TUI3_DEBUG"):
+            raise
+        import sys
+        print(f"(ui exited: {e})", file=sys.stderr)
 
 
 if __name__ == "__main__":
