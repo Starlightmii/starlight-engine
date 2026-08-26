@@ -413,6 +413,16 @@ class Commands:
             M.apply_mode(self.app, name)
             self.app.notify(f"◈ {name} — {M.mode_line(name)}", "ok")
 
+    def cmd_calm(self, arg):
+        """v3.26 (wave-3 #8): calm mode — reduced motion + high contrast +
+        a permanent text status line. One toggle for late-night / bright-day.
+        """
+        on = not self.app.calm_mode
+        self.app._apply_calm(on)
+        self.app.notify(
+            "calm mode on — motion frozen, contrast up" if on
+            else "calm mode off — motion restored", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -522,5 +532,6 @@ class Commands:
             ("debrief → mission report", "UI", "/debrief"),
             ("threats → process board", "UI", "/threats"),
             ("mode → cycle mission modes", "UI", "/mode [reactor|ops|comms|zen]"),
+            ("calm → accessibility mode", "UI", "/calm"),
             ("replay boot sequence", "UI", "/boot"),
         ]

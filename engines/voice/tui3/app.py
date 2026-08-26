@@ -165,6 +165,12 @@ class App:
                 M.apply_mode(self, self.mode)
             except Exception:
                 pass
+        # v3.26 (wave-3 #8): calm mode — accessibility bundle. Reduced
+        # motion (freeze animation, keep color) + high contrast + a
+        # permanent text status line. Applied last so it wins.
+        self.calm_mode = self._settings.get("calm_mode", False)
+        if self.calm_mode:
+            self._apply_calm(True)
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -541,6 +547,7 @@ class App:
             "notify_enabled": self.attention.enabled,
             "notify_when": self.attention.when,
             "mode": self.mode,
+            "calm_mode": self.calm_mode,
         })
         S.save(self._settings)
 
@@ -601,6 +608,33 @@ class App:
             self.attention.notify("Starlight", "focus break — stretch")
         # phase completions also ping the desktop when unfocused
         self.attention.notify("Starlight", f"focus: {state}")
+
+    # ── v3.26: calm mode (accessibility) ────────────────────────────────
+    def _apply_calm(self, on):
+        """Apply or lift the calm-mode accessibility bundle.
+
+        Reduced motion: freeze all animation (state stays readable via
+        color + text). High contrast: remap muted/chrome to full text.
+        A permanent text status line mirrors the voice lifecycle so every
+        animated state has a text-readable twin.
+        """
+        self.calm_mode = bool(on)
+        if on:
+            self._pre_calm_animation = getattr(self, "_pre_calm_animation", self.animation)
+            self.animation = "off"          # freeze motion, keep color
+            self.high_contrast = True
+            self.enable_starfield = False   # no drifting backdrop
+            self.enable_aurora = False
+        else:
+            self.animation = getattr(self, "_pre_calm_animation", "full")
+            self.high_contrast = self._settings.get("high_contrast", False)
+
+    def _draw_status_line(self, maxx, stage):
+        """v3.26: permanent text status line (calm mode). Mirrors the
+        voice lifecycle as plain text so state is readable without motion."""
+        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        txt = f" status: {label.lower()} "
+        W.text(self.stdscr, 1, 1, txt, self._a(color, curses.A_BOLD))
 
     # ── drawing ─────────────────────────────────────────────────────────
     def _draw(self):
@@ -707,6 +741,10 @@ class App:
             self.attention.notify("Starlight ⚠", f"{stage} · {health}")
 
         self._draw_topbar(maxx, stage, health)
+
+        # v3.26: calm mode draws a permanent text status line under the bar
+        if self.calm_mode:
+            self._draw_status_line(maxx, stage)
 
         # v3.18: replay theater takes over the whole screen while active
         if self.replay is not None:

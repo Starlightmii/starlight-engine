@@ -33,6 +33,7 @@ DEFAULTS = {
     "notify_enabled": True,
     "notify_when": "unfocused",
     "mode": "",
+    "calm_mode": False,
 }
 
 _VALID = {
