@@ -85,7 +85,14 @@ class WakeWordDetector:
                 )
 
                 for name, path in available.items():
-                    sess = ort.InferenceSession(path, providers=['CPUExecutionProvider'])
+                    # Cap threads: default (0=auto) spawns up to cpu_count (12)
+                    # per inference. Wake model is tiny + runs every 80ms, so a
+                    # 12-thread pool per call pegs CPU (~630% observed). 2 threads
+                    # is plenty for this model and keeps the loop cool.
+                    so = ort.SessionOptions()
+                    so.intra_op_num_threads = 2
+                    so.inter_op_num_threads = 1
+                    sess = ort.InferenceSession(path, sess_options=so, providers=['CPUExecutionProvider'])
                     self._onnx_sessions[name] = sess
                     self.models[name] = {"persona": name, "last_score": 0.0}
                     self.last_scores[name] = 0.0
