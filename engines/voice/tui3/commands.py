@@ -423,6 +423,13 @@ class Commands:
             "calm mode on — motion frozen, contrast up" if on
             else "calm mode off — motion restored", "ok")
 
+    def cmd_commentary(self, arg):
+        """v3.27 (wave-3 persona A): toggle the suit's in-character commentary."""
+        c = self.app.commentary
+        c.muted = not c.muted
+        self.app.notify(
+            "commentary muted" if c.muted else "commentary on — she'll talk", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -533,5 +540,6 @@ class Commands:
             ("threats → process board", "UI", "/threats"),
             ("mode → cycle mission modes", "UI", "/mode [reactor|ops|comms|zen]"),
             ("calm → accessibility mode", "UI", "/calm"),
+            ("commentary → toggle suit quips", "UI", "/commentary"),
             ("replay boot sequence", "UI", "/boot"),
         ]

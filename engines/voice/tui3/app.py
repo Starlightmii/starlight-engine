@@ -34,6 +34,7 @@ from .briefing import Briefing
 from .report import MissionReport
 from .threats import ThreatBoard
 from . import modes as M
+from .commentary import Commentary
 
 
 class App:
@@ -171,6 +172,12 @@ class App:
         self.calm_mode = self._settings.get("calm_mode", False)
         if self.calm_mode:
             self._apply_calm(True)
+        # v3.27 (wave-3 persona A): telemetry-driven dual commentary —
+        # the suit comments on what you actually do, in character.
+        self.commentary = Commentary(persona=self.persona)
+        self.commentary.muted = not self._settings.get("commentary", True)
+        self._last_gpu_util = 0.0
+        self._wake_prev_stage = None
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -548,6 +555,7 @@ class App:
             "notify_when": self.attention.when,
             "mode": self.mode,
             "calm_mode": self.calm_mode,
+            "commentary": not self.commentary.muted,
         })
         S.save(self._settings)
 
@@ -608,6 +616,26 @@ class App:
             self.attention.notify("Starlight", "focus break — stretch")
         # phase completions also ping the desktop when unfocused
         self.attention.notify("Starlight", f"focus: {state}")
+        # v3.27: commentary reacts to a completed focus protocol
+        if key == "break" and state in ("break", "long_break"):
+            self._speak_commentary("focus_done")
+
+    # ── v3.27: telemetry-driven commentary ──────────────────────────────
+    def _speak_commentary(self, trigger):
+        """Maybe speak an in-character commentary line for a real event.
+
+        Gated by per-trigger cooldown + mute inside Commentary. Lines go
+        to the transcript (and recorder) as assistant speech, so they read
+        as the persona talking — never as noise.
+        """
+        try:
+            self.commentary.set_persona(self.persona)
+            line = self.commentary.comment(trigger)
+            if line:
+                self.transcript.append(("assistant", line, time.time()))
+                self.recorder.record("assistant", line)
+        except Exception:
+            pass
 
     # ── v3.26: calm mode (accessibility) ────────────────────────────────
     def _apply_calm(self, on):
@@ -735,10 +763,31 @@ class App:
                 # v3.20: a voice turn finished — ping the desktop if the
                 # window is unfocused (debounced inside the bridge)
                 self.attention.notify("Starlight", "turn complete")
+                # v3.27: commentary reacts to a completed turn
+                self._speak_commentary("turn_complete")
 
         # v3.20: error / critical health → desktop attention
         if stage == "ERROR" or health == "CRITICAL":
             self.attention.notify("Starlight ⚠", f"{stage} · {health}")
+            # v3.27: commentary reacts to errors (cooldown-gated)
+            self._speak_commentary("error")
+
+        # v3.27: wake-word commentary — no discrete wake flag over HTTP,
+        # so we key on the stage transition INTO LISTENING (which follows a
+        # wake). Cooldown-gated inside Commentary.
+        if stage == "LISTENING" and self._wake_prev_stage not in (None, "LISTENING"):
+            self._speak_commentary("wake")
+        self._wake_prev_stage = stage
+        # GPU util comes from the Poller's direct nvidia-smi read (v3.3)
+        gpu = snap.get("gpu") or {}
+        util = gpu.get("util_pct", 0)
+        try:
+            util = float(util)
+        except Exception:
+            util = 0.0
+        if util >= 90 and self._last_gpu_util < 90:
+            self._speak_commentary("gpu_spike")
+        self._last_gpu_util = util
 
         self._draw_topbar(maxx, stage, health)
 
@@ -1379,6 +1428,8 @@ class App:
             if self._threat_confirm:
                 ok, msg = self.threats.kill_selected()
                 self.notify(msg, "ok" if ok else "warn")
+                if ok:
+                    self._speak_commentary("killed_proc")   # v3.27
                 self._threat_confirm = False
                 self.threats._last = 0.0
                 self.threats.maybe_refresh()

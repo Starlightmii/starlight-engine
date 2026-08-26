@@ -34,6 +34,7 @@ DEFAULTS = {
     "notify_when": "unfocused",
     "mode": "",
     "calm_mode": False,
+    "commentary": True,
 }
 
 _VALID = {
