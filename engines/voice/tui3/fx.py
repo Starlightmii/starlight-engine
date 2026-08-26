@@ -659,6 +659,8 @@ class Starfield:
         self._h = 0
         self._t = 0.0
         self.meteors = []          # active shooting stars
+        self.constellations = []   # active star-links (v4.4)
+        self._const_cd = 0.0       # cooldown before next link forms
 
     def _seed(self, w, h):
         self._w, self._h = w, h
@@ -740,6 +742,57 @@ class Starfield:
                 if 0 <= tx - x0 < w and 0 <= ty - y0 < h and fade > k * 0.18:
                     _puts(stdscr, ty, tx, "·", mid if k < 3 else far)
         self.meteors = alive
+        # v4.4: constellation links — occasionally two nearby stars connect
+        # with a faint dotted line that forms, holds, then fades (~3s).
+        # Dreamy, rare (one at a time), and only between near/mid stars.
+        self._const_cd -= dt
+        if self._const_cd <= 0 and not self.constellations and len(self.stars) > 8:
+            self._const_cd = self._rng.uniform(6.0, 12.0)
+            # pick two stars within ~14 cells of each other
+            cands = [s for s in self.stars if s[2] < 2.4]
+            if len(cands) >= 2:
+                a = self._rng.choice(cands)
+                best, bestd = None, 1e9
+                for b in cands:
+                    if b is a:
+                        continue
+                    d = abs(a[0] - b[0]) + abs(a[1] - b[1])
+                    if 4.0 < d < 14.0 and d < bestd:
+                        best, bestd = b, d
+                if best is not None:
+                    self.constellations.append({
+                        "a": a, "b": best, "age": 0.0,
+                        "life": self._rng.uniform(2.5, 3.5),
+                    })
+        alive_c = []
+        for c in self.constellations:
+            c["age"] += dt
+            if c["age"] >= c["life"]:
+                continue
+            a, b = c["a"], c["b"]
+            # envelope: fade in 20%, hold, fade out 30%
+            p = c["age"] / c["life"]
+            if p < 0.2:
+                vis = p / 0.2
+            elif p > 0.7:
+                vis = (1.0 - p) / 0.3
+            else:
+                vis = 1.0
+            # dotted line between the two stars (Bresenham-ish sampling)
+            steps = int(max(abs(a[0] - b[0]), abs(a[1] - b[1])) * 1.5) + 1
+            drawn = 0
+            for i in range(1, steps):
+                if drawn >= 12:                    # keep it sparse
+                    break
+                fx_ = a[0] + (b[0] - a[0]) * i / steps
+                fy_ = a[1] + (b[1] - a[1]) * i / steps
+                if i % 2 == 0:                     # dotted, not solid
+                    continue
+                if vis > 0.5:
+                    _puts(stdscr, y0 + int(fy_), x0 + int(fx_), "·", far)
+                    drawn += 1
+            alive_c.append(c)
+        self.constellations = alive_c
 
 
 # ── 10. aurora wash (v3.16, wave-2 #6) ───────────────────────────────────
