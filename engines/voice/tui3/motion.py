@@ -41,6 +41,7 @@ class VoiceMeter:
         self.release = release    # fraction of gap closed per tick (down)
         self.level = 0.0          # smoothed energy 0..1
         self.bloom = 0.0          # smoothed speech presence 0..1
+        self.peak = 0.0           # v3.10: peak-hold marker (slow fall)
         self._last = time.monotonic()
 
     def update(self, rms, speaking=False):
@@ -58,6 +59,11 @@ class VoiceMeter:
         bt = 1.0 if speaking else 0.0
         bk = 1.0 - (1.0 - (0.25 if speaking else 0.08)) ** (dt * 60.0)
         self.bloom += (bt - self.bloom) * bk
+        # v3.10: peak-hold — snaps up with level, falls ~0.25/s
+        if self.level > self.peak:
+            self.peak = self.level
+        else:
+            self.peak = max(self.level, self.peak - 0.25 * dt)
         return self.level
 
 

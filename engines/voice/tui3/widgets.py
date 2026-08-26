@@ -186,6 +186,35 @@ def hbar(win, x, y, width, pct, attr=0, dim_attr=0, label=""):
         pass
 
 
+def vu_meter(win, x, y, width, level, peak, attrs, dim_attr=0):
+    """Studio LED VU meter (v3.10). Segmented bar with green→amber→red
+    zones and a peak-hold marker. attrs = (green, amber, red) curses attrs.
+    level/peak are 0..1. Reads like a hardware console meter, not a bar."""
+    level = max(0.0, min(1.0, level))
+    peak = max(0.0, min(1.0, peak))
+    segs = max(4, width)
+    lit = int(segs * level)
+    peak_idx = int(segs * peak)
+    green, amber, red = attrs
+    # zone boundaries (fractions of full scale)
+    amber_at = int(segs * 0.70)
+    red_at = int(segs * 0.88)
+    buf = []
+    for i in range(segs):
+        if i < lit:
+            attr = green if i < amber_at else (amber if i < red_at else red)
+            buf.append(("█", attr))
+        elif i == peak_idx and peak > level + 0.02:
+            buf.append(("▏", red if i >= red_at else amber))  # peak-hold tick
+        else:
+            buf.append(("·", dim_attr))
+    for i, (ch, attr) in enumerate(buf):
+        try:
+            win.addch(y, x + i, ch, attr)
+        except Exception:
+            pass
+
+
 def radial_gauge(win, cx, cy, radius, pct, t=0.0, attr=0, dim_attr=0):
     """Small arc gauge (for GPU/RAM/VRAM) drawn in braille."""
     cols = radius // 2 + 2

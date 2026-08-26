@@ -634,11 +634,13 @@ class App:
         W.braille_wave(self.stdscr, ix, iy + 1, max(4, iw), 3,
                        self.poller.rms_hist, t, self._a("primary"))
 
-        # mic level bar
+        # mic level — v3.10: studio LED VU meter (smoothed + peak-hold)
         rms = cap.get("rms", 0.0)
         W.text(self.stdscr, iy + 5, ix, "MIC", self._a("muted"))
-        W.hbar(self.stdscr, ix + 5, iy + 5, max(4, iw - 12), min(1.0, rms),
-               self._a("primary"), self._a("chrome"))
+        W.vu_meter(self.stdscr, ix + 5, iy + 5, max(4, iw - 12),
+                   self.voice_meter.level, self.voice_meter.peak,
+                   (self._a("ok"), self._a("warn"), self._a("crit")),
+                   self._a("chrome"))
         W.text(self.stdscr, iy + 5, ix + iw - 5, f"{rms:.2f}", self._a("text"))
 
         # VAD
