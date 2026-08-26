@@ -710,7 +710,7 @@ class App:
     def _draw_status_line(self, maxx, stage):
         """v3.26: permanent text status line (calm mode). Mirrors the
         voice lifecycle as plain text so state is readable without motion."""
-        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        label, color, glyph = T.stage_style(stage, self.persona)
         txt = f" status: {label.lower()} "
         W.text(self.stdscr, 1, 1, txt, self._a(color, curses.A_BOLD))
 
@@ -917,7 +917,7 @@ class App:
         return "🌑🌒🌓🌔🌕🌖🌗🌘"[idx]
 
     def _draw_topbar(self, maxx, stage, health):
-        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        label, color, glyph = T.stage_style(stage, self.persona)
         hlabel, hcolor = T.HEALTH_STYLE.get(health, T.HEALTH_STYLE["NOMINAL"])
         clock = datetime.now().strftime("%H:%M:%S")
 
@@ -1170,7 +1170,7 @@ class App:
                    self._a("warn" if is_break else "primary", curses.A_BOLD))
 
         # stage label under reactor
-        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        label, color, glyph = T.stage_style(stage, self.persona)
         W.text(self.stdscr, y + h - 3, cx - len(label) // 2, f"{glyph} {label}",
                self._a(color, curses.A_BOLD))
 
@@ -1627,7 +1627,7 @@ class App:
             W.shockwave_ring(self.stdscr, cx, cy, sp,
                              int(min(maxx, maxy * 2) * 0.5) * 1.15,
                              self._a("primary", fade))
-        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        label, color, glyph = T.stage_style(stage, self.persona)
         W.text(self.stdscr, cy + 4, cx - len(label) // 2, f"{glyph} {label}",
                self._a(color, curses.A_BOLD))
 
@@ -1637,7 +1637,7 @@ class App:
         Everything else is hidden — for a tiny foot window or tmux slit."""
         perf = snap.get("perf") or {}
         gpu = snap.get("gpu") or {}
-        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        label, color, glyph = T.stage_style(stage, self.persona)
         lat = perf.get("avg_total_ms", 0)
         util = int(gpu.get("util_pct", 0))
         clock = datetime.now().strftime("%H:%M:%S")

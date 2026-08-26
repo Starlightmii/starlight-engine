@@ -209,6 +209,39 @@ STAGE_STYLE = {
     "ERROR":     ("ERROR",     "crit",    "✕"),
 }
 
+# v4.3 (wave-4 #4): persona stage glyphs — the emotional states get a
+# cuter, in-character mark while TOOL/ERROR stay functional. moonlight is
+# a calm crescent spirit; zero_two is a magenta imp with heart eyes.
+PERSONA_STAGE_GLYPHS = {
+    "moonlight": {
+        "IDLE":      "☾",
+        "LISTENING": "✧",
+        "THINKING":  "✦",
+        "SPEAKING":  "♪",
+        "TOOL":      "⚙",
+        "ERROR":     "✕",
+    },
+    "zero_two": {
+        "IDLE":      "♡",
+        "LISTENING": "♥",
+        "THINKING":  "✧",
+        "SPEAKING":  "♪",
+        "TOOL":      "⚙",
+        "ERROR":     "✕",
+    },
+}
+
+
+def stage_style(stage, persona="moonlight"):
+    """v4.3: (label, color, glyph) for a stage, with the persona's cuter
+    glyph swapped in. Falls back to the neutral STAGE_STYLE glyph when the
+    persona has no override. Never raises."""
+    label, color, glyph = STAGE_STYLE.get(stage, STAGE_STYLE["IDLE"])
+    pg = (PERSONA_STAGE_GLYPHS.get(persona) or {}).get(stage)
+    if pg:
+        glyph = pg
+    return label, color, glyph
+
 HEALTH_STYLE = {
     "NOMINAL": ("NOMINAL", "ok"),
     "DEGRADED": ("DEGRADED", "warn"),
