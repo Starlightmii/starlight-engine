@@ -110,6 +110,7 @@ class App:
         self._tw_cps = 90.0            # chars per second
         # v3.11 (wave-2): keystroke ripples + Konami "Protocol 02" egg
         self._ripples = []             # (x, y, t0) expanding input ripples
+        self._sparkles = []            # (x, y, t0, drift) typing sparkle trail (v4.2)
         self._konami_buf = []          # recent arrow/letter keys for Konami detect
         self._konami_until = 0.0       # monotonic ts while Protocol 02 hijack runs
         self._toast_springs = {}       # v3.3: slide-in springs per toast
@@ -359,6 +360,7 @@ class App:
             # v3.11: every keystroke drops a ripple at the input cursor
             if self.input_mode and self.animation != "off":
                 self._spawn_ripple()
+                self._spawn_sparkle()   # v4.2: sparkle trail
             return
 
         # global keys
@@ -898,6 +900,7 @@ class App:
         # v3.11 (wave-2): keystroke ripples + Konami Protocol 02 hijack
         if self.animation != "off":
             self._draw_ripples(maxy, maxx)
+            self._draw_sparkles(maxy, maxx)   # v4.2: typing sparkle trail
         if now_m < self._konami_until:
             self._draw_konami(maxy, maxx)
 
@@ -1333,6 +1336,44 @@ class App:
                 self._ripples.pop(0)
         except Exception:
             pass
+
+    def _spawn_sparkle(self):
+        """v4.2: drop a sparkle at the input cursor that drifts up and
+        fades — typing leaves a little trail of stardust. Persona-tinted
+        via the primary color; glyph alternates ✧/✦/· for variety."""
+        try:
+            import random
+            maxy, maxx = self.stdscr.getmaxyx()
+            y = maxy - 2
+            x = min(maxx - 1, 2 + len(self.input_buf))
+            glyph = random.choice(("✧", "✦", "·"))
+            drift = random.uniform(-0.6, 0.6)     # slight sideways wander
+            self._sparkles.append([x, y, time.monotonic(), drift, glyph])
+            if len(self._sparkles) > 14:
+                self._sparkles.pop(0)
+        except Exception:
+            pass
+
+    def _draw_sparkles(self, maxy, maxx):
+        """v4.2: render the typing sparkle trail; drop expired."""
+        now = time.monotonic()
+        alive = []
+        for sp in self._sparkles:
+            x, y, t0, drift, glyph = sp
+            age = now - t0
+            if age > 0.8:
+                continue
+            alive.append(sp)
+            rise = age * 3.0                       # drift upward
+            px = int(x + drift * age * 4.0)
+            py = int(y - rise)
+            if 0 <= px < maxx and 0 <= py < maxy:
+                fade = curses.A_DIM if age > 0.4 else curses.A_BOLD
+                try:
+                    self.stdscr.addstr(py, px, glyph, self._a("primary", fade))
+                except Exception:
+                    pass
+        self._sparkles = alive
 
     def _draw_ripples(self, maxy, maxx):
         """Render live ripples as expanding dim rings; drop expired."""
