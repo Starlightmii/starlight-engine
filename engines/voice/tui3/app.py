@@ -95,17 +95,24 @@ class App:
         self._tw_text = None           # response currently being revealed
         self._tw_t0 = 0.0              # monotonic start of reveal
         self._tw_cps = 90.0            # chars per second
+        # v3.11 (wave-2): keystroke ripples + Konami "Protocol 02" egg
+        self._ripples = []             # (x, y, t0) expanding input ripples
+        self._konami_buf = []          # recent arrow/letter keys for Konami detect
+        self._konami_until = 0.0       # monotonic ts while Protocol 02 hijack runs
         self._toast_springs = {}       # v3.3: slide-in springs per toast
         self._gpu_spring = motion.Spring(0.0)   # v3.3: GPU needle physics
         self._lat_spring = motion.Spring(0.0)   # v3.3: hero latency digits
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
-        # nodelay BEFORE keypad/getch — a blocking first getch() can eat the
-        # terminal's post-reset input and leave termios in a state that makes
-        # wrapper's cleanup nocbreak() fail (observed under foot).
-        self.stdscr.nodelay(True)
+        # v3.11 fix: use timeout() instead of nodelay(). nodelay returns ESC
+        # immediately without waiting for the rest of an escape sequence, so
+        # arrow keys never assemble into KEY_UP/DOWN/LEFT/RIGHT (they arrive
+        # as raw 27,91,65). timeout(50) blocks up to 50ms — long enough for
+        # curses to assemble multi-byte sequences, short enough to stay
+        # non-blocking — and also paces the loop, replacing the sleep below.
         self.stdscr.keypad(True)
+        self.stdscr.timeout(50)
         curses.curs_set(0)
         T.init_colors(self.persona)
         if self.mouse:
@@ -127,7 +134,7 @@ class App:
                         self.stdscr.erase()
                     except Exception:
                         pass
-                time.sleep(0.05)  # ~20fps
+                # getch timeout(50) paces the loop at ~20fps; no extra sleep
         finally:
             self.poller.stop()
 
@@ -168,6 +175,10 @@ class App:
             self.mouse_h.handle(ch)
             return
 
+        # v3.11: track the Konami code on EVERY key, any mode
+        if self._konami_track(ch):
+            return
+
         # overlays capture keys first
         if self.palette_open:
             self._palette_key(ch)
@@ -183,6 +194,9 @@ class App:
 
         if self.input_mode:
             self._input_key(ch)
+            # v3.11: every keystroke drops a ripple at the input cursor
+            if self.input_mode and self.animation != "off":
+                self._spawn_ripple()
             return
 
         # global keys
@@ -506,7 +520,23 @@ class App:
         if now_m < self._glitch_until:
             fx.glitch_burst(self.stdscr, maxy, maxx, int(now_m * 1000))
 
+        # v3.11 (wave-2): keystroke ripples + Konami Protocol 02 hijack
+        if self.animation != "off":
+            self._draw_ripples(maxy, maxx)
+        if now_m < self._konami_until:
+            self._draw_konami(maxy, maxx)
+
         self.stdscr.refresh()
+
+    def _moon_glyph(self):
+        """v3.11 (wave-2): real lunar phase glyph, pure stdlib math.
+        Synodic month from a known new-moon epoch; 8-phase glyph wheel."""
+        synodic = 29.53058867
+        epoch = datetime(2000, 1, 6, 18, 14)      # known new moon (UTC)
+        days = (datetime.utcnow() - epoch).total_seconds() / 86400.0
+        phase = (days % synodic) / synodic         # 0=new .. 0.5=full
+        idx = int((phase * 8) + 0.5) % 8
+        return "🌑🌒🌓🌔🌕🌖🌗🌘"[idx]
 
     def _draw_topbar(self, maxx, stage, health):
         label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
@@ -521,11 +551,11 @@ class App:
         if self.macros.recording:
             W.text(self.stdscr, 0, maxx // 2 - 3, "● REC",
                    self._a("crit", curses.A_BOLD))
-        # right side: health + uptime + clock (v3.2)
+        # right side: moon phase + health + uptime + clock (v3.2/v3.11)
         up = int(time.time() - self.t0)
         upstr = f"{up // 3600:d}:{(up % 3600) // 60:02d}:{up % 60:02d}" if up >= 3600 \
             else f"{up // 60:02d}:{up % 60:02d}"
-        right = f"{hlabel} · up {upstr} · {clock} "
+        right = f"{self._moon_glyph()} {hlabel} · up {upstr} · {clock} "
         W.text(self.stdscr, 0, max(0, maxx - len(right) - 1), right, self._a(hcolor))
 
     def _draw_main(self, maxy, maxx, snap, stage, health, t):
@@ -855,6 +885,84 @@ class App:
 
     def _mask(self, text):
         return "·" * min(len(text), 40)
+
+    # ── v3.11 (wave-2): keystroke ripples + Konami "Protocol 02" ────────
+    def _spawn_ripple(self):
+        """Drop an expanding ring at the input cursor position."""
+        try:
+            maxy, maxx = self.stdscr.getmaxyx()
+            y = maxy - 2
+            x = min(maxx - 1, 2 + len(self.input_buf))
+            self._ripples.append((x, y, time.monotonic()))
+            if len(self._ripples) > 8:
+                self._ripples.pop(0)
+        except Exception:
+            pass
+
+    def _draw_ripples(self, maxy, maxx):
+        """Render live ripples as expanding dim rings; drop expired."""
+        now = time.monotonic()
+        alive = []
+        for (x, y, t0) in self._ripples:
+            age = now - t0
+            if age > 0.6:
+                continue
+            alive.append((x, y, t0))
+            r = 1.0 + age * 6.0          # cells of radius
+            fade = curses.A_DIM if age > 0.3 else curses.A_BOLD
+            attr = self._a("primary", fade)
+            # draw a sparse diamond ring around (x, y)
+            for a in range(0, 360, 30):
+                import math
+                px = int(x + math.cos(math.radians(a)) * r)
+                py = int(y + math.sin(math.radians(a)) * r * 0.5)
+                if 0 <= px < maxx and 0 <= py < maxy:
+                    try:
+                        self.stdscr.addch(py, px, "·", attr)
+                    except Exception:
+                        pass
+        self._ripples = alive
+
+    _KONAMI = [curses.KEY_UP, curses.KEY_UP, curses.KEY_DOWN, curses.KEY_DOWN,
+               curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_LEFT, curses.KEY_RIGHT,
+               ord("b"), ord("a")]
+
+    def _konami_track(self, ch):
+        """Detect the Konami code; trigger Protocol 02 hijack."""
+        self._konami_buf.append(ch)
+        if len(self._konami_buf) > len(self._KONAMI):
+            self._konami_buf.pop(0)
+        if self._konami_buf == self._KONAMI:
+            self._konami_buf = []
+            self._konami_until = time.monotonic() + 4.0
+            # the trailing b/a may have opened input mode — clear it so the
+            # hijack doesn't leave stray "ba" in the buffer
+            self.input_mode = False
+            self.input_buf = ""
+            self.notify("nice try, darling ♥", "ok")
+
+    def _draw_konami(self, maxy, maxx):
+        """Protocol 02: magenta glyph rain hijack for ~4s."""
+        now = time.monotonic()
+        if now >= self._konami_until:
+            return
+        import random
+        attr = self._a("crit", curses.A_BOLD)
+        charset = "♥02★✦"
+        # a few falling columns
+        for col in range(0, maxx, 3):
+            seed = (col * 7919) % 97
+            speed = 4 + (seed % 5)
+            head = int((now * speed + seed) % (maxy + 6)) - 3
+            for trail in range(6):
+                yy = head - trail
+                if 0 <= yy < maxy:
+                    ch = random.choice(charset) if trail == 0 else "·"
+                    try:
+                        self.stdscr.addch(yy, col, ch,
+                                          attr if trail == 0 else self._a("crit"))
+                    except Exception:
+                        pass
 
     def _tw_reveal(self, text):
         """v3.9: typewriter reveal for the LIVE assistant response.
