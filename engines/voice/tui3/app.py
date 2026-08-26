@@ -28,17 +28,23 @@ from .commands import Commands
 from .panels import EventStream, LatencyTimeline, PhaseTracker, event_category, LEVEL_COLOR
 from .extras import (MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai,
                      SessionRecorder, SessionPlayer)
+from . import settings as S
 
 
 class App:
-    def __init__(self, stdscr, persona="moonlight"):
+    def __init__(self, stdscr, persona=None):
         self.stdscr = stdscr
+        # v3.19: load persisted settings. An explicit persona (env var or
+        # caller) overrides the saved one; otherwise the saved persona wins.
+        self._settings = S.load()
+        if persona is None:
+            persona = self._settings.get("persona", "moonlight")
         self.persona = persona
         self.poller = Poller(interval=0.4)
         self.commands = Commands(self)
 
         # ui state
-        self.layout = "default"
+        self.layout = self._settings.get("layout", "default")
         self.focus = None            # None = no panel focused (overview)
         self.focus_order = ["voice", "reactor", "perf", "transcript", "events", "phases"]
         self.palette_open = False
@@ -55,14 +61,14 @@ class App:
         self.transcript = []         # (role, text, ts)
         self._seen_events = set()
 
-        # prefs (v2 parity)
-        self.speak = True
-        self.privacy = False
-        self.animation = "full"
-        self.borderless = False
-        self.high_contrast = False
-        self.density = "normal"
-        self.mouse = False
+        # prefs (v2 parity) — v3.19: seeded from persisted settings
+        self.speak = self._settings.get("speak", True)
+        self.privacy = self._settings.get("privacy", False)
+        self.animation = self._settings.get("animation", "full")
+        self.borderless = self._settings.get("borderless", False)
+        self.high_contrast = self._settings.get("high_contrast", False)
+        self.density = self._settings.get("density", "normal")
+        self.mouse = self._settings.get("mouse", False)
 
         self.t0 = time.time()
         self.running = True
@@ -107,20 +113,20 @@ class App:
         self._last_key_t = time.monotonic()
         self._pipes = fx.CircuitPipes()
         self._screensaver_on = False
-        self.idle_screensaver = True   # /screensaver toggles
-        self.idle_after = 45.0         # seconds of no input → screensaver
+        self.idle_screensaver = self._settings.get("idle_screensaver", True)
+        self.idle_after = float(self._settings.get("idle_after", 45.0))
         # v3.13 (wave-2 #5): Lorenz attractor while thinking
         self._lorenz = fx.LorenzThought()
         self._lorenz_active = False
         # v3.14 (wave-2 #2): FFT spectrum feed (cava subprocess)
         self.spectrum = None
-        self.enable_spectrum = True    # /spectrum toggles
+        self.enable_spectrum = self._settings.get("enable_spectrum", True)
         # v3.15 (wave-2 #8): parallax starfield behind the glass
         self._starfield = fx.Starfield(n=60)
-        self.enable_starfield = True   # /starfield toggles
+        self.enable_starfield = self._settings.get("enable_starfield", True)
         # v3.16 (wave-2 #6): aurora wash — deepest backdrop layer
         self._aurora = fx.AuroraWash(coarse=4)
-        self.enable_aurora = True      # /aurora toggles
+        self.enable_aurora = self._settings.get("enable_aurora", True)
         # v3.17 (wave-2 #7): bonsai companion — grows one branch per turn
         self.bonsai = Bonsai()
         self._last_turn_count = None   # set on first snapshot (no catch-up)
@@ -169,6 +175,7 @@ class App:
                         pass
                 # getch timeout(50) paces the loop at ~20fps; no extra sleep
         finally:
+            self._save_settings()   # v3.19: persist prefs on exit
             self.poller.stop()
             if self.spectrum is not None:
                 try:
@@ -468,6 +475,27 @@ class App:
         self.notifications.append((time.time(), msg, level))
         if len(self.notifications) > 50:
             self.notifications.pop(0)
+
+    # ── v3.19: settings persistence ─────────────────────────────────────
+    def _save_settings(self):
+        """Persist current prefs so the HUD comes back as you left it."""
+        self._settings.update({
+            "persona": self.persona,
+            "layout": self.layout,
+            "animation": self.animation,
+            "borderless": self.borderless,
+            "high_contrast": self.high_contrast,
+            "density": self.density,
+            "mouse": self.mouse,
+            "speak": self.speak,
+            "privacy": self.privacy,
+            "enable_spectrum": self.enable_spectrum,
+            "enable_starfield": self.enable_starfield,
+            "enable_aurora": self.enable_aurora,
+            "idle_screensaver": self.idle_screensaver,
+            "idle_after": self.idle_after,
+        })
+        S.save(self._settings)
 
     # ── drawing ─────────────────────────────────────────────────────────
     def _draw(self):
@@ -1443,7 +1471,8 @@ class App:
 
 def main():
     """Entry: starlight ui (v3)."""
-    persona = os.environ.get("STARLIGHT_PERSONA", "moonlight")
+    # v3.19: env var overrides; otherwise the persisted persona is used
+    persona = os.environ.get("STARLIGHT_PERSONA") or None
 
     def _app(stdscr):
         App(stdscr, persona).run()

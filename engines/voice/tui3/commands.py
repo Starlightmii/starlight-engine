@@ -49,6 +49,13 @@ class Commands:
             fn(arg)
         except Exception as e:
             self.app.notify(f"/{cmd} failed: {e}", "crit")
+        # v3.19: persist prefs after every command — commands are rare
+        # (user-initiated) and this guarantees no toggle is ever lost,
+        # even on a crash right after the change.
+        try:
+            self.app._save_settings()
+        except Exception:
+            pass
         return True
 
     # ── voice ───────────────────────────────────────────────────────────
