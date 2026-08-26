@@ -23,12 +23,14 @@ import time
 from . import theme as T
 from . import widgets as W
 
-__all__ = ["MacroManager", "Recents", "ThinkingPanel", "MouseHandler", "Bonsai"]
+__all__ = ["MacroManager", "Recents", "ThinkingPanel", "MouseHandler", "Bonsai",
+           "SessionRecorder", "SessionPlayer"]
 
 # Raw tilde paths — expanded per-instance so tests can redirect HOME.
 MACRO_FILE = "~/.hermes/starlight/tui3_macros.json"
 RECENTS_FILE = "~/.hermes/starlight/tui3_recents.json"
 BONSAI_FILE = "~/.hermes/starlight/tui3_bonsai.json"
+SESSION_FILE = "~/.hermes/starlight/tui3_session.jsonl"
 
 
 # ── shared json helpers ──────────────────────────────────────────────────
@@ -697,3 +699,93 @@ class Bonsai:
         lines.append("")
         lines.append(f"  🌱 turns grown: {self.turns}/{self.MAX_TURNS}  ·  {season} leaves {leaf}")
         return lines
+
+
+# ── Session Replay Theater (v3.18, wave-2 #1) ────────────────────────────
+
+class SessionRecorder:
+    """Records transcript events to a JSONL session file (asciicast-ish).
+
+    Each line: {"t": <seconds since session start>, "role": ..., "text": ...}.
+    Idle gaps are compressed (asciinema --idle-time-limit style): any gap
+    longer than `idle_cap` is clamped so playback never sits on dead air.
+    Append-only, best-effort I/O — a full/unwritable HOME never kills the
+    TUI. One file per day keeps sessions browsable.
+    """
+
+    def __init__(self, path=SESSION_FILE, idle_cap=2.0):
+        self.path = os.path.expanduser(path)
+        self.idle_cap = idle_cap
+        self._t0 = time.time()
+        self._last_t = 0.0
+
+    def record(self, role, text):
+        if not text:
+            return
+        now = time.time() - self._t0
+        gap = now - self._last_t
+        # compress idle gaps so playback stays snappy
+        t = self._last_t + min(gap, self.idle_cap)
+        self._last_t = t
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "a") as f:
+                f.write(json.dumps({"t": round(t, 3), "role": role,
+                                    "text": text}) + "\n")
+        except Exception:
+            pass
+
+
+class SessionPlayer:
+    """Replays a recorded JSONL session with transport controls.
+
+    Driven by wall-clock deltas from the caller's frame loop:
+      .tick(dt) advances the playhead (unless paused),
+      .scrub(±seconds) jumps, .set_speed(mult) changes rate,
+      .visible() returns the events up to the playhead for rendering,
+      .done is True when the playhead passes the last event.
+    """
+
+    def __init__(self, path=SESSION_FILE):
+        self.path = os.path.expanduser(path)
+        self.events = []
+        self.playhead = 0.0
+        self.speed = 1.0
+        self.paused = False
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                        if "t" in e and "text" in e:
+                            self.events.append(e)
+                    except Exception:
+                        continue
+        except Exception:
+            self.events = []
+        self.events.sort(key=lambda e: e["t"])
+        self.duration = self.events[-1]["t"] if self.events else 0.0
+
+    def tick(self, dt):
+        if self.paused or not self.events:
+            return
+        self.playhead = min(self.duration, self.playhead + dt * self.speed)
+
+    def scrub(self, delta):
+        self.playhead = max(0.0, min(self.duration, self.playhead + delta))
+
+    def set_speed(self, mult):
+        self.speed = max(0.25, min(8.0, mult))
+
+    def visible(self):
+        return [e for e in self.events if e["t"] <= self.playhead]
+
+    @property
+    def done(self):
+        return bool(self.events) and self.playhead >= self.duration

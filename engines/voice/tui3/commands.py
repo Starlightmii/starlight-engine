@@ -279,6 +279,17 @@ class Commands:
         lines = self.app.bonsai.overlay_lines()
         self.app.overlay_text = ("BONSAI COMPANION", lines)
 
+    def cmd_replay(self, arg):
+        """v3.18 (wave-2 #1): open the session replay theater."""
+        from .extras import SessionPlayer
+        player = SessionPlayer()
+        if not player.events:
+            self.app.notify("no recorded session yet — talk to the AI first", "info")
+            return
+        self.app.replay = player
+        self.app._replay_last_tick = None
+        self.app.notify(f"replaying {len(player.events)} events ({player.duration:.0f}s)", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -378,5 +389,6 @@ class Commands:
             ("aurora → toggle", "UI", "/aurora"),
             ("bonsai → view companion", "UI", "/bonsai"),
             ("bonsai → replant", "UI", "/bonsai reset"),
+            ("replay → session theater", "UI", "/replay"),
             ("replay boot sequence", "UI", "/boot"),
         ]

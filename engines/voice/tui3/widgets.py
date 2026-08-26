@@ -317,7 +317,10 @@ def frame(win, x, y, w, h, title="", attr=0, title_attr=None, heavy=False,
                 pass
         win.addstr(y + h - 1, x, bl, attr)
         win.addstr(y + h - 1, x + 1, hh * (w - 2), attr)
-        win.addstr(y + h - 1, x + w - 1, br, attr)
+        try:
+            win.addstr(y + h - 1, x + w - 1, br, attr)
+        except Exception:
+            pass   # bottom-right cell raises when the frame is full-screen
         if title:
             label = f" {title} "
             if len(label) <= w - 2:

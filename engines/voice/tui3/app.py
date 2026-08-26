@@ -26,7 +26,8 @@ from . import motion
 from .data import Poller, SpectrumFeed
 from .commands import Commands
 from .panels import EventStream, LatencyTimeline, PhaseTracker, event_category, LEVEL_COLOR
-from .extras import MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai
+from .extras import (MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai,
+                     SessionRecorder, SessionPlayer)
 
 
 class App:
@@ -123,6 +124,10 @@ class App:
         # v3.17 (wave-2 #7): bonsai companion — grows one branch per turn
         self.bonsai = Bonsai()
         self._last_turn_count = None   # set on first snapshot (no catch-up)
+        # v3.18 (wave-2 #1): session replay theater
+        self.recorder = SessionRecorder()
+        self.replay = None             # active SessionPlayer (overlay mode)
+        self._replay_last_tick = None
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -214,6 +219,11 @@ class App:
             return
         if ch == getattr(curses, "KEY_MOUSE", -2) and self.mouse_h.enabled:
             self.mouse_h.handle(ch)
+            return
+
+        # v3.18: replay theater captures all keys while active
+        if self.replay is not None:
+            self._replay_key(ch)
             return
 
         # v3.11: track the Konami code on EVERY key, any mode
@@ -352,6 +362,7 @@ class App:
     def send_chat(self, text):
         """Send a chat turn to the voice loop."""
         self.transcript.append(("user", text, time.time()))
+        self.recorder.record("user", text)   # v3.18: replay theater
         self.notify("sending…", "info")
 
         def _do():
@@ -365,10 +376,12 @@ class App:
                 r = json.loads(urllib.request.urlopen(req, timeout=60).read())
                 resp = r.get("response", "")
                 self.transcript.append(("assistant", resp, time.time()))
+                self.recorder.record("assistant", resp)   # v3.18
                 lat = r.get("latency")
                 self.notify(f"reply in {lat:.2f}s" if lat else "reply", "ok")
             except Exception as e:
                 self.transcript.append(("error", f"{e}", time.time()))
+                self.recorder.record("error", f"{e}")     # v3.18
                 self.notify(f"chat failed: {e}", "crit")
 
         import threading
@@ -543,6 +556,11 @@ class App:
                 self._last_turn_count = tc
 
         self._draw_topbar(maxx, stage, health)
+
+        # v3.18: replay theater takes over the whole screen while active
+        if self.replay is not None:
+            self._draw_replay(maxy, maxx)
+            return
 
         if self.layout == "line":
             # v3.4: one-line eyes-up strip (no topbar/input/keybar chrome)
@@ -1062,6 +1080,84 @@ class App:
                                           attr if trail == 0 else self._a("crit"))
                     except Exception:
                         pass
+
+    # ── v3.18 (wave-2 #1): session replay theater ───────────────────────
+    def _replay_key(self, ch):
+        """Transport keys while the replay theater is up."""
+        r = self.replay
+        if ch in (27, ord("q")):                 # esc/q → exit theater
+            self.replay = None
+            self._replay_last_tick = None
+            self.stdscr.clear()
+        elif ch == ord(" "):                     # space → pause/resume
+            r.paused = not r.paused
+        elif ch == curses.KEY_LEFT:              # ← scrub back 5s
+            r.scrub(-5.0)
+        elif ch == curses.KEY_RIGHT:             # → scrub forward 5s
+            r.scrub(5.0)
+        elif ch == ord("["):                     # [ slower
+            r.set_speed(r.speed / 2.0)
+        elif ch == ord("]"):                     # ] faster
+            r.set_speed(r.speed * 2.0)
+        elif ch == curses.KEY_HOME:              # Home → restart
+            r.playhead = 0.0
+
+    def _draw_replay(self, maxy, maxx):
+        """Full-screen replay theater with a transport bar."""
+        r = self.replay
+        # advance the playhead by real elapsed time
+        now = time.monotonic()
+        if self._replay_last_tick is None:
+            self._replay_last_tick = now
+        dt = now - self._replay_last_tick
+        self._replay_last_tick = now
+        r.tick(dt)
+
+        self.stdscr.erase()
+        W.frame(self.stdscr, 0, 0, maxx, maxy, "SESSION REPLAY",
+                self._a("primary", curses.A_BOLD), self._a("primary", curses.A_BOLD))
+        if not r.events:
+            W.text(self.stdscr, maxy // 2, 4,
+                   "— no recorded session yet (talk to the AI first) —",
+                   self._a("muted"))
+            W.text(self.stdscr, maxy - 2, 4, "q/Esc exit", self._a("chrome"))
+            self.stdscr.refresh()
+            return
+
+        # render visible events into the body
+        body_h = maxy - 4
+        events = r.visible()
+        start = max(0, len(events) - body_h)
+        row = 2
+        for e in events[start:]:
+            if row >= maxy - 2:
+                break
+            role = e.get("role", "?")
+            if role == "user":
+                prefix, color = "▸ you  ", "primary"
+            elif role == "assistant":
+                prefix, color = "◈ ai   ", "text"
+            else:
+                prefix, color = "✗ err  ", "crit"
+            W.text(self.stdscr, row, 2, prefix, self._a(color, curses.A_BOLD))
+            W.text(self.stdscr, row, 9, str(e.get("text", ""))[:maxx - 11],
+                   self._a("text"))
+            row += 1
+
+        # transport bar: playhead position, time, speed, pause state
+        frac = r.playhead / r.duration if r.duration else 0.0
+        bar_w = maxx - 40
+        filled = int(bar_w * frac)
+        bar = "━" * filled + "─" * (bar_w - filled)
+        state = "⏸" if r.paused else "▶"
+        W.text(self.stdscr, maxy - 2, 2,
+               f"{state} {r.playhead:5.1f}s/{r.duration:.1f}s  ×{r.speed:g}  ",
+               self._a("primary", curses.A_BOLD))
+        W.text(self.stdscr, maxy - 2, 24, bar, self._a("chrome"))
+        W.text(self.stdscr, maxy - 1, 2,
+               "space pause · ←/→ ±5s · [/] speed · Home restart · q exit",
+               self._a("chrome"))
+        self.stdscr.refresh()
 
     def _tw_reveal(self, text):
         """v3.9: typewriter reveal for the LIVE assistant response.
