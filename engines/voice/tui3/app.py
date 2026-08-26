@@ -565,14 +565,22 @@ class App:
             self._draw_reactor(main_y, voice_w, maxx - voice_w, main_h,
                                snap, stage, t)
         else:
-            # tier 1 (full): voice | reactor | perf
+            # tier 1 (full): voice | reactor | perf — v3.7: 1-cell gaps +
+            # keylines so the columns read as one connected instrument cluster
             voice_w = max(16, maxx // 5)
             perf_w = max(20, maxx // 4)
-            reactor_w = maxx - voice_w - perf_w
+            reactor_w = maxx - voice_w - perf_w - 2   # 2 gap cells
 
-            self._draw_voice_panel(main_y, 0, voice_w, main_h, snap, t)
-            self._draw_reactor(main_y, voice_w, reactor_w, main_h, snap, stage, t)
-            self._draw_perf_panel(main_y, voice_w + reactor_w, perf_w, main_h, snap, t)
+            vx, rx, px = 0, voice_w + 1, voice_w + 1 + reactor_w + 1
+            self._draw_voice_panel(main_y, vx, voice_w, main_h, snap, t)
+            self._draw_reactor(main_y, rx, reactor_w, main_h, snap, stage, t)
+            self._draw_perf_panel(main_y, px, perf_w, main_h, snap, t)
+            if not self.borderless:
+                W.keyline(self.stdscr,
+                          [(main_y, vx, voice_w, main_h),
+                           (main_y, rx, reactor_w, main_h),
+                           (main_y, px, perf_w, main_h)],
+                          self._a("chrome"))
 
         ty = main_y + main_h
         if self.focus == "events" or self.log_search_mode:
@@ -788,6 +796,8 @@ class App:
             lines.append(("thinking", thinking["text"], ""))
 
         if not lines:
+            # v3.7: standby hatch texture instead of a dead void
+            W.hatch(self.stdscr, ix, iy, iw, max(1, ih), self._a("chrome"))
             W.text(self.stdscr, iy, ix, "— no activity yet —", self._a("muted"))
             return
 

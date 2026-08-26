@@ -278,3 +278,51 @@ def heatmap_bars(win, x, y, w, h, values, vmax=None, level_attrs=None):
                 win.addch(y + h - 1 - full, cx, "▄", attr)
             except Exception:
                 pass
+
+
+def hatch(win, x, y, w, h, attr=0, char="·", sparse=True):
+    """Sparse hatch fill for standby/inactive regions (v3.7, research #9 —
+    Textual 'hatch' style). Diagonal pattern reads as 'quiet texture', not
+    clutter. sparse=True dots every other diagonal for extra restraint."""
+    if w < 1 or h < 1:
+        return
+    for r in range(h):
+        for c in range(w):
+            d = (r + c) % 2
+            if sparse and d != 0:
+                continue
+            try:
+                win.addch(y + r, x + c, char, attr)
+            except Exception:
+                pass
+
+
+def keyline(win, rects, attr=0):
+    """Draw thin connector keylines BETWEEN sibling panel rects (v3.7,
+    research #9 — Textual 'keyline'). rects: list of (y, x, w, h). Links
+    each rect's mid-edge to the next with ─/│ hairlines in the gap, so
+    panels read as one connected instrument cluster."""
+    for i in range(len(rects) - 1):
+        y0, x0, w0, h0 = rects[i]
+        y1, x1, w1, h1 = rects[i + 1]
+        # horizontal gap between right edge of A and left edge of B
+        ax = x0 + w0
+        bx = x1
+        if bx > ax and y0 == y1:
+            my = y0 + h0 // 2
+            for c in range(ax, bx):
+                try:
+                    win.addch(my, c, "─", attr)
+                except Exception:
+                    pass
+        else:
+            # vertical gap
+            ay = y0 + h0
+            by = y1
+            if by > ay:
+                mx = x0 + w0 // 2
+                for r in range(ay, by):
+                    try:
+                        win.addch(r, mx, "│", attr)
+                    except Exception:
+                        pass
