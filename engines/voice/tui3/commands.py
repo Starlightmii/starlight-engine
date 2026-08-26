@@ -387,6 +387,13 @@ class Commands:
         lines = self.app.report.lines(stats, persona=self.app.persona)
         self.app.overlay_text = ("MISSION REPORT", lines)
 
+    def cmd_threats(self, arg):
+        """v3.24 (wave-3 #6): threat board — who's burning the suit's power."""
+        self.app.threats_open = True
+        self.app._threat_confirm = False
+        self.app.threats._last = 0.0
+        self.app.threats.maybe_refresh()
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -494,5 +501,6 @@ class Commands:
             ("focus → set today's focus", "UI", "/focus <text>"),
             ("timer → focus protocol", "UI", "/timer [min|pause|skip|stop]"),
             ("debrief → mission report", "UI", "/debrief"),
+            ("threats → process board", "UI", "/threats"),
             ("replay boot sequence", "UI", "/boot"),
         ]

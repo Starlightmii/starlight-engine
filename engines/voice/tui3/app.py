@@ -32,6 +32,7 @@ from . import settings as S
 from .notify import AttentionBridge
 from .briefing import Briefing
 from .report import MissionReport
+from .threats import ThreatBoard
 
 
 class App:
@@ -150,6 +151,10 @@ class App:
         self.focus_timer.on_event(self._focus_event)
         # v3.23 (wave-3 #5): mission report — quit-time debrief card
         self.report = MissionReport()
+        # v3.24 (wave-3 #6): threat board — per-process CPU/GPU offenders
+        self.threats = ThreatBoard()
+        self.threats_open = False
+        self._threat_confirm = False   # awaiting kill confirmation
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -255,6 +260,11 @@ class App:
         # v3.18: replay theater captures all keys while active
         if self.replay is not None:
             self._replay_key(ch)
+            return
+
+        # v3.24: threat board captures keys while open
+        if self.threats_open:
+            self._threat_key(ch)
             return
 
         # v3.11: track the Konami code on EVERY key, any mode
@@ -690,6 +700,11 @@ class App:
         # v3.18: replay theater takes over the whole screen while active
         if self.replay is not None:
             self._draw_replay(maxy, maxx)
+            return
+
+        # v3.24: threat board takes over the whole screen while open
+        if self.threats_open:
+            self._draw_threats(maxy, maxx)
             return
 
         if self.layout == "line":
@@ -1302,6 +1317,57 @@ class App:
         W.text(self.stdscr, maxy - 1, 2,
                "space pause · ←/→ ±5s · [/] speed · Home restart · q exit",
                self._a("chrome"))
+        self.stdscr.refresh()
+
+    # ── v3.24: threat board ─────────────────────────────────────────────
+    def _threat_key(self, ch):
+        """Navigation + kill keys while the threat board is open."""
+        if ch in (27, ord("q")):                 # esc/q → close
+            self.threats_open = False
+            self._threat_confirm = False
+            self.stdscr.clear()
+        elif ch == ord("x"):                     # x → kill (two-press confirm)
+            if self._threat_confirm:
+                ok, msg = self.threats.kill_selected()
+                self.notify(msg, "ok" if ok else "warn")
+                self._threat_confirm = False
+                self.threats._last = 0.0
+                self.threats.maybe_refresh()
+            else:
+                self._threat_confirm = True
+        elif ch in (curses.KEY_UP, ord("k")):    # ↑/k → select up
+            self.threats.move(-1)
+            self._threat_confirm = False
+        elif ch in (curses.KEY_DOWN, ord("j")):  # ↓/j → select down
+            self.threats.move(1)
+            self._threat_confirm = False
+        elif ch == ord("r"):                     # r → force refresh
+            self.threats._last = 0.0
+            self.threats.maybe_refresh()
+            self._threat_confirm = False
+        else:                                    # any other key cancels confirm
+            self._threat_confirm = False
+
+    def _draw_threats(self, maxy, maxx):
+        """Full-screen threat board: per-process CPU/GPU offenders."""
+        self.threats.maybe_refresh()
+        self.stdscr.erase()
+        W.frame(self.stdscr, 0, 0, maxx, maxy, "THREAT BOARD",
+                self._a("crit", curses.A_BOLD), self._a("crit", curses.A_BOLD))
+        lines = self.threats.lines()
+        row = 2
+        for ln in lines[:maxy - 5]:
+            W.text(self.stdscr, row, 2, ln, self._a("text"))
+            row += 1
+        # confirm banner
+        if self._threat_confirm:
+            p = self.threats.selected_proc()
+            who = f"{p['comm']} ({p['pid']})" if p else "?"
+            W.text(self.stdscr, maxy - 3, 2,
+                   f"⚠ kill {who}?  x = confirm · any other key = cancel",
+                   self._a("warn", curses.A_BOLD))
+        W.text(self.stdscr, maxy - 1, 2,
+               "↑/↓ select · x kill · r refresh · q exit", self._a("chrome"))
         self.stdscr.refresh()
 
     def _tw_reveal(self, text):
