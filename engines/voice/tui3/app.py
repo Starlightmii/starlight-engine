@@ -46,6 +46,9 @@ class App:
         self.overlay_text = None     # (title, [lines]) for doctor/summary
         self.input_buf = ""
         self.input_mode = False
+        self.input_history = []        # v3.2: ↑/↓ recall (shell-style)
+        self._hist_idx = None
+        self._hist_saved = ""
         self.notifications = []      # (ts, msg, level)
         self.transcript = []         # (role, text, ts)
         self._seen_events = set()
@@ -171,6 +174,8 @@ class App:
         # global keys
         if ch in (3,):  # Ctrl+C
             self.running = False
+        elif ch == 12:  # Ctrl+L — force full redraw (v3.2)
+            self.stdscr.clear()
         elif ch == 16:  # Ctrl+P
             self.palette_open = True
             self.palette_query = ""
@@ -181,22 +186,24 @@ class App:
             self._cycle_focus(-1)
         elif ch == 27:  # Esc
             self.focus = None
-        elif ch == ord("?") or ch == ord("h"):
+        elif ch == ord("?"):
             self.help_open = True
         elif ch == ord("/"):
             self.input_mode = True
             self.input_buf = "/"
-        elif ch == ord("m"):
+        elif ch == 20:  # Ctrl+T — mute toggle (v3.2: was bare 'm')
             self.commands.cmd_q("")
-        elif ch == ord("f"):
+        elif ch == 6:   # Ctrl+F — cycle event filter (was bare 'f')
             self.events.cycle_category()
             self.notify(f"events filter → {self.events.category}", "info")
-        elif ch == ord("e"):
+        elif ch == 5:   # Ctrl+E — events stream (was bare 'e')
             self.focus = "events"
-        elif ch in (curses.KEY_PPAGE, ord("k")) and self.focus == "events":
-            self._on_scroll_up()                      # v3.2: keyboard scroll
-        elif ch in (curses.KEY_NPAGE, ord("j")) and self.focus == "events":
-            self._on_scroll_down()
+        elif ch in (curses.KEY_PPAGE, curses.KEY_NPAGE) and self.focus == "events":
+            # v3.2: keyboard scroll (j/k removed — they shadowed type-to-talk)
+            if ch == curses.KEY_PPAGE:
+                self._on_scroll_up()
+            else:
+                self._on_scroll_down()
         elif ch == ord("1"):
             self.commands.cmd_layout("default")
         elif ch == ord("2"):
@@ -230,11 +237,32 @@ class App:
             text = self.input_buf.strip()
             self.input_mode = False
             self.input_buf = ""
+            self._hist_idx = None
             if text:
+                if not self.input_history or self.input_history[-1] != text:
+                    self.input_history.append(text)
+                    del self.input_history[:-64]
                 self._submit(text)
         elif ch == 27:  # Esc
             self.input_mode = False
             self.input_buf = ""
+            self._hist_idx = None
+        elif ch == curses.KEY_UP:      # v3.2: history recall
+            if self.input_history:
+                if self._hist_idx is None:
+                    self._hist_saved = self.input_buf
+                    self._hist_idx = len(self.input_history) - 1
+                else:
+                    self._hist_idx = max(0, self._hist_idx - 1)
+                self.input_buf = self.input_history[self._hist_idx]
+        elif ch == curses.KEY_DOWN:
+            if self._hist_idx is not None:
+                self._hist_idx += 1
+                if self._hist_idx >= len(self.input_history):
+                    self._hist_idx = None
+                    self.input_buf = self._hist_saved
+                else:
+                    self.input_buf = self.input_history[self._hist_idx]
         elif ch in (127, curses.KEY_BACKSPACE, 8):
             self.input_buf = self.input_buf[:-1]
             if not self.input_buf:
@@ -667,23 +695,23 @@ class App:
         lines = []
         last = snap.get("last_result") or {}
         if last.get("transcript"):
-            lines.append(("user", last["transcript"]))
+            lines.append(("user", last["transcript"], ""))
         if last.get("response"):
-            lines.append(("assistant", last["response"]))
+            lines.append(("assistant", last["response"], ""))
         for role, text, ts in self.transcript[-6:]:
-            lines.append((role, text))
+            lines.append((role, text, datetime.fromtimestamp(ts).strftime("%H:%M")))
 
         # thinking stream
         thinking = snap.get("thinking") or {}
         if thinking.get("active") and thinking.get("text"):
-            lines.append(("thinking", thinking["text"]))
+            lines.append(("thinking", thinking["text"], ""))
 
         if not lines:
             W.text(self.stdscr, iy, ix, "— no activity yet —", self._a("muted"))
             return
 
         row = iy
-        for role, text in lines[-(ih):]:
+        for role, text, stamp in lines[-(ih):]:
             if row >= y + h - 1:
                 break
             if role == "user":
@@ -697,7 +725,9 @@ class App:
             display = text if not self.privacy else self._mask(text)
             W.text(self.stdscr, row, ix, prefix, self._a(color, curses.A_BOLD))
             W.text(self.stdscr, row, ix + 8, display.replace("\n", " "),
-                   self._a("text"), maxw=iw - 8)
+                   self._a("text"), maxw=iw - 14)
+            if stamp:  # v3.2: right-aligned HH:MM
+                W.text(self.stdscr, row, ix + iw - 5, stamp, self._a("muted"))
             row += 1
 
     def _mask(self, text):
@@ -760,7 +790,7 @@ class App:
 
     def _draw_keybar(self, maxy, maxx):
         y = maxy - 1
-        keys = "Ctrl+P palette · Tab focus · m mute · 1-5 layout · ? help · Ctrl+C quit"
+        keys = "Ctrl+P palette · Tab focus · Ctrl+T mute · Ctrl+E events · 1-5 layout · ? help · Ctrl+C quit"
         W.text(self.stdscr, y, 0, keys, self._a("chrome"), maxw=maxx - 1)
 
     def _draw_notifications(self, maxy, maxx):
@@ -811,16 +841,19 @@ class App:
             "STARLIGHT TUI v3 — KEYBOARD",
             "",
             "type any text     talk to the AI (enter to send)",
+            "↑ / ↓             input history (while typing)",
             "/                 command mode",
             "Ctrl+P            command palette (fuzzy)",
+            "Ctrl+L            force redraw",
             "Tab / Shift+Tab   cycle panel focus",
             "Esc               clear focus / close",
-            "m                 mute / unmute mic",
-            "e                 events stream",
-            "f                 cycle event filter",
+            "Ctrl+T            mute / unmute mic",
+            "Ctrl+E            events stream",
+            "Ctrl+F            cycle event filter",
+            "PgUp/PgDn         scroll events (when focused)",
             "1-5               layouts (default/voice/debug/perf/minimal)",
             "0                 overview",
-            "?  or  h          this help",
+            "?                 this help",
             "Ctrl+C            quit",
             "",
             "COMMANDS: /q /persona /privacy /restart /layout /animation",
