@@ -22,6 +22,7 @@ from datetime import datetime
 from . import theme as T
 from . import widgets as W
 from . import fx
+from . import motion
 from .data import Poller
 from .commands import Commands
 from .panels import EventStream, LatencyTimeline, event_category, LEVEL_COLOR
@@ -86,6 +87,9 @@ class App:
         self.panel_rects = {}          # key -> (y, x, w, h) for click-focus
         self._glitch_until = 0.0       # monotonic ts while ERROR glitch runs
         self._last_health = "NOMINAL"
+        self._toast_springs = {}       # v3.3: slide-in springs per toast
+        self._gpu_spring = motion.Spring(0.0)   # v3.3: GPU needle physics
+        self._lat_spring = motion.Spring(0.0)   # v3.3: hero latency digits
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -444,6 +448,10 @@ class App:
         if self.animation == "full":
             fx.scanlines(self.stdscr, 0, 0, maxy, maxx, t * 2.0)
 
+        # v3.3: dim the field under any open modal (glass depth cue)
+        if self.palette_open or self.help_open or self.overlay_text is not None:
+            self._dim_field(maxy, maxx)
+
         # overlays on top
         if self.palette_open:
             self._draw_palette(maxy, maxx)
@@ -648,26 +656,39 @@ class App:
         sys_ = perf.get("system") or {}
         sysmon = snap.get("sysmon") or {}
         snapshot = sysmon.get("snapshot") or {}
+        gpu = snap.get("gpu") or {}          # v3.3: direct nvidia-smi
 
-        vram_used = sys_.get("vram_used_mb", 0)
-        vram_total = sys_.get("vram_total_mb", 6144) or 6144
+        vram_used = gpu.get("vram_used_mb", sys_.get("vram_used_mb", 0))
+        vram_total = gpu.get("vram_total_mb", sys_.get("vram_total_mb", 6144)) or 6144
         ram_pct = (sys_.get("ram_used_gb", 0) / max(sys_.get("ram_total_gb", 1), 1))
-        gpu_util = sys_.get("gpu_util_pct", 0) / 100.0
+        gpu_util_raw = gpu.get("util_pct", sys_.get("gpu_util_pct", 0))
         load = sys_.get("load_1m", snapshot.get("load", 0))
 
+        # v3.3: spring-physics GPU needle (overshoot + settle, harmonica-style)
+        self._gpu_spring.target = gpu_util_raw / 100.0
+        gpu_util = max(0.0, min(1.0, self._gpu_spring.step()))
+
         row = iy
-        # GPU radial + bars
+        # GPU radial + spring needle + temp/power rail
         W.text(self.stdscr, row, ix, "GPU", self._a("muted"))
         W.radial_gauge(self.stdscr, ix + 6, row + 2, 8, gpu_util, t,
                        self._a("primary", curses.A_BOLD), self._a("chrome"))
         W.text(self.stdscr, row + 2, ix + 12, f"{int(gpu_util*100)}%", self._a("text"))
+        # v3.3: temp + power readout (color ramps green→amber→red)
+        temp = gpu.get("temp_c")
+        power = gpu.get("power_w")
+        if temp is not None:
+            tcolor = "ok" if temp < 65 else ("warn" if temp < 80 else "crit")
+            W.text(self.stdscr, row + 3, ix + 12, f"{int(temp)}°C", self._a(tcolor))
+        if power is not None:
+            W.text(self.stdscr, row + 3, ix + 18, f"{power:.0f}W", self._a("muted"))
 
         row += 5
         W.text(self.stdscr, row, ix, "VRAM", self._a("muted"))
         W.hbar(self.stdscr, ix + 6, row, max(4, iw - 16), vram_used / vram_total,
                self._a("warn" if vram_used / vram_total > 0.85 else "primary"),
                self._a("chrome"))
-        W.text(self.stdscr, row, ix + iw - 9, f"{vram_used}M", self._a("text"))
+        W.text(self.stdscr, row, ix + iw - 9, f"{int(vram_used)}M", self._a("text"))
 
         row += 1
         W.text(self.stdscr, row, ix, "RAM", self._a("muted"))
@@ -693,11 +714,21 @@ class App:
                         self.poller.vram_hist, vmax=vram_total,
                         attr=self._a("primary"))
 
-        # latency
+        # latency — v3.3: hero big-digits readout (spring-animated)
         row += 3
         if row < y + h - 1:
             avg = perf.get("avg_total_ms", 0)
-            W.text(self.stdscr, row, ix, f"avg latency {avg:.0f}ms", self._a("text"))
+            self._lat_spring.target = avg
+            shown = max(0, int(self._lat_spring.step()))
+            if iw >= 18 and row + 4 < y + h:
+                W.text(self.stdscr, row, ix, "AVG LATENCY", self._a("muted"))
+                lcolor = "ok" if shown < 1500 else ("warn" if shown < 3000 else "crit")
+                dw = motion.digits_width(str(shown))
+                motion.digits(self.stdscr, row + 1, ix, str(shown),
+                              self._a(lcolor, curses.A_BOLD))
+                W.text(self.stdscr, row + 2, ix + dw + 1, "ms", self._a("muted"))
+            else:
+                W.text(self.stdscr, row, ix, f"avg latency {avg:.0f}ms", self._a("text"))
 
     # ── TRANSCRIPT ──────────────────────────────────────────────────────
     def _draw_transcript(self, y, x, w, h, snap, t):
@@ -805,12 +836,22 @@ class App:
         W.text(self.stdscr, y, 0, keys, self._a("chrome"), maxw=maxx - 1)
 
     def _draw_notifications(self, maxy, maxx):
-        now = time.time()
-        recent = [n for n in self.notifications if now - n[0] < 4.0][-3:]
-        for i, (ts, msg, level) in enumerate(recent):
-            color = {"ok": "ok", "warn": "warn", "crit": "crit", "info": "primary"}.get(level, "text")
-            W.text(self.stdscr, 1 + i, maxx - len(msg) - 3, f" {msg} ",
-                   self._a(color, curses.A_BOLD))
+        # v3.3: spring slide-in toast rack with TTL shrink bars
+        motion.toast_rack(self.stdscr, maxy, maxx, self.notifications,
+                          self._toast_springs, self._a)
+
+    def _dim_field(self, maxy, maxx):
+        """v3.3 modal depth: dim every base cell (preserve its color pair)
+        so the open overlay floats above a darkened field — the Linear/Vercel
+        glass-modal cue translated to curses."""
+        for row in range(maxy):
+            for col in range(maxx):
+                try:
+                    cur = self.stdscr.inch(row, col)
+                    color = cur & curses.A_COLOR
+                    self.stdscr.chgat(row, col, 1, color | curses.A_DIM)
+                except Exception:
+                    pass
 
     def _flash_border(self, maxy, maxx):
         attr = self._a("crit", curses.A_BOLD)

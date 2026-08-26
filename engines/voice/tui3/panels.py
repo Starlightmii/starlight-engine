@@ -101,8 +101,9 @@ class LatencyTimeline:
         if not vals:
             W.text(stdscr, iy, x + 2, "— no turns yet —", a("muted"))
             return
-        W.braille_wave(stdscr, x + 2, iy, max(4, w - 4), max(2, h - 4), normalize(vals),
-                       0.0, a("primary"))
+        # v3.3: half-block thermal heatmap (research #5) — cool→hot ramp
+        W.heatmap_bars(stdscr, x + 2, iy, max(4, w - 4), max(2, h - 4), vals,
+                       level_attrs=[a("ok"), a("primary"), a("warn"), a("crit")])
         avg = sum(vals) / len(vals)
         line = f"n={len(vals)}  min {min(vals):.0f}  avg {avg:.0f}  max {max(vals):.0f} ms"
         W.text(stdscr, y + h - 1, x + 2, line[:w - 4], a("muted"))

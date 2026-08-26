@@ -229,3 +229,43 @@ def text(win, y, x, s, attr=0, maxw=None):
         win.addstr(y, x, s, attr)
     except Exception:
         pass
+
+
+def heatmap_bars(win, x, y, w, h, values, vmax=None, level_attrs=None):
+    """Half-block latency heatmap (v3.3, research #5 — ratatui HalfBlock).
+
+    Each column = one sample; vertical resolution is doubled via ▄/█ so the
+    result reads like thermal imaging, not text. Column color comes from a
+    4-step ramp (cool→hot) passed as level_attrs [ok, primary, warn, crit].
+    Draws bottom-up; no-op on tiny regions.
+    """
+    if w < 2 or h < 1 or not values:
+        return
+    if level_attrs is None:
+        level_attrs = [0, 0, 0, 0]
+    vals = values[-w:]
+    vmax = vmax or max(max(vals), 1e-6)
+    pad = w - len(vals)
+    sub_h = h * 2                      # half-pixel rows
+    for i, v in enumerate(vals):
+        cx = x + pad + i
+        frac = max(0.0, min(1.0, v / vmax))
+        height = int(frac * sub_h)     # in half-pixels
+        if height <= 0:
+            continue
+        # ramp: which heat level is this column
+        lvl = 0 if frac < 0.4 else (1 if frac < 0.65 else (2 if frac < 0.85 else 3))
+        attr = level_attrs[lvl]
+        full = height // 2
+        half = height % 2
+        # full blocks from the bottom
+        for b in range(full):
+            try:
+                win.addch(y + h - 1 - b, cx, "█", attr)
+            except Exception:
+                pass
+        if half:
+            try:
+                win.addch(y + h - 1 - full, cx, "▄", attr)
+            except Exception:
+                pass

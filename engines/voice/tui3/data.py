@@ -11,6 +11,7 @@ Endpoints (all GET unless noted):
   :8081 /health                (local LLM, optional)
 """
 import json
+import subprocess
 import threading
 import time
 import urllib.request
@@ -42,7 +43,9 @@ class Poller:
         self.rms_hist = []          # mic energy
         self.latency_hist = []      # (ts, total_ms)
         self.vram_hist = []
+        self.gpu_hist = []          # (util_pct, temp_c, power_w) — v3.3 rail
         self._max_hist = 240
+        self._gpu_last = 0.0        # throttle nvidia-smi to ~1.5s
 
     def _empty(self):
         return {
@@ -83,6 +86,7 @@ class Poller:
         tts = _get(TTS + "/admin/state", timeout=0.8) or _get(TTS + "/health", timeout=0.8)
         asr = _get(ASR + "/health", timeout=0.8)
         llm = _get(LLM + "/health", timeout=0.6)
+        gpu = self._poll_gpu()
 
         return {
             "ts": time.time(),
@@ -97,7 +101,33 @@ class Poller:
             "tts": tts,
             "asr": asr,
             "llm": llm,
+            "gpu": gpu,
         }
+
+    def _poll_gpu(self):
+        """Direct nvidia-smi read (v3.3), throttled to ~1.5s. Returns dict or
+        None. Runs inside the poll thread; subprocess timeout guards hangs."""
+        now = time.time()
+        if now - self._gpu_last < 1.5:
+            return self._gpu_cache if hasattr(self, "_gpu_cache") else None
+        self._gpu_last = now
+        try:
+            out = subprocess.run(
+                ["nvidia-smi",
+                 "--query-gpu=utilization.gpu,memory.used,memory.total,"
+                 "temperature.gpu,power.draw",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2.0,
+            ).stdout.strip()
+            util, mem_u, mem_t, temp, power = [
+                float(x) for x in out.split(",")[:5]]
+            self._gpu_cache = {
+                "util_pct": util, "vram_used_mb": mem_u,
+                "vram_total_mb": mem_t, "temp_c": temp, "power_w": power,
+            }
+        except Exception:
+            self._gpu_cache = None
+        return self._gpu_cache
 
     def _push_history(self, snap):
         stats = snap.get("stats") or {}
