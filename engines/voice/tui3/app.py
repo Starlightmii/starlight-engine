@@ -25,7 +25,7 @@ from . import fx
 from . import motion
 from .data import Poller
 from .commands import Commands
-from .panels import EventStream, LatencyTimeline, event_category, LEVEL_COLOR
+from .panels import EventStream, LatencyTimeline, PhaseTracker, event_category, LEVEL_COLOR
 from .extras import MacroManager, Recents, ThinkingPanel, MouseHandler
 
 
@@ -39,7 +39,7 @@ class App:
         # ui state
         self.layout = "default"
         self.focus = None            # None = no panel focused (overview)
-        self.focus_order = ["voice", "reactor", "perf", "transcript", "events"]
+        self.focus_order = ["voice", "reactor", "perf", "transcript", "events", "phases"]
         self.palette_open = False
         self.palette_query = ""
         self.palette_sel = 0
@@ -70,6 +70,7 @@ class App:
         # extended panels
         self.events = EventStream()
         self.timeline = LatencyTimeline()
+        self.phases = PhaseTracker()          # v3.5: neural phase tracker
         self.log_search_mode = False   # typing into event search
         self.log_search_buf = ""
 
@@ -530,16 +531,22 @@ class App:
                              snap.get("events", []), self.focus == "events",
                              self._a, title_extra=self._search_hint())
             ty = main_y + upper_h
-            tl_w = int(maxx * 0.55)
+            # v3.5: bottom row = timeline | neural phases | convo/thinking
+            tl_w = int(maxx * 0.40)
+            ph_w = int(maxx * 0.32)
             self.timeline.draw(self.stdscr, ty, 0, tl_w, bottom_h,
                                self.poller, snap.get("perf") or {}, self._a)
-            # v3.1: reasoning stream takes the corner when the model thinks
+            self.phases.draw(self.stdscr, ty, tl_w, ph_w, bottom_h,
+                             snap.get("perf") or {}, self._a,
+                             focused=self.focus == "phases")
+            cx0 = tl_w + ph_w
+            # reasoning stream takes the corner when the model thinks
             thinking = snap.get("thinking") or {}
             if thinking.get("active") or thinking.get("text") or thinking.get("last_text"):
-                ThinkingPanel.draw(self.stdscr, ty, tl_w, maxx - tl_w, bottom_h,
+                ThinkingPanel.draw(self.stdscr, ty, cx0, maxx - cx0, bottom_h,
                                    thinking, self._a)
             else:
-                self._draw_convo_strip(ty, tl_w, maxx - tl_w, bottom_h, snap)
+                self._draw_convo_strip(ty, cx0, maxx - cx0, bottom_h, snap)
             return
 
         # v3.4: adaptive breakpoints — drop panels as width shrinks

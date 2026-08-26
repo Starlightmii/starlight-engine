@@ -109,6 +109,67 @@ class LatencyTimeline:
         W.text(stdscr, y + h - 1, x + 2, line[:w - 4], a("muted"))
 
 
+# ── neural phase tracker (v3.5, research #7) ────────────────────────────
+# Phase → (label, color). Renders each recent turn as one row of
+# proportional colored blocks so you can SEE where latency lives.
+PHASE_STYLE = [
+    ("asr_ms", "ASR", "primary"),
+    ("llm_ms", "LLM", "thinking"),
+    ("tts_ms", "TTS", "ok"),
+    ("wake_ms", "WAKE", "accent"),
+    ("other", "·", "muted"),
+]
+
+
+class PhaseTracker:
+    """Per-turn phase segmentation: listen→transcribe→think→speak as blocks."""
+
+    def draw(self, stdscr, y, x, w, h, perf, a, focused=False):
+        attr = a("primary", 1) if focused else a("chrome")
+        W.frame(stdscr, x, y, w, h, "NEURAL PHASES", attr,
+                a("primary", 1) if focused else a("muted"))
+        turns = (perf or {}).get("turns") or []
+        if not turns:
+            W.text(stdscr, y + 1, x + 2, "— no turns yet —", a("muted"))
+            return
+        iy = y + 1
+        rows = max(1, h - 3)
+        for turn in turns[-rows:]:
+            if iy >= y + h - 2:
+                break
+            total = turn.get("total_ms") or 1
+            stage = turn.get("stage_ms") or {}
+            # build proportional segments across the inner width
+            inner = max(8, w - 6)
+            accounted = 0
+            segs = []
+            for key, label, color in PHASE_STYLE[:-1]:
+                ms = stage.get(key, 0)
+                if ms > 0:
+                    segs.append((ms, label, color))
+                    accounted += ms
+            rest = max(0, total - accounted)
+            if rest > 0:
+                segs.append((rest, "", "muted"))
+            # draw segments as proportional blocks
+            cx = x + 2
+            for ms, label, color in segs:
+                width = max(1, int((ms / total) * inner))
+                if cx + width > x + w - 2:
+                    width = x + w - 2 - cx
+                if width <= 0:
+                    break
+                W.text(stdscr, iy, cx, "█" * width, a(color))
+                cx += width
+            # total ms at the right edge
+            W.text(stdscr, iy, x + w - 8, f"{total:.0f}ms", a("muted"))
+            iy += 1
+        # legend footer
+        legend = "  ".join(f"{l}" for _, l, _ in PHASE_STYLE[:-1] if l)
+        W.text(stdscr, y + h - 1, x + 2, f"phases: {legend}  (width ∝ ms)"[:w - 4],
+               a("muted"))
+
+
 # ── small helpers ───────────────────────────────────────────────────────
 def json_dumps(ev):
     import json

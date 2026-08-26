@@ -109,6 +109,12 @@ class Commands:
         self.app.set_focus("perf")
         self.app.notify("latency timeline lives in /layout debug", "info")
 
+    def cmd_phases(self, arg):
+        """v3.5: jump to the neural phase tracker (debug layout)."""
+        self.app.layout = "debug"
+        self.app.set_focus("phases")
+        self.app.notify("neural phases → debug layout", "info")
+
     def cmd_filter(self, arg):
         a = self.app
         if arg in ("all", "audio", "llm", "tts", "system"):
@@ -288,6 +294,7 @@ class Commands:
             ("baseline snapshot", "DEBUG", "/baseline"),
             ("turn inspector", "DEBUG", "/turn"),
             ("session timeline", "DEBUG", "/timeline"),
+            ("neural phase tracker", "DEBUG", "/phases"),
             ("event log stream", "DEBUG", "/log"),
             ("event filter → audio", "DEBUG", "/filter audio"),
             ("event filter → all", "DEBUG", "/filter all"),
