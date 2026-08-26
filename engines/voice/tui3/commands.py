@@ -131,11 +131,11 @@ class Commands:
 
     # ── layout ──────────────────────────────────────────────────────────
     def cmd_layout(self, arg):
-        if arg in ("default", "voice", "debug", "performance", "minimal"):
+        if arg in ("default", "voice", "debug", "performance", "minimal", "line"):
             self.app.layout = arg
             self.app.notify(f"layout → {arg}", "ok")
         else:
-            self.app.notify("usage: /layout default|voice|debug|performance|minimal", "warn")
+            self.app.notify("usage: /layout default|voice|debug|performance|minimal|line", "warn")
 
     # ── ui prefs ────────────────────────────────────────────────────────
     def cmd_animation(self, arg):
@@ -297,6 +297,7 @@ class Commands:
             ("layout → debug", "UI", "/layout debug"),
             ("layout → performance", "UI", "/layout performance"),
             ("layout → minimal", "UI", "/layout minimal"),
+            ("layout → line (one-line strip)", "UI", "/layout line"),
             ("animation → full", "UI", "/animation full"),
             ("animation → subtle", "UI", "/animation subtle"),
             ("animation → off", "UI", "/animation off"),

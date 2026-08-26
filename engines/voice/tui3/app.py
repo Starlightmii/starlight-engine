@@ -219,6 +219,8 @@ class App:
             self.commands.cmd_layout("performance")
         elif ch == ord("5"):
             self.commands.cmd_layout("minimal")
+        elif ch == ord("6"):
+            self.commands.cmd_layout("line")
         elif ch == ord("0"):
             self.focus = None
         elif 32 <= ch <= 126:
@@ -394,7 +396,12 @@ class App:
     def _draw(self):
         self.stdscr.erase()
         maxy, maxx = self.stdscr.getmaxyx()
-        if maxy < 10 or maxx < 40:
+        # v3.4: line mode is FOR tiny windows — relax the size guard for it
+        if self.layout == "line":
+            if maxy < 2 or maxx < 20:
+                self.stdscr.refresh()
+                return
+        elif maxy < 10 or maxx < 40:
             W.text(self.stdscr, 0, 0, "terminal too small", self._a("warn"))
             self.stdscr.refresh()
             return
@@ -434,6 +441,14 @@ class App:
         self._last_health = health
 
         self._draw_topbar(maxx, stage, health)
+
+        if self.layout == "line":
+            # v3.4: one-line eyes-up strip (no topbar/input/keybar chrome)
+            self.stdscr.erase()
+            self._draw_line(maxy, maxx, snap, stage, health)
+            self._draw_notifications(maxy, maxx)
+            self.stdscr.refresh()
+            return
 
         if self.layout == "minimal":
             self._draw_minimal(maxy, maxx, snap, stage, t)
@@ -527,14 +542,26 @@ class App:
                 self._draw_convo_strip(ty, tl_w, maxx - tl_w, bottom_h, snap)
             return
 
-        # column split: voice | reactor | perf
-        voice_w = max(16, maxx // 5)
-        perf_w = max(20, maxx // 4)
-        reactor_w = maxx - voice_w - perf_w
+        # v3.4: adaptive breakpoints — drop panels as width shrinks
+        # (research #10: btop-style responsive tiers at 80/100 cols)
+        if maxx < 80:
+            # tier 3: reactor only + transcript below
+            self._draw_reactor(main_y, 0, maxx, main_h, snap, stage, t)
+        elif maxx < 100:
+            # tier 2: voice + reactor (perf dropped)
+            voice_w = max(16, maxx // 4)
+            self._draw_voice_panel(main_y, 0, voice_w, main_h, snap, t)
+            self._draw_reactor(main_y, voice_w, maxx - voice_w, main_h,
+                               snap, stage, t)
+        else:
+            # tier 1 (full): voice | reactor | perf
+            voice_w = max(16, maxx // 5)
+            perf_w = max(20, maxx // 4)
+            reactor_w = maxx - voice_w - perf_w
 
-        self._draw_voice_panel(main_y, 0, voice_w, main_h, snap, t)
-        self._draw_reactor(main_y, voice_w, reactor_w, main_h, snap, stage, t)
-        self._draw_perf_panel(main_y, voice_w + reactor_w, perf_w, main_h, snap, t)
+            self._draw_voice_panel(main_y, 0, voice_w, main_h, snap, t)
+            self._draw_reactor(main_y, voice_w, reactor_w, main_h, snap, stage, t)
+            self._draw_perf_panel(main_y, voice_w + reactor_w, perf_w, main_h, snap, t)
 
         ty = main_y + main_h
         if self.focus == "events" or self.log_search_mode:
@@ -553,7 +580,8 @@ class App:
         attr = self._a("primary", curses.A_BOLD) if focused else self._a("chrome")
         tattr = self._a("primary", curses.A_BOLD) if focused else self._a("muted")
         if not self.borderless:
-            W.frame(self.stdscr, x, y, w, h, title, attr, tattr)
+            # v3.4: rounded glass corners on regular panels (heavy stays square)
+            W.frame(self.stdscr, x, y, w, h, title, attr, tattr, rounded=True)
         self.panel_rects[key] = (y, x, w, h)   # click-focus map (v3.1)
         return y + 1, x + 2, w - 4, h - 2
 
@@ -812,6 +840,26 @@ class App:
         W.text(self.stdscr, cy + 4, cx - len(label) // 2, f"{glyph} {label}",
                self._a(color, curses.A_BOLD))
 
+    # ── one-line mode (v3.4, research #10: btop mini / eyes-up strip) ───
+    def _draw_line(self, maxy, maxx, snap, stage, health):
+        """Single status line: persona dot · stage · latency · GPU% · clock.
+        Everything else is hidden — for a tiny foot window or tmux slit."""
+        perf = snap.get("perf") or {}
+        gpu = snap.get("gpu") or {}
+        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        lat = perf.get("avg_total_ms", 0)
+        util = int(gpu.get("util_pct", 0))
+        clock = datetime.now().strftime("%H:%M:%S")
+        line = (f"◈ {self.persona}  {glyph} {label}  "
+                f"lat {lat:.0f}ms  gpu {util}%  {clock}")
+        W.text(self.stdscr, 0, 0, line[:maxx - 1],
+               self._a(color, curses.A_BOLD))
+        # thin activity pulse under the line when speaking/listening
+        if stage in ("LISTENING", "SPEAKING", "THINKING"):
+            pulse = "▁▂▃▄▅▆▇█"[int(time.time() * 6) % 8]
+            W.text(self.stdscr, 1, 0, pulse * min(8, maxx - 1),
+                   self._a("primary"))
+
     # ── input + keybar ──────────────────────────────────────────────────
     def _draw_input(self, maxy, maxx):
         y = maxy - 2
@@ -832,7 +880,7 @@ class App:
 
     def _draw_keybar(self, maxy, maxx):
         y = maxy - 1
-        keys = "Ctrl+P palette · Tab focus · Ctrl+T mute · Ctrl+E events · 1-5 layout · ? help · Ctrl+C quit"
+        keys = "Ctrl+P palette · Tab focus · Ctrl+T mute · Ctrl+E events · 1-6 layout · ? help · Ctrl+C quit"
         W.text(self.stdscr, y, 0, keys, self._a("chrome"), maxw=maxx - 1)
 
     def _draw_notifications(self, maxy, maxx):
@@ -903,7 +951,7 @@ class App:
             "Ctrl+E            events stream",
             "Ctrl+F            cycle event filter",
             "PgUp/PgDn         scroll events (when focused)",
-            "1-5               layouts (default/voice/debug/perf/minimal)",
+            "1-6               layouts (default/voice/debug/perf/minimal/line)",
             "0                 overview",
             "?                 this help",
             "Ctrl+C            quit",

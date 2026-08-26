@@ -193,12 +193,21 @@ def radial_gauge(win, cx, cy, radius, pct, t=0.0, attr=0, dim_attr=0):
     g2.blit(attr)
 
 
-def frame(win, x, y, w, h, title="", attr=0, title_attr=None, heavy=False):
-    """Draw a panel frame. heavy uses double-line corners for the HUD."""
+def frame(win, x, y, w, h, title="", attr=0, title_attr=None, heavy=False,
+          rounded=False):
+    """Draw a panel frame. heavy uses double-line corners for the HUD;
+    rounded uses arc corners (╭╮╰╯) for the v3.4 glass look."""
     if w < 2 or h < 2:
         return
-    tl, tr, bl, br = ("╔", "╗", "╚", "╝") if heavy else ("┌", "┐", "└", "┘")
-    hh, hv = ("═", "║") if heavy else ("─", "│")
+    if heavy:
+        tl, tr, bl, br = "╔", "╗", "╚", "╝"
+        hh, hv = "═", "║"
+    elif rounded:
+        tl, tr, bl, br = "╭", "╮", "╰", "╯"
+        hh, hv = "─", "│"
+    else:
+        tl, tr, bl, br = "┌", "┐", "└", "┘"
+        hh, hv = "─", "│"
     title_attr = title_attr or attr
     try:
         win.addstr(y, x, tl, attr)
