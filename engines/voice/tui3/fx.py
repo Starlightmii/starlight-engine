@@ -632,3 +632,56 @@ class LorenzThought:
             else:
                 a, ch = dim, "·"
             _puts(stdscr, sy, sx, ch, a)
+
+
+# ── 9. parallax starfield drift (v3.15, wave-2 #8) ───────────────────────
+
+class Starfield:
+    """Three-depth parallax starfield drifting slowly leftward.
+
+    N stars as (x, y, z); per tick x -= speed/z, wrap at edges. Nearer
+    stars (small z) are brighter and faster. Drawn as ·/+ into whatever
+    region the caller gives — panels painted afterwards simply overwrite,
+    so stars only survive in the gaps (keylines, reactor voids, chrome),
+    which makes the black glass feel deep instead of empty.
+    """
+
+    def __init__(self, n=60, seed=None):
+        self.n = n
+        self._rng = random.Random(seed)
+        self.stars = []
+        self._w = 0
+        self._h = 0
+
+    def _seed(self, w, h):
+        self._w, self._h = w, h
+        self.stars = []
+        for _ in range(self.n):
+            self.stars.append([
+                self._rng.uniform(0, w),          # x
+                self._rng.uniform(0, h),          # y
+                self._rng.uniform(1.0, 3.0),      # z depth 1(near)..3(far)
+            ])
+
+    def tick(self, stdscr, y0, x0, h, w):
+        if h < 3 or w < 10:
+            return
+        if not self.stars or self._w != w or self._h != h:
+            self._seed(w, h)
+        near = _A("text")
+        mid = _A("muted")
+        far = _A("chrome")
+        for s in self.stars:
+            x, y, z = s
+            x -= 0.35 / z                    # nearer = faster drift
+            if x < 0:
+                x = w - 0.01
+                y = self._rng.uniform(0, h)
+            s[0], s[1] = x, y
+            sx, sy = x0 + int(x), y0 + int(y)
+            if z < 1.7:
+                _puts(stdscr, sy, sx, "+", near)
+            elif z < 2.4:
+                _puts(stdscr, sy, sx, "·", mid)
+            else:
+                _puts(stdscr, sy, sx, "·", far)

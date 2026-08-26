@@ -251,6 +251,12 @@ class Commands:
                 f"idle screensaver {'on' if self.app.idle_screensaver else 'off'}",
                 "ok")
 
+    def cmd_starfield(self, arg):
+        """v3.15 (wave-2 #8): toggle the parallax starfield backdrop."""
+        self.app.enable_starfield = not self.app.enable_starfield
+        self.app.notify(
+            f"starfield {'on' if self.app.enable_starfield else 'off'}", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -346,5 +352,6 @@ class Commands:
             ("favorites → list", "MACRO", "/fav"),
             ("screensaver → preview now", "UI", "/screensaver now"),
             ("screensaver → toggle", "UI", "/screensaver"),
+            ("starfield → toggle", "UI", "/starfield"),
             ("replay boot sequence", "UI", "/boot"),
         ]

@@ -114,6 +114,9 @@ class App:
         # v3.14 (wave-2 #2): FFT spectrum feed (cava subprocess)
         self.spectrum = None
         self.enable_spectrum = True    # /spectrum toggles
+        # v3.15 (wave-2 #8): parallax starfield behind the glass
+        self._starfield = fx.Starfield(n=60)
+        self.enable_starfield = True   # /starfield toggles
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -612,6 +615,12 @@ class App:
         transcript_h = max(5, (maxy - top - input_h - keybar_h) // 3)
         main_h = maxy - top - transcript_h - input_h - keybar_h
         main_y = top
+
+        # v3.15 (wave-2 #8): parallax starfield — deepest layer, drawn first
+        # so every panel paints over it; stars survive only in the gaps
+        # (keylines, reactor voids, chrome), making the glass feel deep.
+        if self.enable_starfield and self.animation == "full":
+            self._starfield.tick(self.stdscr, 0, 0, maxy, maxx)
 
         if self.layout == "debug":
             # left: voice+perf stacked; right: events stream
