@@ -2062,6 +2062,8 @@ def show_usage():
     voice gpu off       Unload all GPU models (free ~5GB VRAM)
     voice ui            Launch beautiful live terminal dashboard
     voice test-wake     Fire synthetic wake events (test both personas)
+    cockpit [persona]   MOONLIGHT OS cockpit — realtime AI cockpit TUI
+                        (ASCII/WAVE/HOLO/CONSTRUCT modes, Ctrl+P palette)
 
   ── INTERACTIVE ─────────────────────────────────────────────────
     chat                💬 Text box: interactive chat REPL (type to talk)
@@ -2234,6 +2236,14 @@ def main():
         from engines.visual.core import VisualCore
         persona = sys.argv[2] if len(sys.argv) > 2 else "moonlight"
         VisualCore(persona).run()
+    elif cmd == "cockpit":
+        # MOONLIGHT OS / STARLIGHT VOICE — terminal-native realtime AI cockpit.
+        # starlight cockpit [moonlight|zero_two]
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from engines.voice.cockpit.app import CockpitApp
+        persona = sys.argv[2] if len(sys.argv) > 2 else "moonlight"
+        CockpitApp(persona).run()
     elif cmd == "mic":
         # MIC SETTINGS (2026-08-18): list/switch input device, live levels.
         # No args → interactive submenu (user prefers menu-style commands).
