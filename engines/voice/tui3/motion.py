@@ -22,7 +22,69 @@ import curses
 from . import theme as T
 from . import widgets as W
 
-__all__ = ["Spring", "digits", "toast_rack"]
+__all__ = ["Spring", "big_digits", "toast_rack", "VoiceMeter", "Shockwave"]
+
+
+# ── audio-reactive ballistics (v3.8) ────────────────────────────────────
+class VoiceMeter:
+    """VU-meter-style smoothing for mic energy: fast attack, slow release.
+
+    The loop emits rms at ~0.1-1 Hz, which reads as jerky steps if drawn
+    raw. This integrates it into a continuous needle: energy snaps UP
+    quickly when you speak (attack) and decays slowly when you stop
+    (release), exactly like analog studio meters. Also tracks VAD speech
+    state as a 0..1 'bloom' value the reactor can open up with.
+    """
+
+    def __init__(self, attack=0.55, release=0.06):
+        self.attack = attack      # fraction of gap closed per tick (up)
+        self.release = release    # fraction of gap closed per tick (down)
+        self.level = 0.0          # smoothed energy 0..1
+        self.bloom = 0.0          # smoothed speech presence 0..1
+        self._last = time.monotonic()
+
+    def update(self, rms, speaking=False):
+        now = time.monotonic()
+        dt = min(0.5, now - self._last)
+        self._last = now
+        target = max(0.0, min(1.0, rms))
+        # frame-rate independent exponential approach
+        if target > self.level:
+            k = 1.0 - (1.0 - self.attack) ** (dt * 60.0)
+        else:
+            k = 1.0 - (1.0 - self.release) ** (dt * 60.0)
+        self.level += (target - self.level) * k
+        # bloom follows VAD is_speaking with gentle easing both ways
+        bt = 1.0 if speaking else 0.0
+        bk = 1.0 - (1.0 - (0.25 if speaking else 0.08)) ** (dt * 60.0)
+        self.bloom += (bt - self.bloom) * bk
+        return self.level
+
+
+class Shockwave:
+    """Expanding braille ring fired on wake-word / stage ignition.
+
+    One shot, ~1.1s lifetime: a thin ring grows from the reactor core
+    outward and fades. Stack-safe: fire() restarts cleanly.
+    """
+
+    DUR = 1.1
+
+    def __init__(self):
+        self.t0 = None
+
+    def fire(self):
+        self.t0 = time.monotonic()
+
+    def progress(self):
+        """0..1 while active, None when idle."""
+        if self.t0 is None:
+            return None
+        p = (time.monotonic() - self.t0) / self.DUR
+        if p >= 1.0:
+            self.t0 = None
+            return None
+        return p
 
 
 # ═════════════════════════════════════════════════════════════════════════

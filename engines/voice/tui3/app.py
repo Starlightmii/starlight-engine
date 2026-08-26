@@ -88,6 +88,9 @@ class App:
         self.panel_rects = {}          # key -> (y, x, w, h) for click-focus
         self._glitch_until = 0.0       # monotonic ts while ERROR glitch runs
         self._last_health = "NOMINAL"
+        self._last_stage = "IDLE"      # v3.8: stage-transition shockwave trigger
+        self.voice_meter = motion.VoiceMeter()   # v3.8: VU ballistics
+        self.shockwave = motion.Shockwave()      # v3.8: wake ignition ripple
         self._toast_springs = {}       # v3.3: slide-in springs per toast
         self._gpu_spring = motion.Spring(0.0)   # v3.3: GPU needle physics
         self._lat_spring = motion.Spring(0.0)   # v3.3: hero latency digits
@@ -437,6 +440,16 @@ class App:
         # v3.6: advance the persona palette crossfade (no-op when idle)
         T.tick_crossfade()
 
+        # v3.8: audio-reactive ballistics — smooth mic energy + VAD bloom,
+        # and fire a shockwave when the loop ignites a new stage
+        cap = (snap.get("stats") or {}).get("capture") or {}
+        vad = (snap.get("stats") or {}).get("vad") or {}
+        self.voice_meter.update(cap.get("rms", 0.0), bool(vad.get("is_speaking")))
+        if stage != self._last_stage:
+            if stage in ("LISTENING", "THINKING", "SPEAKING") and self.animation != "off":
+                self.shockwave.fire()
+            self._last_stage = stage
+
         # glitch trigger: entering ERROR stage or CRITICAL health
         now_m = time.monotonic()
         if (stage == "ERROR" or health == "CRITICAL") and self.animation != "off":
@@ -661,8 +674,8 @@ class App:
         cy = y + h // 2
         # radius in braille sub-pixels; fit to box
         radius = int(min(w, h * 2) * 0.7)
-        stats = snap.get("stats") or {}
-        energy = min(1.0, (stats.get("capture") or {}).get("rms", 0.0))
+        # v3.8: audio-reactive energy — VU-smoothed level + VAD bloom boost
+        energy = min(1.0, self.voice_meter.level + self.voice_meter.bloom * 0.35)
 
         anim = self.animation
         tt = t if anim != "off" else 0.0
@@ -676,6 +689,13 @@ class App:
 
         W.arc_reactor(self.stdscr, cx, cy - 1, radius, tt, energy, stage,
                       self._a("primary", curses.A_BOLD), self._a("chrome"))
+
+        # v3.8: wake/stage ignition shockwave ripple
+        sp = self.shockwave.progress()
+        if sp is not None and anim != "off":
+            fade = curses.A_BOLD if sp < 0.5 else curses.A_DIM
+            W.shockwave_ring(self.stdscr, cx, cy - 1, sp, radius * 1.15,
+                             self._a("primary", fade))
 
         # radar sweep while listening / tool-running (v3.1)
         if stage in ("LISTENING", "TOOL") and anim != "off":
@@ -852,11 +872,18 @@ class App:
     # ── minimal layout ──────────────────────────────────────────────────
     def _draw_minimal(self, maxy, maxx, snap, stage, t):
         cx, cy = maxx // 2, maxy // 2
-        stats = snap.get("stats") or {}
-        energy = min(1.0, (stats.get("capture") or {}).get("rms", 0.0))
+        # v3.8: smoothed audio-reactive energy (same ballistics as CORE)
+        energy = min(1.0, self.voice_meter.level + self.voice_meter.bloom * 0.35)
         W.arc_reactor(self.stdscr, cx, cy, int(min(maxx, maxy * 2) * 0.5),
                       t, energy, stage,
                       self._a("primary", curses.A_BOLD), self._a("chrome"))
+        # v3.8: shockwave ripple here too
+        sp = self.shockwave.progress()
+        if sp is not None and self.animation != "off":
+            fade = curses.A_BOLD if sp < 0.5 else curses.A_DIM
+            W.shockwave_ring(self.stdscr, cx, cy, sp,
+                             int(min(maxx, maxy * 2) * 0.5) * 1.15,
+                             self._a("primary", fade))
         label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
         W.text(self.stdscr, cy + 4, cx - len(label) // 2, f"{glyph} {label}",
                self._a(color, curses.A_BOLD))

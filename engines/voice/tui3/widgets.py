@@ -106,6 +106,30 @@ def arc_reactor(win, cx, cy, radius, t, energy=0.0, stage="IDLE", attr=0, dim_at
     g2.blit(attr)
 
 
+def shockwave_ring(win, cx, cy, progress, max_radius, attr=0):
+    """Expanding thin braille ring (v3.8). progress 0..1, radius grows
+    core→max_radius; drawn sparse (every 2nd point) so it reads as a
+    ripple, not a solid disc. Caller picks a dimming attr as it fades."""
+    maxy, maxx = win.getmaxyx()
+    radius = max(2.0, max_radius * progress)
+    cols = int(max_radius) // 2 + 3
+    rows = int(max_radius) // 4 + 3
+    x0 = cx - cols // 2
+    y0 = cy - rows // 2
+    if x0 < 0 or y0 < 0 or y0 + rows >= maxy or x0 + cols >= maxx:
+        return
+    g = BrailleGrid(win, x0, y0, cols, rows)
+    pcx = g.px / 2.0
+    pcy = g.py / 2.0
+    n = 64
+    for i in range(0, n, 2):                    # sparse ripple
+        a = (i / n) * 2 * math.pi
+        x = pcx + math.cos(a) * radius
+        y = pcy + math.sin(a) * radius * 0.5    # 2:1 cell aspect
+        g.set(int(x), int(y))
+    g.blit(attr)
+
+
 def sparkline(win, x, y, width, values, vmax=None, attr=0, fill=False):
     """Block sparkline (▁▂▃▄▅▆▇█) across `width` cells."""
     if not values:
