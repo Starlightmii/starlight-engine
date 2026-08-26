@@ -1,0 +1,231 @@
+"""Braille + block widgets for TUI v3 (Jarvis/Ultron HUD style).
+
+All widgets draw into a curses window with absolute coords. Braille chars
+give 2×4 sub-cell resolution for smooth arcs/waves.
+"""
+import math
+import time
+
+# Braille dot offsets: char U+2800 + bits. Column-major dot numbering:
+#   dot layout (x,y): (0,0)=0x01 (0,1)=0x02 (0,2)=0x04 (1,0)=0x08
+#                     (0,3)=0x10 (1,1)=0x20 (1,2)=0x40 (1,3)=0x80
+_DOT = [
+    [0x01, 0x08],
+    [0x02, 0x20],
+    [0x04, 0x40],
+    [0x10, 0x80],
+]
+
+
+class BrailleGrid:
+    """Accumulates dots over a cell region, then blits braille chars."""
+
+    def __init__(self, win, x0, y0, cols, rows):
+        self.win = win
+        self.x0, self.y0 = x0, y0
+        self.cols, self.rows = cols, rows
+        self.px = cols * 2
+        self.py = rows * 4
+        self.grid = [[0] * cols for _ in range(rows)]
+
+    def set(self, px, py):
+        if 0 <= px < self.px and 0 <= py < self.py:
+            cx, cy = px // 2, py // 4
+            self.grid[cy][cx] |= _DOT[py % 4][px % 2]
+
+    def clear(self):
+        self.grid = [[0] * self.cols for _ in range(self.rows)]
+
+    def blit(self, attr):
+        for cy in range(self.rows):
+            for cx in range(self.cols):
+                bits = self.grid[cy][cx]
+                ch = chr(0x2800 + bits)
+                try:
+                    self.win.addch(self.y0 + cy, self.x0 + cx, ch, attr)
+                except Exception:
+                    pass
+
+
+def arc_reactor(win, cx, cy, radius, t, energy=0.0, stage="IDLE", attr=0, dim_attr=0):
+    """Central rotating HUD ring. radius in braille sub-pixels.
+
+    Draws: outer dashed ring (rotating), inner solid ring, sweeping arc
+    whose length follows `energy`, and a pulsing core.
+    """
+    maxy, maxx = win.getmaxyx()
+    # bounding box in cells
+    cols = radius // 2 + 2
+    rows = radius // 4 + 2
+    x0 = cx - cols // 2
+    y0 = cy - rows // 2
+    if x0 < 0 or y0 < 0 or y0 + rows >= maxy or x0 + cols >= maxx:
+        return
+    g = BrailleGrid(win, x0, y0, cols, rows)
+    pcx = g.px / 2.0
+    pcy = g.py / 2.0
+
+    # outer dashed ring — rotates with t
+    dash = 6
+    n = 90
+    for i in range(n):
+        a = (i / n) * 2 * math.pi + t * 0.6
+        if (i % dash) < dash - 2:
+            x = pcx + math.cos(a) * radius
+            y = pcy + math.sin(a) * radius * 0.5  # cells are 2:1 aspect
+            g.set(int(x), int(y))
+
+    # inner ring
+    r2 = radius * 0.62
+    for i in range(72):
+        a = (i / 72) * 2 * math.pi - t * 0.9
+        x = pcx + math.cos(a) * r2
+        y = pcy + math.sin(a) * r2 * 0.5
+        g.set(int(x), int(y))
+
+    # energy sweep arc (bright) — length scales with energy
+    sweep = 0.25 + energy * 1.5
+    g2 = BrailleGrid(win, x0, y0, cols, rows)
+    r3 = radius * 0.82
+    for i in range(40):
+        a = t * 1.8 + (i / 40) * sweep
+        x = pcx + math.cos(a) * r3
+        y = pcy + math.sin(a) * r3 * 0.5
+        g2.set(int(x), int(y))
+
+    # core pulse
+    pulse = 0.5 + 0.5 * math.sin(t * 3.0)
+    cr = radius * 0.18 * (0.6 + 0.4 * pulse + energy * 0.5)
+    for i in range(24):
+        a = (i / 24) * 2 * math.pi
+        x = pcx + math.cos(a) * cr
+        y = pcy + math.sin(a) * cr * 0.5
+        g2.set(int(x), int(y))
+
+    g.blit(dim_attr)
+    g2.blit(attr)
+
+
+def sparkline(win, x, y, width, values, vmax=None, attr=0, fill=False):
+    """Block sparkline (▁▂▃▄▅▆▇█) across `width` cells."""
+    if not values:
+        return
+    ticks = "▁▂▃▄▅▆▇█"
+    vals = values[-width:]
+    vmax = vmax or max(max(vals), 1e-6)
+    # pad left if fewer than width
+    pad = width - len(vals)
+    for i in range(width):
+        if i < pad:
+            ch = " "
+        else:
+            v = vals[i - pad]
+            idx = int((v / vmax) * 7)
+            idx = max(0, min(7, idx))
+            ch = ticks[idx]
+        try:
+            win.addch(y, x + i, ch, attr)
+        except Exception:
+            pass
+
+
+def braille_wave(win, x, y, width, height_cells, values, t=0.0, attr=0):
+    """Smooth waveform in braille over width×height_cells region."""
+    if width < 2 or height_cells < 1:
+        return
+    g = BrailleGrid(win, x, y, width, height_cells)
+    n = g.px
+    vals = values[-n:] if values else []
+    mid = g.py / 2.0
+    for i in range(n):
+        if i < len(vals):
+            v = vals[i]
+        else:
+            v = 0.0
+        # map v (0..1) to displacement
+        dy = int(mid + (v - 0.5) * (g.py - 2) * 0.9)
+        g.set(i, max(0, min(g.py - 1, dy)))
+    g.blit(attr)
+
+
+def hbar(win, x, y, width, pct, attr=0, dim_attr=0, label=""):
+    """Horizontal bar gauge with optional inline label."""
+    pct = max(0.0, min(1.0, pct))
+    filled = int(width * pct)
+    try:
+        win.addstr(y, x, "█" * filled, attr)
+        if filled < width:
+            win.addstr(y, x + filled, "░" * (width - filled), dim_attr)
+        if label:
+            win.addstr(y, x + width + 1, label, dim_attr)
+    except Exception:
+        pass
+
+
+def radial_gauge(win, cx, cy, radius, pct, t=0.0, attr=0, dim_attr=0):
+    """Small arc gauge (for GPU/RAM/VRAM) drawn in braille."""
+    cols = radius // 2 + 2
+    rows = radius // 4 + 2
+    x0 = cx - cols // 2
+    y0 = cy - rows // 2
+    maxy, maxx = win.getmaxyx()
+    if x0 < 0 or y0 < 0 or y0 + rows >= maxy or x0 + cols >= maxx:
+        return
+    g = BrailleGrid(win, x0, y0, cols, rows)
+    g2 = BrailleGrid(win, x0, y0, cols, rows)
+    pcx, pcy = g.px / 2.0, g.py / 2.0
+    # background arc: 135° → 405° (270° sweep)
+    a0 = math.radians(135)
+    sweep = math.radians(270)
+    for i in range(48):
+        a = a0 + (i / 48) * sweep
+        x = pcx + math.cos(a) * radius
+        y = pcy + math.sin(a) * radius * 0.5
+        g.set(int(x), int(y))
+    # filled portion
+    n_fill = int(48 * max(0.0, min(1.0, pct)))
+    for i in range(n_fill):
+        a = a0 + (i / 48) * sweep
+        x = pcx + math.cos(a) * radius
+        y = pcy + math.sin(a) * radius * 0.5
+        g2.set(int(x), int(y))
+    g.blit(dim_attr)
+    g2.blit(attr)
+
+
+def frame(win, x, y, w, h, title="", attr=0, title_attr=None, heavy=False):
+    """Draw a panel frame. heavy uses double-line corners for the HUD."""
+    if w < 2 or h < 2:
+        return
+    tl, tr, bl, br = ("╔", "╗", "╚", "╝") if heavy else ("┌", "┐", "└", "┘")
+    hh, hv = ("═", "║") if heavy else ("─", "│")
+    title_attr = title_attr or attr
+    try:
+        win.addstr(y, x, tl, attr)
+        win.addstr(y, x + 1, hh * (w - 2), attr)
+        win.addstr(y, x + w - 1, tr, attr)
+        for r in range(1, h - 1):
+            win.addstr(y + r, x, hv, attr)
+            try:
+                win.addstr(y + r, x + w - 1, hv, attr)
+            except Exception:
+                pass
+        win.addstr(y + h - 1, x, bl, attr)
+        win.addstr(y + h - 1, x + 1, hh * (w - 2), attr)
+        win.addstr(y + h - 1, x + w - 1, br, attr)
+        if title:
+            label = f" {title} "
+            if len(label) <= w - 2:
+                win.addstr(y, x + 2, label, title_attr)
+    except Exception:
+        pass
+
+
+def text(win, y, x, s, attr=0, maxw=None):
+    """Safe addstr with width clamp."""
+    if maxw is not None:
+        s = s[:maxw]
+    try:
+        win.addstr(y, x, s, attr)
+    except Exception:
+        pass

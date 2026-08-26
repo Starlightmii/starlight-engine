@@ -1,0 +1,254 @@
+"""Command registry + handlers for TUI v3.
+
+Carries over v2's command surface (improved), grouped for the palette.
+Each command: (label, group, kind, handler). kind ∈ {"run","focus","layout"}.
+Handlers receive an App context and an optional arg string.
+"""
+import subprocess
+
+
+def _run(cmd, timeout=15):
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return f"error: {e}"
+
+
+SERVICE_MAP = {
+    "voice": "starlight-voice-loop",
+    "asr": "starlight-asr",
+    "tts": "moonlight-tts",
+    "llm": "starlight-llm",
+    "loop": "starlight-voice-loop",
+}
+
+
+class Commands:
+    """All slash-command logic, bound to an App at construction."""
+
+    ALIASES = {"r": "restart", "m": "mute", "s": "summary", "g": "gpu", "l": "logs"}
+
+    def __init__(self, app):
+        self.app = app
+
+    # ── dispatch ────────────────────────────────────────────────────────
+    def handle(self, text):
+        """Handle a '/cmd arg' string. Returns True if consumed as a command."""
+        if not text.startswith("/"):
+            return False
+        parts = text[1:].strip().split(None, 1)
+        cmd = parts[0].lower() if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        cmd = self.ALIASES.get(cmd, cmd)
+        fn = getattr(self, f"cmd_{cmd}", None)
+        if fn is None:
+            self.app.notify(f"unknown command: /{cmd}", "warn")
+            return True
+        try:
+            fn(arg)
+        except Exception as e:
+            self.app.notify(f"/{cmd} failed: {e}", "crit")
+        return True
+
+    # ── voice ───────────────────────────────────────────────────────────
+    def cmd_q(self, arg): self._toggle_mute()
+    def cmd_mute(self, arg): self._toggle_mute()
+    def cmd_unmute(self, arg):
+        self.app.speak = True
+        self.app.notify("mic unmuted", "ok")
+
+    def _toggle_mute(self):
+        self.app.speak = not self.app.speak
+        self.app.notify(f"mic {'unmuted' if self.app.speak else 'muted'}", "ok")
+
+    def cmd_privacy(self, arg):
+        self.app.privacy = not self.app.privacy
+        on = self.app.privacy
+        self.app.notify(f"privacy {'ON — transcripts masked' if on else 'off'}",
+                        "ok" if on else "info")
+
+    def cmd_persona(self, arg):
+        if arg in ("moonlight", "zero_two", "nebula"):
+            self.app.persona = arg
+            self.app.apply_persona_theme(arg)
+            self.app.notify(f"persona → {arg}", "ok")
+        else:
+            self.app.notify("usage: /persona moonlight|zero_two|nebula", "warn")
+
+    # ── services ────────────────────────────────────────────────────────
+    def cmd_restart(self, arg):
+        target = SERVICE_MAP.get(arg.lower())
+        if not target:
+            self.app.notify("usage: /restart voice|asr|tts|llm", "warn")
+            return
+        self.app.notify(f"restarting {arg}…", "info")
+        out = _run(f"systemctl --user restart {target}", timeout=30)
+        active = _run(f"systemctl --user is-active {target}") == "active"
+        self.app.notify(f"{arg}: {'active ✓' if active else 'FAILED ✕'}",
+                        "ok" if active else "crit")
+
+    def cmd_reload(self, arg):
+        unit = SERVICE_MAP.get(arg.lower(), arg)
+        out = _run(f"systemctl --user reload {unit} 2>/dev/null || systemctl --user restart {unit}", timeout=30)
+        active = _run(f"systemctl --user is-active {unit}") == "active"
+        self.app.notify(f"reload {arg}: {'ok' if active else 'failed'}",
+                        "ok" if active else "crit")
+
+    # ── focus / panels ──────────────────────────────────────────────────
+    def cmd_gpu(self, arg): self.app.set_focus("perf")
+    def cmd_logs(self, arg): self.app.set_focus("events")
+    def cmd_log(self, arg): self.cmd_logsearch(arg)
+    def cmd_turn(self, arg): self.app.set_focus("transcript")
+    def cmd_timeline(self, arg):
+        self.app.set_focus("perf")
+        self.app.notify("latency timeline lives in /layout debug", "info")
+
+    def cmd_filter(self, arg):
+        a = self.app
+        if arg in ("all", "audio", "llm", "tts", "system"):
+            a.events.category = arg
+            a.notify(f"events filter → {arg}", "ok")
+        else:
+            a.notify("usage: /filter all|audio|llm|tts|system (or press f)", "warn")
+
+    def cmd_logsearch(self, arg):
+        a = self.app
+        if arg:
+            a.events.search = arg
+            a.log_search_buf = arg
+            a.set_focus("events")
+            a.notify(f"log search: {arg}", "info")
+        else:
+            a.events.search = None
+            a.log_search_buf = ""
+            a.notify("log search cleared", "info")
+
+    # ── layout ──────────────────────────────────────────────────────────
+    def cmd_layout(self, arg):
+        if arg in ("default", "voice", "debug", "performance", "minimal"):
+            self.app.layout = arg
+            self.app.notify(f"layout → {arg}", "ok")
+        else:
+            self.app.notify("usage: /layout default|voice|debug|performance|minimal", "warn")
+
+    # ── ui prefs ────────────────────────────────────────────────────────
+    def cmd_animation(self, arg):
+        if arg in ("off", "subtle", "full"):
+            self.app.animation = arg
+            self.app.notify(f"animation → {arg}", "ok")
+        else:
+            self.app.notify("usage: /animation off|subtle|full", "warn")
+
+    def cmd_motion(self, arg): self.cmd_animation(arg)
+
+    def cmd_borderless(self, arg):
+        self.app.borderless = not self.app.borderless
+        self.app.notify(f"borderless {'on' if self.app.borderless else 'off'}", "ok")
+
+    def cmd_contrast(self, arg):
+        self.app.high_contrast = not self.app.high_contrast
+        self.app.notify(f"high-contrast {'on' if self.app.high_contrast else 'off'}", "ok")
+
+    def cmd_density(self, arg):
+        if arg in ("compact", "normal", "spacious"):
+            self.app.density = arg
+            self.app.notify(f"density → {arg}", "ok")
+        else:
+            self.app.notify("usage: /density compact|normal|spacious", "warn")
+
+    def cmd_mouse(self, arg):
+        self.app.mouse = not self.app.mouse
+        self.app.notify(f"mouse {'on' if self.app.mouse else 'off'}", "ok")
+
+    def cmd_theme(self, arg):
+        self.app.notify("theme follows persona — use /persona", "info")
+
+    # ── system / reports ────────────────────────────────────────────────
+    def cmd_health(self, arg):
+        self.app.set_focus("perf")
+        self.app.notify("health → performance panel", "info")
+
+    def cmd_doctor(self, arg):
+        self.app.run_doctor()
+
+    def cmd_summary(self, arg):
+        self.app.show_summary()
+
+    def cmd_clear(self, arg):
+        self.app.transcript.clear()
+        self.app.notify("transcript cleared", "ok")
+
+    def cmd_help(self, arg):
+        self.app.toggle_help()
+
+    def cmd_snapshot(self, arg):
+        self.app.take_snapshot("manual")
+
+    def cmd_baseline(self, arg):
+        self.app.take_snapshot("baseline")
+
+    # ── visual core launchers ───────────────────────────────────────────
+    def cmd_core(self, arg):
+        persona = arg or self.app.persona
+        self.app.launch_core(persona)
+
+    def cmd_export(self, arg):
+        self.app.export_state()
+
+    def cmd_bugreport(self, arg):
+        self.app.bug_report()
+
+    def cmd_config(self, arg):
+        self.app.set_focus("config")
+
+    def cmd_copy(self, arg):
+        self.app.copy_last()
+
+    # ── palette listing ─────────────────────────────────────────────────
+    def palette_entries(self):
+        """(label, group, action-string) for the command palette."""
+        a = self.app
+        return [
+            ("mute / unmute mic", "VOICE", "/q"),
+            ("persona → moonlight", "VOICE", "/persona moonlight"),
+            ("persona → zero_two", "VOICE", "/persona zero_two"),
+            ("persona → nebula", "VOICE", "/persona nebula"),
+            ("privacy mode toggle", "VOICE", "/privacy"),
+            ("restart voice loop", "SERVICES", "/restart voice"),
+            ("restart asr", "SERVICES", "/restart asr"),
+            ("restart tts", "SERVICES", "/restart tts"),
+            ("restart llm", "SERVICES", "/restart llm"),
+            ("health report", "SYSTEM", "/health"),
+            ("doctor — self-diagnostic", "SYSTEM", "/doctor"),
+            ("session summary", "SYSTEM", "/summary"),
+            ("performance snapshot", "DEBUG", "/snapshot"),
+            ("baseline snapshot", "DEBUG", "/baseline"),
+            ("turn inspector", "DEBUG", "/turn"),
+            ("session timeline", "DEBUG", "/timeline"),
+            ("event log stream", "DEBUG", "/log"),
+            ("event filter → audio", "DEBUG", "/filter audio"),
+            ("event filter → all", "DEBUG", "/filter all"),
+            ("search events", "DEBUG", "/logsearch "),
+            ("layout → default", "UI", "/layout default"),
+            ("layout → voice", "UI", "/layout voice"),
+            ("layout → debug", "UI", "/layout debug"),
+            ("layout → performance", "UI", "/layout performance"),
+            ("layout → minimal", "UI", "/layout minimal"),
+            ("animation → full", "UI", "/animation full"),
+            ("animation → subtle", "UI", "/animation subtle"),
+            ("animation → off", "UI", "/animation off"),
+            ("borderless toggle", "UI", "/borderless"),
+            ("high-contrast toggle", "UI", "/contrast"),
+            ("density → compact", "UI", "/density compact"),
+            ("density → spacious", "UI", "/density spacious"),
+            ("mouse toggle", "UI", "/mouse"),
+            ("visual core → moonlight", "UI", "/core moonlight"),
+            ("visual core → zero_two", "UI", "/core zero_two"),
+            ("visual core → nebula", "UI", "/core nebula"),
+            ("export state", "SYSTEM", "/export"),
+            ("bug report", "SYSTEM", "/bugreport"),
+            ("copy last response", "SYSTEM", "/copy"),
+            ("clear transcript", "SYSTEM", "/clear"),
+            ("help", "SYSTEM", "/help"),
+        ]

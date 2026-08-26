@@ -623,12 +623,15 @@ def handle_cli(action, *args):
         else:
             print(f"  ✗ Invalid: {sub}. Use: on | off")
     elif action == "ui":
-        # Launch beautiful terminal dashboard (v2 — spec docs/TUI_SPEC.md;
-        # falls back to v1 if v2 fails to import)
+        # Launch terminal dashboard — v3 (Jarvis/Ultron rebuild, tui3 pkg);
+        # falls back to v2 then v1 if import fails.
         try:
-            from engines.voice.voice_tui_v2 import main as tui_main
+            from engines.voice.tui3 import main as tui_main
         except Exception:
-            from engines.voice.voice_tui import main as tui_main
+            try:
+                from engines.voice.voice_tui_v2 import main as tui_main
+            except Exception:
+                from engines.voice.voice_tui import main as tui_main
         tui_main()
     elif action == "test-wake":
         # Fire synthetic wake for both personas and show results

@@ -1,0 +1,813 @@
+"""Starlight TUI v3 — Jarvis/Ultron futuristic control center.
+
+Layout (default):
+  ┌ topbar: title · persona · stage · health · clock ┐
+  │ VOICE │        ARC REACTOR (center)      │ PERF  │
+  │ wave  │   rotating rings + stage/energy  │ gauges│
+  │ wake  │                                   │ lat   │
+  ├────────────── TRANSCRIPT / ACTIVITY ─────────────┤
+  │ > input                                           │
+  └ keybar                                            ┘
+
+Focus cycles: voice → reactor → perf → transcript → events.
+Overlays: command palette (Ctrl+P), help (?), doctor, summary.
+"""
+import curses
+import json
+import os
+import subprocess
+import time
+from datetime import datetime
+
+from . import theme as T
+from . import widgets as W
+from .data import Poller
+from .commands import Commands
+from .panels import EventStream, LatencyTimeline, event_category, LEVEL_COLOR
+
+
+class App:
+    def __init__(self, stdscr, persona="moonlight"):
+        self.stdscr = stdscr
+        self.persona = persona
+        self.poller = Poller(interval=0.4)
+        self.commands = Commands(self)
+
+        # ui state
+        self.layout = "default"
+        self.focus = None            # None = no panel focused (overview)
+        self.focus_order = ["voice", "reactor", "perf", "transcript", "events"]
+        self.palette_open = False
+        self.palette_query = ""
+        self.palette_sel = 0
+        self.help_open = False
+        self.overlay_text = None     # (title, [lines]) for doctor/summary
+        self.input_buf = ""
+        self.input_mode = False
+        self.notifications = []      # (ts, msg, level)
+        self.transcript = []         # (role, text, ts)
+        self._seen_events = set()
+
+        # prefs (v2 parity)
+        self.speak = True
+        self.privacy = False
+        self.animation = "full"
+        self.borderless = False
+        self.high_contrast = False
+        self.density = "normal"
+        self.mouse = False
+
+        self.t0 = time.time()
+        self.running = True
+        self._last_stage = "IDLE"
+
+        # extended panels
+        self.events = EventStream()
+        self.timeline = LatencyTimeline()
+        self.log_search_mode = False   # typing into event search
+        self.log_search_buf = ""
+
+    # ── lifecycle ───────────────────────────────────────────────────────
+    def run(self):
+        curses.curs_set(0)
+        self.stdscr.nodelay(True)
+        self.stdscr.keypad(True)
+        T.init_colors(self.persona)
+        self.poller.start()
+        try:
+            while self.running:
+                self._handle_input()
+                self._draw()
+                time.sleep(0.05)  # ~20fps
+        finally:
+            self.poller.stop()
+
+    # ── theming ─────────────────────────────────────────────────────────
+    def apply_persona_theme(self, persona):
+        self.persona = persona
+        T.init_colors(persona)
+
+    def _a(self, name, extra=0):
+        attr = T.A(name)
+        if self.high_contrast and name in ("muted", "chrome"):
+            attr = T.A("text")
+        return attr | extra
+
+    # ── input ───────────────────────────────────────────────────────────
+    def _handle_input(self):
+        try:
+            ch = self.stdscr.getch()
+        except Exception:
+            ch = -1
+        if ch == -1:
+            return
+        if ch == curses.KEY_RESIZE:
+            return
+
+        # overlays capture keys first
+        if self.palette_open:
+            self._palette_key(ch)
+            return
+        if self.overlay_text is not None:
+            if ch in (27, ord("q"), ord("\n"), ord(" ")):  # esc/q/enter/space
+                self.overlay_text = None
+            return
+        if self.help_open:
+            if ch in (27, ord("?"), ord("q"), ord("h")):
+                self.help_open = False
+            return
+
+        if self.input_mode:
+            self._input_key(ch)
+            return
+
+        # global keys
+        if ch in (3,):  # Ctrl+C
+            self.running = False
+        elif ch == 16:  # Ctrl+P
+            self.palette_open = True
+            self.palette_query = ""
+            self.palette_sel = 0
+        elif ch == ord("\t"):
+            self._cycle_focus(1)
+        elif ch == curses.KEY_BTAB:
+            self._cycle_focus(-1)
+        elif ch == 27:  # Esc
+            self.focus = None
+        elif ch == ord("?") or ch == ord("h"):
+            self.help_open = True
+        elif ch == ord("/"):
+            self.input_mode = True
+            self.input_buf = "/"
+        elif ch == ord("m"):
+            self.commands.cmd_q("")
+        elif ch == ord("f"):
+            self.events.cycle_category()
+            self.notify(f"events filter → {self.events.category}", "info")
+        elif ch == ord("e"):
+            self.focus = "events"
+        elif ch == ord("1"):
+            self.commands.cmd_layout("default")
+        elif ch == ord("2"):
+            self.commands.cmd_layout("voice")
+        elif ch == ord("3"):
+            self.commands.cmd_layout("debug")
+        elif ch == ord("4"):
+            self.commands.cmd_layout("performance")
+        elif ch == ord("5"):
+            self.commands.cmd_layout("minimal")
+        elif ch == ord("0"):
+            self.focus = None
+        elif 32 <= ch <= 126:
+            # type-to-talk: any printable char opens the input (spec §2).
+            # MUST come last so it never shadows shortcut keys above.
+            self.input_mode = True
+            self.input_buf = chr(ch)
+
+    def _cycle_focus(self, direction):
+        if self.focus is None:
+            self.focus = self.focus_order[0] if direction > 0 else self.focus_order[-1]
+            return
+        try:
+            i = self.focus_order.index(self.focus)
+        except ValueError:
+            i = 0
+        self.focus = self.focus_order[(i + direction) % len(self.focus_order)]
+
+    def _input_key(self, ch):
+        if ch in (10, 13):  # Enter
+            text = self.input_buf.strip()
+            self.input_mode = False
+            self.input_buf = ""
+            if text:
+                self._submit(text)
+        elif ch == 27:  # Esc
+            self.input_mode = False
+            self.input_buf = ""
+        elif ch in (127, curses.KEY_BACKSPACE, 8):
+            self.input_buf = self.input_buf[:-1]
+            if not self.input_buf:
+                self.input_mode = False
+        elif 32 <= ch <= 126:
+            self.input_buf += chr(ch)
+
+    def _submit(self, text):
+        if text.startswith("/"):
+            self.commands.handle(text)
+        else:
+            self.send_chat(text)
+
+    def send_chat(self, text):
+        """Send a chat turn to the voice loop."""
+        self.transcript.append(("user", text, time.time()))
+        self.notify("sending…", "info")
+
+        def _do():
+            import urllib.request
+            try:
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8760/chat",
+                    data=json.dumps({"text": text, "speak": self.speak, "wait": True}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = json.loads(urllib.request.urlopen(req, timeout=60).read())
+                resp = r.get("response", "")
+                self.transcript.append(("assistant", resp, time.time()))
+                lat = r.get("latency")
+                self.notify(f"reply in {lat:.2f}s" if lat else "reply", "ok")
+            except Exception as e:
+                self.transcript.append(("error", f"{e}", time.time()))
+                self.notify(f"chat failed: {e}", "crit")
+
+        import threading
+        threading.Thread(target=_do, daemon=True).start()
+
+    # ── palette ─────────────────────────────────────────────────────────
+    def _palette_key(self, ch):
+        entries = self._palette_filtered()
+        if ch == 27:  # Esc
+            self.palette_open = False
+        elif ch in (10, 13):  # Enter
+            if entries:
+                label, group, action = entries[self.palette_sel % len(entries)]
+                self.palette_open = False
+                self.commands.handle(action)
+        elif ch == curses.KEY_UP:
+            self.palette_sel = max(0, self.palette_sel - 1)
+        elif ch == curses.KEY_DOWN:
+            self.palette_sel = min(len(entries) - 1, self.palette_sel + 1)
+        elif ch in (127, curses.KEY_BACKSPACE, 8):
+            self.palette_query = self.palette_query[:-1]
+            self.palette_sel = 0
+        elif 32 <= ch <= 126:
+            self.palette_query += chr(ch)
+            self.palette_sel = 0
+
+    def _palette_filtered(self):
+        entries = self.commands.palette_entries()
+        q = self.palette_query.lower().strip()
+        if not q:
+            return entries
+        scored = []
+        for e in entries:
+            label = e[0].lower()
+            if q in label:
+                # rank: prefix > word-boundary > substring position
+                if label.startswith(q):
+                    score = 0
+                elif any(w.startswith(q) for w in label.split()):
+                    score = 1
+                else:
+                    score = 2 + label.index(q) / len(label)
+                scored.append((score, e))
+        scored.sort(key=lambda x: x[0])
+        return [e for _, e in scored]
+
+    # ── app hooks used by Commands ──────────────────────────────────────
+    def set_focus(self, name):
+        mapping = {"log": "events", "turn": "transcript", "config": "perf"}
+        self.focus = mapping.get(name, name)
+        if self.layout == "minimal" and self.focus:
+            self.layout = "default"
+
+    def toggle_help(self):
+        self.help_open = not self.help_open
+
+    # ── notifications ───────────────────────────────────────────────────
+    def notify(self, msg, level="info"):
+        self.notifications.append((time.time(), msg, level))
+        if len(self.notifications) > 50:
+            self.notifications.pop(0)
+
+    # ── drawing ─────────────────────────────────────────────────────────
+    def _draw(self):
+        self.stdscr.erase()
+        maxy, maxx = self.stdscr.getmaxyx()
+        if maxy < 10 or maxx < 40:
+            W.text(self.stdscr, 0, 0, "terminal too small", self._a("warn"))
+            self.stdscr.refresh()
+            return
+
+        snap = self.poller.get()
+        stage = self.poller.stage()
+        health = self.poller.health()
+        t = time.time() - self.t0
+
+        self._draw_topbar(maxx, stage, health)
+
+        if self.layout == "minimal":
+            self._draw_minimal(maxy, maxx, snap, stage, t)
+        else:
+            self._draw_main(maxy, maxx, snap, stage, health, t)
+
+        self._draw_input(maxy, maxx)
+        self._draw_keybar(maxy, maxx)
+        self._draw_notifications(maxy, maxx)
+
+        # overlays on top
+        if self.palette_open:
+            self._draw_palette(maxy, maxx)
+        if self.help_open:
+            self._draw_help(maxy, maxx)
+        if self.overlay_text is not None:
+            self._draw_overlay(maxy, maxx)
+
+        # alert mode: flash frame on CRITICAL
+        if health == "CRITICAL" and self.animation != "off":
+            if int(t * 2) % 2 == 0:
+                self._flash_border(maxy, maxx)
+
+        self.stdscr.refresh()
+
+    def _draw_topbar(self, maxx, stage, health):
+        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        hlabel, hcolor = T.HEALTH_STYLE.get(health, T.HEALTH_STYLE["NOMINAL"])
+        clock = datetime.now().strftime("%H:%M:%S")
+
+        W.text(self.stdscr, 0, 1, "◈ STARLIGHT ENGINE", self._a("primary", curses.A_BOLD))
+        W.text(self.stdscr, 0, 20, f"· {self.persona}", self._a("muted"))
+        W.text(self.stdscr, 0, 20 + len(self.persona) + 4, f"{glyph} {label}",
+               self._a(color, curses.A_BOLD))
+        # right side: health + clock
+        right = f"{hlabel} · {clock} "
+        W.text(self.stdscr, 0, max(0, maxx - len(right) - 1), right, self._a(hcolor))
+
+    def _draw_main(self, maxy, maxx, snap, stage, health, t):
+        # vertical budget: topbar(1) + main + transcript + input(1) + keybar(1)
+        top = 2
+        input_h = 1
+        keybar_h = 1
+        transcript_h = max(5, (maxy - top - input_h - keybar_h) // 3)
+        main_h = maxy - top - transcript_h - input_h - keybar_h
+        main_y = top
+
+        if self.layout == "debug":
+            # left: voice+perf stacked; right: events stream
+            # bottom: latency timeline | live conversation strip
+            usable = maxy - top - input_h - keybar_h
+            bottom_h = max(4, usable // 4)
+            upper_h = usable - bottom_h
+            left_w = max(24, maxx // 2)
+            half = upper_h // 2
+            self._draw_voice_panel(main_y, 0, left_w, half, snap, t)
+            self._draw_perf_panel(main_y + half, 0, left_w, upper_h - half,
+                                  snap, t)
+            self.events.draw(self.stdscr, main_y, left_w, maxx - left_w, upper_h,
+                             snap.get("events", []), self.focus == "events",
+                             self._a, title_extra=self._search_hint())
+            ty = main_y + upper_h
+            tl_w = int(maxx * 0.55)
+            self.timeline.draw(self.stdscr, ty, 0, tl_w, bottom_h,
+                               self.poller, snap.get("perf") or {}, self._a)
+            self._draw_convo_strip(ty, tl_w, maxx - tl_w, bottom_h, snap)
+            return
+
+        # column split: voice | reactor | perf
+        voice_w = max(16, maxx // 5)
+        perf_w = max(20, maxx // 4)
+        reactor_w = maxx - voice_w - perf_w
+
+        self._draw_voice_panel(main_y, 0, voice_w, main_h, snap, t)
+        self._draw_reactor(main_y, voice_w, reactor_w, main_h, snap, stage, t)
+        self._draw_perf_panel(main_y, voice_w + reactor_w, perf_w, main_h, snap, t)
+
+        ty = main_y + main_h
+        if self.focus == "events" or self.log_search_mode:
+            self.events.draw(self.stdscr, ty, 0, maxx, transcript_h,
+                             snap.get("events", []), True, self._a,
+                             title_extra=self._search_hint())
+        else:
+            self._draw_transcript(ty, 0, maxx, transcript_h, snap, t)
+
+    def _search_hint(self):
+        if self.log_search_buf:
+            return f" · search: {self.log_search_buf}"
+
+    def _panel_frame(self, y, x, w, h, title, key):
+        focused = self.focus == key
+        attr = self._a("primary", curses.A_BOLD) if focused else self._a("chrome")
+        tattr = self._a("primary", curses.A_BOLD) if focused else self._a("muted")
+        if not self.borderless:
+            W.frame(self.stdscr, x, y, w, h, title, attr, tattr)
+        return y + 1, x + 2, w - 4, h - 2
+
+    # ── VOICE panel ─────────────────────────────────────────────────────
+    def _draw_voice_panel(self, y, x, w, h, snap, t):
+        iy, ix, iw, ih = self._panel_frame(y, x, w, h, "VOICE", "voice")
+        stats = snap.get("stats") or {}
+        cap = stats.get("capture") or {}
+        vad = stats.get("vad") or {}
+        wake = stats.get("wake") or {}
+
+        # live waveform (braille) from rms history
+        W.text(self.stdscr, iy, ix, "WAVEFORM", self._a("muted"))
+        W.braille_wave(self.stdscr, ix, iy + 1, max(4, iw), 3,
+                       self.poller.rms_hist, t, self._a("primary"))
+
+        # mic level bar
+        rms = cap.get("rms", 0.0)
+        W.text(self.stdscr, iy + 5, ix, "MIC", self._a("muted"))
+        W.hbar(self.stdscr, ix + 5, iy + 5, max(4, iw - 12), min(1.0, rms),
+               self._a("primary"), self._a("chrome"))
+        W.text(self.stdscr, iy + 5, ix + iw - 5, f"{rms:.2f}", self._a("text"))
+
+        # VAD
+        speaking = vad.get("is_speaking", False)
+        conf = vad.get("confidence", 0.0)
+        W.text(self.stdscr, iy + 7, ix, "VAD", self._a("muted"))
+        W.text(self.stdscr, iy + 7, ix + 5,
+               "● SPEAKING" if speaking else "○ silent",
+               self._a("ok" if speaking else "muted"))
+        W.text(self.stdscr, iy + 8, ix + 5, f"conf {conf:.3f}", self._a("muted"))
+
+        # wake scores (radar-style list)
+        W.text(self.stdscr, iy + 10, ix, "WAKE", self._a("muted"))
+        scores = wake.get("last_scores", {})
+        row = iy + 11
+        for name, sc in list(scores.items())[:3]:
+            if row >= y + h - 1:
+                break
+            thresh = (wake.get("threshold") or {}).get(name, 0.5)
+            hot = sc > thresh
+            W.text(self.stdscr, row, ix + 1, name[:10], self._a("text"))
+            W.hbar(self.stdscr, ix + 12, row, max(3, iw - 18), min(1.0, sc),
+                   self._a("ok" if hot else "primary"), self._a("chrome"))
+            W.text(self.stdscr, row, ix + iw - 5, f"{sc:.2f}",
+                   self._a("ok" if hot else "muted"))
+            row += 1
+
+    # ── ARC REACTOR (center) ────────────────────────────────────────────
+    def _draw_reactor(self, y, x, w, h, snap, stage, t):
+        focused = self.focus == "reactor"
+        attr = self._a("primary", curses.A_BOLD) if focused else self._a("chrome")
+        tattr = self._a("primary", curses.A_BOLD) if focused else self._a("muted")
+        if not self.borderless:
+            W.frame(self.stdscr, x, y, w, h, "CORE", attr, tattr, heavy=True)
+
+        cx = x + w // 2
+        cy = y + h // 2
+        # radius in braille sub-pixels; fit to box
+        radius = int(min(w, h * 2) * 0.7)
+        stats = snap.get("stats") or {}
+        energy = min(1.0, (stats.get("capture") or {}).get("rms", 0.0))
+
+        anim = self.animation
+        tt = t if anim != "off" else 0.0
+        if anim == "subtle":
+            tt = t * 0.3
+
+        W.arc_reactor(self.stdscr, cx, cy - 1, radius, tt, energy, stage,
+                      self._a("primary", curses.A_BOLD), self._a("chrome"))
+
+        # stage label under reactor
+        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        W.text(self.stdscr, y + h - 3, cx - len(label) // 2, f"{glyph} {label}",
+               self._a(color, curses.A_BOLD))
+
+        # thinking indicator
+        thinking = snap.get("thinking") or {}
+        if thinking.get("active"):
+            W.text(self.stdscr, y + h - 2, cx - 5, "◈ thinking…",
+                   self._a("thinking"))
+
+    # ── PERF panel ──────────────────────────────────────────────────────
+    def _draw_perf_panel(self, y, x, w, h, snap, t):
+        iy, ix, iw, ih = self._panel_frame(y, x, w, h, "PERFORMANCE", "perf")
+        perf = snap.get("perf") or {}
+        sys_ = perf.get("system") or {}
+        sysmon = snap.get("sysmon") or {}
+        snapshot = sysmon.get("snapshot") or {}
+
+        vram_used = sys_.get("vram_used_mb", 0)
+        vram_total = sys_.get("vram_total_mb", 6144) or 6144
+        ram_pct = (sys_.get("ram_used_gb", 0) / max(sys_.get("ram_total_gb", 1), 1))
+        gpu_util = sys_.get("gpu_util_pct", 0) / 100.0
+        load = sys_.get("load_1m", snapshot.get("load", 0))
+
+        row = iy
+        # GPU radial + bars
+        W.text(self.stdscr, row, ix, "GPU", self._a("muted"))
+        W.radial_gauge(self.stdscr, ix + 6, row + 2, 8, gpu_util, t,
+                       self._a("primary", curses.A_BOLD), self._a("chrome"))
+        W.text(self.stdscr, row + 2, ix + 12, f"{int(gpu_util*100)}%", self._a("text"))
+
+        row += 5
+        W.text(self.stdscr, row, ix, "VRAM", self._a("muted"))
+        W.hbar(self.stdscr, ix + 6, row, max(4, iw - 16), vram_used / vram_total,
+               self._a("warn" if vram_used / vram_total > 0.85 else "primary"),
+               self._a("chrome"))
+        W.text(self.stdscr, row, ix + iw - 9, f"{vram_used}M", self._a("text"))
+
+        row += 1
+        W.text(self.stdscr, row, ix, "RAM", self._a("muted"))
+        W.hbar(self.stdscr, ix + 6, row, max(4, iw - 16), ram_pct,
+               self._a("warn" if ram_pct > 0.85 else "primary"), self._a("chrome"))
+        W.text(self.stdscr, row, ix + iw - 9, f"{int(ram_pct*100)}%", self._a("text"))
+
+        row += 1
+        swap_pct = snapshot.get("swap_pct", sys_.get("swap_pct", 0)) / 100.0
+        W.text(self.stdscr, row, ix, "SWAP", self._a("muted"))
+        W.hbar(self.stdscr, ix + 6, row, max(4, iw - 16), swap_pct,
+               self._a("crit" if swap_pct > 0.5 else "primary"), self._a("chrome"))
+        W.text(self.stdscr, row, ix + iw - 9, f"{int(swap_pct*100)}%", self._a("text"))
+
+        row += 2
+        W.text(self.stdscr, row, ix, f"load {load:.1f}", self._a("muted"))
+
+        # VRAM sparkline history
+        row += 2
+        if row < y + h - 2:
+            W.text(self.stdscr, row, ix, "VRAM TREND", self._a("muted"))
+            W.sparkline(self.stdscr, ix, row + 1, max(4, iw),
+                        self.poller.vram_hist, vmax=vram_total,
+                        attr=self._a("primary"))
+
+        # latency
+        row += 3
+        if row < y + h - 1:
+            avg = perf.get("avg_total_ms", 0)
+            W.text(self.stdscr, row, ix, f"avg latency {avg:.0f}ms", self._a("text"))
+
+    # ── TRANSCRIPT ──────────────────────────────────────────────────────
+    def _draw_transcript(self, y, x, w, h, snap, t):
+        iy, ix, iw, ih = self._panel_frame(y, x, w, h, "TRANSCRIPT · ACTIVITY", "transcript")
+        # merge live last_result + local transcript
+        lines = []
+        last = snap.get("last_result") or {}
+        if last.get("transcript"):
+            lines.append(("user", last["transcript"]))
+        if last.get("response"):
+            lines.append(("assistant", last["response"]))
+        for role, text, ts in self.transcript[-6:]:
+            lines.append((role, text))
+
+        # thinking stream
+        thinking = snap.get("thinking") or {}
+        if thinking.get("active") and thinking.get("text"):
+            lines.append(("thinking", thinking["text"]))
+
+        if not lines:
+            W.text(self.stdscr, iy, ix, "— no activity yet —", self._a("muted"))
+            return
+
+        row = iy
+        for role, text in lines[-(ih):]:
+            if row >= y + h - 1:
+                break
+            if role == "user":
+                prefix, color = "▸ you  ", "primary"
+            elif role == "assistant":
+                prefix, color = "◈ ai   ", "ok"
+            elif role == "thinking":
+                prefix, color = "… think", "thinking"
+            else:
+                prefix, color = "✕ err  ", "crit"
+            display = text if not self.privacy else self._mask(text)
+            W.text(self.stdscr, row, ix, prefix, self._a(color, curses.A_BOLD))
+            W.text(self.stdscr, row, ix + 8, display.replace("\n", " "),
+                   self._a("text"), maxw=iw - 8)
+            row += 1
+
+    def _mask(self, text):
+        return "·" * min(len(text), 40)
+
+    def _draw_convo_strip(self, y, x, w, h, snap):
+        """Compact live conversation for the debug layout bottom row."""
+        attr = self._a("chrome")
+        W.frame(self.stdscr, x, y, w, h, "LIVE CONVO", attr,
+                self._a("muted"))
+        iy, ix, ih = y + 1, x + 2, h - 2
+        last = snap.get("last_result") or {}
+        lines = []
+        if last.get("transcript"):
+            lines.append(("user", last["transcript"]))
+        if last.get("response"):
+            lines.append(("assistant", last["response"]))
+        if not lines:
+            W.text(self.stdscr, iy, ix, "— quiet —", self._a("muted"))
+            return
+        row = iy
+        for role, txt in lines[-ih:]:
+            color, prefix = ("primary", "▸ ") if role == "user" else ("ok", "◈ ")
+            display = txt.replace("\n", " ")
+            if self.privacy:
+                display = self._mask(display)
+            W.text(self.stdscr, row, ix, prefix, self._a(color, curses.A_BOLD))
+            W.text(self.stdscr, row, ix + 2, display[:w - 6], self._a("text"))
+            row += 1
+
+    # ── minimal layout ──────────────────────────────────────────────────
+    def _draw_minimal(self, maxy, maxx, snap, stage, t):
+        cx, cy = maxx // 2, maxy // 2
+        stats = snap.get("stats") or {}
+        energy = min(1.0, (stats.get("capture") or {}).get("rms", 0.0))
+        W.arc_reactor(self.stdscr, cx, cy, int(min(maxx, maxy * 2) * 0.5),
+                      t, energy, stage,
+                      self._a("primary", curses.A_BOLD), self._a("chrome"))
+        label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
+        W.text(self.stdscr, cy + 4, cx - len(label) // 2, f"{glyph} {label}",
+               self._a(color, curses.A_BOLD))
+
+    # ── input + keybar ──────────────────────────────────────────────────
+    def _draw_input(self, maxy, maxx):
+        y = maxy - 2
+        if self.input_mode:
+            prompt = self.input_buf
+            W.text(self.stdscr, y, 0, "> ", self._a("primary", curses.A_BOLD))
+            W.text(self.stdscr, y, 2, prompt, self._a("input"), maxw=maxx - 3)
+            # position cursor
+            try:
+                curses.curs_set(1)
+                self.stdscr.move(y, 2 + len(prompt))
+            except Exception:
+                pass
+        else:
+            curses.curs_set(0)
+            W.text(self.stdscr, y, 0, "> type to talk · / for commands",
+                   self._a("muted"))
+
+    def _draw_keybar(self, maxy, maxx):
+        y = maxy - 1
+        keys = "Ctrl+P palette · Tab focus · m mute · 1-5 layout · ? help · Ctrl+C quit"
+        W.text(self.stdscr, y, 0, keys, self._a("chrome"), maxw=maxx - 1)
+
+    def _draw_notifications(self, maxy, maxx):
+        now = time.time()
+        recent = [n for n in self.notifications if now - n[0] < 4.0][-3:]
+        for i, (ts, msg, level) in enumerate(recent):
+            color = {"ok": "ok", "warn": "warn", "crit": "crit", "info": "primary"}.get(level, "text")
+            W.text(self.stdscr, 1 + i, maxx - len(msg) - 3, f" {msg} ",
+                   self._a(color, curses.A_BOLD))
+
+    def _flash_border(self, maxy, maxx):
+        attr = self._a("crit", curses.A_BOLD)
+        try:
+            for x in range(maxx - 1):
+                self.stdscr.addch(0, x, "─", attr)
+                self.stdscr.addch(maxy - 1, x, "─", attr)
+        except Exception:
+            pass
+
+    # ── overlays ────────────────────────────────────────────────────────
+    def _box(self, maxy, maxx, w, h):
+        x = max(0, (maxx - w) // 2)
+        y = max(0, (maxy - h) // 2)
+        return x, y, w, h
+
+    def _draw_palette(self, maxy, maxx):
+        entries = self._palette_filtered()
+        w = min(60, maxx - 4)
+        h = min(len(entries) + 3, maxy - 4)
+        x, y, w, h = self._box(maxy, maxx, w, h)
+        # backdrop
+        for r in range(h):
+            W.text(self.stdscr, y + r, x, " " * w, self._a("text"))
+        W.frame(self.stdscr, x, y, w, h, "COMMAND PALETTE",
+                self._a("primary", curses.A_BOLD), self._a("primary", curses.A_BOLD))
+        W.text(self.stdscr, y + 1, x + 2, "> " + self.palette_query, self._a("input"))
+        for i, (label, group, action) in enumerate(entries[:h - 3]):
+            yy = y + 2 + i
+            sel = i == (self.palette_sel % max(1, len(entries)))
+            line = f"{label:<{w-16}} {group}"
+            if sel:
+                W.text(self.stdscr, yy, x + 1, line[:w - 2], self._a("sel"))
+            else:
+                W.text(self.stdscr, yy, x + 1, line[:w - 2], self._a("text"))
+
+    def _draw_help(self, maxy, maxx):
+        lines = [
+            "STARLIGHT TUI v3 — KEYBOARD",
+            "",
+            "type any text     talk to the AI (enter to send)",
+            "/                 command mode",
+            "Ctrl+P            command palette (fuzzy)",
+            "Tab / Shift+Tab   cycle panel focus",
+            "Esc               clear focus / close",
+            "m                 mute / unmute mic",
+            "e                 events stream",
+            "f                 cycle event filter",
+            "1-5               layouts (default/voice/debug/perf/minimal)",
+            "0                 overview",
+            "?  or  h          this help",
+            "Ctrl+C            quit",
+            "",
+            "COMMANDS: /q /persona /privacy /restart /layout /animation",
+            "  /filter /logsearch /doctor /summary /snapshot /baseline",
+            "  /health /core <persona> /density /contrast /borderless",
+            "  /copy /export /bugreport /clear /help",
+            "",
+            "press ? / q / Esc to close",
+        ]
+        w = min(52, maxx - 4)
+        h = len(lines) + 2
+        x, y, w, h = self._box(maxy, maxx, w, h)
+        for r in range(h):
+            W.text(self.stdscr, y + r, x, " " * w, self._a("text"))
+        W.frame(self.stdscr, x, y, w, h, "HELP",
+                self._a("primary", curses.A_BOLD), self._a("primary", curses.A_BOLD))
+        for i, ln in enumerate(lines):
+            W.text(self.stdscr, y + 1 + i, x + 2, ln, self._a("text"), maxw=w - 4)
+
+    def _draw_overlay(self, maxy, maxx):
+        title, lines = self.overlay_text
+        w = min(70, maxx - 4)
+        h = min(len(lines) + 2, maxy - 4)
+        x, y, w, h = self._box(maxy, maxx, w, h)
+        for r in range(h):
+            W.text(self.stdscr, y + r, x, " " * w, self._a("text"))
+        W.frame(self.stdscr, x, y, w, h, title,
+                self._a("primary", curses.A_BOLD), self._a("primary", curses.A_BOLD))
+        for i, ln in enumerate(lines[:h - 2]):
+            W.text(self.stdscr, y + 1 + i, x + 2, ln, self._a("text"), maxw=w - 4)
+
+    # ── actions (doctor / summary / snapshot / export / core) ───────────
+    def run_doctor(self):
+        self.notify("running doctor…", "info")
+        lines = ["SELF-DIAGNOSTIC", ""]
+        checks = [
+            ("voice-loop :8760", "http://127.0.0.1:8760/health"),
+            ("tts :9880", "http://127.0.0.1:9880/health"),
+            ("asr :8766", "http://127.0.0.1:8766/health"),
+            ("llm :8081", "http://127.0.0.1:8081/health"),
+        ]
+        import urllib.request
+        for name, url in checks:
+            try:
+                urllib.request.urlopen(url, timeout=1.5)
+                lines.append(f"  ◆ {name:<20} UP")
+            except Exception:
+                lines.append(f"  ✕ {name:<20} DOWN")
+        lines.append("")
+        lines.append("press q / Esc to close")
+        self.overlay_text = ("DOCTOR", lines)
+
+    def show_summary(self):
+        snap = self.poller.get()
+        mem = snap.get("memory") or {}
+        perf = snap.get("perf") or {}
+        lines = [
+            "SESSION SUMMARY",
+            "",
+            f"  turns (total)   : {mem.get('total_msgs', 0)}",
+            f"  log entries     : {mem.get('log_entries', 0)}",
+            f"  avg latency     : {perf.get('avg_total_ms', 0):.0f} ms",
+            f"  best / worst    : {perf.get('best_total_ms',0):.0f} / {perf.get('worst_total_ms',0):.0f} ms",
+            "",
+            "press q / Esc to close",
+        ]
+        self.overlay_text = ("SUMMARY", lines)
+
+    def take_snapshot(self, label):
+        snap = self.poller.get()
+        path = os.path.expanduser(f"~/.hermes/starlight/tui3_snapshot_{int(time.time())}.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"label": label, "ts": time.time(), "snapshot": snap}, f, indent=2, default=str)
+        self.notify(f"snapshot → {os.path.basename(path)}", "ok")
+
+    def export_state(self):
+        self.take_snapshot("export")
+
+    def bug_report(self):
+        self.take_snapshot("bugreport")
+        self.notify("bug report snapshot saved", "ok")
+
+    def copy_last(self):
+        snap = self.poller.get()
+        last = snap.get("last_result") or {}
+        text = last.get("response", "")
+        if not text and self.transcript:
+            text = self.transcript[-1][1]
+        try:
+            subprocess.run(["wl-copy", text], timeout=3,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.notify("copied to clipboard", "ok")
+        except Exception:
+            self.notify("wl-copy unavailable", "warn")
+
+    def launch_core(self, persona):
+        try:
+            subprocess.Popen(
+                ["foot", "starlight", "core", persona],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.notify(f"visual core → {persona} (foot)", "ok")
+        except Exception as e:
+            self.notify(f"core launch failed: {e}", "warn")
+
+
+def main():
+    """Entry: starlight ui (v3)."""
+    persona = os.environ.get("STARLIGHT_PERSONA", "moonlight")
+
+    def _app(stdscr):
+        App(stdscr, persona).run()
+
+    try:
+        curses.wrapper(_app)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
