@@ -30,6 +30,8 @@ DEFAULTS = {
     "enable_aurora": True,
     "idle_screensaver": True,
     "idle_after": 45.0,
+    "notify_enabled": True,
+    "notify_when": "unfocused",
 }
 
 _VALID = {
@@ -37,6 +39,7 @@ _VALID = {
     "layout": ("default", "voice", "debug", "performance", "minimal", "line"),
     "animation": ("full", "subtle", "off"),
     "density": ("normal", "compact"),
+    "notify_when": ("unfocused", "always"),
 }
 
 

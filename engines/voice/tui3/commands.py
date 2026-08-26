@@ -297,6 +297,33 @@ class Commands:
         self.app._replay_last_tick = None
         self.app.notify(f"replaying {len(player.events)} events ({player.duration:.0f}s)", "ok")
 
+    def cmd_notify(self, arg):
+        """v3.20 (wave-3 #1): desktop attention bridge controls.
+
+        /notify            → toggle on/off
+        /notify always     → fire even when focused
+        /notify unfocused  → fire only when foot is not focused (default)
+        /notify test       → fire a test notification now
+        """
+        a = arg.strip().lower()
+        b = self.app.attention
+        if a == "test":
+            fired = b.notify("Starlight", "attention bridge test")
+            self.app.notify("desktop ping sent" if fired else "suppressed (focused/debounced)", "ok")
+        elif a in ("always", "unfocused"):
+            b.when = a
+            self.app.notify(f"desktop notify: {a}", "ok")
+        elif a in ("on", "off"):
+            b.enabled = (a == "on")
+            self.app.notify(f"desktop notify {'on' if b.enabled else 'off'}", "ok")
+        else:
+            b.enabled = not b.enabled
+            self.app.notify(f"desktop notify {'on' if b.enabled else 'off'}", "ok")
+
+    def cmd_yank(self, arg):
+        """v3.20 (wave-3 cheap win): OSC 52 — copy last AI reply to clipboard."""
+        self.app.yank_last_reply()
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -397,5 +424,8 @@ class Commands:
             ("bonsai → view companion", "UI", "/bonsai"),
             ("bonsai → replant", "UI", "/bonsai reset"),
             ("replay → session theater", "UI", "/replay"),
+            ("notify → desktop ping toggle", "UI", "/notify"),
+            ("notify → test ping", "UI", "/notify test"),
+            ("yank → copy last reply", "UI", "/yank"),
             ("replay boot sequence", "UI", "/boot"),
         ]

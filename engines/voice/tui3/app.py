@@ -29,6 +29,7 @@ from .panels import EventStream, LatencyTimeline, PhaseTracker, event_category, 
 from .extras import (MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai,
                      SessionRecorder, SessionPlayer)
 from . import settings as S
+from .notify import AttentionBridge
 
 
 class App:
@@ -134,6 +135,11 @@ class App:
         self.recorder = SessionRecorder()
         self.replay = None             # active SessionPlayer (overlay mode)
         self._replay_last_tick = None
+        # v3.20 (wave-3 #1): desktop attention bridge (OSC 9 / OSC 555)
+        self.attention = AttentionBridge(
+            enabled=self._settings.get("notify_enabled", True),
+            when=self._settings.get("notify_when", "unfocused"),
+        )
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -165,6 +171,12 @@ class App:
                     self._handle_input()
                 except Exception:
                     self._log_crash("input")
+                # v3.20 (wave-3 cheap win): DEC synchronized output — buffer
+                # the whole frame and commit atomically so fast frames never
+                # tear. foot implements this. _sync_end MUST run even if
+                # _draw raises, or the terminal stays stuck in buffered mode
+                # and every later frame goes invisible.
+                self._sync_begin()
                 try:
                     self._draw()
                 except Exception:
@@ -173,6 +185,8 @@ class App:
                         self.stdscr.erase()
                     except Exception:
                         pass
+                finally:
+                    self._sync_end()
                 # getch timeout(50) paces the loop at ~20fps; no extra sleep
         finally:
             self._save_settings()   # v3.19: persist prefs on exit
@@ -494,8 +508,53 @@ class App:
             "enable_aurora": self.enable_aurora,
             "idle_screensaver": self.idle_screensaver,
             "idle_after": self.idle_after,
+            "notify_enabled": self.attention.enabled,
+            "notify_when": self.attention.when,
         })
         S.save(self._settings)
+
+    # ── v3.20: synchronized output + OSC 52 yank ────────────────────────
+    def _sync_begin(self):
+        """DEC synchronized output: begin buffered frame.
+
+        Uses the de-facto standard private mode 2026 (CSI ? 2026 h) that
+        foot, kitty, wezterm and alacritty all implement — NOT the older
+        DCS form, which foot ignores.
+        """
+        try:
+            import sys
+            sys.stdout.write("\x1b[?2026h")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def _sync_end(self):
+        """DEC synchronized output: commit the buffered frame atomically."""
+        try:
+            import sys
+            sys.stdout.write("\x1b[?2026l")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def yank_last_reply(self):
+        """v3.20 (wave-3 cheap win): OSC 52 — copy the last assistant reply
+        to the Wayland clipboard via the terminal. foot implements OSC 52."""
+        last = None
+        for role, text, _ts in reversed(self.transcript):
+            if role == "assistant":
+                last = text
+                break
+        if not last:
+            self.notify("nothing to copy yet", "info")
+            return
+        import base64
+        b64 = base64.b64encode(last.encode("utf-8")).decode("ascii")
+        try:
+            self.attention._write_tty(f"\x1b]52;c;{b64}\x07")
+            self.notify("copied to clipboard", "ok")
+        except Exception:
+            self.notify("clipboard write failed", "warn")
 
     # ── drawing ─────────────────────────────────────────────────────────
     def _draw(self):
@@ -582,6 +641,13 @@ class App:
             elif tc > self._last_turn_count:
                 self.bonsai.grow(tc - self._last_turn_count)
                 self._last_turn_count = tc
+                # v3.20: a voice turn finished — ping the desktop if the
+                # window is unfocused (debounced inside the bridge)
+                self.attention.notify("Starlight", "turn complete")
+
+        # v3.20: error / critical health → desktop attention
+        if stage == "ERROR" or health == "CRITICAL":
+            self.attention.notify("Starlight ⚠", f"{stage} · {health}")
 
         self._draw_topbar(maxx, stage, health)
 
