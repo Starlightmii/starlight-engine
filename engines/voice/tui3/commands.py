@@ -257,6 +257,12 @@ class Commands:
         self.app.notify(
             f"starfield {'on' if self.app.enable_starfield else 'off'}", "ok")
 
+    def cmd_aurora(self, arg):
+        """v3.16 (wave-2 #6): toggle the aurora wash backdrop."""
+        self.app.enable_aurora = not self.app.enable_aurora
+        self.app.notify(
+            f"aurora {'on' if self.app.enable_aurora else 'off'}", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -353,5 +359,6 @@ class Commands:
             ("screensaver → preview now", "UI", "/screensaver now"),
             ("screensaver → toggle", "UI", "/screensaver"),
             ("starfield → toggle", "UI", "/starfield"),
+            ("aurora → toggle", "UI", "/aurora"),
             ("replay boot sequence", "UI", "/boot"),
         ]

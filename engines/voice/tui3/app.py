@@ -117,6 +117,9 @@ class App:
         # v3.15 (wave-2 #8): parallax starfield behind the glass
         self._starfield = fx.Starfield(n=60)
         self.enable_starfield = True   # /starfield toggles
+        # v3.16 (wave-2 #6): aurora wash — deepest backdrop layer
+        self._aurora = fx.AuroraWash(coarse=4)
+        self.enable_aurora = True      # /aurora toggles
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -616,9 +619,16 @@ class App:
         main_h = maxy - top - transcript_h - input_h - keybar_h
         main_y = top
 
-        # v3.15 (wave-2 #8): parallax starfield — deepest layer, drawn first
-        # so every panel paints over it; stars survive only in the gaps
-        # (keylines, reactor voids, chrome), making the glass feel deep.
+        # v3.16 (wave-2 #6): aurora wash — deepest backdrop layer, drawn
+        # first so the starfield (v3.15) and every panel sit on top of it.
+        # Thin drifting ribbons of persona light; panels overwrite, so it
+        # only glows in the gaps. Atmosphere, not clutter.
+        if self.enable_aurora and self.animation == "full":
+            self._aurora.tick(self.stdscr, 0, 0, maxy, maxx, t)
+
+        # v3.15 (wave-2 #8): parallax starfield — drawn over the aurora,
+        # under every panel; stars survive only in the gaps (keylines,
+        # reactor voids, chrome), making the glass feel deep.
         if self.enable_starfield and self.animation == "full":
             self._starfield.tick(self.stdscr, 0, 0, maxy, maxx)
 

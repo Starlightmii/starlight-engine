@@ -685,3 +685,69 @@ class Starfield:
                 _puts(stdscr, sy, sx, "·", mid)
             else:
                 _puts(stdscr, sy, sx, "·", far)
+
+
+# ── 10. aurora wash (v3.16, wave-2 #6) ───────────────────────────────────
+
+class AuroraWash:
+    """A very slow sine-interference plasma, persona-tinted, drawn as the
+    deepest backdrop layer so frosted-glass panels sit over living light.
+
+    Evaluates sin(ax+φ1)+sin(by+φ2)+sin((x+y)·t) on a grid ~4× coarser
+    than the cell grid, maps the sum to a few brightness steps, and draws
+    half-block columns (▀) with the persona primary at A_DIM so amplitude
+    stays tiny and text contrast survives. Only re-evaluates every few
+    frames (it's meant to drift at ~8fps, not 20). Panels painted later
+    overwrite it, so it only glows in the gaps — atmosphere, not clutter.
+    """
+
+    def __init__(self, coarse=4):
+        self.coarse = coarse
+        self._frame = 0
+        self._every = 3          # re-evaluate every N frames (~7fps at 20fps)
+
+    def tick(self, stdscr, y0, x0, h, w, t):
+        if h < 4 or w < 12:
+            return
+        self._frame += 1
+        if self._frame % self._every != 0:
+            return
+        dim = _A("primary", curses.A_DIM)
+        faint = _A("chrome", curses.A_DIM)
+        c = self.coarse
+        ph1, ph2 = t * 0.35, t * 0.22
+        rows = h // c
+        cols = w // c
+        # per coarse row: classify each coarse column into a band, then blit
+        # maximal horizontal runs (one addstr per run, upscaled to c rows).
+        # Thresholds are set HIGH on purpose: only the bright interference
+        # peaks render, so the aurora reads as thin drifting ribbons over an
+        # otherwise empty sky — "barely-there", never a full-screen fill
+        # (that would drown the starfield and read as clutter).
+        for gy in range(rows):
+            bands = []
+            for gx in range(cols):
+                v = (math.sin(gx * 0.7 + ph1)
+                     + math.sin(gy * 0.9 + ph2)
+                     + math.sin((gx + gy) * 0.4 + t * 0.15))
+                if v > 2.0:
+                    bands.append(("▓", dim))      # ribbon core
+                elif v > 1.4:
+                    bands.append(("▒", faint))    # ribbon edge
+                else:
+                    bands.append(None)            # empty sky → depth
+            # run-length encode and blit
+            gx = 0
+            while gx < cols:
+                band = bands[gx]
+                if band is None:
+                    gx += 1
+                    continue
+                gx2 = gx
+                while gx2 < cols and bands[gx2] == band:
+                    gx2 += 1
+                ch, a = band
+                seg = ch * ((gx2 - gx) * c)
+                for dy in range(c):
+                    _puts(stdscr, y0 + gy * c + dy, x0 + gx * c, seg, a)
+                gx = gx2
