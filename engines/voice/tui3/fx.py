@@ -644,6 +644,11 @@ class Starfield:
     region the caller gives — panels painted afterwards simply overwrite,
     so stars only survive in the gaps (keylines, reactor voids, chrome),
     which makes the black glass feel deep instead of empty.
+
+    v4.0 (wave-4 #1): stars now TWINKLE — each carries a phase offset and
+    its glyph/brightness breathes on a slow sine, so near stars pulse
+    between + and ✦. Occasionally a SHOOTING STAR streaks diagonally with
+    a fading tail: rare, fast, gone in ~1s — a wish, not wallpaper.
     """
 
     def __init__(self, n=60, seed=None):
@@ -652,6 +657,8 @@ class Starfield:
         self.stars = []
         self._w = 0
         self._h = 0
+        self._t = 0.0
+        self.meteors = []          # active shooting stars
 
     def _seed(self, w, h):
         self._w, self._h = w, h
@@ -661,30 +668,78 @@ class Starfield:
                 self._rng.uniform(0, w),          # x
                 self._rng.uniform(0, h),          # y
                 self._rng.uniform(1.0, 3.0),      # z depth 1(near)..3(far)
+                self._rng.uniform(0, 6.283),      # twinkle phase
             ])
 
-    def tick(self, stdscr, y0, x0, h, w):
+    def _spawn_meteor(self):
+        """Launch a shooting star from a random top-ish point, heading
+        down-right at ~45°. Lifetime ~0.8-1.2s."""
+        m = {
+            "x": self._rng.uniform(self._w * 0.15, self._w * 0.85),
+            "y": self._rng.uniform(0, self._h * 0.35),
+            "vx": self._rng.uniform(1.6, 2.6),
+            "vy": self._rng.uniform(0.5, 0.9),
+            "life": self._rng.uniform(0.8, 1.2),
+            "age": 0.0,
+        }
+        self.meteors.append(m)
+
+    def tick(self, stdscr, y0, x0, h, w, dt=0.05):
         if h < 3 or w < 10:
             return
         if not self.stars or self._w != w or self._h != h:
             self._seed(w, h)
+        self._t += dt
         near = _A("text")
+        near_bright = _A("text", curses.A_BOLD)   # bold twinkle peak
         mid = _A("muted")
         far = _A("chrome")
         for s in self.stars:
-            x, y, z = s
+            x, y, z, ph = s
             x -= 0.35 / z                    # nearer = faster drift
             if x < 0:
                 x = w - 0.01
                 y = self._rng.uniform(0, h)
             s[0], s[1] = x, y
             sx, sy = x0 + int(x), y0 + int(y)
+            # twinkle: slow sine per star; only near/mid stars shimmer
+            tw = math.sin(self._t * (1.4 / z) + ph)
             if z < 1.7:
-                _puts(stdscr, sy, sx, "+", near)
+                if tw > 0.86:                # peak flash → sparkle glyph
+                    _puts(stdscr, sy, sx, "✦", near_bright)
+                elif tw > -0.4:
+                    _puts(stdscr, sy, sx, "+", near)
+                # trough: skip entirely (star "goes out")
             elif z < 2.4:
-                _puts(stdscr, sy, sx, "·", mid)
+                if tw > 0.9:
+                    _puts(stdscr, sy, sx, "✧", mid)
+                elif tw > -0.6:
+                    _puts(stdscr, sy, sx, "·", mid)
             else:
                 _puts(stdscr, sy, sx, "·", far)
+        # shooting stars: rare spawn, fast diagonal streak with fading tail
+        if self._rng.random() < 0.006 and len(self.meteors) < 2:
+            self._spawn_meteor()
+        alive = []
+        for m in self.meteors:
+            m["age"] += dt
+            if m["age"] >= m["life"]:
+                continue
+            m["x"] += m["vx"]
+            m["y"] += m["vy"]
+            if m["x"] >= w or m["y"] >= h:
+                continue
+            alive.append(m)
+            fade = 1.0 - (m["age"] / m["life"])
+            hx, hy = x0 + int(m["x"]), y0 + int(m["y"])
+            _puts(stdscr, hy, hx, "✦", near_bright)
+            # tail: 4 fading dots back along the path
+            for k in range(1, 5):
+                tx = hx - int(m["vx"] * k * 0.7)
+                ty = hy - int(m["vy"] * k * 0.7)
+                if 0 <= tx - x0 < w and 0 <= ty - y0 < h and fade > k * 0.18:
+                    _puts(stdscr, ty, tx, "·", mid if k < 3 else far)
+        self.meteors = alive
 
 
 # ── 10. aurora wash (v3.16, wave-2 #6) ───────────────────────────────────
@@ -751,3 +806,4 @@ class AuroraWash:
                 for dy in range(c):
                     _puts(stdscr, y0 + gy * c + dy, x0 + gx * c, seg, a)
                 gx = gx2
+
