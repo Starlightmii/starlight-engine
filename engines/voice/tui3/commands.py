@@ -232,6 +232,25 @@ class Commands:
         self.app._booted = False
         self.app.notify("replaying boot sequence", "info")
 
+    def cmd_screensaver(self, arg):
+        """v3.12 (wave-2 #3): toggle / preview the idle circuit-pipes saver."""
+        a = arg.strip().lower()
+        if a == "now":
+            # force it on immediately (preview); any key wakes
+            self.app._last_key_t = 0.0
+            self.app.notify("circuit standby engaged — press any key", "info")
+        elif a in ("off", "disable"):
+            self.app.idle_screensaver = False
+            self.app.notify("idle screensaver disabled", "ok")
+        elif a in ("on", "enable"):
+            self.app.idle_screensaver = True
+            self.app.notify("idle screensaver enabled", "ok")
+        else:
+            self.app.idle_screensaver = not self.app.idle_screensaver
+            self.app.notify(
+                f"idle screensaver {'on' if self.app.idle_screensaver else 'off'}",
+                "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -325,5 +344,7 @@ class Commands:
             ("macro → stop recording", "MACRO", "/macro stop"),
             ("macro → list", "MACRO", "/macro list"),
             ("favorites → list", "MACRO", "/fav"),
+            ("screensaver → preview now", "UI", "/screensaver now"),
+            ("screensaver → toggle", "UI", "/screensaver"),
             ("replay boot sequence", "UI", "/boot"),
         ]

@@ -102,6 +102,12 @@ class App:
         self._toast_springs = {}       # v3.3: slide-in springs per toast
         self._gpu_spring = motion.Spring(0.0)   # v3.3: GPU needle physics
         self._lat_spring = motion.Spring(0.0)   # v3.3: hero latency digits
+        # v3.12 (wave-2 #3): idle circuit-pipes screensaver
+        self._last_key_t = time.monotonic()
+        self._pipes = fx.CircuitPipes()
+        self._screensaver_on = False
+        self.idle_screensaver = True   # /screensaver toggles
+        self.idle_after = 45.0         # seconds of no input → screensaver
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -168,6 +174,14 @@ class App:
         except Exception:
             ch = -1
         if ch == -1:
+            return
+        # v3.12: any real key resets the idle clock; a keypress while the
+        # screensaver is up just wakes the HUD (swallowed, not acted on)
+        self._last_key_t = time.monotonic()
+        if self._screensaver_on:
+            self._screensaver_on = False
+            self._pipes.reset()
+            self.stdscr.clear()
             return
         if ch == curses.KEY_RESIZE:
             return
@@ -436,6 +450,20 @@ class App:
                 fx.boot_overlay(self.stdscr, p)
                 self.stdscr.refresh()
                 return
+
+        # v3.12 (wave-2 #3): idle circuit-pipes screensaver. After
+        # idle_after seconds with no keypress, the HUD dissolves into
+        # slow-growing PCB traces; any key wakes it (handled in _handle_input).
+        if (self.idle_screensaver and self.animation != "off"
+                and time.monotonic() - self._last_key_t > self.idle_after):
+            if not self._screensaver_on:
+                self._screensaver_on = True
+                self._pipes.reset()
+            self._pipes.tick(self.stdscr, maxy, maxx)
+            W.text(self.stdscr, maxy - 1, 2,
+                   "· standby — press any key ·", self._a("chrome"))
+            self.stdscr.refresh()
+            return
         if not self._booted:
             self._booted = True
             self.notify(T.persona_line(self.persona, "boot"), "ok")

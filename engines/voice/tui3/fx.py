@@ -470,3 +470,95 @@ def glitch_burst(stdscr, maxy, maxx, seed):
         for ry in range(y, min(y + h, maxy - 1)):
             line = "".join(rng.choice(ticks) for _ in range(w))
             _puts(stdscr, ry, x + dx, line, a)
+
+
+# ── 7. idle circuit-pipes screensaver (v3.12, wave-2 #3) ─────────────────
+
+# box-drawing join glyphs keyed by (prev_dir, next_dir)
+_PIPE_JOINS = {
+    ("r", "r"): "─", ("l", "l"): "─", ("u", "u"): "│", ("d", "d"): "│",
+    ("r", "d"): "┐", ("d", "l"): "┘", ("l", "u"): "┌", ("u", "r"): "┌",
+    ("d", "r"): "└", ("r", "u"): "┘", ("u", "l"): "┐", ("l", "d"): "└",
+    ("d", "d"): "│", ("u", "u"): "│",
+}
+_PIPE_DIRS = {"r": (0, 1), "l": (0, -1), "u": (-1, 0), "d": (1, 0)}
+
+
+class CircuitPipes:
+    """pipes.sh-style circuit traces that grow while the TUI idles.
+
+    Stateful: call .tick(stdscr, maxy, maxx) once per frame while idle.
+    Walkers advance one cell every few frames, turning at random with a
+    bias toward straight runs (reads as PCB traces, not noise). Old traces
+    fade by age. Any keypress → caller resets via .reset().
+    """
+
+    def __init__(self, max_walkers=5, fade_age=220):
+        self.max_walkers = max_walkers
+        self.fade_age = fade_age
+        self.reset()
+
+    def reset(self):
+        self.cells = {}      # (y, x) -> (char, born_frame)
+        self.walkers = []    # [y, x, dir]
+        self.frame = 0
+        self._rng = random.Random()
+
+    def tick(self, stdscr, maxy, maxx):
+        if maxy < 6 or maxx < 10:
+            return
+        self.frame += 1
+        rng = self._rng
+        dim = _A("chrome")
+        mid = _A("muted")
+        bright = _A("primary")
+
+        # spawn walkers up to capacity
+        while len(self.walkers) < self.max_walkers:
+            self.walkers.append([
+                rng.randrange(1, maxy - 1),
+                rng.randrange(1, maxx - 1),
+                rng.choice("rlud"),
+            ])
+
+        # advance every 2nd frame (slow, ambient growth)
+        if self.frame % 2 == 0:
+            for w in self.walkers:
+                y, x, d = w
+                dy, dx = _PIPE_DIRS[d]
+                ny, nx = y + dy, x + dx
+                # bounce off edges / occasionally turn
+                if not (1 <= ny < maxy - 1 and 1 <= nx < maxx - 1):
+                    d = rng.choice([k for k in "rlud" if k != d])
+                    w[2] = d
+                    continue
+                if rng.random() < 0.22:
+                    nd = rng.choice("rlud")
+                    ch = _PIPE_JOINS.get((d, nd), "┼")
+                    self.cells[(y, x)] = (ch, self.frame)
+                    w[2] = nd
+                else:
+                    ch = "─" if d in "rl" else "│"
+                    self.cells[(y, x)] = (ch, self.frame)
+                w[0], w[1] = ny, nx
+
+        # draw: age-based fade (fresh = bright persona, old = dim chrome)
+        dead = []
+        for (y, x), (ch, born) in self.cells.items():
+            age = self.frame - born
+            if age > self.fade_age:
+                dead.append((y, x))
+                continue
+            if age < 12:
+                a = bright
+            elif age < self.fade_age // 2:
+                a = mid
+            else:
+                a = dim
+            _puts(stdscr, y, x, ch, a)
+        for k in dead:
+            del self.cells[k]
+
+        # walker heads glow
+        for y, x, _d in self.walkers:
+            _puts(stdscr, y, x, "●", bright | curses.A_BOLD)
