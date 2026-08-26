@@ -91,6 +91,10 @@ class App:
         self._last_stage = "IDLE"      # v3.8: stage-transition shockwave trigger
         self.voice_meter = motion.VoiceMeter()   # v3.8: VU ballistics
         self.shockwave = motion.Shockwave()      # v3.8: wake ignition ripple
+        # v3.9: typewriter reveal for live AI responses
+        self._tw_text = None           # response currently being revealed
+        self._tw_t0 = 0.0              # monotonic start of reveal
+        self._tw_cps = 90.0            # chars per second
         self._toast_springs = {}       # v3.3: slide-in springs per toast
         self._gpu_spring = motion.Spring(0.0)   # v3.3: GPU needle physics
         self._lat_spring = motion.Spring(0.0)   # v3.3: hero latency digits
@@ -825,6 +829,7 @@ class App:
         for role, text, stamp in lines[-(ih):]:
             if row >= y + h - 1:
                 break
+            caret = ""
             if role == "user":
                 prefix, color = "▸ you  ", "primary"
             elif role == "assistant":
@@ -834,8 +839,13 @@ class App:
             else:
                 prefix, color = "✕ err  ", "crit"
             display = text if not self.privacy else self._mask(text)
+            # v3.9: typewriter reveal on the LIVE assistant line only
+            if role == "assistant" and not stamp and self.animation != "off":
+                display, done = self._tw_reveal(display)
+                if not done and int(time.time() * 3) % 2 == 0:
+                    caret = "▌"
             W.text(self.stdscr, row, ix, prefix, self._a(color, curses.A_BOLD))
-            W.text(self.stdscr, row, ix + 8, display.replace("\n", " "),
+            W.text(self.stdscr, row, ix + 8, display.replace("\n", " ") + caret,
                    self._a("text"), maxw=iw - 14)
             if stamp:  # v3.2: right-aligned HH:MM
                 W.text(self.stdscr, row, ix + iw - 5, stamp, self._a("muted"))
@@ -843,6 +853,22 @@ class App:
 
     def _mask(self, text):
         return "·" * min(len(text), 40)
+
+    def _tw_reveal(self, text):
+        """v3.9: typewriter reveal for the LIVE assistant response.
+
+        Returns (visible_text, done). A new response resets the clock and
+        materializes at _tw_cps chars/sec with a blinking caret while
+        incomplete. Once fully revealed (or replaced), it renders whole.
+        """
+        if text != self._tw_text:
+            self._tw_text = text
+            self._tw_t0 = time.monotonic()
+        elapsed = time.monotonic() - self._tw_t0
+        n = int(elapsed * self._tw_cps)
+        if n >= len(text):
+            return text, True
+        return text[:n], False
 
     def _draw_convo_strip(self, y, x, w, h, snap):
         """Compact live conversation for the debug layout bottom row."""
