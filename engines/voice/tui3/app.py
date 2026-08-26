@@ -30,6 +30,7 @@ from .extras import (MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai,
                      SessionRecorder, SessionPlayer)
 from . import settings as S
 from .notify import AttentionBridge
+from .briefing import Briefing
 
 
 class App:
@@ -140,6 +141,9 @@ class App:
             enabled=self._settings.get("notify_enabled", True),
             when=self._settings.get("notify_when", "unfocused"),
         )
+        # v3.21 (wave-3 #3): morning briefing (weather + stats + focus)
+        self.briefing = Briefing()
+        self.briefing.refresh_weather()   # start fetching immediately
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):

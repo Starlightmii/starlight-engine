@@ -324,6 +324,26 @@ class Commands:
         """v3.20 (wave-3 cheap win): OSC 52 — copy last AI reply to clipboard."""
         self.app.yank_last_reply()
 
+    def cmd_brief(self, arg):
+        """v3.21 (wave-3 #3): the morning briefing — weather, moon, stats, focus."""
+        b = self.app.briefing
+        b.refresh_weather()   # top up the cache in the background
+        snap = self.app.poller.get()
+        perf = snap.get("perf") or {}
+        health = self.app.poller.health()
+        lines = b.build_lines(perf=perf, health=health)
+        self.app.overlay_text = ("MORNING BRIEF", lines)
+
+    def cmd_focus(self, arg):
+        """v3.21: set today's focus line (shown in the briefing)."""
+        text = arg.strip()
+        if not text:
+            cur = self.app.briefing.get_focus()
+            self.app.notify(f"focus: {cur if cur else '(none set)'}", "info")
+            return
+        self.app.briefing.set_focus(text)
+        self.app.notify(f"focus set: {text}", "ok")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -427,5 +447,7 @@ class Commands:
             ("notify → desktop ping toggle", "UI", "/notify"),
             ("notify → test ping", "UI", "/notify test"),
             ("yank → copy last reply", "UI", "/yank"),
+            ("brief → morning briefing", "UI", "/brief"),
+            ("focus → set today's focus", "UI", "/focus <text>"),
             ("replay boot sequence", "UI", "/boot"),
         ]
