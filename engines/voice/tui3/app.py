@@ -227,6 +227,13 @@ class App:
                     self._sync_end()
                 # getch timeout(50) paces the loop at ~20fps; no extra sleep
         finally:
+            # v3.28 (wave-3 persona B): goodnight protocol — the persona
+            # signs off in character before blackout. Runs while curses is
+            # still live; best-effort, never blocks or breaks exit.
+            try:
+                self._goodnight()
+            except Exception:
+                pass
             self._save_settings()   # v3.19: persist prefs on exit
             self.poller.stop()
             if self.spectrum is not None:
@@ -234,6 +241,43 @@ class App:
                     self.spectrum.stop()
                 except Exception:
                     pass
+
+    def _goodnight(self):
+        """v3.28: quit-time sign-off ritual (bookend to the suit-up splash).
+
+        moonlight: the reactor collapses into a crescent-moon glyph that
+        fades with a slow aurora breath.
+        zero_two: a magenta glitch 'kiss mark' (♥ corrupted by one glitch
+        burst) stamped over the reactor with 'mua~ goodnight, darling'.
+        Short (~1.6s), fixed-frame, fully exception-safe.
+        """
+        maxy, maxx = self.stdscr.getmaxyx()
+        cx, cy = maxx // 2, maxy // 2
+        frames = 8
+        for i in range(frames):
+            try:
+                self.stdscr.erase()
+                fade = curses.A_DIM if i > frames // 2 else curses.A_BOLD
+                if self.persona == "zero_two":
+                    # glitch kiss: ♥ with a corrupted char mid-sequence
+                    kiss = "♥" if i != frames // 2 else "▓"
+                    self.stdscr.addstr(cy, cx - 1, kiss,
+                                       self._a("primary", fade))
+                    msg = "mua~ goodnight, darling"
+                    self.stdscr.addstr(cy + 2, cx - len(msg) // 2, msg,
+                                       self._a("primary", curses.A_DIM))
+                else:
+                    # crescent moon collapsing to a point
+                    moon = "🌙" if i < frames - 2 else "·"
+                    self.stdscr.addstr(cy, cx - 1, moon,
+                                       self._a("primary", fade))
+                    msg = "goodnight. steady as moonlight."
+                    self.stdscr.addstr(cy + 2, cx - len(msg) // 2, msg,
+                                       self._a("muted", curses.A_DIM))
+                self.stdscr.refresh()
+            except Exception:
+                pass
+            time.sleep(0.2)
 
     def _log_crash(self, where):
         """Append tracebacks to ~/.hermes/starlight/tui3_crash.log; survive."""
