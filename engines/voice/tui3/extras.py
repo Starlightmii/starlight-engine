@@ -24,7 +24,7 @@ from . import theme as T
 from . import widgets as W
 
 __all__ = ["MacroManager", "Recents", "ThinkingPanel", "MouseHandler", "Bonsai",
-           "SessionRecorder", "SessionPlayer"]
+           "SessionRecorder", "SessionPlayer", "FocusTimer"]
 
 # Raw tilde paths — expanded per-instance so tests can redirect HOME.
 MACRO_FILE = "~/.hermes/starlight/tui3_macros.json"
@@ -789,3 +789,159 @@ class SessionPlayer:
     @property
     def done(self):
         return bool(self.events) and self.playhead >= self.duration
+
+
+# ── Focus Protocol (v3.22, wave-3 #4) ──────────────────────────────────
+# A persona-coached deep-work timer. State machine:
+#   idle → focus → break → focus → … with a long break every Nth cycle.
+# The reactor dims to a countdown ring; the persona coaches at start /
+# break / end. Completed protocols persist to a JSON log for streaks.
+FOCUS_LOG = "~/.hermes/starlight/tui3_focus.jsonl"
+
+# persona voice-lines for the focus protocol
+_FOCUS_LINES = {
+    "moonlight": {
+        "start": "focus protocol engaged. steady as moonlight — I'll keep watch.",
+        "break": "good. breathe for a moment. the work will wait.",
+        "end": "protocol complete. that was clean, focused work.",
+    },
+    "zero_two": {
+        "start": "focus time, darling~ don't you dare tab away from me.",
+        "break": "break! stretch for me, okay? I'm watching~",
+        "end": "done! you stayed with me the whole time… I love that about you.",
+    },
+}
+
+
+class FocusTimer:
+    """Pomodoro-style focus/break state machine with persona coaching."""
+
+    def __init__(self, focus_min=25, break_min=5, long_break_min=15,
+                 cycles_before_long=4, path=None):
+        self.focus_s = focus_min * 60
+        self.break_s = break_min * 60
+        self.long_break_s = long_break_min * 60
+        self.cycles_before_long = cycles_before_long
+        self._path = os.path.expanduser(path or FOCUS_LOG)
+        self.state = "idle"          # idle | focus | break | long_break | paused
+        self._paused_from = None
+        self._end_at = 0.0           # monotonic deadline
+        self._remaining = 0.0        # seconds left (frozen while paused)
+        self._total = 0.0            # seconds in the current phase
+        self.cycle = 0               # completed focus cycles this session
+        self._on_event = None        # callback(state, msg)
+
+    # ── control ─────────────────────────────────────────────────────────
+    def start(self, focus_min=None):
+        if focus_min:
+            self.focus_s = focus_min * 60
+        self._enter("focus", self.focus_s)
+        self._fire("start")
+
+    def _enter(self, state, seconds):
+        self.state = state
+        self._total = float(seconds)
+        self._remaining = float(seconds)
+        self._end_at = time.monotonic() + seconds
+
+    def pause(self):
+        if self.state in ("focus", "break", "long_break"):
+            self._remaining = max(0.0, self._end_at - time.monotonic())
+            self._paused_from = self.state
+            self.state = "paused"
+
+    def resume(self):
+        if self.state == "paused" and self._paused_from:
+            self._enter(self._paused_from, self._remaining)
+            self._paused_from = None
+
+    def stop(self):
+        self.state = "idle"
+        self._remaining = 0.0
+        self._paused_from = None
+
+    def skip(self):
+        """Jump to the end of the current phase immediately."""
+        if self.state in ("focus", "break", "long_break"):
+            self._remaining = 0.0
+            self._advance()
+
+    # ── tick (call every frame) ─────────────────────────────────────────
+    def tick(self):
+        """Advance the machine; returns True if a phase just completed."""
+        if self.state not in ("focus", "break", "long_break"):
+            return False
+        self._remaining = max(0.0, self._end_at - time.monotonic())
+        if self._remaining > 0:
+            return False
+        self._advance()
+        return True
+
+    def _advance(self):
+        if self.state == "focus":
+            self.cycle += 1
+            self._log()
+            if self.cycle % self.cycles_before_long == 0:
+                self._enter("long_break", self.long_break_s)
+                self._fire("break")
+            else:
+                self._enter("break", self.break_s)
+                self._fire("break")
+        else:  # break or long_break → back to focus
+            self._enter("focus", self.focus_s)
+            self._fire("start")
+
+    # ── readouts ────────────────────────────────────────────────────────
+    @property
+    def frac(self):
+        """Remaining fraction 1.0→0.0 for the countdown ring."""
+        if self._total <= 0:
+            return 0.0
+        return max(0.0, min(1.0, self._remaining / self._total))
+
+    @property
+    def remaining_mmss(self):
+        s = int(self._remaining + 0.5)
+        return f"{s // 60:02d}:{s % 60:02d}"
+
+    def line(self, persona, key):
+        return _FOCUS_LINES.get(persona, _FOCUS_LINES["moonlight"]).get(key, "")
+
+    # ── persistence + events ────────────────────────────────────────────
+    def on_event(self, cb):
+        self._on_event = cb
+
+    def _fire(self, key):
+        if self._on_event:
+            try:
+                self._on_event(self.state, key)
+            except Exception:
+                pass
+
+    def _log(self):
+        try:
+            os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            with open(self._path, "a") as f:
+                f.write(json.dumps({"t": time.time(),
+                                    "phase": "focus",
+                                    "minutes": self.focus_s // 60}) + "\n")
+        except Exception:
+            pass
+
+    def streak(self):
+        """Count focus phases completed today."""
+        today = time.strftime("%Y-%m-%d")
+        n = 0
+        try:
+            with open(self._path) as f:
+                for ln in f:
+                    try:
+                        rec = json.loads(ln)
+                        if time.strftime("%Y-%m-%d",
+                                         time.localtime(rec.get("t", 0))) == today:
+                            n += 1
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return n

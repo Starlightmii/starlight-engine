@@ -344,6 +344,40 @@ class Commands:
         self.app.briefing.set_focus(text)
         self.app.notify(f"focus set: {text}", "ok")
 
+    def cmd_timer(self, arg):
+        """v3.22 (wave-3 #4): focus protocol — persona-coached deep-work timer.
+
+        /timer            → start a 25-min focus protocol
+        /timer 50         → start a 50-min focus protocol
+        /timer pause      → pause / resume
+        /timer skip       → skip to the next phase
+        /timer stop       → end the protocol
+        /timer status     → show current state + today's streak
+        """
+        a = arg.strip().lower()
+        ft = self.app.focus_timer
+        if a in ("pause", "resume"):
+            if ft.state == "paused":
+                ft.resume()
+                self.app.notify("focus resumed", "ok")
+            else:
+                ft.pause()
+                self.app.notify("focus paused", "info")
+        elif a == "skip":
+            ft.skip()
+            self.app.notify(f"skipped → {ft.state}", "info")
+        elif a in ("stop", "end", "cancel"):
+            ft.stop()
+            self.app.notify("focus protocol ended", "info")
+        elif a in ("status", "streak"):
+            self.app.notify(
+                f"focus: {ft.state} · {ft.remaining_mmss} · "
+                f"cycle {ft.cycle} · today {ft.streak()} done", "info")
+        elif a.isdigit():
+            ft.start(focus_min=int(a))
+        else:
+            ft.start()
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -449,5 +483,6 @@ class Commands:
             ("yank → copy last reply", "UI", "/yank"),
             ("brief → morning briefing", "UI", "/brief"),
             ("focus → set today's focus", "UI", "/focus <text>"),
+            ("timer → focus protocol", "UI", "/timer [min|pause|skip|stop]"),
             ("replay boot sequence", "UI", "/boot"),
         ]

@@ -130,6 +130,43 @@ def shockwave_ring(win, cx, cy, progress, max_radius, attr=0):
     g.blit(attr)
 
 
+def focus_ring(win, cx, cy, radius, frac, attr=0, dim_attr=0):
+    """Countdown ring for Focus Protocol (v3.22, wave-3 #4).
+
+    frac = remaining fraction 1.0→0.0. Draws a full dim track ring plus a
+    bright arc covering `frac` of the circle, starting at 12 o'clock and
+    sweeping clockwise. Braille sub-pixel resolution, 2:1 cell aspect.
+    """
+    maxy, maxx = win.getmaxyx()
+    radius = max(2.0, float(radius))
+    cols = int(radius) // 2 + 4
+    rows = int(radius) // 4 + 4
+    x0 = cx - cols // 2
+    y0 = cy - rows // 2
+    if x0 < 0 or y0 < 0 or y0 + rows >= maxy or x0 + cols >= maxx:
+        return
+    g = BrailleGrid(win, x0, y0, cols, rows)
+    pcx = g.px / 2.0
+    pcy = g.py / 2.0
+    n = 96
+    # dim track (full circle)
+    track = BrailleGrid(win, x0, y0, cols, rows)
+    for i in range(n):
+        a = (i / n) * 2 * math.pi - math.pi / 2   # start at 12 o'clock
+        x = pcx + math.cos(a) * radius
+        y = pcy + math.sin(a) * radius * 0.5
+        track.set(int(x), int(y))
+    track.blit(dim_attr)
+    # bright remaining-time arc
+    m = max(1, int(n * max(0.0, min(1.0, frac))))
+    for i in range(m):
+        a = (i / n) * 2 * math.pi - math.pi / 2
+        x = pcx + math.cos(a) * radius
+        y = pcy + math.sin(a) * radius * 0.5
+        g.set(int(x), int(y))
+    g.blit(attr)
+
+
 def sparkline(win, x, y, width, values, vmax=None, attr=0, fill=False):
     """Block sparkline (▁▂▃▄▅▆▇█) across `width` cells."""
     if not values:

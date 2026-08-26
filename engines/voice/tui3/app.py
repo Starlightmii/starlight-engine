@@ -27,7 +27,7 @@ from .data import Poller, SpectrumFeed
 from .commands import Commands
 from .panels import EventStream, LatencyTimeline, PhaseTracker, event_category, LEVEL_COLOR
 from .extras import (MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai,
-                     SessionRecorder, SessionPlayer)
+                     SessionRecorder, SessionPlayer, FocusTimer)
 from . import settings as S
 from .notify import AttentionBridge
 from .briefing import Briefing
@@ -144,6 +144,9 @@ class App:
         # v3.21 (wave-3 #3): morning briefing (weather + stats + focus)
         self.briefing = Briefing()
         self.briefing.refresh_weather()   # start fetching immediately
+        # v3.22 (wave-3 #4): focus protocol — persona-coached deep-work timer
+        self.focus_timer = FocusTimer()
+        self.focus_timer.on_event(self._focus_event)
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -560,10 +563,30 @@ class App:
         except Exception:
             self.notify("clipboard write failed", "warn")
 
+    # ── v3.22: focus protocol event hook ────────────────────────────────
+    def _focus_event(self, state, key):
+        """Persona coaches at focus start / break / end; desktop ping too."""
+        line = self.focus_timer.line(self.persona, key)
+        if line:
+            self.transcript.append(("assistant", line, time.time()))
+            self.recorder.record("assistant", line)
+        if key == "start":
+            self.notify(f"◉ focus — {self.focus_timer.remaining_mmss}", "ok")
+        elif key == "break":
+            self.notify("☕ break time", "info")
+            self.attention.notify("Starlight", "focus break — stretch")
+        # phase completions also ping the desktop when unfocused
+        self.attention.notify("Starlight", f"focus: {state}")
+
     # ── drawing ─────────────────────────────────────────────────────────
     def _draw(self):
         self.stdscr.erase()
         maxy, maxx = self.stdscr.getmaxyx()
+        # v3.22: advance the focus protocol state machine every frame
+        try:
+            self.focus_timer.tick()
+        except Exception:
+            pass
         # v3.4: line mode is FOR tiny windows — relax the size guard for it
         if self.layout == "line":
             if maxy < 2 or maxx < 20:
@@ -945,6 +968,21 @@ class App:
             rr = max(4, min(w // 4, h // 3))
             fx.radar_sweep(self.stdscr, x + w - rr - 3, y + rr + 2, rr, ang,
                            self._a("primary", curses.A_BOLD), self._a("chrome"))
+
+        # v3.22 (wave-3 #4): focus protocol countdown ring around the reactor
+        ft = self.focus_timer
+        if ft.state in ("focus", "break", "long_break", "paused"):
+            ring_r = radius * 1.18
+            is_break = ft.state in ("break", "long_break")
+            ring_attr = self._a("warn" if is_break else "primary", curses.A_BOLD)
+            W.focus_ring(self.stdscr, cx, cy - 1, ring_r, ft.frac,
+                         ring_attr, self._a("chrome"))
+            # hero countdown digits + phase label under the reactor
+            phase = {"focus": "FOCUS", "break": "BREAK",
+                     "long_break": "LONG BREAK", "paused": "PAUSED"}[ft.state]
+            label = f"◉ {phase} {ft.remaining_mmss}"
+            W.text(self.stdscr, y + h - 2, cx - len(label) // 2, label,
+                   self._a("warn" if is_break else "primary", curses.A_BOLD))
 
         # stage label under reactor
         label, color, glyph = T.STAGE_STYLE.get(stage, T.STAGE_STYLE["IDLE"])
