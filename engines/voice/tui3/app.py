@@ -31,6 +31,7 @@ from .extras import (MacroManager, Recents, ThinkingPanel, MouseHandler, Bonsai,
 from . import settings as S
 from .notify import AttentionBridge
 from .briefing import Briefing
+from .report import MissionReport
 
 
 class App:
@@ -147,6 +148,8 @@ class App:
         # v3.22 (wave-3 #4): focus protocol — persona-coached deep-work timer
         self.focus_timer = FocusTimer()
         self.focus_timer.on_event(self._focus_event)
+        # v3.23 (wave-3 #5): mission report — quit-time debrief card
+        self.report = MissionReport()
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def run(self):
@@ -585,6 +588,12 @@ class App:
         # v3.22: advance the focus protocol state machine every frame
         try:
             self.focus_timer.tick()
+        except Exception:
+            pass
+        # v3.23: capture the mission-report baseline on first perf data
+        try:
+            if self.report._base_turns is None:
+                self.report.baseline((self.poller.get() or {}).get("perf") or {})
         except Exception:
             pass
         # v3.4: line mode is FOR tiny windows — relax the size guard for it

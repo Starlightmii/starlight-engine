@@ -378,6 +378,15 @@ class Commands:
         else:
             ft.start()
 
+    def cmd_debrief(self, arg):
+        """v3.23 (wave-3 #5): mission report — the session debrief card."""
+        snap = self.app.poller.get() or {}
+        perf = snap.get("perf") or {}
+        stats = self.app.report.build(perf, focus_streak=self.app.focus_timer.streak())
+        self.app.report.save(stats)
+        lines = self.app.report.lines(stats, persona=self.app.persona)
+        self.app.overlay_text = ("MISSION REPORT", lines)
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -484,5 +493,6 @@ class Commands:
             ("brief → morning briefing", "UI", "/brief"),
             ("focus → set today's focus", "UI", "/focus <text>"),
             ("timer → focus protocol", "UI", "/timer [min|pause|skip|stop]"),
+            ("debrief → mission report", "UI", "/debrief"),
             ("replay boot sequence", "UI", "/boot"),
         ]
