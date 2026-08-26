@@ -78,6 +78,7 @@ class App:
             on_scroll_down=self._on_scroll_down,
         )
         self.boot_t0 = time.monotonic()
+        self._booted = False           # set once boot overlay finishes
         self.panel_rects = {}          # key -> (y, x, w, h) for click-focus
         self._glitch_until = 0.0       # monotonic ts while ERROR glitch runs
         self._last_health = "NOMINAL"
@@ -192,6 +193,10 @@ class App:
             self.notify(f"events filter → {self.events.category}", "info")
         elif ch == ord("e"):
             self.focus = "events"
+        elif ch in (curses.KEY_PPAGE, ord("k")) and self.focus == "events":
+            self._on_scroll_up()                      # v3.2: keyboard scroll
+        elif ch in (curses.KEY_NPAGE, ord("j")) and self.focus == "events":
+            self._on_scroll_down()
         elif ch == ord("1"):
             self.commands.cmd_layout("default")
         elif ch == ord("2"):
@@ -368,6 +373,9 @@ class App:
                 fx.boot_overlay(self.stdscr, p)
                 self.stdscr.refresh()
                 return
+        if not self._booted:
+            self._booted = True
+            self.notify(T.persona_line(self.persona, "boot"), "ok")
 
         snap = self.poller.get()
         stage = self.poller.stage()
@@ -429,8 +437,11 @@ class App:
         if self.macros.recording:
             W.text(self.stdscr, 0, maxx // 2 - 3, "● REC",
                    self._a("crit", curses.A_BOLD))
-        # right side: health + clock
-        right = f"{hlabel} · {clock} "
+        # right side: health + uptime + clock (v3.2)
+        up = int(time.time() - self.t0)
+        upstr = f"{up // 3600:d}:{(up % 3600) // 60:02d}:{up % 60:02d}" if up >= 3600 \
+            else f"{up // 60:02d}:{up % 60:02d}"
+        right = f"{hlabel} · up {upstr} · {clock} "
         W.text(self.stdscr, 0, max(0, maxx - len(right) - 1), right, self._a(hcolor))
 
     def _draw_main(self, maxy, maxx, snap, stage, health, t):

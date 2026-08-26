@@ -59,8 +59,10 @@ class Commands:
         self.app.notify("mic unmuted", "ok")
 
     def _toggle_mute(self):
+        from . import theme as T
         self.app.speak = not self.app.speak
-        self.app.notify(f"mic {'unmuted' if self.app.speak else 'muted'}", "ok")
+        key = "unmute" if self.app.speak else "mute"
+        self.app.notify(T.persona_line(self.app.persona, key), "ok")
 
     def cmd_privacy(self, arg):
         self.app.privacy = not self.app.privacy
@@ -214,6 +216,13 @@ class Commands:
     def cmd_theme(self, arg):
         self.app.notify("theme follows persona — use /persona", "info")
 
+    def cmd_boot(self, arg):
+        """Replay the cinematic boot overlay (v3.2)."""
+        import time as _t
+        self.app.boot_t0 = _t.monotonic()
+        self.app._booted = False
+        self.app.notify("replaying boot sequence", "info")
+
     # ── system / reports ────────────────────────────────────────────────
     def cmd_health(self, arg):
         self.app.set_focus("perf")
@@ -305,4 +314,5 @@ class Commands:
             ("macro → stop recording", "MACRO", "/macro stop"),
             ("macro → list", "MACRO", "/macro list"),
             ("favorites → list", "MACRO", "/fav"),
+            ("replay boot sequence", "UI", "/boot"),
         ]

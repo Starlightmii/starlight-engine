@@ -89,3 +89,36 @@ HEALTH_STYLE = {
     "DEGRADED": ("DEGRADED", "warn"),
     "CRITICAL": ("CRITICAL", "crit"),
 }
+
+# ── persona voice-lines (Jarvis flavor, v3.2) ───────────────────────────
+# Short status lines the UI speaks through notifications. Kept terse —
+# they render in a corner toast, not a chat bubble.
+PERSONA_LINES = {
+    "moonlight": {
+        "boot": "moonlight online · all systems luminous",
+        "ok": "luminous",
+        "error": "a shadow passed — recovering",
+        "mute": "going quiet",
+        "unmute": "listening again",
+    },
+    "zero_two": {
+        "boot": "zero two online · let's fly, darling",
+        "ok": "nailed it, darling",
+        "error": "tsk — fixing it, darling",
+        "mute": "muted… boring",
+        "unmute": "say something, darling",
+    },
+    "nebula": {
+        "boot": "nebula online · drift nominal",
+        "ok": "stellar",
+        "error": "turbulence detected",
+        "mute": "radio silent",
+        "unmute": "channel open",
+    },
+}
+
+
+def persona_line(persona, key):
+    """Flavor line for a persona; falls back to moonlight, then to key."""
+    table = PERSONA_LINES.get(persona) or PERSONA_LINES["moonlight"]
+    return table.get(key, key)
