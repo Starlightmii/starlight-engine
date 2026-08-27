@@ -33,7 +33,7 @@ if [ "$stage" -le 0 ] && [ "$stop_stage" -ge 0 ]; then
             --tar_output_pattern "$TOKEN_DIR/$split/audios/shard-%06d.tar" \
             --jsonl_output_pattern "$TOKEN_DIR/$split/txts/shard-%06d.jsonl" \
             --tokenizer_path "$TOKENIZER_PATH" \
-            --num_gpus 1
+            --min_num_shards 1 --nj_per_gpu 1 --loader_workers 2
     done
 fi
 

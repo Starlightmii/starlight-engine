@@ -213,20 +213,35 @@ class Moon:
                 if 0 <= hx < dw and 0 <= hy < dh:
                     buf.put(hx, hy, lvl)
 
-        # ── starfield: faint fixed stars in the negative space ──
-        # Deterministic positions from noise; slow twinkle. Stars never
-        # fall on the disc or halo — the moon owns her sky.
-        n_stars = max(6, (dw * dh) // 260)
+        # ── starfield: the REAL sky over Jaipur at this moment ──
+        # Bright naked-eye stars at their true azimuth/altitude, projected
+        # onto the sky around the moon (az -> x, alt -> y). Stars never
+        # fall on the disc or halo — the moon owns her sky. A few faint
+        # noise stars fill the gaps so the sky isn't empty.
+        from .stars import visible_stars
         clear_r = R * 1.28
-        for i in range(n_stars):
+        for name, az, alt, mag in visible_stars():
+            # az 0..360 -> x across the sky; alt 0..90 -> y (up)
+            sx = (az / 360.0) * dw
+            sy = dh * (1.0 - alt / 90.0) * 0.92
+            if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
+                continue                          # keep the moon's sky clear
+            tw = NOISE.noise2(az * 0.13, t * 0.4 * persona_speed)
+            lvl = 3 if mag < 0.5 else 2           # brightest stars glow
+            if tw < 0.35:
+                lvl = max(1, lvl - 1)             # gentle twinkle
+            buf.put(int(sx), int(sy), lvl)
+        # faint background stars (the unseen multitude)
+        n_faint = max(4, (dw * dh) // 400)
+        for i in range(n_faint):
             sx = NOISE.noise2(i * 12.9898, 78.233) * dw
             sy = NOISE.noise2(i * 39.3468, 11.135) * dh
             if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
-                continue                          # keep the moon's sky clear
+                continue
             tw = NOISE.noise2(i * 7.77, t * 0.35 * persona_speed)
-            if tw < 0.62:
-                continue                          # most stars dark most of the time
-            buf.put(int(sx), int(sy), 2 if tw > 0.88 else 1)
+            if tw < 0.68:
+                continue
+            buf.put(int(sx), int(sy), 1)
 
         # ── shooting stars: rare streaks across the negative space ──
         # Deterministic schedule from the window index: one meteor every
