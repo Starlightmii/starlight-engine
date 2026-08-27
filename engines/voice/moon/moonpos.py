@@ -101,6 +101,53 @@ def moon_state(now=None):
     }
 
 
+def sun_state(now=None):
+    """The Sun's true altitude/azimuth for Jaipur. Same series as above.
+
+    Returns dict: alt_deg, az_deg (az from North toward East).
+    """
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    jd = _jd(now)
+    T = (jd - 2451545.0) / 36525.0
+    M = (357.5291092 + 35999.0502909 * T) % 360.0
+    Mr = math.radians(M)
+    C = ((1.9146 - 0.004817 * T - 0.000014 * T * T) * math.sin(Mr)
+         + (0.019993 - 0.000101 * T) * math.sin(2 * Mr)
+         + 0.00029 * math.sin(3 * Mr))
+    lam = math.radians((M + C + 282.937346) % 360.0)   # true longitude
+    obliq = math.radians(23.4392911 - 0.0130042 * T)
+    ra = math.atan2(math.cos(obliq) * math.sin(lam), math.cos(lam))
+    dec = math.asin(math.sin(obliq) * math.sin(lam))
+    gmst_deg = (280.46061837 + 360.98564736629 * (jd - 2451545.0)) % 360.0
+    lst = math.radians(gmst_deg) + math.radians(LON_DEG)
+    H = lst - ra
+    e = -math.cos(dec) * math.sin(H)
+    n = (math.sin(dec) * math.cos(LAT)
+         - math.cos(dec) * math.sin(LAT) * math.cos(H))
+    u = (math.sin(dec) * math.sin(LAT)
+         + math.cos(dec) * math.cos(LAT) * math.cos(H))
+    alt = math.degrees(math.asin(max(-1.0, min(1.0, u))))
+    az = math.degrees(math.atan2(e, n)) % 360.0
+    return {"alt_deg": alt, "az_deg": az}
+
+
+def sky_darkness(sun_alt_deg=None, now=None):
+    """How dark the sky is: 0.0 = full day, 1.0 = astronomical night.
+
+    Smoothstep ramp between sun +10° (sky fully bright) and -18°
+    (end of astronomical twilight). Drives which stars survive: the
+    real sky thins brightest-first as dusk deepens.
+    """
+    if sun_alt_deg is None:
+        sun_alt_deg = sun_state(now)["alt_deg"]
+    if sun_alt_deg >= 10.0:
+        return 0.0
+    if sun_alt_deg <= -18.0:
+        return 1.0
+    f = (10.0 - sun_alt_deg) / 28.0
+    return f * f * (3.0 - 2.0 * f)
+
+
 def size_scale(now=None):
     """Apparent-size multiplier vs the mean moon (1.0 at 385000 km).
 

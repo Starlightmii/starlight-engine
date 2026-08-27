@@ -231,28 +231,41 @@ class Moon:
         # onto the sky around the moon (az -> x, alt -> y). Stars never
         # fall on the disc or halo — the moon owns her sky. A few faint
         # noise stars fill the gaps so the sky isn't empty.
+        #
+        # Daylight: stars fade as the sky brightens — the real sky thins
+        # brightest-first through twilight. The moon herself stays (a
+        # daytime moon is real), but her stars do not.
         from .stars import visible_stars, asterism_segments
         from .planets import visible_planets
+        from .moonpos import sky_darkness
+        dark = sky_darkness()
+        # limiting magnitude: full night shows mag 2.5; bright twilight
+        # only Sirius-class (mag < -0.3)
+        mag_limit = -1.5 + dark * 4.0
         clear_r = R * 1.28
 
         def _proj(az, alt):
             return (az / 360.0) * dw, dh * (1.0 - alt / 90.0) * 0.92
 
-        # asterism lines first (under the stars): faint connective tissue
-        for az1, alt1, az2, alt2 in asterism_segments():
-            x1, y1 = _proj(az1, alt1)
-            x2, y2 = _proj(az2, alt2)
-            dist = math.hypot(x2 - x1, (y2 - y1) * ASPECT)
-            steps = max(2, int(dist / 3.0))
-            for k in range(1, steps):
-                f = k / steps
-                lx = x1 + (x2 - x1) * f
-                ly = y1 + (y2 - y1) * f
-                if math.hypot(lx - cx, (ly - cy) * ASPECT) < clear_r:
-                    continue                      # lines never cross her sky
-                buf.put(int(lx), int(ly), 1)
+        # asterism lines first (under the stars): faint connective tissue.
+        # Only in a properly dark sky — you never see them in twilight.
+        if dark > 0.7:
+            for az1, alt1, az2, alt2 in asterism_segments():
+                x1, y1 = _proj(az1, alt1)
+                x2, y2 = _proj(az2, alt2)
+                dist = math.hypot(x2 - x1, (y2 - y1) * ASPECT)
+                steps = max(2, int(dist / 3.0))
+                for k in range(1, steps):
+                    f = k / steps
+                    lx = x1 + (x2 - x1) * f
+                    ly = y1 + (y2 - y1) * f
+                    if math.hypot(lx - cx, (ly - cy) * ASPECT) < clear_r:
+                        continue                  # lines never cross her sky
+                    buf.put(int(lx), int(ly), 1)
 
         for name, az, alt, mag in visible_stars():
+            if mag > mag_limit:
+                continue                          # washed out by daylight
             sx, sy = _proj(az, alt)
             if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
                 continue                          # keep the moon's sky clear
@@ -262,33 +275,39 @@ class Moon:
                 lvl = max(1, lvl - 1)             # gentle twinkle
             buf.put(int(sx), int(sy), lvl)
 
-        # ── planets: the wanderers, steady (they don't twinkle) ──
-        for name, az, alt, mag in visible_planets():
-            sx, sy = _proj(az, alt)
-            if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
-                continue
-            lvl = 4 if mag < -1.0 else 3          # Venus/Jupiter blaze
-            buf.put(int(sx), int(sy), lvl)
-            buf.put(int(sx) + 1, int(sy), max(1, lvl - 2))   # a touch of width
-        # faint background stars (the unseen multitude)
-        n_faint = max(4, (dw * dh) // 400)
-        for i in range(n_faint):
-            sx = NOISE.noise2(i * 12.9898, 78.233) * dw
-            sy = NOISE.noise2(i * 39.3468, 11.135) * dh
-            if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
-                continue
-            tw = NOISE.noise2(i * 7.77, t * 0.35 * persona_speed)
-            if tw < 0.68:
-                continue
-            buf.put(int(sx), int(sy), 1)
+        # ── planets: the wanderers, steady (they don't twinkle).
+        # Bright enough to survive deep twilight — Venus is a daytime
+        # legend. They fade only when the sky is fully bright.
+        if dark > 0.15:
+            for name, az, alt, mag in visible_planets():
+                if mag > mag_limit + 1.0:
+                    continue                      # planets last to go
+                sx, sy = _proj(az, alt)
+                if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
+                    continue
+                lvl = 4 if mag < -1.0 else 3          # Venus/Jupiter blaze
+                buf.put(int(sx), int(sy), lvl)
+                buf.put(int(sx) + 1, int(sy), max(1, lvl - 2))   # a touch of width
+        # faint background stars (the unseen multitude) — night only
+        if dark > 0.5:
+            n_faint = max(4, (dw * dh) // 400)
+            for i in range(n_faint):
+                sx = NOISE.noise2(i * 12.9898, 78.233) * dw
+                sy = NOISE.noise2(i * 39.3468, 11.135) * dh
+                if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
+                    continue
+                tw = NOISE.noise2(i * 7.77, t * 0.35 * persona_speed)
+                if tw < 0.68:
+                    continue
+                buf.put(int(sx), int(sy), 1)
 
         # ── shooting stars: rare streaks across the negative space ──
         # Deterministic schedule from the window index: one meteor every
         # ~14-26s, lasting ~0.7s. Bright head, fading tail, never crosses
-        # the moon's sky.
+        # the moon's sky. Night only — you can't see meteors in daylight.
         win_i = int(t / 18.0)
         seed = NOISE.noise2(win_i * 3.71, 91.17)
-        if seed > 0.42:                           # ~58% of windows get one
+        if dark > 0.6 and seed > 0.42:            # ~58% of windows get one
             life = 0.7
             local = t - win_i * 18.0
             delay = 2.0 + seed * 9.0              # when in the window it fires
