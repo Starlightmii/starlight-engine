@@ -1,71 +1,134 @@
+<div align="center">
+
 # 🌙 Starlight Engine
 
-**Moonlight OS** — a realtime AI voice + visual companion runtime. Python engine core (voice loop, ASR, TTS, LLM routing, telemetry) merged with an npm-modular frontend: the Jarvis-style **HUD** and a terminal-native **cockpit**.
+### ✨ Moonlight OS — your realtime AI voice + visual companion ✨
 
-One repo, one launcher, installable modules — the same shape as `codex` / `claude-code`: clone, `npm install`, `npm i -g ./packages/cli`, then `starlight up`.
+*Python engine core 🧠 + npm-modular frontend 🎨 — one repo, one command*
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        STARLIGHT ENGINE                          │
-│                                                                  │
-│  Python core (main.py)                npm workspaces (packages/) │
-│  ┌────────────────────────┐           ┌───────────────────────┐ │
-│  │ EventBus · Toggles     │   SSE     │ @starlight/hud        │ │
-│  │ Watchdog · Engine :8771│◄──────────│ React18+three.js HUD  │ │
-│  │ Voice loop :8760       │   REST    │ :5199 dev / :5174 prod│ │
-│  │ ASR ws :8765           │           ├───────────────────────┤ │
-│  │ TTS GPT-SoVITS :9880   │           │ @starlight/cli        │ │
-│  │ LLM router :20128      │           │ npm -g launcher       │ │
-│  └────────────────────────┘           └───────────────────────┘ │
-│                                                                  │
-│  Terminal UIs (pure stdlib curses)                               │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │ cockpit — MODE: ASCII / WAVE / HOLO / CONSTRUCT            │ │
-│  │ tui v4  — starfield, Lumi mascot, mission modes            │ │
-│  └────────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-```
+[![Python](https://img.shields.io/badge/Python-3.10+-3776ab?logo=python&logoColor=white)](https://python.org)
+[![Node](https://img.shields.io/badge/Node-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![License](https://img.shields.io/badge/license-Private-ff69b4)](#)
+[![Status](https://img.shields.io/badge/status-alive-success)](#)
 
-## Quickstart
+**🌙 Moonlight** *calm cyan companion* · **💗 Zero Two** *playful magenta energy*
+
+</div>
+
+---
+
+## 🎬 See it live
+
+<div align="center">
+
+| 🖥️ **The HUD** — Jarvis-style holographic frontend (React + three.js) |
+|:--:|
+| ![HUD live](docs/assets/hud-live.png) |
+
+| 🎭 **Mode tour** — one entity, four materials: `ASCII → WAVE → HOLO → CONSTRUCT` |
+|:--:|
+| ![Mode tour](docs/assets/cockpit-modes.gif) |
+
+| 💓 **State response** — the entity breathes: `IDLE → LISTENING → THINKING → SPEAKING` |
+|:--:|
+| ![State tour](docs/assets/cockpit-states.gif) |
+
+| 🎀 **Persona switch** — `moonlight ⇄ zero_two` |
+|:--:|
+| ![Personas](docs/assets/cockpit-personas.gif) |
+
+</div>
+
+---
+
+## 🚀 Quickstart
 
 ```bash
 git clone https://github.com/Starlightmii/starlight-engine.git
 cd starlight-engine
-npm install                      # installs all workspaces (packages/*)
-npm i -g ./packages/cli          # global `starlight` command
+npm install                    # 📦 all workspaces (packages/*)
+npm i -g ./packages/cli        # 🌍 global `starlight` command
 
-starlight up                     # engine + HUD, one process group
-starlight cockpit                # terminal cockpit (ASCII/WAVE/HOLO/CONSTRUCT)
-starlight status                 # service table
+starlight up                   # 🌙 engine + HUD, one process group
+starlight cockpit              # 🖥️ terminal cockpit
+starlight status               # 📊 22-service table
 ```
 
-> **Note:** the Python engine core expects the local model stack (TTS weights, ASR models, wake models) which are **not** in this repo — see [docs/INSTALL.md](docs/INSTALL.md). The HUD and CLI work standalone; the HUD degrades gracefully to an `ENGINE OFFLINE` state when the core is absent.
+> 💡 **Heads up:** the Python core expects the local model stack (TTS/ASR/wake weights — multi-GB, not in git). See [📖 docs/INSTALL.md](docs/INSTALL.md). The HUD degrades gracefully to an `ENGINE OFFLINE` state without it.
 
-## Modules
+---
 
-| Package | Path | What it is |
+## 🧩 What's inside
+
+```
+🌙 STARLIGHT ENGINE
+│
+├── 🐍 Python core (stdlib-only, no pip deps)
+│   ├── 🧠 EventBus + Toggles + Watchdog      core/
+│   ├── 🔌 Engine service :8771 (REST/WS/SSE)  engines/core/
+│   ├── 🎤 Voice loop :8760                    engines/voice/
+│   │      wake → VAD → ASR → LLM → TTS → speak
+│   ├── 🖥️ Cockpit TUI (4 render modes)        engines/voice/cockpit/
+│   └── 🎛️ Switchboard CLI (22 services)       cli/switchboard.py
+│
+└── 📦 npm workspaces (packages/)
+    ├── 🎨 @starlight/hud   React 18 + three.js holographic HUD
+    └── ⚡ @starlight/cli   zero-dep global launcher (codex-style)
+```
+
+| Package | Path | What it is | Install |
+|---|---|---|---|
+| ⚡ `@starlight/cli` | `packages/cli` | Global launcher — `starlight up/hud/cockpit/status/…` | `npm i -g ./packages/cli` |
+| 🎨 `@starlight/hud` | `packages/hud` | Holographic HUD — SSE-driven, read-only vs engine | `npm run hud:dev` |
+| 🐍 engine core | `main.py` | Voice runtime + telemetry + watchdog | `starlight up` |
+| 🖥️ cockpit | `engines/voice/cockpit/` | Terminal cockpit: 4 modes × 7 states × personas | `starlight cockpit` |
+
+📚 **Deep dives:** [🏗️ Architecture](docs/ARCHITECTURE.md) · [📦 Modules](docs/MODULES.md) · [🔌 API](docs/API.md) · [📖 Install](docs/INSTALL.md) · [⚡ Realtime pipeline](docs/REAL-TIME-PIPELINE.md)
+
+---
+
+## 🎭 Personas
+
+| | 🌙 Moonlight | 💗 Zero Two |
 |---|---|---|
-| `@starlight/cli` | `packages/cli` | npm-installable launcher (`starlight up/hud/cockpit/status/…`). Zero deps, stdlib Node only. |
-| `@starlight/hud` | `packages/hud` | Jarvis-style holographic HUD — React 18 + three.js + zustand. SSE-driven, read-only against the engine. |
-| engine core | `main.py`, `core/`, `engines/`, `api/` | Python runtime: EventBus, toggles, watchdog, voice loop, ASR/TTS/LLM adapters, telemetry. |
-| cockpit | `engines/voice/cockpit/` | Terminal-native realtime cockpit: 4 render modes, 7 states, personas, quality governor. |
-| switchboard | `cli/switchboard.py` | The original service CLI (22 services) — everything `@starlight/cli` passes through to. |
+| **Vibe** | calm, warm, soft cyan | playful, bold, magenta |
+| **Voice** | Qiqi (GPT-SoVITS) | Mi / Hu Tao (GPT-SoVITS) |
+| **Launch** | `starlight cockpit` | `starlight cockpit zero_two` |
+| **VRAM** | ~1.5 GB FP16 | ~1.3 GB FP16 |
 
-Full module docs: [docs/MODULES.md](docs/MODULES.md) · Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · API surface: [docs/API.md](docs/API.md)
+Both voices dual-reside on a single 6GB GPU (~4.3 GB total with ASR). 🎯
 
-## Personas
+---
 
-| Persona | Vibe | Accent |
+## 🗺️ Port map
+
+| Port | Service | Emoji |
 |---|---|---|
-| `moonlight` | calm, soft cyan | default |
-| `zero_two` | playful magenta, "darling" energy | `starlight cockpit zero_two` |
+| `:8760` | voice loop (health/stats/events/perf) | 🎤 |
+| `:8765` | ASR WebSocket (Nemotron bilingual) | 👂 |
+| `:8771` | engine core (REST/WS/SSE) | 🧠 |
+| `:9880` | TTS GPT-SoVITS (Qiqi + Mi) | 🗣️ |
+| `:20128` | LLM router (OmniRouter) | 🤖 |
+| `:4300` | status dashboard | 📊 |
+| `:5199` / `:5174` | HUD dev / prod | 🎨 |
 
-## Requirements
+---
 
-- **Python 3.10+** (engine core — stdlib only, no pip deps for the runtime)
-- **Node 18+** (HUD + CLI modules)
-- **Linux** (systemd user services, PipeWire audio) — developed on Arch + Hyprland
+## 🛠️ Requirements
 
-## License
+- 🐍 Python 3.10+ (engine core — stdlib only)
+- 🟢 Node 18+ (HUD + CLI)
+- 🐧 Linux + systemd user session + PipeWire (built on Arch + Hyprland)
+- 🎮 6GB GPU recommended (RTX 3050 class)
 
-Private — © Starlight. Not for redistribution.
+## 📜 License
+
+🔒 Private — © Starlight. Not for redistribution.
+
+---
+
+<div align="center">
+
+*made with 💜 by Starlight — the companion that builds herself*
+
+</div>
