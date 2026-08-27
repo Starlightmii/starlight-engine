@@ -173,6 +173,7 @@ class CockpitApp:
         self._status_msg = ""
         self._status_until = 0.0
         self._last_ts = time.time()
+        self._boot_ts = time.time()      # session uptime for the topbar
         self._fps_ema = 30.0
         self._frame_ms_ema = 0.0
         self._last_wake_ts = 0.0
@@ -269,6 +270,7 @@ class CockpitApp:
         if wts and wts != self._last_wake_ts:
             self._last_wake_ts = wts
             self.st.on_event("wake")
+            self.field.wake_pulse()      # expanding ripple from the entity
             self.events.push(time.time(), "ACTION", "WAKE",
                              wake.get("name", ""))
 
@@ -347,7 +349,10 @@ class CockpitApp:
             self._draw_visual(snap)
 
         # bottom strip
-        draw_pipeline(win, L.pipeline, self.st, connected)
+        stats = snap.get("stats") or {}
+        cap = stats.get("capture") or {}
+        rms = min(1.0, (cap.get("rms") or 0.0) * 6.0)
+        draw_pipeline(win, L.pipeline, self.st, connected, rms)
         if L.transcript:
             P.draw_transcript(win, L.transcript, snap, self._focus == "transcript")
         self._draw_input(now)
@@ -379,8 +384,11 @@ class CockpitApp:
         vram_u, vram_t = gpu.get("vram_used_mb"), gpu.get("vram_total_mb")
         left = "MOONLIGHT OS"
         win.text(1, 0, left, 4)
+        # session uptime
+        up = int(time.time() - self._boot_ts)
+        up_s = f"{up//60}m{up%60:02d}s" if up >= 60 else f"{up}s"
         seg = (f" MODE:{self.st.mode.value}  STATE:{self.st.state.value} "
-               f" FPS:{self.st.fps:.0f}")
+               f" FPS:{self.st.fps:.0f}  UP:{up_s}")
         if util is not None:
             seg += f"  GPU:{util:.0f}%"
         if vram_u is not None and vram_t:

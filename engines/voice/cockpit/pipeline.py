@@ -11,12 +11,17 @@ from .state import PIPELINE, State
 _ORDER = {name: i for i, name in enumerate(PIPELINE)}
 
 
-def draw_pipeline(win, reg, app_state, connected):
+def draw_pipeline(win, reg, app_state, connected, rms=0.0):
     x, y, w = reg.x, reg.y, reg.w
     # clear the whole strip first so switching between the OFFLINE text and
     # the centered stage boxes never leaves stale glyphs behind
     for k in range(w):
         win.put(x + k, y, " ", 0)
+    # live mic level meter on the far left (dances with capture RMS)
+    blocks = "▁▂▃▄▅▆▇█"
+    lvl = int(max(0, min(7, rms * 7)))
+    win.put(x + 1, y, "MIC", 1)
+    win.put(x + 5, y, blocks[lvl], 4 if lvl > 4 else 2)
     active = app_state.stage_active
     done = app_state.stage_done
     failed = app_state.stage_failed

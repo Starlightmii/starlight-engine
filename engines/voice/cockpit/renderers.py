@@ -160,6 +160,25 @@ class BaseRenderer:
         r = min(vw, vh / ASPECT) * 0.5 * scale
         return int(cx + x * r), int(cy + y * r * ASPECT)
 
+    # shared: expanding wake-pulse ring (drawn by every mode so a wake
+    # reads identically in ASCII/WAVE/HOLO)
+    @staticmethod
+    def _pulse_ring(frame, field, vx, vy, vw, vh):
+        p = field.pulse()
+        if not p:
+            return
+        radius, alpha = p
+        cx, cy = vx + vw / 2, vy + vh / 2
+        R = min(vw, vh / ASPECT) * 0.5 * radius
+        lvl = 4 if alpha > 0.6 else (3 if alpha > 0.3 else 2)
+        glyph = "○" if alpha > 0.5 else "·"
+        # sparse ring: every 8° so it reads as a ripple, not a solid circle
+        for a in range(0, 360, 8):
+            th = math.radians(a)
+            x = int(cx + math.cos(th) * R)
+            y = int(cy + math.sin(th) * R * ASPECT)
+            frame.put(x, y, glyph, lvl)
+
 
 # ── ASCII mode ───────────────────────────────────────────────────────────
 # Structural/luminance mapping: glyph chosen from a tone ramp by field
@@ -219,6 +238,8 @@ class AsciiRenderer(BaseRenderer):
         # halo (moonlight): a faint, sparse arc — never competes with the core
         if identity.halo:
             self._halo(frame, identity, field, state, vx, vy, vw, vh, t)
+        # wake pulse ripple
+        self._pulse_ring(frame, field, vx, vy, vw, vh)
 
     def _halo(self, frame, identity, field, state, vx, vy, vw, vh, t):
         cx, cy = vx + vw / 2, vy + vh / 2
@@ -273,6 +294,8 @@ class WaveRenderer(BaseRenderer):
                                 i, vx, vy, vw, vh, R)
         # particles disabled until the wave structure reads well (brief:
         # "do not add more particles until the underlying structure is good")
+        # wake pulse ripple
+        self._pulse_ring(frame, field, vx, vy, vw, vh)
 
     def _contour(self, frame, identity, field, budget, state, t,
                  level, depth, seed, band, vx, vy, vw, vh, R):
@@ -424,6 +447,8 @@ class HoloRenderer(BaseRenderer):
         # faint glow pass under the core (cheap, budget-gated)
         if budget.glow > 0.6:
             self._glow(frame, cx, cy, R, budget.glow)
+        # wake pulse ripple
+        self._pulse_ring(frame, field, vx, vy, vw, vh)
 
     def _entity_points(self, e, identity, budget, t):
         """Sample an entity's form into 3D points (x, y, z, size, kind).

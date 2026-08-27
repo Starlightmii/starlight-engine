@@ -108,6 +108,27 @@ class VisualField:
         self.spectrum = []       # FFT band heights 0..1 (cava feed, may be [])
         self._smooth_energy = 0.0
         self.freeze = False      # animation OFF — frozen frame for inspection
+        self._pulse_t = None     # field time when the last wake pulse fired
+
+    def wake_pulse(self):
+        """Fire an expanding ripple from the entity (called on wake)."""
+        self._pulse_t = self.t
+
+    def pulse(self):
+        """Current wake-pulse state: (radius, alpha) or None when expired.
+
+        The ring expands outward over ~1.2s of field time and fades. All
+        renderers can draw it so a wake reads identically in every mode.
+        """
+        if self._pulse_t is None:
+            return None
+        age = self.t - self._pulse_t
+        if age < 0 or age > 1.2:
+            self._pulse_t = None
+            return None
+        radius = 0.5 + age * 1.4          # normalized radius, grows outward
+        alpha = 1.0 - age / 1.2           # fades to 0
+        return radius, alpha
 
     def advance(self, dt, state, energy=0.0, spectrum=None):
         """Advance field time by dt, modulated by the current state."""
