@@ -59,7 +59,7 @@ class Moon:
     """Renders the living moon into a DotBuffer each frame."""
 
     def render(self, buf, state, t, energy, spectrum, pulse, persona_speed=0.8,
-               birth=1.0):
+               birth=1.0, persona=None, listening_energy=0.0):
         dw = buf.cols * 2
         dh = buf.rows * 4
         cx, cy = dw / 2.0, dh / 2.0
@@ -174,3 +174,31 @@ class Moon:
             if tw < 0.62:
                 continue                          # most stars dark most of the time
             buf.put(int(sx), int(sy), 2 if tw > 0.88 else 1)
+
+        # ── listening ripples: while the user speaks, the rim answers ──
+        # Small concentric arcs contract inward with mic energy — she is
+        # paying attention. Only visible in LISTENING with real voice.
+        if state == State.LISTENING and listening_energy > 0.12:
+            n_arcs = 1 + int(listening_energy * 2.5)
+            for k in range(n_arcs):
+                # arcs contract toward the disc, phased by time
+                prog = ((t * 1.1 * persona_speed + k * 0.33) % 1.0)
+                arc_r = R * (1.30 - prog * 0.22)
+                lvl = 2 if listening_energy > 0.4 else 1
+                # only the upper hemisphere arcs (ears toward the voice)
+                for a in range(200, 340, 12):
+                    th = math.radians(a)
+                    hx = int(cx + math.cos(th) * arc_r)
+                    hy = int(cy + math.sin(th) * arc_r / ASPECT)
+                    if 0 <= hx < dw and 0 <= hy < dh:
+                        buf.put(hx, hy, lvl)
+
+        # ── zero_two's horns: two arcs rising from the crown ──
+        if persona is not None and str(persona).endswith("ZERO_TWO"):
+            for sgn in (-1, 1):
+                for k in range(9):
+                    h = k / 8.0
+                    hx = cx + sgn * (0.30 + h * 0.16) * R
+                    hy = cy - (0.88 + h * 0.42) * R / ASPECT
+                    if 0 <= int(hx) < dw and 0 <= int(hy) < dh:
+                        buf.put(int(hx), int(hy), 3 if h < 0.5 else 2)

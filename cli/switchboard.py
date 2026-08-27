@@ -2250,7 +2250,9 @@ def main():
             CockpitApp(persona).run()
         else:
             from engines.voice.moon.app import MoonApp
-            persona = sys.argv[2] if len(sys.argv) > 2 else "moonlight"
+            from engines.voice.moon import load_persona
+            # no arg -> MoonApp restores the persisted persona choice
+            persona = sys.argv[2] if len(sys.argv) > 2 else load_persona()
             MoonApp(persona).run()
     elif cmd == "mic":
         # MIC SETTINGS (2026-08-18): list/switch input device, live levels.

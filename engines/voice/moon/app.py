@@ -17,7 +17,7 @@ import time
 
 from ..tui3.data import Poller, SpectrumFeed
 from ..cockpit.state import AppState, Persona, State
-from . import chrome
+from . import chrome, load_persona, save_persona
 from .moon import DotBuffer, Moon
 
 PERSONA_RGB = {
@@ -118,6 +118,7 @@ class MoonApp:
         self._transcript = False   # t: show last YOU/AI exchange
         self._history = []         # input history (↑/↓)
         self._hindex = None
+        self._listen_energy = 0.0  # mic energy while LISTENING (rim ripples)
 
     # ── lifecycle ──────────────────────────────────────────────────────
     def run(self):
@@ -178,6 +179,11 @@ class MoonApp:
                 e = max(e, sum(spec) / len(spec))
             self._energy += (e - self._energy) * min(1.0, dt * 8)
             self._spec = spec
+            # mic energy while LISTENING drives the attention ripples
+            if self.st.state == State.LISTENING:
+                self._listen_energy += (e - self._listen_energy) * min(1.0, dt * 6)
+            else:
+                self._listen_energy *= max(0.0, 1.0 - dt * 4)
 
         rows, cols = stdscr.getmaxyx()
         if self._size != (rows, cols):
@@ -282,7 +288,9 @@ class MoonApp:
                 self.st.persona, 1.0)
             self.moon.render(buf, self.st.state, self._field_t, self._energy,
                              getattr(self, "_spec", []), self._pulse,
-                             persona_speed=pspeed, birth=birth)
+                             persona_speed=pspeed, birth=birth,
+                             persona=self.st.persona,
+                             listening_energy=self._listen_energy)
 
             # diff: write only changed cells
             cur = {}
@@ -341,6 +349,7 @@ class MoonApp:
             p = order[(i + 1) % len(order)]
             self.st.set_persona(p)
             self.win.set_accent(p)
+            save_persona(p.value)
             self._notify(p.value.lower())
             return True
         return True
@@ -399,6 +408,7 @@ class MoonApp:
             if arg:
                 self.st.set_persona(arg)
                 self.win.set_accent(self.st.persona)
+                save_persona(self.st.persona.value)
                 return self.st.persona.value.lower()
             return self.st.persona.value.lower()
         if c == "state":
@@ -429,7 +439,8 @@ class MoonApp:
 
 def main():
     import sys
-    persona = sys.argv[1] if len(sys.argv) > 1 else "moonlight"
+    # explicit arg wins; otherwise restore the persisted persona choice
+    persona = sys.argv[1] if len(sys.argv) > 1 else load_persona()
     MoonApp(persona).run()
 
 
