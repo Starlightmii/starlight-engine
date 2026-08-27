@@ -157,6 +157,7 @@ class CockpitApp:
             "logs": self._logs_line,
             "freeze": self._toggle_freeze,
             "spectrum": self._toggle_spectrum,
+            "shot": self._save_shot,
         })
         self.poller = Poller(interval=0.4)
         self.spectrum = SpectrumFeed(bars=16)   # FFT feed (cava), degrades gracefully
@@ -772,6 +773,24 @@ class CockpitApp:
             return False
         self.spectrum.start()
         return True
+
+    def _save_shot(self):
+        """Export the current visual frame buffer as a text file."""
+        import os
+        frame = self._prev_frame
+        if frame is None:
+            return None
+        os.makedirs(os.path.expanduser("~/.hermes/starlight/cockpit_shots"),
+                    exist_ok=True)
+        path = os.path.expanduser(
+            f"~/.hermes/starlight/cockpit_shots/shot_{int(time.time())}.txt")
+        with open(path, "w") as f:
+            f.write(f"# MOONLIGHT OS cockpit frame — {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"# mode={self.st.mode.value} state={self.st.state.value} "
+                    f"persona={self.st.persona.value} scene={self.st.scene.value}\n")
+            for y in range(frame.rows):
+                f.write("".join(frame.ch[y]).rstrip() + "\n")
+        return path
 
     def _health_line(self):
         snap = self.poller.get() or {}

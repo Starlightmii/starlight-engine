@@ -88,7 +88,7 @@ def _fmt_mb(mb):
 # ── VITALS ───────────────────────────────────────────────────────────────
 def draw_vitals(win, reg, snap, focused):
     border = BORDER_PRIMARY if focused else BORDER_SECONDARY
-    inner = draw_frame(win, reg, "VITALS", border, 3 if focused else 2)
+    inner = draw_frame(win, reg, "VITALS", border, 4 if focused else 2)
     if not inner:
         return
     x, y, w, h = inner
@@ -165,7 +165,7 @@ STAGE_LABELS = [("wake", "WAKE"), ("verify", "VERIFY"), ("asr", "ASR"),
 
 def draw_latency(win, reg, snap, state, focused):
     border = BORDER_SECONDARY if focused else BORDER_TERTIARY
-    inner = draw_frame(win, reg, "LATENCY", border, 2)
+    inner = draw_frame(win, reg, "LATENCY", border, 4 if focused else 2)
     if not inner:
         return
     x, y, w, h = inner
@@ -203,7 +203,7 @@ def draw_latency(win, reg, snap, state, focused):
 # ── PERFORMANCE ──────────────────────────────────────────────────────────
 def draw_performance(win, reg, snap, app_metrics, focused):
     border = BORDER_SECONDARY if focused else BORDER_TERTIARY
-    inner = draw_frame(win, reg, "PERFORMANCE", border, 2)
+    inner = draw_frame(win, reg, "PERFORMANCE", border, 4 if focused else 2)
     if not inner:
         return
     x, y, w, h = inner
@@ -290,7 +290,7 @@ class EventAggregator:
 
 def draw_events(win, reg, aggregator, focused):
     border = BORDER_SECONDARY if focused else BORDER_TERTIARY
-    inner = draw_frame(win, reg, "EVENTS", border, 2)
+    inner = draw_frame(win, reg, "EVENTS", border, 4 if focused else 2)
     if not inner:
         return
     x, y, w, h = inner

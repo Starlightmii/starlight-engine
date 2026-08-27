@@ -137,7 +137,7 @@ class CommandSystem:
         for q in QUALITIES:
             ents.append((f"quality {q.lower()}", f"/quality {q.lower()}",
                          "set render quality"))
-        for extra in ("health", "gpu", "logs", "debug", "freeze", "spectrum"):
+        for extra in ("health", "gpu", "logs", "debug", "freeze", "spectrum", "shot"):
             ents.append((extra, f"/{extra}", "system"))
         return ents
 
@@ -185,6 +185,14 @@ class CommandSystem:
             on = fn()
             return f"spectrum {'ON' if on else 'off'}"
         return "spectrum: n/a"
+
+    def cmd_shot(self, arg):
+        """Export the current visual frame as a text file."""
+        fn = self.hooks.get("shot")
+        if fn:
+            path = fn()
+            return f"frame saved → {path}" if path else "shot: no frame yet"
+        return "shot: n/a"
 
     def cmd_state(self, arg):
         """Force a state manually for visual testing (IDLE/LISTENING/...)."""
