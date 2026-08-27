@@ -19,6 +19,7 @@ from ..tui3.data import Poller, SpectrumFeed
 from ..cockpit.state import AppState, Persona, State
 from . import chrome, load_persona, save_persona
 from .moon import DotBuffer, Moon, phase_name
+from .weather import WeatherFeed
 
 PERSONA_RGB = {
     Persona.MOONLIGHT: (80, 200, 255),
@@ -142,6 +143,7 @@ class MoonApp:
         self.moon = Moon()
         self.poller = Poller(interval=0.4)
         self.spectrum = SpectrumFeed(bars=16)
+        self.weather = WeatherFeed()
         self.win = None
         self._prev = {}            # (x, y) -> (char, level)
         self._size = None          # (rows, cols) — clear diff cache on resize
@@ -178,6 +180,7 @@ class MoonApp:
         finally:
             self.poller.stop()
             self.spectrum.stop()
+            self.weather.stop()
 
     def _main(self, stdscr):
         curses.curs_set(0)
@@ -192,6 +195,7 @@ class MoonApp:
         self._last_tint = time.time()
         self.poller.start()
         self.spectrum.start()
+        self.weather.start()
         self._notify("moonlight online")
         while True:
             t0 = time.time()
@@ -329,6 +333,10 @@ class MoonApp:
             if gpu.get("vram_used_mb"):
                 m += f" · vram {gpu['vram_used_mb']/1024:.1f}g"
             m += f" · up {int(now - self._boot)//60}m"
+            if self.weather.temp_c is not None:
+                m += f" · {self.weather.temp_c:.0f}°c"
+            if self.weather.cloud_cover is not None:
+                m += f" · cloud {self.weather.cloud_cover*100:.0f}%"
             chrome._text(win, (cols - len(m)) // 2, foot_y - 1, m, 1)
 
         # the moon owns everything between header and status row
@@ -348,7 +356,8 @@ class MoonApp:
                              getattr(self, "_spec", []), self._pulse,
                              persona_speed=pspeed, birth=birth,
                              persona=self.st.persona,
-                             listening_energy=self._listen_energy)
+                             listening_energy=self._listen_energy,
+                             real_cover=self.weather.cloud_cover)
 
             # diff: write only changed cells
             cur = {}

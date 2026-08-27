@@ -11,11 +11,19 @@ OUT_DIR = "/home/starlight/.hermes/moonlight-tts/output"
 MANIFEST = "/home/starlight/Projects/starlight/engines/tts/training/data/qiqi_mi_train.jsonl"
 
 os.makedirs(os.path.dirname(MANIFEST), exist_ok=True)
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 from faster_whisper import WhisperModel
 
-print("Loading faster-whisper large-v3-turbo (int8, cuda)...", flush=True)
-model = WhisperModel("large-v3-turbo", device="cuda", compute_type="int8")
+# local cached snapshot (avoids any network)
+MODEL_PATH = glob.glob(
+    "/home/starlight/.cache/huggingface/hub/"
+    "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo/snapshots/*"
+)[0]
+
+print(f"Loading faster-whisper from {MODEL_PATH} (int8, cuda)...", flush=True)
+model = WhisperModel(MODEL_PATH, device="cuda", compute_type="int8")
 
 wavs = sorted(glob.glob(os.path.join(OUT_DIR, "*.wav")))
 print(f"Found {len(wavs)} wavs", flush=True)

@@ -92,7 +92,7 @@ class Moon:
     """Renders the living moon into a DotBuffer each frame."""
 
     def render(self, buf, state, t, energy, spectrum, pulse, persona_speed=0.8,
-               birth=1.0, persona=None, listening_energy=0.0):
+               birth=1.0, persona=None, listening_energy=0.0, real_cover=None):
         dw = buf.cols * 2
         dh = buf.rows * 4
         cx, cy = dw / 2.0, dh / 2.0
@@ -127,11 +127,15 @@ class Moon:
         # ── audio-reactive rim: 16 bands around the silhouette ──
         n_bands = max(1, len(spectrum))
 
-        # ── cloud cover: mostly clear, occasionally a bank drifts through ──
-        # A slow noise over time gates the cover (0 most of the time); a
-        # second coherent field, drifting in x, gives the cloud texture.
-        cover_raw = NOISE.noise2(t * 0.02, 5.5)
-        cloud_cover = max(0.0, (cover_raw - 0.62)) / 0.38
+        # ── cloud cover: the REAL sky over Jaipur when known, else noise ──
+        # Real cover (open-meteo) drives how much of the face is veiled;
+        # a coherent drifting field gives the clouds their texture. Offline,
+        # a slow noise gate keeps the sky mostly clear with passing banks.
+        if real_cover is not None:
+            cloud_cover = max(0.0, min(1.0, real_cover * 1.15))
+        else:
+            cover_raw = NOISE.noise2(t * 0.02, 5.5)
+            cloud_cover = max(0.0, (cover_raw - 0.62)) / 0.38
 
         # ── wake ripple state ──
         pr = pa = None
