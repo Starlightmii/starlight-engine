@@ -31,12 +31,26 @@ RAM_WARN_PCT = 90.0
 SWAP_WARN_PCT = 60.0
 LOAD_WARN_PER_CORE = 2.0
 
-# Services that must stay alive
-CRITICAL_SERVICES = [
+# Services that must stay alive (TTS unit resolved from the engine selector so
+# we heal whichever engine is active on :9880 — gptsovits OR omnivoice).
+CRITICAL_SERVICES_BASE = [
     "starlight-voice-loop",
-    "moonlight-tts",
     "starlight-asr",
 ]
+
+
+def active_tts_unit() -> str:
+    """Which TTS engine is the active one on :9880 (reads engine selector)."""
+    try:
+        with open(os.path.expanduser("~/.hermes/moonlight-tts/engine")) as f:
+            engine = f.read().strip()
+    except Exception:
+        engine = "gptsovits"
+    return "starlight-omnivoice-tts" if engine == "omnivoice" else "moonlight-tts"
+
+
+def critical_services() -> list[str]:
+    return CRITICAL_SERVICES_BASE + [active_tts_unit()]
 
 # How often to re-alert the same issue (avoid nagging)
 ALERT_COOLDOWN_S = 300.0
@@ -175,7 +189,7 @@ class SystemMonitor:
                 f"CPU load is high — {load:.1f} across {cores} cores."))
 
         # Critical services (auto-heal first, then alert if still down)
-        for svc in CRITICAL_SERVICES:
+        for svc in critical_services():
             state = service_state(svc)
             if state != "active":
                 healed = try_heal_service(svc)
@@ -200,7 +214,7 @@ class SystemMonitor:
                         f"{p.rate_per_hour:.1f}/hour — exhausted in about "
                         f"{p.hours_to_limit:.0f} hours."
                         + (f" I already {action}." if action else "")))
-            for loop_msg in cp.check_crash_loops(list(CRITICAL_SERVICES)):
+            for loop_msg in cp.check_crash_loops(list(critical_services())):
                 alerts.append(Alert("warn", "crashloop", loop_msg))
         except Exception as e:
             logger.debug("crash_predict skipped: %s", e)
@@ -211,7 +225,7 @@ class SystemMonitor:
             "vram_used": v_used, "vram_free": v_free,
             "ram_pct": round(ram_pct, 1), "swap_pct": round(swap_pct, 1),
             "load": round(load, 2),
-            "services": {s: service_state(s) for s in CRITICAL_SERVICES},
+            "services": {s: service_state(s) for s in critical_services()},
         }
         return alerts
 

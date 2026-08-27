@@ -12,6 +12,7 @@ RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 Environment=OMNIVOICE_STEPS=16
 Environment=OMNIVOICE_FLASHINFER=1
+Environment=OMNIVOICE_MODEL=/opt/starlight-venvs/models/OmniVoice-qiqi-mi-lora
 
 [Install]
 WantedBy=default.target
