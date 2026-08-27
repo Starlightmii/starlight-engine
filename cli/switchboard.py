@@ -2254,6 +2254,17 @@ def main():
             # no arg -> MoonApp restores the persisted persona choice
             persona = sys.argv[2] if len(sys.argv) > 2 else load_persona()
             MoonApp(persona).run()
+    elif cmd == "os":
+        # STARLIGHT OS — unified control deck: live service board, real
+        # feature toggles (hot master.yaml writes), GPU gauges, command
+        # line — wrapped around the living moon.
+        #   starlight os [moonlight|zero_two]
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from engines.voice.staros.app import StarOS
+        from engines.voice.staros.control import load_persona
+        persona = sys.argv[2] if len(sys.argv) > 2 else load_persona()
+        StarOS(persona).run()
     elif cmd == "mic":
         # MIC SETTINGS (2026-08-18): list/switch input device, live levels.
         # No args → interactive submenu (user prefers menu-style commands).

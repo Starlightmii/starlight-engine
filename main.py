@@ -20,7 +20,7 @@ CLI_COMMANDS = (
     "enable", "disable",
     "logs", "fix", "watch",
     "test", "diagnose",
-    "voice", "mic", "ui", "core",
+    "voice", "mic", "ui", "core", "os",
     # Hyphenated test aliases (starlight test-latency == starlight test latency)
     "test-gpu", "test-audio", "test-asr", "test-tts",
     "test-llm", "test-pipeline", "test-latency",

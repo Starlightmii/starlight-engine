@@ -1,0 +1,222 @@
+"""Panels for Starlight OS — hairline typography, no boxes.
+
+Everything is drawn with win.put(x, y, ch, level):
+    0 empty · 1 dim · 2 mid · 3 bright · 4 accent · 5 alert
+
+Panels flank the moon: services + GPU on the left, feature toggles +
+providers on the right. Selection is shown with an accent marker '▸'.
+State dots pulse. Gauge bars animate toward their targets.
+"""
+import time
+
+from .data import UNITS
+from .control import TOGGLE_DEFS, LLM_MODES, TTS_MODES
+
+# ── tiny drawing helpers ─────────────────────────────────────────────
+
+
+def _text(win, x, y, s, level, maxw=None):
+    if maxw is not None:
+        s = s[:maxw]
+    for k, ch in enumerate(s):
+        win.put(x + k, y, ch, level if ch != " " else 0)
+
+
+def _label(win, x, y, s):
+    """Section label: dim caps with a trailing hairline of dots."""
+    _text(win, x, y, s, 1)
+
+
+def _bar(win, x, y, w, frac, level=4, dim_level=1):
+    """Horizontal gauge bar: ▓ filled · ░ empty. frac clamped 0..1."""
+    frac = max(0.0, min(1.0, frac))
+    n = int(round(w * frac))
+    for i in range(w):
+        if i < n:
+            win.put(x + i, y, "▓", level)
+        else:
+            win.put(x + i, y, "░", dim_level)
+
+
+def _spark(win, x, y, w, hist, lo, hi, level=2):
+    """Mini sparkline from a history list using ▁▂▃▄▅▆▇█."""
+    blocks = "▁▂▃▄▅▆▇█"
+    if not hist:
+        for i in range(w):
+            win.put(x + i, y, " ", 0)
+        return
+    vals = hist[-w:]
+    pad = w - len(vals)
+    for i in range(pad):
+        win.put(x + i, y, " ", 0)
+    for i, v in enumerate(vals):
+        if hi <= lo:
+            idx = 0
+        else:
+            idx = int((v - lo) / (hi - lo) * 7)
+            idx = max(0, min(7, idx))
+        win.put(x + pad + i, y, blocks[idx], level)
+
+
+# ── SERVICES (left) ──────────────────────────────────────────────────
+
+_UNIT_LABELS = {u: lab for u, lab in UNITS}
+
+
+def draw_services(win, x, y, snap, sel_idx=None, focused=False, t=0.0):
+    """Service board. Returns number of rows drawn."""
+    _label(win, x, y, "SERVICES")
+    units = snap.get("units") or {}
+    status = snap.get("status") or {}
+    services = status.get("services") or {}
+    row = y + 1
+    pulse = "●" if int(t * 2) % 2 == 0 else "◉"   # slow heartbeat
+    for i, (unit, lab) in enumerate(UNITS):
+        state = units.get(unit + ".service", "unknown")
+        # engine/voice liveness also comes from HTTP probes
+        if lab == "engine" and snap.get("engine_up"):
+            state = "active"
+        if lab == "voice" and snap.get("voice_up"):
+            state = "active"
+        if state == "active":
+            dot, lvl, word = pulse, 4, "up"
+        elif state in ("failed",):
+            dot, lvl, word = "✗", 5, "failed"
+        else:
+            dot, lvl, word = "○", 1, "down"
+        marker = "▸" if (focused and sel_idx == i) else " "
+        _text(win, x, row, marker, 4)
+        _text(win, x + 2, row, dot, lvl)
+        _text(win, x + 4, row, f"{lab:<8}", 3 if state == "active" else 2)
+        _text(win, x + 13, row, word, lvl)
+        row += 1
+    return row - y
+
+
+# ── GPU (left, under services) ───────────────────────────────────────
+
+
+def draw_gpu(win, x, y, snap, w=22):
+    """GPU gauges: util / vram / temp + util sparkline."""
+    _label(win, x, y, "GPU")
+    res = snap.get("resources") or {}
+    g = res.get("gpu") or {}
+    util = g.get("util")
+    temp = g.get("temp")
+    used = g.get("vram_used_mb")
+    total = g.get("vram_total_mb") or 6144
+    row = y + 1
+    bw = max(8, w - 12)
+
+    _text(win, x, row, "util", 2)
+    if util is not None:
+        _bar(win, x + 5, row, bw, util / 100.0, level=4 if util > 85 else 3)
+        _text(win, x + 6 + bw, row, f"{util:3d}%", 3)
+    else:
+        _text(win, x + 5, row, "· no data", 1)
+    row += 1
+
+    _text(win, x, row, "vram", 2)
+    if used is not None:
+        frac = used / total
+        lvl = 5 if frac > 0.92 else (4 if frac > 0.8 else 3)
+        _bar(win, x + 5, row, bw, frac, level=lvl)
+        _text(win, x + 6 + bw, row, f"{used/1024:.1f}G", 3)
+    else:
+        _text(win, x + 5, row, "· no data", 1)
+    row += 1
+
+    _text(win, x, row, "temp", 2)
+    if temp is not None:
+        lvl = 5 if temp > 85 else (4 if temp > 75 else 3)
+        _bar(win, x + 5, row, bw, temp / 100.0, level=lvl)
+        _text(win, x + 6 + bw, row, f"{temp:3d}°", lvl)
+    else:
+        _text(win, x + 5, row, "·", 1)
+    row += 1
+
+    # util sparkline (last ~60 samples)
+    hist = [h[0] for h in (snap.get("gpu_hist") or []) if h[0] is not None]
+    if hist:
+        _spark(win, x, row, w, hist, 0, 100, level=2)
+        row += 1
+    return row - y
+
+
+# ── FEATURES (right) ─────────────────────────────────────────────────
+
+
+def draw_features(win, x, y, snap, sel_idx=None, focused=False):
+    """Feature toggles from master.yaml. Returns rows drawn."""
+    _label(win, x, y, "FEATURES")
+    toggles = snap.get("toggles") or {}
+    row = y + 1
+    for i, (key, lab, desc) in enumerate(TOGGLE_DEFS):
+        on = bool(toggles.get(key, False))
+        marker = "▸" if (focused and sel_idx == i) else " "
+        _text(win, x, row, marker, 4)
+        _text(win, x + 2, row, f"{lab:<14}", 3)
+        if on:
+            _text(win, x + 17, row, "on ", 4)
+        else:
+            _text(win, x + 17, row, "off", 1)
+        row += 1
+    return row - y
+
+
+def draw_providers(win, x, y, snap, sel_idx=None, focused=False,
+                   feat_count=0):
+    """Provider selectors (llm / tts). sel_idx is relative to this panel."""
+    providers = snap.get("providers") or {}
+    row = y
+    _label(win, x, row, "PROVIDERS")
+    row += 1
+    rows = [
+        ("llm", providers.get("llm", "?"), LLM_MODES),
+        ("tts", providers.get("tts", "?"), TTS_MODES),
+    ]
+    for i, (key, cur, modes) in enumerate(rows):
+        marker = "▸" if (focused and sel_idx == i) else " "
+        _text(win, x, row, marker, 4)
+        _text(win, x + 2, row, f"{key:<5}", 3)
+        _text(win, x + 8, row, str(cur), 4)
+        # show next option hint when selected
+        if focused and sel_idx == i:
+            try:
+                nxt = modes[(modes.index(cur) + 1) % len(modes)]
+                _text(win, x + 9 + len(str(cur)), row, f" ▸ {nxt}", 2)
+            except ValueError:
+                pass
+        row += 1
+    return row - y
+
+
+# ── ACTIVITY (right, under features) ─────────────────────────────────
+
+
+def draw_activity(win, x, y, snap, w=26, max_rows=5):
+    """Recent pipeline activity: last transcript + turn latencies."""
+    _label(win, x, y, "ACTIVITY")
+    row = y + 1
+    last = snap.get("last_result") or {}
+    transcript = (last.get("transcript") or "").strip()
+    response = (last.get("response") or "").strip()
+    if transcript:
+        _text(win, x, row, "you", 2)
+        _text(win, x + 4, row, transcript, 3, maxw=w - 4)
+        row += 1
+    if response:
+        _text(win, x, row, "her", 4)
+        _text(win, x + 4, row, response, 2, maxw=w - 4)
+        row += 1
+    perf = snap.get("perf") or {}
+    turns = perf.get("turns") or []
+    if turns:
+        lat = turns[-1].get("total_ms") if isinstance(turns[-1], dict) else None
+        if lat:
+            _text(win, x, row, f"last turn {lat:.0f}ms", 1)
+            row += 1
+    if row == y + 1:
+        _text(win, x, row, "· quiet", 1)
+        row += 1
+    return row - y
