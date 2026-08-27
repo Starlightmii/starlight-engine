@@ -137,7 +137,7 @@ class CommandSystem:
         for q in QUALITIES:
             ents.append((f"quality {q.lower()}", f"/quality {q.lower()}",
                          "set render quality"))
-        for extra in ("health", "gpu", "logs", "debug"):
+        for extra in ("health", "gpu", "logs", "debug", "freeze", "spectrum"):
             ents.append((extra, f"/{extra}", "system"))
         return ents
 
@@ -177,6 +177,14 @@ class CommandSystem:
             on = fn()
             return f"animation {'FROZEN' if on else 'running'}"
         return "freeze: n/a"
+
+    def cmd_spectrum(self, arg):
+        """Toggle the FFT spectrum feed (cava) that drives the wave dance."""
+        fn = self.hooks.get("spectrum")
+        if fn:
+            on = fn()
+            return f"spectrum {'ON' if on else 'off'}"
+        return "spectrum: n/a"
 
     def cmd_state(self, arg):
         """Force a state manually for visual testing (IDLE/LISTENING/...)."""

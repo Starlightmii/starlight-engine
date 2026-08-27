@@ -105,19 +105,41 @@ class VisualField:
         self.noise = NOISE
         self.t = 0.0
         self.energy = 0.0        # 0..1 audio energy (RMS or spectrum mean)
+        self.spectrum = []       # FFT band heights 0..1 (cava feed, may be [])
         self._smooth_energy = 0.0
         self.freeze = False      # animation OFF — frozen frame for inspection
 
-    def advance(self, dt, state, energy=0.0):
+    def advance(self, dt, state, energy=0.0, spectrum=None):
         """Advance field time by dt, modulated by the current state."""
         if self.freeze:
             return
         params = STATE_FIELD.get(state, STATE_FIELD[State.IDLE])
         # ERROR decays turbulence over its window (instability -> recovery)
         self.t += dt * (0.5 + params["speed"])
+        # blend mic RMS with the FFT spectrum mean so the field also
+        # dances to TTS output (cava hears both mic and playback)
+        if spectrum:
+            energy = max(energy, sum(spectrum) / len(spectrum))
+        self.spectrum = spectrum or []
         # smooth the audio energy so pulses don't flicker
         self._smooth_energy += (energy - self._smooth_energy) * min(1.0, dt * 8)
         self.energy = self._smooth_energy
+
+    def band(self, i, n):
+        """Interpolated FFT band value for bucket i out of n.
+
+        Lets each wave contour / element dance to its own frequency band.
+        Falls back to smoothed energy when no spectrum feed is available.
+        """
+        if not self.spectrum:
+            return self.energy
+        if n <= 1:
+            return self.spectrum[len(self.spectrum) // 2]
+        pos = i / max(1, n - 1) * (len(self.spectrum) - 1)
+        lo = int(pos)
+        hi = min(lo + 1, len(self.spectrum) - 1)
+        frac = pos - lo
+        return self.spectrum[lo] * (1 - frac) + self.spectrum[hi] * frac
 
     def params(self, state):
         return STATE_FIELD.get(state, STATE_FIELD[State.IDLE])

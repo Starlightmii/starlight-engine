@@ -134,6 +134,15 @@ def draw_vitals(win, reg, snap, focused):
     if hist and row < h:
         spark = _sparkline([g[0] for g in hist[-16:]], 0, 100)
         _putline(win, x, y + row, spark, 1, w)
+        row += 1
+    # live FFT spectrum bars (cava feed) — dances to mic + TTS output
+    spec = snap.get("_spectrum") or []
+    if spec and row < h:
+        _putline(win, x, y + row, "SPEC", 1, 5)
+        bw = min(w - 6, len(spec))
+        blocks = "▁▂▃▄▅▆▇█"
+        bars = "".join(blocks[int(max(0, min(7, v * 7)))] for v in spec[:bw])
+        _putline(win, x + 6, y + row, bars, 4, bw)
 
 
 def _sparkline(vals, lo, hi):

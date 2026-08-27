@@ -262,8 +262,10 @@ class WaveRenderer(BaseRenderer):
             # level from just inside the rim out past the silhouette
             level = -0.55 + frac * 0.95          # -0.55 .. +0.40
             depth = 1.0 - abs(level) * 0.6       # near-rim = brighter
+            # each contour owns an FFT band -> dances to its own frequency
+            band = field.band(i, n_contours)
             self._contour(frame, identity, field, budget, state, t,
-                          level, depth, i, vx, vy, vw, vh, R)
+                          level, depth, i, band, vx, vy, vw, vh, R)
         # ── a few free diagonal filaments for motion (NOT horizontal) ──
         n_free = max(2, budget.waves // 3)
         for i in range(n_free):
@@ -273,8 +275,13 @@ class WaveRenderer(BaseRenderer):
         # "do not add more particles until the underlying structure is good")
 
     def _contour(self, frame, identity, field, budget, state, t,
-                 level, depth, seed, vx, vy, vw, vh, R):
-        """Trace one level-set of the face SDF as a curved filament."""
+                 level, depth, seed, band, vx, vy, vw, vh, R):
+        """Trace one level-set of the face SDF as a curved filament.
+
+        `band` is this contour's FFT band value (0..1) — it modulates the
+        undulation amplitude and brightness so each contour dances to its
+        own frequency range.
+        """
         rng = random.Random(seed * 7919 + 13)
         # start angle around the entity; march along the contour
         a0 = rng.random() * math.pi * 2
@@ -282,10 +289,12 @@ class WaveRenderer(BaseRenderer):
         phase = rng.random() * math.pi * 2
         freq = 1.2 + rng.random() * 1.6
         spd = identity.speed
-        # brightness by depth + state
+        # brightness by depth + state + audio band
         base = 3 if depth > 0.7 else (2 if depth > 0.4 else 1)
         if state == State.SPEAKING:
             base = min(4, base + 1)
+        if band > 0.55:
+            base = min(4, base + 1)              # hot band -> brighter filament
         px = py = None
         drawn = 0
         max_draw = int(steps * (0.5 + depth * 0.5))   # variable length
@@ -300,7 +309,7 @@ class WaveRenderer(BaseRenderer):
                 continue
             # coherent undulation: displace along the normal, not per-frame jitter
             wob = math.sin(s * 0.5 * freq + phase + t * 1.6 * spd)
-            wob *= 0.05 * (1.0 + field.energy * 1.8)
+            wob *= 0.05 * (1.0 + field.energy * 1.8 + band * 1.6)
             # state-driven radial response: whole contour breathes with state
             sc = field.radial_scale(state)
             rad = rad * (1.0 + wob) * sc

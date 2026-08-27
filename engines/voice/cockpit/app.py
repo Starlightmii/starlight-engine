@@ -22,7 +22,7 @@ Keys:
 import curses
 import time
 
-from ..tui3.data import Poller
+from ..tui3.data import Poller, SpectrumFeed
 from . import panels as P
 from .commands import CommandSystem
 from .field import VisualField
@@ -156,8 +156,10 @@ class CockpitApp:
             "gpu": self._gpu_line,
             "logs": self._logs_line,
             "freeze": self._toggle_freeze,
+            "spectrum": self._toggle_spectrum,
         })
         self.poller = Poller(interval=0.4)
+        self.spectrum = SpectrumFeed(bars=16)   # FFT feed (cava), degrades gracefully
         self.layout = None
         self.win = None
         self._prev_frame = None
@@ -187,6 +189,7 @@ class CockpitApp:
             pass
         finally:
             self.poller.stop()
+            self.spectrum.stop()
 
     def _main(self, stdscr):
         curses.curs_set(0)
@@ -199,6 +202,10 @@ class CockpitApp:
         self.win = TermWin(stdscr)
         self.win.init_colors(self.st.persona)
         self.poller.start()
+        self.spectrum.start()
+        # re-point the accent color whenever the persona changes (truecolor morph)
+        self.st.observe(lambda kind, old, new:
+                        self.win.set_accent(new) if kind == "persona" else None)
         self._notify("MOONLIGHT OS online — Ctrl+P palette, /help, F12 debug")
         while True:
             t0 = time.time()
@@ -232,11 +239,11 @@ class CockpitApp:
         self._map_events(snap)
         self.st.tick()
 
-        # advance the shared visual field with audio energy
+        # advance the shared visual field with audio energy + FFT spectrum
         stats = snap.get("stats") or {}
         cap = stats.get("capture") or {}
         energy = min(1.0, (cap.get("rms") or 0.0) * 6.0)
-        self.field.advance(dt, self.st.state, energy)
+        self.field.advance(dt, self.st.state, energy, self.spectrum.bars())
 
         # rebuild layout on resize
         rows, cols = stdscr.getmaxyx()
@@ -378,8 +385,11 @@ class CockpitApp:
             seg += f"  GPU:{util:.0f}%"
         if vram_u is not None and vram_t:
             seg += f"  VRAM:{vram_u/1024:.2f}/{vram_t/1024:.2f}G"
-        # right side: connection + persona
-        right = f"{self.st.persona.value}  " + ("● ONLINE" if connected else "○ OFFLINE")
+        # right side: connection + persona + clock
+        clock = time.strftime("%H:%M:%S")
+        right = (f"{self.st.persona.value}  "
+                 + ("● ONLINE" if connected else "○ OFFLINE")
+                 + f"  {clock}")
         rlevel = 3 if connected else 1
         right_x = max(0, w - len(right) - 1)
         # pad the middle segment up to the right label so a shrinking value
@@ -395,6 +405,7 @@ class CockpitApp:
         snap = dict(snap)
         snap["_gpu_hist"] = self.poller.gpu_hist
         snap["_lat_hist"] = self.poller.latency_hist
+        snap["_spectrum"] = self.field.spectrum
         if L.vitals:
             P.draw_vitals(win, L.vitals, snap, self._focus == "vitals")
         if L.latency:
@@ -719,6 +730,15 @@ class CockpitApp:
     def _toggle_freeze(self):
         self.field.freeze = not self.field.freeze
         return self.field.freeze
+
+    def _toggle_spectrum(self):
+        """Toggle the cava FFT feed on/off at runtime."""
+        if self.spectrum._proc is not None:
+            self.spectrum.stop()
+            self.field.spectrum = []
+            return False
+        self.spectrum.start()
+        return True
 
     def _health_line(self):
         snap = self.poller.get() or {}
