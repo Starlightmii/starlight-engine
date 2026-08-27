@@ -114,11 +114,14 @@ switch (cmd) {
     console.log(`
   ${CYAN}starlight up${RST}          engine + HUD together (one process group)
   ${CYAN}starlight hud${RST}         HUD only — vite dev server on :5199
+  ${CYAN}starlight os${RST}          Starlight OS — unified terminal control deck
   ${CYAN}starlight cockpit${RST}     terminal cockpit [moonlight|zero_two]
+  ${CYAN}starlight core${RST}        visual core — realtime braille scenes
   ${CYAN}starlight status${RST}      service status table
   ${CYAN}starlight health${RST}      TTS/ASR/LLM/voice-loop telemetry
   ${CYAN}starlight <anything>${RST}  passes through to the Python switchboard
-                        (start/stop/logs/fix/watch/tts-say/mic/…)
+                        (start/stop/restart/logs/fix/watch/voice/ui/
+                         mic/chat/tts-say/llm-chat/test/diagnose/…)
 `);
     break;
   case "up":
