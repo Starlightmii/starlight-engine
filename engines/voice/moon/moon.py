@@ -121,7 +121,8 @@ class Moon:
         if state == State.THINKING:
             phase = max(0.03, min(1.0, phase + 0.10 * math.sin(t * 1.4)))
         sign = 1.0 if waxing else -1.0           # which limb faces the sun
-        term_x = (phase * 2.0 - 1.0) * R         # lit where sign*nx > term_x
+        # terminator sweeps from +R (new, nothing lit) to -R (full, all lit)
+        term_x = (1.0 - 2.0 * phase) * R         # lit where sign*nx >= term_x
 
         # ── audio-reactive rim: 16 bands around the silhouette ──
         n_bands = max(1, len(spectrum))

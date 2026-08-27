@@ -1,0 +1,12 @@
+{
+    "train": [
+        {
+            "manifest_path": ["/home/starlight/Projects/starlight/engines/tts/training/tokens/train/data.lst"]
+        }
+    ],
+    "dev": [
+        {
+            "manifest_path": ["/home/starlight/Projects/starlight/engines/tts/training/tokens/dev/data.lst"]
+        }
+    ]
+}
