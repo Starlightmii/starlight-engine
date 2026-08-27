@@ -91,7 +91,8 @@ if __name__ == "__main__":
         # Hyphenated test aliases (starlight test-latency == starlight test latency)
         "test-gpu", "test-audio", "test-asr", "test-tts",
         "test-llm", "test-pipeline", "test-latency",
-        "engine",
+        # NOTE: "engine" is deliberately NOT here — it must fall through to the
+        # real engine boot branch below (engines/core/engine.py, :8771).
         "--help", "-h", "help",
     )
     if len(sys.argv) > 1 and sys.argv[1] in CLI_COMMANDS:

@@ -1,0 +1,2918 @@
+MOONLIGHT OS / STARLIGHT VOICE — COMPLETE UI AUDIT
+====================================================
+
+I reviewed all five screenshots together, not as separate screens.
+
+The important thing is that the project is already beyond a normal mockup:
+you now have multiple realtime rendering modes, a live terminal shell,
+telemetry panels, event stream, controls, transcript/input, and a
+"construct" system.
+
+The main problem is NOT lack of features.
+
+The main problem is that the features currently feel like separate
+experiments placed inside the same shell instead of one coherent product.
+
+The current screenshots show:
+
+    01. ASCII / Diamond Persona
+    02. WAVE mode
+    03. HOLO mode
+    04. ZERO TWO / HOLO mode
+    05. LIVE CONSTRUCTOR
+
+The shell stays mostly the same across all of them, but the center
+experience changes dramatically.
+
+That is actually a good foundation.
+
+The next step is to define a proper visual-system architecture and
+remove the prototype-looking parts.
+
+
+====================================================
+01. THE BIGGEST PROBLEM
+====================================================
+
+RIGHT NOW THE UI HAS THREE DIFFERENT IDENTITIES:
+
+    A. TERMINAL MONITOR
+    B. AI ASSISTANT
+    C. EXPERIMENTAL VISUAL PLAYGROUND
+
+They are fighting each other.
+
+The left side feels like a system monitor.
+
+The center feels like a graphics experiment.
+
+The bottom feels like a voice assistant.
+
+The right side feels like a development/debug console.
+
+The result is:
+
+    technically impressive
+    visually interesting
+    but not yet coherent
+
+The final UI should feel like:
+
+    ONE OPERATING ENVIRONMENT
+
+with different modes inside it.
+
+
+====================================================
+02. THE SHELL IS TOO STATIC
+====================================================
+
+Across all screenshots the shell barely changes:
+
+    top bar
+    left VITALS
+    left LATENCY
+    right EVENT STREAM
+    right CONTROLS
+    bottom TRANSCRIPT
+    bottom INPUT
+    bottom STOP
+
+Meanwhile the central renderer changes massively.
+
+This makes the renderer look like an embedded demo.
+
+The shell should react to the current mode.
+
+For example:
+
+    ASCII MODE
+        compact / text-first shell
+
+    WAVE MODE
+        larger visual stage
+
+    HOLO MODE
+        minimal panels + immersive center
+
+    CONSTRUCT MODE
+        visual editor / builder shell
+
+    DEBUG MODE
+        telemetry-heavy shell
+
+
+====================================================
+03. THERE ARE TOO MANY PERMANENT PANELS
+====================================================
+
+Current:
+
+    VITALS
+    LATENCY
+    EVENT STREAM
+    CONTROLS
+    TRANSCRIPT
+    INPUT
+    STOP
+    bottom experimental controls
+    right-side tool buttons
+
+Many of these are tiny.
+
+This creates visual fragmentation.
+
+Instead of making every feature permanently visible,
+the UI should distinguish:
+
+    ALWAYS VISIBLE
+    CONTEXTUAL
+    DEBUG ONLY
+
+
+ALWAYS VISIBLE:
+
+    global status
+    current mode
+    current state
+    primary interaction
+    important health metrics
+
+CONTEXTUAL:
+
+    ASR
+    TTS
+    latency
+    event stream
+    construction tools
+
+DEBUG ONLY:
+
+    raw event stream
+    low-level timing
+    experimental toggles
+    phase line
+    flight recorder
+    renderer diagnostics
+
+
+====================================================
+04. THE CENTER HAS NO CLEAR SAFE AREA
+====================================================
+
+This is one of the biggest visual problems.
+
+The central visual occupies a huge area but there is no clearly
+defined composition boundary.
+
+The input box is sitting directly over the central visualization.
+
+The bottom:
+
+    TALK • TEXT INPUT
+    type to talk...
+    SEND
+
+overlaps the visual core.
+
+That should never happen.
+
+The central renderer needs a reserved viewport.
+
+Example:
+
+    ┌──────────────────────────────────┐
+    │                                  │
+    │          VISUAL CORE             │
+    │                                  │
+    │                                  │
+    │                                  │
+    └──────────────────────────────────┘
+
+Then:
+
+    state
+    pipeline
+    input
+
+sit OUTSIDE that viewport.
+
+
+====================================================
+05. ASCII SCREEN — WHAT IS WRONG
+====================================================
+
+The first screenshot is the least convincing renderer.
+
+Problems:
+
+    random-looking glyph density
+    too many similar characters
+    weak facial contrast
+    facial details get buried
+    stray characters appear disconnected
+    silhouette is too heavy
+    interior is muddy
+    eye regions aren't sufficiently dominant
+    lower body becomes noise
+    particles don't seem related to the visual structure
+
+It looks more like:
+
+    "an ASCII image filter"
+
+than:
+
+    "a realtime visual system"
+
+The ASCII renderer should be treated as a fallback renderer,
+not the main artistic renderer.
+
+
+====================================================
+06. ASCII SHOULD BECOME A LOWER-LEVEL RENDERER
+====================================================
+
+Instead of:
+
+    image → ASCII
+
+use:
+
+    visual scene
+        ↓
+    geometry / field
+        ↓
+    depth / brightness
+        ↓
+    terminal rasterizer
+        ↓
+    ASCII / Braille / half-block
+
+Then ASCII becomes just one output format.
+
+This is extremely important.
+
+The visual engine should never depend on ASCII.
+
+
+====================================================
+07. WAVE SCREEN — WHAT IS WRONG
+====================================================
+
+The second screenshot is a much better direction than ASCII,
+but it has a major problem:
+
+    THERE IS NO IDENTITY.
+
+It looks like:
+
+    horizontal wave sculpture
+
+rather than:
+
+    visual representation of a character/system
+
+The field is interesting but too uniform.
+
+Almost every wave has the same visual role.
+
+The viewer cannot tell:
+
+    face
+    hair
+    eyes
+    mouth
+    depth
+    body
+
+The result becomes abstract instead of persona-driven.
+
+
+====================================================
+08. HOW TO FIX WAVE MODE
+====================================================
+
+Use different wave classes.
+
+    PRIMARY WAVE
+        defines silhouette
+
+    STRUCTURAL WAVE
+        defines face geometry
+
+    DETAIL WAVE
+        defines eyes / mouth
+
+    ATMOSPHERIC WAVE
+        surrounds the object
+
+    PARTICLE FIELD
+        exists around the object
+
+They need different:
+
+    amplitude
+    frequency
+    brightness
+    thickness
+    speed
+    density
+
+
+====================================================
+09. WAVE MODE SHOULD HAVE DEPTH
+====================================================
+
+Current:
+
+    mostly 2D horizontal lines
+
+Better:
+
+    shallow 3D field
+
+The user should feel:
+
+    foreground
+    face surface
+    hair
+    background
+
+You can fake depth with:
+
+    brightness
+    blur
+    line thickness
+    parallax
+    movement speed
+    density
+
+This would make the wave view dramatically richer without requiring
+a fully realistic 3D model.
+
+
+====================================================
+10. HOLO MODE — CURRENT PROBLEM
+====================================================
+
+The third screenshot shows the most obvious visual-engine issue.
+
+The object becomes a bright green sphere of dots.
+
+It looks clean technically, but visually it communicates:
+
+    "3D particle sphere"
+
+rather than:
+
+    "Moonlight"
+
+This means your current HOLO renderer is too generic.
+
+It is useful as a graphics primitive but should not be mistaken
+for the final persona renderer.
+
+
+====================================================
+11. HOLO NEEDS SEMANTIC GEOMETRY
+====================================================
+
+Do NOT stop at:
+
+    sphere
+    cube
+    points
+    rings
+
+Those are primitives.
+
+The engine needs to know:
+
+    THIS REGION IS THE FACE
+    THIS REGION IS THE EYE
+    THIS REGION IS HAIR
+    THIS REGION IS THE BODY
+    THIS REGION IS THE FIELD
+
+Then the same particle renderer can transform a sphere into:
+
+    head
+    face
+    humanoid
+    logo
+    object
+    abstract entity
+
+
+====================================================
+12. ZERO TWO SCREEN — MAJOR ISSUE
+====================================================
+
+The fourth screenshot changes the colour to pink,
+which is useful as persona differentiation.
+
+But it still uses:
+
+    generic sphere
+    particles
+    orbitals
+    blocks
+
+So the identity is mostly coming from the label/color,
+not from the actual visualization.
+
+That is a major weakness.
+
+A persona should be recognizable from the visualization itself.
+
+You should be able to hide:
+
+    "ZERO TWO"
+
+and still understand that this is a specific entity.
+
+
+====================================================
+13. COLOUR SHOULD NOT BE IDENTITY
+====================================================
+
+Current:
+
+    Moonlight = green
+    Zero Two  = pink
+
+That's fine as a supporting signal.
+
+But:
+
+    green ≠ Moonlight
+    pink ≠ Zero Two
+
+Identity needs to come from:
+
+    geometry
+    structure
+    motion
+    expression
+    characteristic features
+
+
+====================================================
+14. ZERO TWO SHOULD HAVE A REAL STRUCTURAL MODEL
+====================================================
+
+For example, if that persona has unique visual characteristics,
+the renderer should encode them into an identity field.
+
+Instead of:
+
+    sphere + pink
+
+use:
+
+    identity map
+      +
+    expressive features
+      +
+    wave/particle renderer
+
+Then the same renderer can produce a consistent identity.
+
+
+====================================================
+15. HOLO MODE HAS TOO MUCH BACKGROUND NOISE
+====================================================
+
+The third and fourth screenshots contain:
+
+    square particles
+    circles
+    orbitals
+    background specks
+    glow
+    large object
+
+The background is becoming almost as visually active as the core.
+
+That hurts hierarchy.
+
+The background should be:
+
+    90% quiet
+
+The visual core should be:
+
+    100% important
+
+
+====================================================
+16. PARTICLES NEED PURPOSE
+====================================================
+
+Current particles look largely decorative.
+
+Every particle system should have a reason.
+
+Examples:
+
+    AUDIO PARTICLES
+        react to microphone/TTS
+
+    FIELD PARTICLES
+        define silhouette
+
+    SYSTEM PARTICLES
+        indicate backend activity
+
+    EVENT PARTICLES
+        appear when events happen
+
+    AMBIENT PARTICLES
+        provide atmosphere
+
+Do not mix all of them with identical brightness.
+
+
+====================================================
+17. CONSTRUCT MODE — GOOD IDEA, BAD INTEGRATION
+====================================================
+
+The fifth screenshot is actually one of the most interesting ideas.
+
+You have:
+
+    LIVE CONSTRUCTOR
+    text input
+    BUILD
+    object presets
+    CAR
+    CAT
+    DOG
+    PLANE
+    BUILDING
+    HEART
+    ROCKET
+    STAR
+    MOON
+    etc.
+
+This is potentially a major feature.
+
+But currently it looks like:
+
+    a separate app floating on top of the main UI.
+
+It needs to become a first-class visual mode.
+
+
+====================================================
+18. CONSTRUCT SHOULD HAVE A CLEAR PURPOSE
+====================================================
+
+The constructor should mean:
+
+    "Generate a visual object into the realtime scene."
+
+Example:
+
+    construct "dragon"
+
+Then:
+
+    parse request
+    create geometry
+    render
+    animate
+    place into scene
+
+The object becomes part of the same visual engine.
+
+
+====================================================
+19. CONSTRUCT SHOULD NOT BE A RANDOM EMOJI MENU
+====================================================
+
+The preset icons are useful for discovery,
+but the feature needs to go further.
+
+Instead of only:
+
+    CAT
+    DOG
+    CAR
+    STAR
+
+support:
+
+    /construct dragon
+    /construct galaxy
+    /construct radar
+    /construct planet
+    /construct wave
+    /construct heart
+    /construct tree
+
+And eventually:
+
+    /construct "floating holographic city"
+
+
+====================================================
+20. CONSTRUCT NEEDS PARAMETERS
+====================================================
+
+After creating something, expose:
+
+    SCALE
+    ROTATION
+    DENSITY
+    SPEED
+    GLOW
+    COLOR
+    PARTICLES
+    WAVE
+    DEPTH
+
+For example:
+
+    DRAGON
+    scale 1.4
+    wave 0.7
+    glow 0.3
+    particles 0.8
+
+
+====================================================
+21. CONSTRUCT SHOULD BE NON-DESTRUCTIVE
+====================================================
+
+If you construct an object:
+
+    CAR
+
+then construct:
+
+    PLANET
+
+do not replace the scene immediately.
+
+You should have a scene graph:
+
+    SCENE
+
+    moonlight
+    car
+    planet
+    particles
+    grid
+
+Then:
+
+    select
+    hide
+    remove
+    duplicate
+    transform
+
+
+====================================================
+22. ADD A SCENE GRAPH
+====================================================
+
+This is a major missing feature.
+
+Example:
+
+    SCENE
+    ├── CORE
+    ├── PERSONA
+    ├── ORBIT 1
+    ├── PLANET
+    ├── PARTICLE FIELD
+    └── EFFECTS
+
+Selecting one gives:
+
+    position
+    scale
+    rotation
+    visibility
+    animation
+
+
+====================================================
+23. THE CURRENT CONTROLS PANEL LOOKS LIKE A PROTOTYPE
+====================================================
+
+The right panel:
+
+    CONTROLS • READ-ONLY
+
+contains:
+
+    empty boxes
+    confusing button shapes
+    duplicated controls
+    tiny keyboard labels
+    experimental checkbox
+
+This needs a complete pass.
+
+The controls should clearly show:
+
+    MODE
+    RENDERER
+    SCENE
+    STATE
+    FPS
+    QUALITY
+
+
+Example:
+
+    CORE CONTROL
+    ─────────────────
+
+    MODE
+      WAVE
+
+    RENDERER
+      TRUECOLOR
+
+    FPS
+      39
+
+    QUALITY
+      HIGH
+
+    [TAB] next
+    [ENTER] select
+    [Q] quit
+
+
+====================================================
+24. "READ-ONLY" CONFLICTS WITH THE UI
+====================================================
+
+The screenshot says:
+
+    CONTROLS • READ-ONLY
+
+but the panel contains switches/buttons.
+
+That creates confusion.
+
+Either:
+
+    CONTROLS
+
+or:
+
+    STATUS
+
+Not both.
+
+If it is read-only, remove controls.
+
+If interactive, remove READ-ONLY.
+
+
+====================================================
+25. THE BOTTOM EXPERIMENTAL BAR IS TOO RAW
+====================================================
+
+Current controls:
+
+    WAKE
+    EMOTION
+    PHASELINE
+    FLIGHTREC
+    RESET
+
+These feel like engineering switches.
+
+That's okay for development.
+
+But they should be grouped:
+
+    DEBUG
+
+Then:
+
+    [d] Debug
+    [p] Performance
+    [f] Flight Recorder
+    [r] Reset
+
+
+====================================================
+26. "PERSONA" AND "CONSTRUCT" BUTTONS ARE TOO SEPARATE
+====================================================
+
+These are both visual-engine functionality.
+
+You should have:
+
+    VISUAL
+
+or:
+
+    CORE
+
+and inside that:
+
+    PERSONA
+    CONSTRUCT
+    SCENE
+    EFFECTS
+
+
+====================================================
+27. THE STOP BAR IS TOO VISUALLY HEAVY
+====================================================
+
+The large dark red bar:
+
+    STOP
+
+sits under everything.
+
+Because it is always visible,
+it looks like something is permanently wrong.
+
+Make it contextual.
+
+Only show:
+
+    STOP
+
+when an active action can actually be stopped.
+
+Otherwise use:
+
+    ● READY
+
+or nothing.
+
+
+====================================================
+28. EVENT STREAM IS VERY NOISY
+====================================================
+
+The event stream contains repeated:
+
+    _keepalive
+    SysmonAlert
+    UserInterrupted
+
+This is not useful visual information at a glance.
+
+Group and filter.
+
+Example:
+
+    HEARTBEAT × 11
+    SYSTEM ALERT × 7
+
+Then show actual events individually.
+
+
+====================================================
+29. EVENT STREAM NEEDS PRIORITY
+====================================================
+
+Recommended hierarchy:
+
+    ERROR
+    WARNING
+    ACTION
+    SUCCESS
+    INFO
+    DEBUG
+
+Heartbeat should be DEBUG/low-priority.
+
+User interruption should be ACTION.
+
+That would dramatically improve readability.
+
+
+====================================================
+30. VITALS PANEL IS TOO SMALL
+====================================================
+
+The VITALS panel is useful but under-designed.
+
+Current:
+
+    VRAM
+    GPU
+    temperature
+    small line
+
+Add:
+
+    CPU
+    RAM
+    GPU
+    VRAM
+    temperature
+    process count
+
+But keep it compact.
+
+Use mini sparklines instead of extra prose.
+
+
+====================================================
+31. LATENCY PANEL IS CURRENTLY DEAD SPACE
+====================================================
+
+When there is no active conversation:
+
+    ACK --
+    FIRST_AUDIO --
+    TOTAL --
+
+is visually empty.
+
+Instead:
+
+    LATENCY
+    waiting for turn...
+
+Or dynamically collapse.
+
+During a turn:
+
+    ACK       83ms
+    FIRST     112ms
+    LLM       1015ms
+    TTS       112ms
+    TOTAL     1951ms
+
+Then this becomes valuable.
+
+
+====================================================
+32. TRANSCRIPT PANEL IS TOO LOW AND ISOLATED
+====================================================
+
+The transcript is almost hidden in the lower-left corner.
+
+Voice interaction is the core application.
+
+Transcript should be much more important.
+
+Recommended:
+
+    CURRENT TURN
+
+    YOU
+    "hi"
+
+    ASR
+    confidence 0.94
+
+During processing:
+
+    YOU
+    "what are you doing?"
+
+    AI
+    streaming...
+
+
+====================================================
+33. INPUT SHOULD BE A PRIMARY CONTROL
+====================================================
+
+The current text input is too small.
+
+It should clearly be:
+
+    PRIMARY INTERACTION
+
+Example:
+
+    ┌────────────────────────────────────────┐
+    │ > Type to talk or enter a command...  │
+    └────────────────────────────────────────┘
+
+Then:
+
+    Enter = send
+    Ctrl+Space = voice
+    / = command
+
+
+====================================================
+34. THE SHELL DOES NOT SHOW THE PIPELINE
+====================================================
+
+This is probably the biggest missing functional visualization.
+
+The UI needs one compact status line:
+
+    MIC → WAKE → VERIFY → ASR → LLM → TTS → SPEAK
+
+The active stage should illuminate.
+
+That gives the user an immediate understanding of what the AI is doing.
+
+
+====================================================
+35. ADD A GLOBAL STATE
+====================================================
+
+Top bar currently says:
+
+    IDLE
+
+But that is too limited.
+
+Use:
+
+    IDLE
+    LISTENING
+    PROCESSING
+    THINKING
+    SPEAKING
+    BUILDING
+    ERROR
+    PAUSED
+
+And the rest of the UI responds.
+
+
+====================================================
+36. MODE AND STATE ARE DIFFERENT
+====================================================
+
+This distinction is important.
+
+MODE:
+
+    ASCII
+    WAVE
+    HOLO
+    CONSTRUCT
+
+STATE:
+
+    IDLE
+    LISTENING
+    THINKING
+    SPEAKING
+    BUILDING
+    ERROR
+
+Don't mix them.
+
+Example:
+
+    MODE: WAVE
+    STATE: LISTENING
+
+This is much cleaner than treating "WAVE" itself as the system state.
+
+
+====================================================
+37. FPS IS IMPORTANT BUT NEEDS CONTEXT
+====================================================
+
+Current screenshots show:
+
+    FPS 63
+    FPS 39
+    FPS 34
+    FPS 36
+    FPS 37
+
+Good.
+
+But also show:
+
+    FRAME TIME
+
+Example:
+
+    39 FPS
+    25.6ms
+
+And optionally:
+
+    render 18.2ms
+    UI 2.1ms
+
+
+====================================================
+38. QUALITY CONTROL IS MISSING
+====================================================
+
+Add:
+
+    QUALITY
+      LOW
+      MED
+      HIGH
+      ULTRA
+
+And automatic mode:
+
+    AUTO
+
+If FPS falls:
+
+    particles reduce
+    glow reduces
+    wave density reduces
+    rendering resolution reduces
+
+
+====================================================
+39. DO NOT REDUCE IDENTITY FIRST
+====================================================
+
+When performance drops, remove:
+
+    ambient particles
+    background glow
+    decorative orbitals
+    excessive blur
+
+before removing:
+
+    core geometry
+    important face structure
+    active pipeline visualization
+
+
+====================================================
+40. THE VISUAL MODES NEED A SHARED LANGUAGE
+====================================================
+
+Current:
+
+    ASCII = portrait
+    WAVE = lines
+    HOLO = sphere
+    CONSTRUCT = wireframe object
+
+They feel like unrelated engines.
+
+Instead each mode should use the same:
+
+    camera
+    lighting
+    particle field
+    state system
+    scene graph
+    event bus
+    color system
+    animation system
+
+Only the renderer changes.
+
+
+====================================================
+41. MODE TRANSITIONS ARE MISSING
+====================================================
+
+Switching:
+
+    ASCII → WAVE
+    WAVE → HOLO
+    HOLO → CONSTRUCT
+
+should not be an instant replacement.
+
+Animate:
+
+    dissolve
+    morph
+    recomposition
+
+around 300–1000ms depending on the mode.
+
+Then the whole product feels like one engine.
+
+
+====================================================
+42. THE BACKGROUND NEEDS A MASTER SYSTEM
+====================================================
+
+Current backgrounds vary dramatically.
+
+Some screens:
+
+    almost black
+
+Others:
+
+    huge green glow
+
+Others:
+
+    pink fog
+    square particles
+    orbitals
+
+You need one background engine with parameters:
+
+    ambient density
+    color
+    glow
+    particles
+    grid
+    noise
+    vignette
+
+
+====================================================
+43. BACKGROUND SHOULD BE QUIETER
+====================================================
+
+The background must never compete with the core.
+
+Recommended:
+
+    70–90% black
+
+with:
+
+    low-opacity field
+
+Then temporarily intensify during important events.
+
+Example:
+
+    LLM start
+    → soft pulse
+
+    TTS start
+    → wave ripple
+
+    error
+    → brief warning pulse
+
+
+====================================================
+44. GREEN/PINK THEMING IS GOOD
+====================================================
+
+Keep:
+
+    Moonlight = emerald/cyan
+    Zero Two = pink/rose
+
+But define exact semantic colors.
+
+Don't allow random shades across the UI.
+
+Theme should control:
+
+    primary
+    dim
+    active
+    warning
+    error
+    glow
+    particle
+
+
+====================================================
+45. ZERO TWO SCREEN HAS ANOTHER PROBLEM
+====================================================
+
+The top-right label:
+
+    ZERO TWO
+
+is good for mode identification.
+
+But the rest of the system remains nearly identical to Moonlight.
+
+The persona/theme should subtly affect:
+
+    ambient motion
+    renderer parameters
+    color temperature
+    particle style
+    motion personality
+
+not merely recolor everything pink.
+
+
+====================================================
+46. HOLO OBJECT NEEDS EXPRESSION / PURPOSE
+====================================================
+
+A sphere is a visualization primitive.
+
+If it is the active entity,
+it should communicate state.
+
+For example:
+
+    IDLE
+      stable sphere
+
+    LISTENING
+      surface ripples inward
+
+    THINKING
+      topology rotates
+
+    SPEAKING
+      surface pulses
+
+    ALERT
+      surface fractures temporarily
+
+
+====================================================
+47. LIVE CONSTRUCTOR SHOULD HAVE A BUILD STATE
+====================================================
+
+When clicking BUILD:
+
+    PARSING
+       ↓
+    GENERATING
+       ↓
+    CONSTRUCTING
+       ↓
+    OPTIMIZING
+       ↓
+    READY
+
+This should appear visually.
+
+
+====================================================
+48. CONSTRUCTOR INPUT NEEDS COMMAND HISTORY
+====================================================
+
+Support:
+
+    ↑ ↓
+
+for previous constructions.
+
+Example:
+
+    dragon
+    planet
+    neon castle
+
+Then:
+
+    /construct dragon
+
+
+====================================================
+49. CONSTRUCTOR NEEDS DELETE / UNDO
+====================================================
+
+Add:
+
+    UNDO
+    REDO
+    DELETE
+    CLEAR SCENE
+
+Especially important once multiple objects are supported.
+
+
+====================================================
+50. ADD SCENE SAVE
+====================================================
+
+Possible:
+
+    /scene save moonroom
+    /scene load moonroom
+
+This could turn the visual engine into a persistent environment.
+
+
+====================================================
+51. SCENE PRESETS
+====================================================
+
+Example:
+
+    CORE
+    HOLOGRAM
+    SPACE
+    MATRIX
+    DIAGNOSTIC
+    DREAM
+    CONSTRUCT
+
+Each preset controls:
+
+    background
+    field
+    particles
+    lighting
+    renderer
+    effects
+
+
+====================================================
+52. THE RIGHT TOOL COLUMN IS TOO MYSTERIOUS
+====================================================
+
+The vertical icons:
+
+    chat
+    bolt
+    diamond
+    etc.
+
+don't have obvious meaning.
+
+Terminal UIs need clarity more than icon-only aesthetics.
+
+Either:
+
+    add tooltips
+
+or:
+
+    add a tiny label
+
+Example:
+
+    CHAT
+    ALERTS
+    VISUAL
+
+
+====================================================
+53. ICONS SHOULD BE SEMANTIC
+====================================================
+
+Prefer:
+
+    ◉ CORE
+    ⚡ TOOLS
+    ≋ CHAT
+    ◈ SCENE
+
+instead of abstract symbols users need to memorize.
+
+
+====================================================
+54. THE TOP BAR NEEDS MORE USEFUL INFORMATION
+====================================================
+
+Current:
+
+    MOONLIGHT OS
+    time
+    idle
+    uptime
+    session
+    WS
+    ASCII/WAVE/HOLO
+
+Better:
+
+    MOONLIGHT OS
+    STATE: IDLE
+    MODE: WAVE
+    FPS: 39
+    GPU: 74%
+    VRAM: 5.21G
+    ● CONNECTED
+
+
+====================================================
+55. "ASCII / WAVE / HOLO" SHOULD BE A PROPER MODE SELECTOR
+====================================================
+
+Don't treat them like random buttons.
+
+Use:
+
+    VISUAL MODE
+    ◉ ASCII
+    ○ WAVE
+    ○ HOLO
+    ○ CONSTRUCT
+
+And:
+
+    QUALITY
+    HIGH
+
+
+====================================================
+56. READABILITY IS TOO LOW IN MANY PLACES
+====================================================
+
+A lot of the UI is very dim.
+
+This is aesthetically attractive,
+but important information sometimes becomes hard to read.
+
+Increase contrast for:
+
+    current state
+    current mode
+    selected panel
+    errors
+    primary values
+
+
+====================================================
+57. TOO MUCH DARK-ON-DARK
+====================================================
+
+The shell often uses:
+
+    dark border
+    slightly darker panel
+    dim text
+
+The result is subtle but can become muddy.
+
+Use stronger separation:
+
+    background
+    panel
+    focused panel
+    text
+
+without making the UI bright.
+
+
+====================================================
+58. PANEL HEADERS SHOULD BE STRONGER
+====================================================
+
+Current:
+
+    VITALS
+    LATENCY
+    EVENT STREAM
+
+are tiny.
+
+Improve:
+
+    VITALS  ● LIVE
+    LATENCY 1951ms
+    EVENTS 12/s
+
+Use status directly in the title.
+
+
+====================================================
+59. PANELS SHOULD HAVE DATA DENSITY STATES
+====================================================
+
+Instead of always the same size:
+
+    compact
+    normal
+    expanded
+
+Example:
+
+    compact:
+        GPU 74%
+        VRAM 5.21G
+
+    expanded:
+        GPU graph
+        temperature
+        power
+        VRAM breakdown
+
+
+====================================================
+60. ADD FOCUS / ZOOM MODE
+====================================================
+
+Press:
+
+    Enter
+
+over a panel.
+
+It becomes the main screen.
+
+For example:
+
+    VITALS
+
+becomes:
+
+    GPU
+    VRAM
+    CPU
+    RAM
+    temperature
+    power
+    process list
+    charts
+
+Press:
+
+    Esc
+
+to return.
+
+
+====================================================
+61. THE TUI NEEDS A PROPER COMMAND PALETTE
+====================================================
+
+Very important.
+
+Add:
+
+    Ctrl+P
+
+Then:
+
+    > switch wave
+    > switch holo
+    > persona moonlight
+    > construct dragon
+    > scene save
+    > gpu
+    > logs
+    > mute
+    > restart asr
+    > reset
+
+
+====================================================
+62. ADD SLASH COMMANDS
+====================================================
+
+Examples:
+
+    /mode ascii
+    /mode wave
+    /mode holo
+
+    /persona moonlight
+    /persona zero_two
+
+    /construct dragon
+
+    /scene save test
+    /scene load test
+
+    /debug
+    /health
+    /gpu
+    /logs
+
+
+====================================================
+63. THE UI SHOULD SHOW CURRENT COMMAND CONTEXT
+====================================================
+
+If the user types:
+
+    /construct
+
+show suggestions.
+
+If the user types:
+
+    /scene
+
+show:
+
+    save
+    load
+    clear
+    list
+
+
+====================================================
+64. "CONSTRUCT" NEEDS A VISUAL EDITOR MODE
+====================================================
+
+Eventually:
+
+    normal mode
+        ↓
+    Construct mode
+
+Construct mode can change the whole layout:
+
+    left:
+        objects
+
+    center:
+        scene
+
+    right:
+        properties
+
+    bottom:
+        command input
+
+
+====================================================
+65. ADD PROPERTIES PANEL
+====================================================
+
+Selecting an object:
+
+    POSITION
+    SCALE
+    ROTATION
+    COLOR
+    DENSITY
+    GLOW
+    SPEED
+    LAYER
+
+
+====================================================
+66. ADD LAYERS
+====================================================
+
+Example:
+
+    SCENE
+    ├─ Persona
+    ├─ Waves
+    ├─ Particles
+    ├─ Orbit
+    ├─ Constructed object
+    └─ Effects
+
+Users should be able to:
+
+    hide
+    lock
+    reorder
+    delete
+
+
+====================================================
+67. CURRENT CONSTRUCTED WIREFRAME IS TOO SIMPLE
+====================================================
+
+The wireframe box/head-like result in the last screenshot feels like
+a placeholder.
+
+It demonstrates that construction exists,
+but it is not yet visually integrated with the main renderer.
+
+Constructed objects need to use the same:
+
+    shading
+    particles
+    wave field
+    glow
+    animation
+
+
+====================================================
+68. CONSTRUCT SHOULD GENERATE VISUAL MATERIAL
+====================================================
+
+A "dragon" should not simply be line geometry.
+
+It could become:
+
+    wireframe
+    points
+    waves
+    particles
+    hologram
+    solid-style raster
+
+depending on the selected renderer.
+
+
+====================================================
+69. THE UI NEEDS MODE-SPECIFIC HELP
+====================================================
+
+When:
+
+    WAVE
+
+footer:
+
+    Tab mode
+    +/- density
+    Enter focus
+    R reset
+
+When:
+
+    CONSTRUCT
+
+footer:
+
+    Enter build
+    Tab object
+    U undo
+    R redo
+    Esc exit
+
+
+====================================================
+70. THE CURRENT FOOTER IS TOO CLUTTERED
+====================================================
+
+There are too many tiny controls around:
+
+    WAKE
+    EMOTION
+    PHASELINE
+    FLIGHTREC
+    RESET
+    PERSONA
+    CONSTRUCT
+    STOP
+
+Replace with context-sensitive controls.
+
+Only show what is relevant.
+
+
+====================================================
+71. ADD A GLOBAL DEBUG MODE
+====================================================
+
+Instead of permanently exposing:
+
+    phase line
+    flightrec
+    experimental control
+
+use:
+
+    F12 DEBUG
+
+Then reveal all engineering controls.
+
+
+====================================================
+72. ADD A GLOBAL PERFORMANCE MODE
+====================================================
+
+Press:
+
+    F11
+
+Show:
+
+    FPS
+    frame time
+    renderer time
+    particle count
+    wave count
+    terminal redraw rate
+    CPU usage
+
+This is extremely useful for developing the visual engine.
+
+
+====================================================
+73. ADD ENTITY COUNT
+====================================================
+
+Current visual modes should expose:
+
+    particles: 14,820
+    filaments: 1,240
+    waves: 480
+    objects: 4
+
+This lets you understand performance.
+
+
+====================================================
+74. ADD RENDER BUDGET
+====================================================
+
+Example:
+
+    FRAME
+    12.6ms / 16.6ms
+
+Meaning:
+
+    60 FPS budget = 16.6ms
+
+This is far more useful than FPS alone.
+
+
+====================================================
+75. ADD QUALITY AUTO-SCALING
+====================================================
+
+If:
+
+    frame > 16.6ms
+
+automatically:
+
+    lower particle density
+    lower effects
+    reduce blur
+
+If stable:
+
+    gradually recover quality
+
+This prevents the UI from feeling sluggish.
+
+
+====================================================
+76. CURRENT WAVE FPS DROP IS A WARNING
+====================================================
+
+Your screenshots show:
+
+    ASCII ≈ 63 FPS
+    WAVE ≈ 39 FPS
+    HOLO ≈ 34–37 FPS
+
+That strongly suggests the more graphical modes are considerably
+more expensive.
+
+The UI should expose why.
+
+Possible counters:
+
+    particles
+    draw calls
+    terminal writes
+    field resolution
+    effect count
+
+Do not blindly optimize before measuring.
+
+
+====================================================
+77. TERMINAL OUTPUT IS PROBABLY THE NEXT BOTTLENECK
+====================================================
+
+For a cell-based terminal renderer,
+the expensive part may not be mathematical graphics alone.
+
+It can also be:
+
+    terminal cell updates
+    ANSI output
+    redraw frequency
+    encoding
+    full-screen repaint
+
+Therefore:
+
+    dirty regions
+    frame diffing
+    bounded redraw
+    synchronized output
+
+should be part of the renderer.
+
+
+====================================================
+78. DO NOT RENDER STATIC PANELS EVERY FRAME
+====================================================
+
+These should update only when changed:
+
+    VITALS
+    controls
+    labels
+    static help
+
+Realtime regions:
+
+    visual core
+    FPS
+    event stream
+    state
+    audio meter
+
+This can greatly improve efficiency.
+
+
+====================================================
+79. CURRENT PARTICLE BACKGROUND NEEDS LIFETIME MANAGEMENT
+====================================================
+
+Some particle modes feel like particles simply exist forever.
+
+Every particle should have:
+
+    spawn
+    velocity
+    lifetime
+    fade
+    recycle
+
+That makes motion feel intentional.
+
+
+====================================================
+80. PARTICLES SHOULD HAVE ORIGIN
+====================================================
+
+Examples:
+
+    from persona
+    from event
+    from edge
+    from core
+    from audio
+
+This creates coherent motion.
+
+
+====================================================
+81. CURRENT HOLO FIELD IS TOO UNIFORM
+====================================================
+
+Every point has almost the same:
+
+    size
+    brightness
+    spacing
+
+Introduce:
+
+    depth
+    noise
+    density
+    focus
+    curvature
+
+Then it will stop looking like a giant dotted sphere.
+
+
+====================================================
+82. ADD SHADOW / OCCLUSION EFFECT
+====================================================
+
+Even in a terminal-compatible visual system,
+you can fake depth.
+
+For example:
+
+    front points = brighter
+    side points = dimmer
+    back points = sparse
+
+This creates a much stronger sense of form.
+
+
+====================================================
+83. VISUAL CORE SHOULD RESPOND TO CAMERA
+====================================================
+
+Even a tiny:
+
+    1–2° rotation
+
+can dramatically improve depth.
+
+Don't use large camera motion.
+
+
+====================================================
+84. ADD CAMERA / VIEW STATE
+====================================================
+
+Examples:
+
+    FRONT
+    ORBIT
+    CLOSE
+    WIDE
+
+Useful particularly for HOLO and CONSTRUCT.
+
+
+====================================================
+85. VISUAL MODES SHOULD SHARE CAMERA STATE
+====================================================
+
+Switching:
+
+    WAVE → HOLO
+
+should preserve approximate composition.
+
+This makes transitions feel intentional.
+
+
+====================================================
+86. ADD BACKGROUND FOCUS LEVEL
+====================================================
+
+Settings:
+
+    QUIET
+    NORMAL
+    ACTIVE
+    CINEMATIC
+
+Normal mode should remain subtle.
+
+
+====================================================
+87. CURRENT UI HAS TOO MUCH EMPTY SPACE IN SOME REGIONS
+====================================================
+
+Large areas around the left panels remain mostly empty.
+
+That is not necessarily bad.
+
+But either:
+
+    give the center more breathing room
+
+or:
+
+    use the space for useful lightweight telemetry
+
+Do not fill it merely because it is empty.
+
+
+====================================================
+88. KEEP NEGATIVE SPACE
+====================================================
+
+Important:
+
+DO NOT "fix" the empty space by adding dozens of widgets.
+
+The visual engine benefits from negative space.
+
+The solution is stronger hierarchy,
+not maximum information density.
+
+
+====================================================
+89. THE MAIN SHELL SHOULD HAVE A GRID
+====================================================
+
+Use a stable layout grid.
+
+For example:
+
+    24% left
+    52% center
+    24% right
+
+Then a fixed bottom interaction strip.
+
+This will prevent panels from looking randomly positioned.
+
+
+====================================================
+90. PANEL ALIGNMENT
+====================================================
+
+All left panels should share:
+
+    same left edge
+    same width
+
+All right panels:
+
+    same right edge
+    same width
+
+The current screenshots are close,
+but the visual system needs stricter alignment.
+
+
+====================================================
+91. PANEL SPACING
+====================================================
+
+Use a consistent vertical rhythm.
+
+Example:
+
+    8px
+    12px
+    16px
+
+Do not vary gaps randomly.
+
+
+====================================================
+92. BORDER WEIGHT
+====================================================
+
+Primary:
+
+    1px
+
+Focused:
+
+    brighter 1px
+
+Critical:
+
+    colored 1px
+
+Avoid thick borders.
+
+
+====================================================
+93. DON'T OVER-ROUND
+====================================================
+
+This is a terminal UI.
+
+Keep:
+
+    small radius
+    sharp corners
+    terminal-like geometry
+
+The current shell is mostly correct here.
+
+
+====================================================
+94. CURRENT AESTHETIC IS GOOD
+====================================================
+
+KEEP:
+
+    dark background
+    thin borders
+    tiny terminal labels
+    restrained green/teal
+    compact typography
+    minimal chrome
+    technical wording
+
+The aesthetic itself is not the problem.
+
+The architecture and information hierarchy are.
+
+
+====================================================
+95. TOP BAR SHOULD BECOME A STATE BUS
+====================================================
+
+Instead of merely decorative status:
+
+    MOONLIGHT OS
+    TIME
+    IDLE
+    ASCII
+
+show:
+
+    MODE
+    STATE
+    FPS
+    CONNECTION
+    GPU
+    VRAM
+
+This makes the header useful.
+
+
+====================================================
+96. TOP-RIGHT NAME SHOULD REFLECT ACTIVE ENTITY
+====================================================
+
+Current:
+
+    MOONLIGHT
+    ZERO TWO
+
+Good.
+
+But also show:
+
+    ACTIVE PERSONA
+    ACTIVE SCENE
+
+Example:
+
+    MOONLIGHT
+    SCENE: CORE
+
+
+====================================================
+97. ADD CURRENT SCENE LABEL
+====================================================
+
+Examples:
+
+    SCENE: CORE
+    SCENE: SPACE
+    SCENE: CONSTRUCT
+    SCENE: DIAGNOSTIC
+
+
+====================================================
+98. STATE LABEL UNDER CORE
+====================================================
+
+Current bottom labels:
+
+    MOONLIGHT · IDLE · DIAMOND PERSONA
+    MOONLIGHT · DEEP WAVE FIELD
+
+These are useful.
+
+But standardize:
+
+    PERSONA   MOONLIGHT
+    MODE      WAVE
+    STATE     IDLE
+    SCENE     CORE
+
+
+====================================================
+99. THE META LABELS SHOULD NOT OVERLAP INPUT
+====================================================
+
+This is visible in the screenshots.
+
+Move these labels either:
+
+    above the renderer
+
+or:
+
+    directly below the renderer
+
+but never underneath the input panel.
+
+
+====================================================
+100. CURRENT SCREEN DOESN'T HAVE A CLEAR "NOW"
+====================================================
+
+A great realtime UI should answer:
+
+    WHAT IS HAPPENING RIGHT NOW?
+
+within 1 second.
+
+Put:
+
+    ● IDLE
+
+or:
+
+    ● LISTENING
+
+or:
+
+    ● THINKING
+
+directly near the core.
+
+
+====================================================
+101. ADD MICRO-AUDIO METER
+====================================================
+
+Near the state:
+
+    MIC ▁▂▅▇▅▂
+
+When silent:
+
+    MIC ▁▁▁▁▁
+
+
+====================================================
+102. ADD PIPELINE STATUS
+====================================================
+
+Under state:
+
+    MIC → ASR → LLM → TTS
+
+Active stage highlighted.
+
+
+====================================================
+103. CURRENT UI LACKS A REAL "SESSION"
+====================================================
+
+You show:
+
+    SESS 9m
+
+but no useful session summary.
+
+Add:
+
+    turns
+    avg latency
+    tokens
+    errors
+    interruptions
+
+
+====================================================
+104. SESSION COUNTERS
+====================================================
+
+Example:
+
+    SESSION
+    9m
+    12 turns
+    2 interrupted
+    avg 1.42s
+
+
+====================================================
+105. EVENT STREAM SHOULD SHOW SESSION EVENTS
+====================================================
+
+Not only keepalive/system alerts.
+
+Useful events:
+
+    wake
+    ASR
+    LLM
+    TTS
+    construct
+    scene changes
+    renderer changes
+
+
+====================================================
+106. VISUAL ENGINE EVENT TYPES
+====================================================
+
+Create:
+
+    VisualModeChanged
+    SceneCreated
+    EntityCreated
+    EntityRemoved
+    EffectStarted
+    EffectStopped
+    QualityChanged
+    RenderDegraded
+    RenderRecovered
+
+
+====================================================
+107. CONNECT THE EVENT BUS TO THE VISUAL ENGINE
+====================================================
+
+This is the architectural key.
+
+CURRENT:
+
+    EventBus → text log
+
+BETTER:
+
+    EventBus
+      ├── TUI
+      ├── Visual Engine
+      ├── Metrics
+      └── Audio
+
+
+====================================================
+108. CURRENT CONSTRUCTOR SHOULD USE THAT SAME EVENT BUS
+====================================================
+
+Example:
+
+    ConstructRequested
+    ConstructStarted
+    ConstructProgress
+    ConstructCompleted
+
+The scene responds automatically.
+
+
+====================================================
+109. ADD SCENE EVENT HISTORY
+====================================================
+
+Example:
+
+    22:52:19 CONSTRUCT dragon
+    22:52:21 SCENE object created
+    22:52:22 renderer optimized
+
+
+====================================================
+110. PERSONA/OBJECT/SCENE SHOULD BE SEPARATE CONCEPTS
+====================================================
+
+PERSONA:
+
+    the active character/entity
+
+OBJECT:
+
+    generated geometry
+
+SCENE:
+
+    collection of objects/effects
+
+MODE:
+
+    rendering approach
+
+STATE:
+
+    current runtime behavior
+
+These should never be conflated.
+
+
+====================================================
+111. PROPOSED CORE STATE MODEL
+====================================================
+
+    MODE
+        ASCII
+        WAVE
+        HOLO
+        CONSTRUCT
+
+    SCENE
+        CORE
+        SPACE
+        DIAGNOSTIC
+        CONSTRUCT
+        CUSTOM
+
+    PERSONA
+        MOONLIGHT
+        ZERO_TWO
+        NONE
+
+    STATE
+        IDLE
+        LISTENING
+        THINKING
+        SPEAKING
+        BUILDING
+        ERROR
+
+    QUALITY
+        AUTO
+        LOW
+        MEDIUM
+        HIGH
+        ULTRA
+
+
+====================================================
+112. THIS WILL FIX A LOT OF CONFUSION
+====================================================
+
+For example:
+
+    PERSONA  = MOONLIGHT
+    MODE     = WAVE
+    SCENE    = CORE
+    STATE    = LISTENING
+    QUALITY  = HIGH
+
+That is immediately understandable.
+
+
+====================================================
+113. FINAL MAIN SCREEN
+====================================================
+
+Recommended:
+
+┌───────────────────────────────────────────────────────────────┐
+│ MOONLIGHT OS   MODE: WAVE   STATE: LISTENING   GPU   VRAM ●   │
+├───────────────────────────────────────────────────────────────┤
+│                                                               │
+│  SYSTEM             LIVE CORE                        EVENTS   │
+│                                                               │
+│  GPU                [ WAVE/FIELD VIEW ]             recent    │
+│  VRAM                                                     │
+│  SERVICES                                                   │
+│  MEMORY                                                     │
+│                                                               │
+│                                                               │
+│                 PERSONA / CORE                               │
+│                                                               │
+│                  ● LISTENING                                 │
+│                                                               │
+├───────────────────────────────────────────────────────────────┤
+│ MIC → WAKE → VERIFY → ASR → LLM → TTS → SPEAK                │
+├───────────────────────────────────────────────────────────────┤
+│ > Type to talk...                                  [SEND]     │
+├───────────────────────────────────────────────────────────────┤
+│ Tab focus   Enter open   Ctrl+P commands   ? help             │
+└───────────────────────────────────────────────────────────────┘
+
+
+====================================================
+114. MODE-SPECIFIC LAYOUT
+====================================================
+
+ASCII:
+
+    text-focused
+    compact core
+    more terminal data
+
+WAVE:
+
+    large center
+    minimal chrome
+    state/pipeline visible
+
+HOLO:
+
+    immersive center
+    reduced panel density
+    larger visual
+
+CONSTRUCT:
+
+    scene editor
+    object list
+    properties
+    build status
+
+DEBUG:
+
+    maximal telemetry
+    logs
+    renderer metrics
+
+
+====================================================
+115. WHAT TO DELETE FROM NORMAL MODE
+====================================================
+
+Move out of normal view:
+
+    FLIGHTREC
+    PHASELINE
+    raw experimental toggles
+    excessive debug switches
+    redundant reset controls
+    low-level raw counters
+
+Put them inside:
+
+    DEBUG
+
+
+====================================================
+116. WHAT TO ADD IMMEDIATELY
+====================================================
+
+HIGH PRIORITY:
+
+    1. MODE / STATE / SCENE separation
+    2. fixed central visual viewport
+    3. remove input overlap
+    4. unified pipeline strip
+    5. contextual layout
+    6. event prioritization
+    7. proper visual mode selector
+    8. quality/FPS monitoring
+    9. command palette
+   10. focus/zoom panels
+
+
+====================================================
+117. NEXT VISUAL ENGINE PRIORITIES
+====================================================
+
+1.
+
+    Make WAVE semantically represent the active entity.
+
+2.
+
+    Improve HOLO from generic sphere to scene/identity-aware
+    geometry.
+
+3.
+
+    Make particles event-driven.
+
+4.
+
+    Give all renderers the same scene/state architecture.
+
+5.
+
+    Add smooth transitions between render modes.
+
+6.
+
+    Add camera/depth.
+
+7.
+
+    Add adaptive quality.
+
+8.
+
+    Add entity/scene graph.
+
+9.
+
+    Make CONSTRUCT create real scene objects.
+
+10.
+
+    Make the whole screen respond to state.
+
+
+====================================================
+118. WHAT IS ALREADY GOOD
+====================================================
+
+KEEP:
+
+    Moonlight OS identity
+    dark visual language
+    thin borders
+    terminal typography
+    live FPS
+    VITALS
+    EVENT STREAM
+    CONTROLS concept
+    CONSTRUCT idea
+    WAVE renderer
+    HOLO renderer
+    persona switching
+    transcript
+    live input
+    experimental/debug controls
+
+These are all valuable.
+
+The product is not missing ideas.
+
+It is missing a unified system.
+
+
+====================================================
+119. WHAT MAKES IT FEEL UNFINISHED RIGHT NOW
+====================================================
+
+The current screenshots communicate:
+
+    "I have many cool realtime experiments."
+
+They do NOT yet communicate:
+
+    "This is one professional realtime visual engine."
+
+
+That difference is the entire next phase.
+
+
+====================================================
+120. THE FINAL PRODUCT SHOULD FEEL LIKE THIS
+====================================================
+
+The user launches Moonlight.
+
+They see:
+
+    MOONLIGHT OS
+    ● ONLINE
+
+The center is alive.
+
+The renderer is currently:
+
+    WAVE
+
+The entity is:
+
+    MOONLIGHT
+
+The scene is:
+
+    CORE
+
+The state is:
+
+    IDLE
+
+The user speaks.
+
+Immediately:
+
+    STATE → LISTENING
+    MIC reacts
+    waves respond
+    particles move
+    pipeline activates
+
+Then:
+
+    STATE → THINKING
+    scene subtly reorganizes
+
+Then:
+
+    STATE → SPEAKING
+    output visualization reacts
+
+Then:
+
+    STATE → IDLE
+
+No separate modules appear to be "running".
+
+The entire environment behaves like one living system.
+
+
+====================================================
+121. FINAL ARCHITECTURE I WOULD USE
+====================================================
+
+                    MOONLIGHT OS
+                          │
+                    VISUAL CORE
+                          │
+       ┌──────────────────┼──────────────────┐
+       │                  │                  │
+     SCENE              STATE             EVENTS
+       │                  │                  │
+       │                  │                  │
+    PERSONA             AUDIO             EVENTBUS
+    OBJECTS             ASR               SYSTEM
+    EFFECTS             TTS               TOOLS
+       │                  │                  │
+       └──────────────────┼──────────────────┘
+                          │
+                    RENDER ENGINE
+                          │
+       ┌──────────────────┼───────────────────┐
+       │                  │                   │
+      ASCII              WAVE                HOLO
+       │                  │                   │
+    Braille           Filaments          Particles
+    Halfblock         Flow fields        Depth
+    Glyphs            Curves             Light
+       │                  │                   │
+       └──────────────────┼───────────────────┘
+                          │
+                    TERMINAL OUTPUT
+
+
+====================================================
+122. THE MOST IMPORTANT FIX OF ALL
+====================================================
+
+STOP THINKING OF:
+
+    ASCII
+    WAVE
+    HOLO
+    CONSTRUCT
+
+AS FOUR DIFFERENT FEATURES.
+
+They are four RENDERERS of the same visual engine.
+
+Once you make that architectural change,
+almost every issue visible in these screenshots becomes easier to fix.
+
+The UI then becomes:
+
+    one shell
+    one scene
+    one state machine
+    one event bus
+    one visual engine
+    multiple renderers
+
+That is the point where Moonlight OS will stop looking like an
+unfinished collection of experiments and start looking like a real
+terminal-native realtime AI operating environment.

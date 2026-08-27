@@ -1,0 +1,326 @@
+/* MOONLIGHT design tokens — modern minimal glass.
+   Vision (Starlight): Inter, glass tiles, Linear/Vercel restraint —
+   NOT heavy sci-fi FUI. Darkness is the native medium; content emerges
+   from it through luminance steps, not neon. */
+
+:root {
+  /* surfaces — luminance stacking, never solid boxes */
+  --bg: #05070a;
+  --surface-1: rgba(255, 255, 255, 0.02);
+  --surface-2: rgba(255, 255, 255, 0.04);
+  --surface-3: rgba(255, 255, 255, 0.05);
+  --glass: rgba(13, 18, 26, 0.55);
+  /* AUDIT §57 — dark-on-dark was muddy: borders step up so panels read as
+     distinct planes against the background without going bright. */
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-standard: rgba(255, 255, 255, 0.11);
+  --border-focus: rgba(255, 255, 255, 0.22);
+
+  /* legacy aliases (kept until every component migrates) */
+  --grid: var(--border-subtle);
+  --glass-border: var(--border-standard);
+
+  /* persona + status accents (the only chromatic colors) */
+  --moonlight: #6ee7a0;
+  --zero-two: #f87171;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --alert: #ef4444;
+  --cyan: #8ab6c9; /* desaturated steel-cyan for quiet metadata */
+
+  /* text — near-white primary, cool gray ladder below.
+     AUDIT §56 — readability: the dim/faint rungs were too low; both lifted
+     one step so metadata and labels stay legible without going bright. */
+  --text: #f2f5f7;
+  --text-dim: rgba(226, 232, 236, 0.64);
+  --text-faint: rgba(226, 232, 236, 0.44);
+
+  /* type — Inter everywhere, JetBrains Mono for technical labels */
+  --font-head: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* elevation — dark-theme shadows barely read; borders do the work */
+  --shadow-panel: 0 8px 32px rgba(0, 0, 0, 0.45), inset 0 0 0 1px var(--border-subtle);
+
+  /* BLUEPRINT #5 — the composer claims the bottom band; the visual core
+     owns everything above it. Every bottom-anchored element clears this. */
+  --input-band-h: 84px;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-feature-settings: "cv01", "ss03";
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* ultra-soft radial ambience behind everything — replaces the sci-fi grid.
+   Still persona-tintable via --grid / --grid-alpha hooks (AmbientPulse). */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 120% 90% at 50% -10%, rgba(125, 211, 252, 0.05), transparent 60%),
+    radial-gradient(ellipse 100% 80% at 50% 115%, rgba(110, 231, 160, 0.03), transparent 65%);
+  pointer-events: none;
+  z-index: 0;
+  opacity: var(--grid-alpha, 0.85);
+  transition: opacity 0.12s linear;
+}
+
+/* ─── P71: global interaction layer ────────────────────────────────────────
+   One consistent feel everywhere: hover = surface brightens + border lifts;
+   focus-visible = a single soft ring (never default browser outline);
+   active = press down 1px. All transitions respect reduced motion. */
+button, .tray-chip, [role="button"] {
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.12s ease;
+}
+button:hover:not(:disabled), .tray-chip:hover,
+[role="button"]:hover {
+  background-color: rgba(255, 255, 255, 0.06) !important;
+}
+button:active:not(:disabled), .tray-chip:active,
+[role="button"]:active {
+  transform: translateY(1px);
+}
+button:focus-visible,
+[role="button"]:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: none !important;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--cyan) !important;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+
+/* ─── P73: neutral hairline dividers — cyan-tinted borders read as noise;
+       dividers should be invisible until looked for. ─────────────────────── */
+.hairline { border-bottom: 1px solid var(--border-subtle); }
+
+.micro-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.head-font { font-family: var(--font-head); }
+.mono { font-family: var(--font-mono); }
+
+/* ─── .shard → minimal glass tile ──────────────────────────────────────────
+   Same class name so every panel keeps working; the corner brackets are
+   gone, the glow is gone. A glass tile is: translucent surface, whisper-
+   thin border, gentle blur, one soft shadow. */
+.shard {
+  position: relative;
+  background: var(--glass);
+  border: 1px solid var(--border-standard);
+  border-radius: 10px;
+  backdrop-filter: blur(14px) saturate(1.1);
+  -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
+  padding: 10px 12px;
+  transition: border-color 0.15s;
+}
+
+/* AUDIT §56/§57 — the panel you are working in reads as the focused plane:
+   its border steps up to the focus rung while keyboard focus is inside. */
+.shard:focus-within {
+  border-color: var(--border-focus);
+}
+
+/* ENGINE OFFLINE overlay — calm, not alarmist */
+.offline-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: rgba(5, 7, 10, 0.72);
+  backdrop-filter: blur(3px) grayscale(0.4);
+}
+.offline-overlay .big {
+  font-family: var(--font-head);
+  font-size: 28px;
+  font-weight: 550;
+  letter-spacing: -0.02em;
+  color: var(--alert);
+  animation: none;
+}
+/* ─── P89: one blink for every caret/typing indicator — the old flicker
+       keyframe (irregular opacity dips) read as a glitch; a smooth 1s
+       step-end blink reads as "alive and typing". ───────────────────────── */
+@keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+.caret { animation: blink 1s step-end infinite; }
+
+@keyframes flicker {
+  0%, 100% { opacity: 1; }
+  92% { opacity: 1; }
+  93% { opacity: 0.4; }
+  94% { opacity: 1; }
+  97% { opacity: 0.6; }
+}
+
+/* boot sequence — clean mono on black, no glow */
+.boot {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.boot pre {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-dim);
+  line-height: 1.7;
+}
+
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* text selection in theme colors */
+::selection { background: rgba(125, 211, 252, 0.25); color: var(--text); }
+
+@keyframes toastIn {
+  from { opacity: 0; transform: translateX(-12px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+/* ─── P85: entrance motion — overlays rise softly into place instead of
+       popping. 0.18s, ease-out; reduced-motion kills it globally. ────────── */
+@keyframes riseIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.rise-in { animation: riseIn 0.18s ease-out; }
+
+/* ─── AUDIT §41: mode transitions — switching renderer is a recomposition,
+       not an instant swap. The incoming renderer dissolves + settles in over
+       ~450ms so the whole product reads as one engine. Reduced-motion
+       collapses it to a cut. ─────────────────────────────────────────────── */
+@keyframes modeIn {
+  from { opacity: 0; transform: scale(0.985); filter: blur(3px); }
+  to   { opacity: 1; transform: scale(1);    filter: blur(0); }
+}
+.mode-in { animation: modeIn 0.45s cubic-bezier(0.22, 1, 0.36, 1); }
+
+/* BLUEPRINT #6 — DISSOLVE: the outgoing renderer doesn't vanish, it
+   dissolves (300ms) before the incoming one reforms. `forwards` holds
+   the faded-out end state until React unmounts the element. */
+@keyframes modeOut {
+  from { opacity: 1; transform: scale(1);    filter: blur(0); }
+  to   { opacity: 0; transform: scale(1.012); filter: blur(4px); }
+}
+.mode-out { animation: modeOut 0.3s cubic-bezier(0.4, 0, 1, 1) forwards; }
+
+/* accessibility — respect the user's motion preference.
+   Kills decorative animation (flicker, toast slide) while keeping the
+   interface fully functional. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* P119 — high contrast preference: lift the faintest surfaces/borders/text
+   one luminance step so quiet metadata stays readable without changing the
+   design's character. */
+@media (prefers-contrast: more) {
+  :root {
+    --surface-1: rgba(255, 255, 255, 0.04);
+    --surface-2: rgba(255, 255, 255, 0.07);
+    --surface-3: rgba(255, 255, 255, 0.09);
+    --border-subtle: rgba(255, 255, 255, 0.12);
+    --border-standard: rgba(255, 255, 255, 0.18);
+    --border-focus: rgba(255, 255, 255, 0.30);
+    --text-dim: rgba(226, 232, 236, 0.80);
+    --text-faint: rgba(226, 232, 236, 0.60);
+  }
+}
+
+/* forced-colors (Windows High Contrast): keep structural borders visible and
+   let the system paint colors; restore underlines on shortcut keys so hotkey
+   affordances survive. */
+@media (forced-colors: active) {
+  .shard, button, input, [role="button"] {
+    border: 1px solid ButtonBorder;
+  }
+}
+
+/* ─── PanelFrame: move / hide / resize chrome (P30) ─────────────────────── */
+.panel-frame { position: relative; }
+.panel-frame.detached { box-shadow: var(--shadow-panel); }
+.panel-frame.resized > .shard { width: 100% !important; max-width: 100% !important; }
+
+/* hover grip — invisible until you hover the panel */
+.panel-grip {
+  position: absolute; top: -1px; left: -1px; right: -1px; height: 16px;
+  display: flex; align-items: center; gap: 6px; padding: 0 6px;
+  background: rgba(13, 18, 26, 0.92); border: 1px solid var(--border-standard);
+  cursor: grab; opacity: 0; transition: opacity 0.15s; z-index: 3;
+  user-select: none; touch-action: none;
+}
+.panel-frame:hover .panel-grip, .panel-frame.detached .panel-grip { opacity: 1; }
+.panel-grip:active { cursor: grabbing; }
+.grip-dots { font-size: 10px; color: var(--text-faint); letter-spacing: -1px; }
+.grip-title { font-family: var(--font-mono); font-size: 8px; font-weight: 500; letter-spacing: 0.08em; color: var(--text-dim); flex: 1; }
+.grip-hide {
+  background: none; border: none; color: var(--text-faint); font-size: 9px;
+  cursor: pointer; padding: 0 2px; line-height: 1;
+}
+.grip-hide:hover { color: var(--text); }
+
+/* corner resize handle */
+.panel-resize {
+  position: absolute; right: 0; bottom: 0; width: 16px; height: 16px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 9px; color: var(--text-faint); cursor: nwse-resize;
+  opacity: 0; transition: opacity 0.15s; z-index: 3; user-select: none; touch-action: none;
+}
+.panel-frame:hover .panel-resize { opacity: 0.9; }
+.panel-resize:hover { color: var(--text); }
+
+/* veil blocks iframe/pointer steals while dragging */
+.panel-drag-veil { position: fixed; inset: 0; z-index: 999; cursor: grabbing; }
+
+/* restore tray — bottom-left dock of hidden panels */
+.restore-tray {
+  position: fixed; left: 14px; bottom: calc(var(--input-band-h) + 14px); z-index: 45;
+  display: flex; flex-wrap: wrap; gap: 6px; max-width: 40vw;
+}
+.tray-chip {
+  font-size: 10px; font-weight: 500; letter-spacing: 0.02em; padding: 4px 10px;
+  background: var(--surface-2); border: 1px solid var(--border-standard);
+  color: var(--text-dim); cursor: pointer; transition: all 0.15s;
+  border-radius: 999px;
+}
+.tray-chip:hover { color: var(--text); background: var(--surface-3); }
+.tray-reset { color: var(--warn); }

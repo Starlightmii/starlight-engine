@@ -486,6 +486,7 @@ async def audio_level_emitter():
 
 async def avatar_state_emitter():
     """(b) Emit avatar_state at ~10Hz."""
+    global _avatar_mode_ts
     import random
     blink_until = 0.0
     next_blink = time.time() + random.uniform(2, 5)

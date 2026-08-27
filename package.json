@@ -1,0 +1,27 @@
+{
+  "name": "starlight-engine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Starlight Engine — Moonlight/Zero Two realtime AI voice + visual OS. Python engine core + npm-installable frontend modules.",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "hud:dev": "npm run dev --workspace=@starlight/hud",
+    "hud:build": "npm run build --workspace=@starlight/hud",
+    "hud:serve": "npm run serve --workspace=@starlight/hud",
+    "engine": "python3 main.py",
+    "cockpit": "python3 cli/switchboard.py cockpit",
+    "status": "python3 cli/switchboard.py status",
+    "up": "node packages/cli/bin/starlight.mjs up"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Starlightmii/starlight-engine.git"
+  }
+}

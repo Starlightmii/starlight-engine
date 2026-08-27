@@ -1,0 +1,25 @@
+{
+  "name": "@starlight/cli",
+  "version": "1.0.0",
+  "description": "Starlight Engine CLI — one command to run the whole Moonlight OS: engine + HUD + cockpit. Install globally like codex or claude-code: npm i -g @starlight/cli",
+  "type": "module",
+  "bin": {
+    "starlight": "bin/starlight.mjs"
+  },
+  "scripts": {
+    "postinstall": "node scripts/check-python.mjs || true"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED",
+  "keywords": [
+    "starlight",
+    "moonlight",
+    "voice",
+    "ai",
+    "companion",
+    "tui",
+    "hud"
+  ]
+}
