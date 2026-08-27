@@ -1,0 +1,161 @@
+"""Braille moon — the living presence at the center of the new UI.
+
+Every terminal cell is a 2x4 braille dot grid (Unicode 0x2800 block), so
+the moon is rasterized at double horizontal / quadruple vertical
+resolution. One disc, rendered with:
+
+    phase       IDLE gibbous -> THINKING half -> SPEAKING full
+    breathing   slow radius oscillation (a living thing at rest)
+    audio rim   the silhouette displaces with FFT bands while speaking
+    wake ripple an expanding ring hollows the disc as it passes
+    maria       coherent-noise mottling on the lit surface
+    halo        a sparse dim ring of dust around the disc
+
+No boxes, no scanlines, no particles-for-particles'-sake. The moon IS
+the interface; everything else is negative space.
+"""
+import math
+
+from ..cockpit.field import NOISE
+from ..cockpit.state import State
+
+# braille dot offsets: bit -> (dx, dy) within a cell
+_DOTS = ((0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3))
+# terminal cells are ~1:2 (w:h); squashes y so circles read as circles
+ASPECT = 0.5
+
+
+class DotBuffer:
+    """A grid of braille cells, addressed per-dot with brightness levels."""
+
+    __slots__ = ("cols", "rows", "dots", "lvl")
+
+    def __init__(self, cols, rows):
+        self.cols = max(1, cols)
+        self.rows = max(1, rows)
+        self.dots = [[0] * self.cols for _ in range(self.rows)]
+        self.lvl = [[0] * self.cols for _ in range(self.rows)]
+
+    def put(self, dx, dy, level):
+        """Set one dot (dot-space coords) to a brightness level 1..4."""
+        cx, cy = dx >> 1, dy >> 2
+        if not (0 <= cx < self.cols and 0 <= cy < self.rows):
+            return
+        bit = 1 << _DOTS.index((dx & 1, dy & 3))
+        self.dots[cy][cx] |= bit
+        if level > self.lvl[cy][cx]:
+            self.lvl[cy][cx] = level
+
+    def cells(self):
+        """Yield (x, y, char, level) for every non-empty cell."""
+        for y in range(self.rows):
+            row_d, row_l = self.dots[y], self.lvl[y]
+            for x in range(self.cols):
+                if row_d[x]:
+                    yield x, y, chr(0x2800 + row_d[x]), row_l[x]
+
+
+class Moon:
+    """Renders the living moon into a DotBuffer each frame."""
+
+    def render(self, buf, state, t, energy, spectrum, pulse, persona_speed=0.8,
+               birth=1.0):
+        dw = buf.cols * 2
+        dh = buf.rows * 4
+        cx, cy = dw / 2.0, dh / 2.0
+        # radius in dot units, aspect-corrected so the disc is round
+        R = min(dw * 0.5, dh * ASPECT * 0.5) * 0.72
+
+        # ── breathing: a living thing at rest ──
+        breathe = 1.0 + 0.018 * math.sin(t * 0.9)
+        # state posture
+        if state == State.LISTENING:
+            breathe *= 0.965                      # leans in, attentive
+        elif state == State.SPEAKING:
+            breathe *= 1.0 + energy * 0.05        # projects with the voice
+        R *= breathe
+        R *= max(0.2, min(1.0, birth))            # fade-in on boot
+
+        # ── phase: how much of the face is lit ──
+        phase = {State.IDLE: 0.78, State.LISTENING: 0.86,
+                 State.THINKING: 0.55, State.SPEAKING: 1.0,
+                 State.BUILDING: 0.62, State.ERROR: 0.30,
+                 State.PAUSED: 0.40}.get(state, 0.78)
+        # THINKING: the terminator slowly sweeps while reasoning
+        if state == State.THINKING:
+            phase += 0.10 * math.sin(t * 1.4)
+        term_x = (phase * 2.0 - 1.0) * R          # lit where x > term_x
+
+        # ── audio-reactive rim: 16 bands around the silhouette ──
+        n_bands = max(1, len(spectrum))
+
+        # ── wake ripple state ──
+        pr = pa = None
+        if pulse:
+            pr, pa = pulse
+
+        # rasterize the disc
+        max_dy = int(R / ASPECT) + 3
+        max_dx = int(R) + 3
+        iy0, iy1 = int(cy - max_dy), int(cy + max_dy)
+        ix0, ix1 = int(cx - max_dx), int(cx + max_dx)
+        for dy in range(max(0, iy0), min(dh, iy1 + 1)):
+            ny = (dy - cy) * ASPECT               # aspect-corrected y
+            for dx in range(max(0, ix0), min(dw, ix1 + 1)):
+                nx = dx - cx
+                d = math.hypot(nx, ny)
+                if d > R * 1.02:
+                    continue
+                # rim displacement from the audio spectrum (SPEAKING)
+                rr = R
+                if spectrum and state == State.SPEAKING:
+                    ang = math.atan2(ny, nx)
+                    bi = int((ang + math.pi) / (2 * math.pi) * n_bands) % n_bands
+                    rr += spectrum[bi] * R * 0.09
+                if d > rr:
+                    continue                      # outside the silhouette
+                # wake ripple: a hollow ring expanding outward
+                if pr is not None:
+                    ring_r = pr * R * 1.7
+                    if abs(d - ring_r) < R * 0.09:
+                        continue                  # the ripple passes through
+                # lit side of the terminator?
+                if nx < term_x:
+                    if d > rr * 0.965:            # dark limb edge still shows
+                        buf.put(dx, dy, 1)
+                    continue
+                # ── lit surface: maria mottling + center glow ──
+                n = NOISE.fbm(nx * 0.09, ny * 0.09, t * 0.05, octaves=2)
+                b = 0.60 + 0.40 * (1.0 - d / rr)          # brighter mid-disc
+                b *= 0.78 + 0.34 * n                       # maria
+                if state == State.SPEAKING:
+                    b += energy * 0.22
+                if state == State.ERROR:
+                    # brief instability: the surface flickers
+                    b += (NOISE.noise3(nx * 0.4, ny * 0.4, t * 6.0) - 0.5) * 0.5
+                b *= birth
+                lvl = 4 if b > 0.86 else (3 if b > 0.62 else 2)
+                buf.put(dx, dy, lvl)
+
+        # ── halo: sparse dust ring, only some of it lit ──
+        halo_r = R * 1.16
+        step = 5 if state in (State.SPEAKING, State.LISTENING) else 7
+        for a in range(0, 360, step):
+            th = math.radians(a) + t * 0.05 * persona_speed
+            if NOISE.noise2(a * 0.31, t * 0.22) < 0.52:
+                continue                          # only some grains lit
+            hx = int(cx + math.cos(th) * halo_r)
+            hy = int(cy + math.sin(th) * halo_r / ASPECT)
+            if 0 <= hx < dw and 0 <= hy < dh:
+                buf.put(hx, hy, 1)
+
+        # ── ripple front glow (the wake ring's leading edge) ──
+        if pr is not None and pa is not None:
+            ring_r = pr * R * 1.7
+            lvl = 3 if pa > 0.5 else 2
+            for a in range(0, 360, 9):
+                th = math.radians(a)
+                hx = int(cx + math.cos(th) * ring_r)
+                hy = int(cy + math.sin(th) * ring_r / ASPECT)
+                if 0 <= hx < dw and 0 <= hy < dh:
+                    buf.put(hx, hy, lvl)

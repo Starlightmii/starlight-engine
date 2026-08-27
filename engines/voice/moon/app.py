@@ -1,0 +1,387 @@
+"""Moonlight OS v2 — the app. A quiet presence.
+
+Architecture:
+    Poller/SpectrumFeed (tui3.data)  ->  snapshot
+    snapshot -> state machine (cockpit.state.AppState)
+    Moon -> DotBuffer -> diff -> terminal (only changed cells)
+
+The interface is the moon. Chrome is hairline typography. No boxes.
+
+Keys:
+    q quit · / command · f freeze · m metrics · p persona
+Commands:
+    /help /persona <name> /state <name> /freeze /spectrum /metrics /quit
+"""
+import curses
+import time
+
+from ..tui3.data import Poller, SpectrumFeed
+from ..cockpit.state import AppState, Persona, State
+from . import chrome
+from .moon import DotBuffer, Moon
+
+PERSONA_RGB = {
+    Persona.MOONLIGHT: (80, 200, 255),
+    Persona.ZERO_TWO: (255, 85, 180),
+    Persona.NONE: (220, 220, 220),
+}
+_ACCENT_IDX = 16
+
+
+class Win:
+    """Minimal curses writer with 5 brightness levels + persona accent."""
+
+    def __init__(self, stdscr):
+        self.s = stdscr
+        self.attrs = {}
+
+    def init(self, persona):
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except Exception:
+            bg = curses.COLOR_BLACK
+        accent = curses.COLOR_CYAN
+        try:
+            if curses.can_change_color() and curses.COLORS >= 256:
+                r, g, b = PERSONA_RGB.get(persona, (80, 200, 255))
+                curses.init_color(_ACCENT_IDX, r * 1000 // 255,
+                                  g * 1000 // 255, b * 1000 // 255)
+                accent = _ACCENT_IDX
+        except Exception:
+            pass
+        pairs = {1: (curses.COLOR_WHITE, curses.A_DIM),
+                 2: (curses.COLOR_WHITE, curses.A_NORMAL),
+                 3: (curses.COLOR_WHITE, curses.A_BOLD),
+                 4: (accent, curses.A_BOLD),
+                 5: (curses.COLOR_RED, curses.A_BOLD)}
+        idx = 1
+        for level, (fg, attr) in pairs.items():
+            try:
+                curses.init_pair(idx, fg, bg)
+                self.attrs[level] = curses.color_pair(idx) | attr
+            except Exception:
+                self.attrs[level] = attr
+            idx += 1
+
+    def set_accent(self, persona):
+        try:
+            if curses.can_change_color():
+                r, g, b = PERSONA_RGB.get(persona, (80, 200, 255))
+                curses.init_color(_ACCENT_IDX, r * 1000 // 255,
+                                  g * 1000 // 255, b * 1000 // 255)
+        except Exception:
+            pass
+
+    def put(self, x, y, ch, level):
+        if not ch:
+            return
+        try:
+            if ch == " " or level <= 0:
+                self.s.addstr(y, x, " ")
+            else:
+                self.s.addstr(y, x, ch[:1], self.attrs.get(level, 0))
+        except curses.error:
+            pass
+
+
+class MoonApp:
+    def __init__(self, persona="moonlight"):
+        self.st = AppState()
+        self.st.set_persona(persona)
+        self.moon = Moon()
+        self.poller = Poller(interval=0.4)
+        self.spectrum = SpectrumFeed(bars=16)
+        self.win = None
+        self._prev = {}            # (x, y) -> (char, level)
+        self._field_t = 0.0
+        self._energy = 0.0
+        self._freeze = False
+        self._metrics = False      # m: show the quiet numbers line
+        self._input = False
+        self._buf = ""
+        self._toast = ""
+        self._toast_until = 0.0
+        self._boot = time.time()
+        self._last_ts = time.time()
+        self._fps = 30.0
+        self._wakes = 0
+        self._last_wake_ts = 0.0
+        self._last_thinking = False
+        self._last_speaking = False
+        self._last_listening = False
+        self._last_turns = 0
+        self._pulse = None         # (radius, alpha) wake ripple
+        self._pulse_t0 = None
+
+    # ── lifecycle ──────────────────────────────────────────────────────
+    def run(self):
+        try:
+            curses.wrapper(self._main)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.poller.stop()
+            self.spectrum.stop()
+
+    def _main(self, stdscr):
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        try:
+            curses.set_esc_delay(25)
+        except Exception:
+            pass
+        self.win = Win(stdscr)
+        self.win.init(self.st.persona)
+        self.poller.start()
+        self.spectrum.start()
+        self._notify("moonlight online")
+        while True:
+            t0 = time.time()
+            dt = min(0.1, t0 - self._last_ts)
+            self._last_ts = t0
+            try:
+                if not self._tick(stdscr, dt, t0):
+                    break
+            except curses.error:
+                pass
+            elapsed = time.time() - t0
+            if elapsed > 0:
+                self._fps = self._fps * 0.9 + min(1.0 / max(elapsed, 1e-4), 120) * 0.1
+            time.sleep(max(0.0, 1.0 / 30.0 - elapsed))
+
+    # ── per frame ──────────────────────────────────────────────────────
+    def _tick(self, stdscr, dt, now):
+        ch = stdscr.getch()
+        while ch != -1:
+            if not self._key(ch):
+                return False
+            ch = stdscr.getch()
+
+        snap = self.poller.get() or {}
+        self._map(snap)
+        self.st.tick()
+
+        if not self._freeze:
+            self._field_t += dt
+            stats = snap.get("stats") or {}
+            cap = stats.get("capture") or {}
+            e = min(1.0, (cap.get("rms") or 0.0) * 6.0)
+            spec = self.spectrum.bars()
+            if spec:
+                e = max(e, sum(spec) / len(spec))
+            self._energy += (e - self._energy) * min(1.0, dt * 8)
+            self._spec = spec
+
+        rows, cols = stdscr.getmaxyx()
+        self._draw(snap, rows, cols, now)
+        try:
+            self.win.s.refresh()
+        except curses.error:
+            pass
+        return True
+
+    # ── events -> state ────────────────────────────────────────────────
+    def _map(self, snap):
+        stats = snap.get("stats") or {}
+        wake = stats.get("wake") or {}
+        thinking = snap.get("thinking") or {}
+        tts = snap.get("tts") or {}
+        vad = stats.get("vad") or {}
+        perf = snap.get("perf") or {}
+
+        wts = wake.get("last_wake_ts") or wake.get("ts") or 0
+        if wts and wts != self._last_wake_ts:
+            self._last_wake_ts = wts
+            self._wakes += 1
+            self.st.on_event("wake")
+            self._pulse_t0 = self._field_t
+
+        listening = bool(vad.get("is_speaking"))
+        if listening and not self._last_listening:
+            self.st.on_event("asrstarted")
+        self._last_listening = listening
+
+        think = bool(thinking.get("active"))
+        if think and not self._last_thinking:
+            self.st.on_event("llmstarted")
+        self._last_thinking = think
+
+        tstate = tts.get("state") or ""
+        speaking = tstate in ("speaking", "playing") or bool(tts.get("playing"))
+        if speaking and not self._last_speaking:
+            self.st.on_event("ttsstarted")
+        self._last_speaking = speaking
+
+        turns = perf.get("turns") or []
+        if len(turns) > self._last_turns and self._last_turns:
+            self.st.on_event("turncomplete")
+        self._last_turns = len(turns)
+
+        # wake ripple lifecycle (~1.2s)
+        if self._pulse_t0 is not None:
+            age = self._field_t - self._pulse_t0
+            if age > 1.2:
+                self._pulse_t0 = None
+                self._pulse = None
+            else:
+                self._pulse = (0.3 + age * 1.3, 1.0 - age / 1.2)
+
+    # ── drawing ────────────────────────────────────────────────────────
+    def _draw(self, snap, rows, cols, now):
+        win = self.win
+        connected = bool(snap.get("connected"))
+        perf = snap.get("perf") or {}
+        turns = perf.get("turns") or []
+        last_ms = turns[-1].get("total_ms") if turns else None
+        last = snap.get("last_result") or {}
+
+        # header
+        chrome.draw_header(win, cols, self.st.persona.value.lower(), connected)
+
+        # footer block (3 rows at the bottom)
+        foot_y = rows - 2
+        status_y = foot_y - 2
+        chrome.draw_status(win, cols, status_y, self.st.state.value,
+                           last.get("transcript", ""))
+        chrome.draw_footer(win, cols, foot_y, self._wakes, len(turns), last_ms)
+
+        # metrics line (m) — quiet numbers above the footer hairline
+        if self._metrics:
+            gpu = snap.get("gpu") or {}
+            m = f"{self._fps:.0f}fps"
+            if gpu.get("util_pct") is not None:
+                m += f" · gpu {gpu['util_pct']:.0f}%"
+            if gpu.get("vram_used_mb"):
+                m += f" · vram {gpu['vram_used_mb']/1024:.1f}g"
+            m += f" · up {int(now - self._boot)//60}m"
+            chrome._text(win, (cols - len(m)) // 2, foot_y - 1, m, 1)
+
+        # the moon owns everything between header and status row
+        top = 3
+        bottom = status_y - 1
+        mh = max(4, bottom - top)
+        mw = max(12, min(cols - 2, int(mh * 4)))   # braille is 2x4 dots
+        mx = (cols - mw) // 2
+        buf = DotBuffer(mw, mh)
+        birth = min(1.0, (now - self._boot) / 1.4)  # fade in on boot
+        self.moon.render(buf, self.st.state, self._field_t, self._energy,
+                         getattr(self, "_spec", []), self._pulse,
+                         persona_speed=0.8, birth=birth)
+
+        # diff: write only changed cells
+        cur = {}
+        for x, y, ch, lvl in buf.cells():
+            cur[(mx + x, top + y)] = (ch, lvl)
+        for pos, (ch, lvl) in cur.items():
+            old = self._prev.get(pos)
+            if old != (ch, lvl):
+                win.put(pos[0], pos[1], ch, lvl)
+        for pos, (ch, lvl) in self._prev.items():
+            if pos not in cur:
+                win.put(pos[0], pos[1], " ", 0)
+        self._prev = cur
+
+        # input line / toast (above footer)
+        if self._input:
+            chrome.draw_command(win, cols, foot_y - 1, self._buf, True)
+        elif self._toast and now < self._toast_until:
+            chrome.draw_toast(win, cols, foot_y - 1, self._toast)
+
+    # ── keys ───────────────────────────────────────────────────────────
+    def _key(self, ch):
+        if self._input:
+            return self._input_key(ch)
+        if ch in (3, 17, ord("q")):
+            return False
+        if ch == ord("/"):
+            self._input = True
+            self._buf = ""
+            return True
+        if ch == ord("f"):
+            self._freeze = not self._freeze
+            self._notify("frozen" if self._freeze else "flowing")
+            return True
+        if ch == ord("m"):
+            self._metrics = not self._metrics
+            return True
+        if ch == ord("p"):
+            order = [Persona.MOONLIGHT, Persona.ZERO_TWO, Persona.NONE]
+            i = order.index(self.st.persona) if self.st.persona in order else 0
+            p = order[(i + 1) % len(order)]
+            self.st.set_persona(p)
+            self.win.set_accent(p)
+            self._notify(p.value.lower())
+            return True
+        return True
+
+    def _input_key(self, ch):
+        if ch == 27:
+            self._input = False
+            return True
+        if ch in (curses.KEY_ENTER, 10, 13):
+            line = self._buf.strip()
+            self._input = False
+            self._buf = ""
+            self._notify(self._cmd(line))
+            return True
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            self._buf = self._buf[:-1]
+            if not self._buf:
+                self._input = False
+            return True
+        if 32 <= ch <= 126:
+            self._buf += chr(ch)
+        return True
+
+    # ── commands ───────────────────────────────────────────────────────
+    def _cmd(self, line):
+        parts = line.split()
+        if not parts:
+            return ""
+        c = parts[0].lower()
+        arg = parts[1].lower() if len(parts) > 1 else ""
+        if c == "help":
+            return "persona · state · freeze · spectrum · metrics · quit"
+        if c == "persona":
+            if arg:
+                self.st.set_persona(arg)
+                self.win.set_accent(self.st.persona)
+                return self.st.persona.value.lower()
+            return self.st.persona.value.lower()
+        if c == "state":
+            if arg:
+                self.st.set_state(arg)
+                return f"state → {self.st.state.value.lower()}"
+            return self.st.state.value.lower()
+        if c == "freeze":
+            self._freeze = not self._freeze
+            return "frozen" if self._freeze else "flowing"
+        if c == "spectrum":
+            if self.spectrum._proc is not None:
+                self.spectrum.stop()
+                return "spectrum off"
+            self.spectrum.start()
+            return "spectrum on"
+        if c == "metrics":
+            self._metrics = not self._metrics
+            return "metrics on" if self._metrics else "metrics off"
+        if c in ("quit", "q", "exit"):
+            raise KeyboardInterrupt
+        return f"unknown: {c} — /help"
+
+    def _notify(self, msg):
+        self._toast = str(msg)[:100]
+        self._toast_until = time.time() + 2.2
+
+
+def main():
+    import sys
+    persona = sys.argv[1] if len(sys.argv) > 1 else "moonlight"
+    MoonApp(persona).run()
+
+
+if __name__ == "__main__":
+    main()
