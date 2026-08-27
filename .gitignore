@@ -53,3 +53,8 @@ data/logs/*
 #   Voice data  → ~/.hermes/moonlight-voice/data/ (symlinked into engines/voice/data)
 #   ASR .nemo   → ~/.cache/huggingface/hub/
 #   LLM GGUF    → /opt/starlight-venvs/models/
+
+# OmniVoice LoRA training artifacts (branch omnivoice-engine)
+engines/tts/training/exp/*/checkpoint-*/
+engines/tts/training/exp/*/tensorboard/
+engines/tts/training/exp/*/train.log
