@@ -65,7 +65,7 @@ def draw_footer(win, cols, row, wakes, turns, last_ms, hint_mode=False):
     if last_ms:
         left += f" · last {last_ms/1000:.1f}s"
     _text(win, 1, row, left, 1)
-    right = "q quit · / cmd · f freeze · m mode" if hint_mode else "q · / · f · m"
+    right = "q quit · / cmd · f freeze · t talk · m metrics" if hint_mode else "q · / · f · t · m"
     _text(win, max(0, cols - len(right) - 1), row, right, 1)
 
 
@@ -81,3 +81,36 @@ def draw_toast(win, cols, row, msg):
     """Transient centered message above the footer."""
     msg = msg[: cols - 4]
     _text(win, (cols - len(msg)) // 2, row, msg, 3)
+
+
+def draw_transcript(win, cols, top, height, you, ai):
+    """Minimal transcript overlay: the last exchange, no box, dim labels.
+
+    Rendered over the moon's region when toggled with `t`.
+    """
+    if height < 2:
+        return
+    w = min(cols - 6, 72)
+    x = (cols - w) // 2
+    row = top
+    if you:
+        _text(win, x, row, "you", 1, 4)
+        _text(win, x + 5, row, you[: w - 5], 2)
+        row += 1
+    if ai and row < top + height:
+        _text(win, x, row, "moon", 4, 5)
+        # wrap across the remaining rows
+        words = ai.split()
+        line = ""
+        for wd in words:
+            if len(line) + len(wd) + 1 > w - 6:
+                if row < top + height:
+                    _text(win, x + 6, row, line, 2)
+                    row += 1
+                line = wd
+            else:
+                line = (line + " " + wd).strip()
+        if line and row < top + height:
+            _text(win, x + 6, row, line, 2)
+    if not you and not ai:
+        _text(win, x, top, "nothing said yet", 1)

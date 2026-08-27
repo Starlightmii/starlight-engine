@@ -95,6 +95,7 @@ class MoonApp:
         self.spectrum = SpectrumFeed(bars=16)
         self.win = None
         self._prev = {}            # (x, y) -> (char, level)
+        self._size = None          # (rows, cols) — clear diff cache on resize
         self._field_t = 0.0
         self._energy = 0.0
         self._freeze = False
@@ -114,6 +115,9 @@ class MoonApp:
         self._last_turns = 0
         self._pulse = None         # (radius, alpha) wake ripple
         self._pulse_t0 = None
+        self._transcript = False   # t: show last YOU/AI exchange
+        self._history = []         # input history (↑/↓)
+        self._hindex = None
 
     # ── lifecycle ──────────────────────────────────────────────────────
     def run(self):
@@ -176,6 +180,10 @@ class MoonApp:
             self._spec = spec
 
         rows, cols = stdscr.getmaxyx()
+        if self._size != (rows, cols):
+            self._size = (rows, cols)
+            self._prev = {}          # resize invalidates the diff cache
+            stdscr.erase()
         self._draw(snap, rows, cols, now)
         try:
             self.win.s.refresh()
@@ -265,30 +273,42 @@ class MoonApp:
         mh = max(4, bottom - top)
         mw = max(12, min(cols - 2, int(mh * 4)))   # braille is 2x4 dots
         mx = (cols - mw) // 2
-        buf = DotBuffer(mw, mh)
-        birth = min(1.0, (now - self._boot) / 1.4)  # fade in on boot
-        self.moon.render(buf, self.st.state, self._field_t, self._energy,
-                         getattr(self, "_spec", []), self._pulse,
-                         persona_speed=0.8, birth=birth)
+        # skip the moon render entirely while the transcript overlay is up
+        if not self._transcript:
+            buf = DotBuffer(mw, mh)
+            birth = min(1.0, (now - self._boot) / 1.4)  # fade in on boot
+            # persona character: zero_two moves faster/sharper, moonlight drifts
+            pspeed = {Persona.MOONLIGHT: 0.8, Persona.ZERO_TWO: 1.35}.get(
+                self.st.persona, 1.0)
+            self.moon.render(buf, self.st.state, self._field_t, self._energy,
+                             getattr(self, "_spec", []), self._pulse,
+                             persona_speed=pspeed, birth=birth)
 
-        # diff: write only changed cells
-        cur = {}
-        for x, y, ch, lvl in buf.cells():
-            cur[(mx + x, top + y)] = (ch, lvl)
-        for pos, (ch, lvl) in cur.items():
-            old = self._prev.get(pos)
-            if old != (ch, lvl):
-                win.put(pos[0], pos[1], ch, lvl)
-        for pos, (ch, lvl) in self._prev.items():
-            if pos not in cur:
-                win.put(pos[0], pos[1], " ", 0)
-        self._prev = cur
+            # diff: write only changed cells
+            cur = {}
+            for x, y, ch, lvl in buf.cells():
+                cur[(mx + x, top + y)] = (ch, lvl)
+            for pos, (ch, lvl) in cur.items():
+                old = self._prev.get(pos)
+                if old != (ch, lvl):
+                    win.put(pos[0], pos[1], ch, lvl)
+            for pos, (ch, lvl) in self._prev.items():
+                if pos not in cur:
+                    win.put(pos[0], pos[1], " ", 0)
+            self._prev = cur
 
         # input line / toast (above footer)
         if self._input:
             chrome.draw_command(win, cols, foot_y - 1, self._buf, True)
         elif self._toast and now < self._toast_until:
             chrome.draw_toast(win, cols, foot_y - 1, self._toast)
+
+        # transcript overlay (t) — replaces the moon with the last exchange
+        if self._transcript:
+            last = snap.get("last_result") or {}
+            chrome.draw_transcript(win, cols, top + 1, mh - 2,
+                                   last.get("transcript", ""),
+                                   last.get("response", ""))
 
     # ── keys ───────────────────────────────────────────────────────────
     def _key(self, ch):
@@ -306,6 +326,14 @@ class MoonApp:
             return True
         if ch == ord("m"):
             self._metrics = not self._metrics
+            return True
+        if ch == ord("t"):
+            self._transcript = not self._transcript
+            self._prev = {}          # full repaint — no ghost cells
+            try:
+                self.win.s.erase()
+            except Exception:
+                pass
             return True
         if ch == ord("p"):
             order = [Persona.MOONLIGHT, Persona.ZERO_TWO, Persona.NONE]
@@ -325,7 +353,29 @@ class MoonApp:
             line = self._buf.strip()
             self._input = False
             self._buf = ""
+            if line and (not self._history or self._history[-1] != line):
+                self._history.append(line)
+                if len(self._history) > 50:
+                    self._history.pop(0)
+            self._hindex = None
             self._notify(self._cmd(line))
+            return True
+        if ch == curses.KEY_UP:
+            if self._history:
+                if self._hindex is None:
+                    self._hindex = len(self._history) - 1
+                elif self._hindex > 0:
+                    self._hindex -= 1
+                self._buf = self._history[self._hindex]
+            return True
+        if ch == curses.KEY_DOWN:
+            if self._hindex is not None:
+                self._hindex += 1
+                if self._hindex >= len(self._history):
+                    self._hindex = None
+                    self._buf = ""
+                else:
+                    self._buf = self._history[self._hindex]
             return True
         if ch in (curses.KEY_BACKSPACE, 127, 8):
             self._buf = self._buf[:-1]
