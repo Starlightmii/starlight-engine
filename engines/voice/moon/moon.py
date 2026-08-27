@@ -232,6 +232,7 @@ class Moon:
         # fall on the disc or halo — the moon owns her sky. A few faint
         # noise stars fill the gaps so the sky isn't empty.
         from .stars import visible_stars, asterism_segments
+        from .planets import visible_planets
         clear_r = R * 1.28
 
         def _proj(az, alt):
@@ -260,6 +261,15 @@ class Moon:
             if tw < 0.35:
                 lvl = max(1, lvl - 1)             # gentle twinkle
             buf.put(int(sx), int(sy), lvl)
+
+        # ── planets: the wanderers, steady (they don't twinkle) ──
+        for name, az, alt, mag in visible_planets():
+            sx, sy = _proj(az, alt)
+            if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
+                continue
+            lvl = 4 if mag < -1.0 else 3          # Venus/Jupiter blaze
+            buf.put(int(sx), int(sy), lvl)
+            buf.put(int(sx) + 1, int(sy), max(1, lvl - 2))   # a touch of width
         # faint background stars (the unseen multitude)
         n_faint = max(4, (dw * dh) // 400)
         for i in range(n_faint):

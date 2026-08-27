@@ -30,6 +30,24 @@
     "only_instruct_ratio": 0.0,
     "resume_from_checkpoint": null,
     "init_from_checkpoint": "/opt/starlight-venvs/models/OmniVoice",
+    "use_lora": true,
+    "lora_r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.05,
+    "lora_bias": "none",
+    "lora_target_modules": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj"
+    ],
+    "lora_modules_to_save": [
+        "audio_embeddings",
+        "audio_heads"
+    ],
     "learning_rate": 0.0001,
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
