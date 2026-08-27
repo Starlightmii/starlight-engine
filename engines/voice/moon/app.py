@@ -18,7 +18,7 @@ import time
 from ..tui3.data import Poller, SpectrumFeed
 from ..cockpit.state import AppState, Persona, State
 from . import chrome, load_persona, save_persona
-from .moon import DotBuffer, Moon
+from .moon import DotBuffer, Moon, phase_name
 
 PERSONA_RGB = {
     Persona.MOONLIGHT: (80, 200, 255),
@@ -197,10 +197,11 @@ class MoonApp:
             t0 = time.time()
             dt = min(0.1, t0 - self._last_ts)
             self._last_ts = t0
-            # refresh the circadian white point every 2 minutes
+            # refresh the circadian white point + phase name every 2 minutes
             if t0 - self._last_tint > 120:
                 self._last_tint = t0
                 self.win.set_tint()
+                self._phase_name = phase_name()
             try:
                 if not self._tick(stdscr, dt, t0):
                     break
@@ -306,8 +307,11 @@ class MoonApp:
         last_ms = turns[-1].get("total_ms") if turns else None
         last = snap.get("last_result") or {}
 
-        # header
-        chrome.draw_header(win, cols, self.st.persona.value.lower(), connected)
+        # header (phase name cached — it only changes over hours)
+        if not getattr(self, "_phase_name", None):
+            self._phase_name = phase_name()
+        chrome.draw_header(win, cols, self.st.persona.value.lower(),
+                           connected, phase=self._phase_name)
 
         # footer block (3 rows at the bottom)
         foot_y = rows - 2

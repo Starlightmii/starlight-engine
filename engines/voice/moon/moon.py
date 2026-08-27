@@ -44,6 +44,20 @@ def lunar_phase(now=None):
     return illum, frac < 0.5
 
 
+def phase_name(now=None):
+    """Human name for tonight's moon, e.g. 'waxing gibbous'."""
+    illum, waxing = lunar_phase(now)
+    if illum < 0.03:
+        return "new moon"
+    if illum > 0.97:
+        return "full moon"
+    if illum < 0.47:
+        return "waxing crescent" if waxing else "waning crescent"
+    if illum < 0.53:
+        return "first quarter" if waxing else "last quarter"
+    return "waxing gibbous" if waxing else "waning gibbous"
+
+
 class DotBuffer:
     """A grid of braille cells, addressed per-dot with brightness levels."""
 
@@ -112,6 +126,12 @@ class Moon:
         # ── audio-reactive rim: 16 bands around the silhouette ──
         n_bands = max(1, len(spectrum))
 
+        # ── cloud cover: mostly clear, occasionally a bank drifts through ──
+        # A slow noise over time gates the cover (0 most of the time); a
+        # second coherent field, drifting in x, gives the cloud texture.
+        cover_raw = NOISE.noise2(t * 0.02, 5.5)
+        cloud_cover = max(0.0, (cover_raw - 0.62)) / 0.38
+
         # ── wake ripple state ──
         pr = pa = None
         if pulse:
@@ -156,6 +176,11 @@ class Moon:
                 if state == State.ERROR:
                     # brief instability: the surface flickers
                     b += (NOISE.noise3(nx * 0.4, ny * 0.4, t * 6.0) - 0.5) * 0.5
+                # ── cloud veil: a drifting bank dims the lit face ──
+                if cloud_cover > 0.0:
+                    cl = NOISE.fbm(nx * 0.05 + t * 0.35, ny * 0.05, 0.0, octaves=2)
+                    veil = max(0.0, (cl - 0.45)) / 0.55 * cloud_cover
+                    b *= 1.0 - veil * 0.75
                 b *= birth
                 lvl = 4 if b > 0.86 else (3 if b > 0.62 else 2)
                 buf.put(dx, dy, lvl)

@@ -35,11 +35,15 @@ def _hairline(win, y, x0, x1, level=1):
         win.put(x, y, "─", level)
 
 
-def draw_header(win, cols, persona, connected, clock=None):
+def draw_header(win, cols, persona, connected, clock=None, phase=None):
     left = "MOONLIGHT"
     _text(win, 1, 0, left, 4)
     clock = clock or time.strftime("%H:%M:%S")
-    right = f"{persona} · {'online' if connected else 'offline'} · {clock}"
+    parts = [persona, "online" if connected else "offline"]
+    if phase:
+        parts.append(phase)
+    parts.append(clock)
+    right = " · ".join(parts)
     _text(win, max(0, cols - len(right) - 1), 0, right, 2 if connected else 1)
     if cols >= 60:
         _hairline(win, 1, 1, cols - 1, 1)
