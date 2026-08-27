@@ -13,6 +13,7 @@ Commands:
     /help /persona <name> /state <name> /freeze /spectrum /metrics /quit
 """
 import curses
+import math
 import time
 
 from ..tui3.data import Poller, SpectrumFeed
@@ -62,6 +63,26 @@ def circadian_rgb(hour=None):
     return (235, 240, 252)
 
 
+def moon_extinction_rgb(alt_deg, base):
+    """Redden + dim the moon's body as she nears the horizon.
+
+    Atmospheric extinction: low moonlight crosses far more airmass, which
+    scatters the blue away — a rising/setting moon is amber-red and a
+    little dimmer. High moon keeps the circadian white point untouched.
+    """
+    if alt_deg is None or alt_deg >= 25.0:
+        return base                              # high moon, clear air
+    a = max(0.5, alt_deg)                        # clamp just above horizon
+    airmass = 1.0 / max(0.05, math.sin(math.radians(a)))
+    ext = min(1.0, (airmass - 1.0) / 5.0)        # 0 at zenith -> 1 near horizon
+    r, g, b = base
+    dim = 1.0 - ext * 0.30                       # up to ~30% dimmer low
+    r = int(min(255, r * dim))
+    g = int(min(255, g * dim * (1.0 - ext * 0.30)))
+    b = int(min(255, b * dim * (1.0 - ext * 0.65)))
+    return (r, g, b)
+
+
 class Win:
     """Minimal curses writer with 5 brightness levels + persona accent."""
 
@@ -85,6 +106,12 @@ class Win:
                                   g * 1000 // 255, b * 1000 // 255)
                 accent = _ACCENT_IDX
                 tr, tg, tb = circadian_rgb()
+                try:
+                    from .moonpos import moon_state
+                    tr, tg, tb = moon_extinction_rgb(
+                        moon_state()["alt_deg"], (tr, tg, tb))
+                except Exception:
+                    pass
                 curses.init_color(_TINT_IDX, tr * 1000 // 255,
                                   tg * 1000 // 255, tb * 1000 // 255)
                 tint = _TINT_IDX
@@ -115,10 +142,17 @@ class Win:
             pass
 
     def set_tint(self):
-        """Refresh the circadian white point (call every few minutes)."""
+        """Refresh the moon's body color (call every few minutes).
+
+        Combines the circadian white point with real atmospheric
+        extinction: a low moon reddens and dims through more airmass.
+        """
         try:
             if curses.can_change_color():
                 tr, tg, tb = circadian_rgb()
+                from .moonpos import moon_state
+                alt = moon_state()["alt_deg"]
+                tr, tg, tb = moon_extinction_rgb(alt, (tr, tg, tb))
                 curses.init_color(_TINT_IDX, tr * 1000 // 255,
                                   tg * 1000 // 255, tb * 1000 // 255)
         except Exception:
