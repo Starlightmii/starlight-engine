@@ -2220,12 +2220,18 @@ def main():
         sb.diagnose()
     elif cmd == "voice":
         # Voice loop control: start/stop/status/mode/gpu
+        import os
+        # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from engines.voice.realtime_voice import handle_cli as voice_cli
         action = sys.argv[2] if len(sys.argv) > 2 else "status"
         args = sys.argv[3:]
         voice_cli(action, *args)
     elif cmd == "ui":
         # Starlight Voice TUI v2 (spec docs/TUI_SPEC.md)
+        import os
+        # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from engines.voice.realtime_voice import handle_cli as voice_cli
         voice_cli("ui")
     elif cmd == "core":

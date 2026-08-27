@@ -221,6 +221,11 @@ class VisualCore:
         import termios
         import tty
 
+        if not sys.stdin.isatty():
+            print("  ✗ starlight core needs a real terminal (TTY).")
+            print("    Run it directly in foot/your terminal, not piped.")
+            return 1
+
         # probe cell pixel size for pixel renderers (before raw mode)
         if self.pixel_mode and sys.stdin.isatty():
             _, _, cell_px = _probe()
