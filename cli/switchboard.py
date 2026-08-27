@@ -2232,7 +2232,8 @@ def main():
         # Starlight Visual Core — realtime visual engine (braille scenes)
         # starlight core [moonlight|zero_two]
         import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from engines.visual.core import VisualCore
         persona = sys.argv[2] if len(sys.argv) > 2 else "moonlight"
         VisualCore(persona).run()
@@ -2240,7 +2241,8 @@ def main():
         # MOONLIGHT OS / STARLIGHT VOICE — terminal-native realtime AI cockpit.
         # starlight cockpit [moonlight|zero_two]
         import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from engines.voice.cockpit.app import CockpitApp
         persona = sys.argv[2] if len(sys.argv) > 2 else "moonlight"
         CockpitApp(persona).run()
