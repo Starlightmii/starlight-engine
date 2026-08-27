@@ -179,6 +179,15 @@ class BaseRenderer:
             y = int(cy + math.sin(th) * R * ASPECT)
             frame.put(x, y, glyph, lvl)
 
+    # shared: lifelike eye blink — a brief close every few seconds.
+    # Deterministic from field time so it's coherent, not random flicker.
+    @staticmethod
+    def _blinking(t, identity):
+        # blink cycle: ~every 3.4s (persona-paced), eyes closed for ~0.14s
+        period = 3.4 / max(0.5, identity.speed)
+        phase = t % period
+        return phase < 0.14
+
 
 # ── ASCII mode ───────────────────────────────────────────────────────────
 # Structural/luminance mapping: glyph chosen from a tone ramp by field
@@ -213,10 +222,20 @@ class AsciiRenderer(BaseRenderer):
                 eye = identity.eye_sdf(nx, ny)
                 mouth = identity.mouth_sdf(nx, ny)
                 if eye < -0.30:
+                    # periodic blink: eyes close to a line briefly (alive)
+                    if self._blinking(t, identity):
+                        if abs(ny + 0.12) < 0.045:
+                            frame.put(gx, gy, "─", 3)
+                        continue
                     frame.put(gx, gy, "@", 4)
                     continue
                 if mouth < -0.30:
-                    frame.put(gx, gy, "@" if state == State.SPEAKING else "=", 3)
+                    # mouth opens with audio energy while speaking
+                    if state == State.SPEAKING:
+                        glyph = "O" if field.energy > 0.45 else ("o" if field.energy > 0.18 else "=")
+                        frame.put(gx, gy, glyph, 4 if field.energy > 0.45 else 3)
+                    else:
+                        frame.put(gx, gy, "=", 3)
                     continue
                 # ── crisp silhouette rim (1 cell wide) ──
                 if abs(head) <= 0.07:
