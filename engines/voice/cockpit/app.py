@@ -438,10 +438,18 @@ class CockpitApp:
             P._putline(win, x, y, "no turns yet", 1, w)
             return
         last = turns[-1]
-        P._putline(win, x, y, f"#{len(turns)}", 2, w)
         tot = last.get("total_ms")
-        if tot and h > 1:
-            P._putline(win, x, y + 1, f"{tot:.0f}ms", 2, w)
+        P._putline(win, x, y, f"#{len(turns)}", 2, 6)
+        if tot:
+            P._putline(win, x + 7, y, f"{tot:.0f}ms", 2, 9)
+        avg = perf.get("avg_total_ms")
+        if avg and h > 1:
+            P._putline(win, x, y + 1, f"avg {avg:.0f}ms", 1, 14)
+            # turn-latency sparkline across recent turns
+            vals = [t.get("total_ms") or 0 for t in turns[-12:] if t.get("total_ms")]
+            if vals and w > 16:
+                spark = P._sparkline(vals, 0, max(vals) * 1.15 or 1)
+                P._putline(win, x + 15, y + 1, spark, 1, w - 15)
 
     def _draw_visual(self, snap):
         """Render the visual core into a Frame, diff, write changed cells."""
@@ -536,7 +544,7 @@ class CockpitApp:
         elif self.st.mode == Mode.CONSTRUCT:
             hints = "a add · d dup · x del · h hide · u undo · r redo · s save · l load"
         else:
-            hints = "Ctrl+P palette · / cmd · Tab focus · Enter zoom · Esc back · F12 debug · q quit"
+            hints = "1-4 mode · p persona · f freeze · Ctrl+P palette · / cmd · Tab focus · Enter zoom · F12 debug · q quit"
         # clear then write so mode-switching hint text never ghosts
         for k in range(reg.w):
             win.put(reg.x + k, reg.y, " ", 0)
@@ -631,6 +639,23 @@ class CockpitApp:
         if ch == 27:                            # Esc
             if self._zoom:
                 self._zoom = None
+            return True
+        # quick keys: 1-4 render mode, p persona cycle, f freeze
+        if ch in (ord("1"), ord("2"), ord("3"), ord("4")):
+            mode = [Mode.ASCII, Mode.WAVE, Mode.HOLO, Mode.CONSTRUCT][ch - ord("1")]
+            self.st.set_mode(mode)
+            self._notify(f"mode → {mode.value}")
+            return True
+        if ch == ord("p"):
+            order = [Persona.MOONLIGHT, Persona.ZERO_TWO, Persona.NONE]
+            i = order.index(self.st.persona) if self.st.persona in order else 0
+            p = order[(i + 1) % len(order)]
+            self.st.set_persona(p)
+            self._notify(f"persona → {p.value}")
+            return True
+        if ch == ord("f"):
+            self._toggle_freeze()
+            self._notify(f"animation {'FROZEN' if self.field.freeze else 'running'}")
             return True
         # construct-mode quick keys
         if self.st.mode == Mode.CONSTRUCT:

@@ -323,6 +323,9 @@ def draw_transcript(win, reg, snap, focused):
     ai = last.get("response") or last.get("ai") or ""
     live = snap.get("live_asr") or {}
     partial = live.get("partial") or ""
+    thinking = snap.get("thinking") or {}
+    think_text = thinking.get("text") or ""
+    think_active = bool(thinking.get("active"))
 
     row = 0
     if you:
@@ -332,6 +335,12 @@ def draw_transcript(win, reg, snap, focused):
     if partial:
         _putline(win, x, y + row, "ASR", 1, 4)
         _putline(win, x + 5, y + row, partial + "…", 1, w - 5)
+        row += 1
+    if think_active and think_text:
+        # live LLM thinking stream — the cockpit reads the model's mind
+        dots = "·" * (1 + int(time.time() * 2) % 3)
+        _putline(win, x, y + row, "MIND", 4, 4)
+        _putline(win, x + 5, y + row, think_text + dots, 1, w - 5)
         row += 1
     if ai:
         _putline(win, x, y + row, "AI", 3, 4)
@@ -349,7 +358,7 @@ def draw_transcript(win, reg, snap, focused):
         if line and row < h:
             _putline(win, x + 5, y + row, line, 2, w - 5)
             row += 1
-    if not you and not ai and not partial:
+    if not you and not ai and not partial and not think_text:
         _putline(win, x, y, "conversation will appear here", 1, w)
 
 
