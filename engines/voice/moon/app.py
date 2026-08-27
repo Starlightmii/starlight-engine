@@ -26,6 +26,39 @@ PERSONA_RGB = {
     Persona.NONE: (220, 220, 220),
 }
 _ACCENT_IDX = 16
+_TINT_IDX = 17          # circadian white point for the moon's body
+
+# ── circadian white point ────────────────────────────────────────────
+# The whole scene is lit by the same sky, so the moon's body (levels 1-3)
+# follows the local time of day: cool neutral white at midday, warming to
+# amber through dusk, deep warm at night. Subtle — never garish.
+_TINT_KEYS = (
+    (0.0,  255, 196, 150),   # deep night — warm amber
+    (5.0,  255, 200, 160),   # pre-dawn
+    (7.0,  255, 225, 195),   # dawn
+    (10.0, 240, 242, 250),   # morning — neutral, a touch cool
+    (14.0, 235, 240, 252),   # midday — cool white
+    (17.0, 250, 235, 210),   # late afternoon
+    (19.0, 255, 210, 165),   # dusk — golden
+    (21.0, 255, 195, 145),   # evening — warm
+    (24.0, 255, 196, 150),   # wrap to night
+)
+
+
+def circadian_rgb(hour=None):
+    """White-point RGB for the local hour (0-24). Linear keyframe blend."""
+    if hour is None:
+        hour = time.localtime().tm_hour + time.localtime().tm_min / 60.0
+    keys = _TINT_KEYS
+    for i in range(len(keys) - 1):
+        h0, r0, g0, b0 = keys[i]
+        h1, r1, g1, b1 = keys[i + 1]
+        if h0 <= hour <= h1:
+            f = (hour - h0) / (h1 - h0) if h1 > h0 else 0.0
+            return (int(r0 + (r1 - r0) * f),
+                    int(g0 + (g1 - g0) * f),
+                    int(b0 + (b1 - b0) * f))
+    return (235, 240, 252)
 
 
 class Win:
@@ -43,17 +76,23 @@ class Win:
         except Exception:
             bg = curses.COLOR_BLACK
         accent = curses.COLOR_CYAN
+        tint = curses.COLOR_WHITE
         try:
             if curses.can_change_color() and curses.COLORS >= 256:
                 r, g, b = PERSONA_RGB.get(persona, (80, 200, 255))
                 curses.init_color(_ACCENT_IDX, r * 1000 // 255,
                                   g * 1000 // 255, b * 1000 // 255)
                 accent = _ACCENT_IDX
+                tr, tg, tb = circadian_rgb()
+                curses.init_color(_TINT_IDX, tr * 1000 // 255,
+                                  tg * 1000 // 255, tb * 1000 // 255)
+                tint = _TINT_IDX
         except Exception:
             pass
-        pairs = {1: (curses.COLOR_WHITE, curses.A_DIM),
-                 2: (curses.COLOR_WHITE, curses.A_NORMAL),
-                 3: (curses.COLOR_WHITE, curses.A_BOLD),
+        # levels 1-3 = the moon's body, lit by the circadian white point
+        pairs = {1: (tint, curses.A_DIM),
+                 2: (tint, curses.A_NORMAL),
+                 3: (tint, curses.A_BOLD),
                  4: (accent, curses.A_BOLD),
                  5: (curses.COLOR_RED, curses.A_BOLD)}
         idx = 1
@@ -71,6 +110,16 @@ class Win:
                 r, g, b = PERSONA_RGB.get(persona, (80, 200, 255))
                 curses.init_color(_ACCENT_IDX, r * 1000 // 255,
                                   g * 1000 // 255, b * 1000 // 255)
+        except Exception:
+            pass
+
+    def set_tint(self):
+        """Refresh the circadian white point (call every few minutes)."""
+        try:
+            if curses.can_change_color():
+                tr, tg, tb = circadian_rgb()
+                curses.init_color(_TINT_IDX, tr * 1000 // 255,
+                                  tg * 1000 // 255, tb * 1000 // 255)
         except Exception:
             pass
 
@@ -140,6 +189,7 @@ class MoonApp:
             pass
         self.win = Win(stdscr)
         self.win.init(self.st.persona)
+        self._last_tint = time.time()
         self.poller.start()
         self.spectrum.start()
         self._notify("moonlight online")
@@ -147,6 +197,10 @@ class MoonApp:
             t0 = time.time()
             dt = min(0.1, t0 - self._last_ts)
             self._last_ts = t0
+            # refresh the circadian white point every 2 minutes
+            if t0 - self._last_tint > 120:
+                self._last_tint = t0
+                self.win.set_tint()
             try:
                 if not self._tick(stdscr, dt, t0):
                     break

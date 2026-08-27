@@ -14,6 +14,7 @@ resolution. One disc, rendered with:
 No boxes, no scanlines, no particles-for-particles'-sake. The moon IS
 the interface; everything else is negative space.
 """
+import datetime
 import math
 
 from ..cockpit.field import NOISE
@@ -23,6 +24,24 @@ from ..cockpit.state import State
 _DOTS = ((0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3))
 # terminal cells are ~1:2 (w:h); squashes y so circles read as circles
 ASPECT = 0.5
+
+# ── real lunar phase ─────────────────────────────────────────────────
+_SYNODIC = 29.53058867                       # days, new moon -> new moon
+_NEW_MOON_EPOCH = datetime.datetime(
+    2000, 1, 6, 18, 14, tzinfo=datetime.timezone.utc)
+
+
+def lunar_phase(now=None):
+    """Tonight's real moon. Returns (illumination 0..1, waxing bool).
+
+    illumination 0 = new moon, 1 = full. waxing = growing toward full
+    (right side lit in the northern hemisphere); waning flips it.
+    """
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    days = (now - _NEW_MOON_EPOCH).total_seconds() / 86400.0
+    frac = (days % _SYNODIC) / _SYNODIC      # 0 = new, 0.5 = full
+    illum = (1.0 - math.cos(2 * math.pi * frac)) / 2.0
+    return illum, frac < 0.5
 
 
 class DotBuffer:
@@ -76,15 +95,19 @@ class Moon:
         R *= breathe
         R *= max(0.2, min(1.0, birth))            # fade-in on boot
 
-        # ── phase: how much of the face is lit ──
-        phase = {State.IDLE: 0.78, State.LISTENING: 0.86,
-                 State.THINKING: 0.55, State.SPEAKING: 1.0,
-                 State.BUILDING: 0.62, State.ERROR: 0.30,
-                 State.PAUSED: 0.40}.get(state, 0.78)
+        # ── phase: tonight's REAL moon, gently bent by state ──
+        # illumination 0=new 1=full; waxing lights the right limb,
+        # waning lights the left (northern hemisphere).
+        illum, waxing = lunar_phase()
+        bend = {State.SPEAKING: 0.12, State.LISTENING: 0.05,
+                State.THINKING: 0.0, State.BUILDING: 0.02,
+                State.ERROR: -0.25, State.PAUSED: -0.15}.get(state, 0.0)
+        phase = max(0.03, min(1.0, illum + bend))
         # THINKING: the terminator slowly sweeps while reasoning
         if state == State.THINKING:
-            phase += 0.10 * math.sin(t * 1.4)
-        term_x = (phase * 2.0 - 1.0) * R          # lit where x > term_x
+            phase = max(0.03, min(1.0, phase + 0.10 * math.sin(t * 1.4)))
+        sign = 1.0 if waxing else -1.0           # which limb faces the sun
+        term_x = (phase * 2.0 - 1.0) * R         # lit where sign*nx > term_x
 
         # ── audio-reactive rim: 16 bands around the silhouette ──
         n_bands = max(1, len(spectrum))
@@ -119,8 +142,8 @@ class Moon:
                     ring_r = pr * R * 1.7
                     if abs(d - ring_r) < R * 0.09:
                         continue                  # the ripple passes through
-                # lit side of the terminator?
-                if nx < term_x:
+                # lit side of the terminator? (sign flips for waning)
+                if sign * nx < term_x:
                     if d > rr * 0.965:            # dark limb edge still shows
                         buf.put(dx, dy, 1)
                     continue
@@ -174,6 +197,36 @@ class Moon:
             if tw < 0.62:
                 continue                          # most stars dark most of the time
             buf.put(int(sx), int(sy), 2 if tw > 0.88 else 1)
+
+        # ── shooting stars: rare streaks across the negative space ──
+        # Deterministic schedule from the window index: one meteor every
+        # ~14-26s, lasting ~0.7s. Bright head, fading tail, never crosses
+        # the moon's sky.
+        win_i = int(t / 18.0)
+        seed = NOISE.noise2(win_i * 3.71, 91.17)
+        if seed > 0.42:                           # ~58% of windows get one
+            life = 0.7
+            local = t - win_i * 18.0
+            delay = 2.0 + seed * 9.0              # when in the window it fires
+            p = (local - delay) / life
+            if 0.0 <= p <= 1.0:
+                # start point + direction from the window seed
+                x0 = NOISE.noise2(win_i * 5.13, 17.7) * dw
+                y0 = NOISE.noise2(win_i * 8.91, 43.3) * dh * 0.5  # upper sky
+                ang = math.radians(20 + NOISE.noise2(win_i * 2.2, 66.6) * 40)
+                dxm, dym = math.cos(ang), math.sin(ang)
+                speed = dw * 0.45                 # dots crossed over the life
+                hx = x0 + dxm * speed * p
+                hy = y0 + dym * speed * p * ASPECT
+                tail = 7
+                for k in range(tail):
+                    tx = int(hx - dxm * k * 2.2)
+                    ty = int(hy - dym * k * 2.2 * ASPECT)
+                    if math.hypot(tx - cx, (ty - cy) * ASPECT) < clear_r:
+                        continue                  # never cross her sky
+                    lvl = 3 if k == 0 else (2 if k < 3 else 1)
+                    if 0 <= tx < dw and 0 <= ty < dh:
+                        buf.put(tx, ty, lvl)
 
         # ── listening ripples: while the user speaks, the rim answers ──
         # Small concentric arcs contract inward with mic energy — she is

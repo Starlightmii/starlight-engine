@@ -1,5 +1,19 @@
 # Starlight Engine TTS Config
-# References the managed Moonlight TTS engines
+# Branch omnivoice-engine: OmniVoice is the primary engine (10x realtime,
+# 600+ languages, clone/design/auto/emotions). GPT-SoVITS kept as fallback.
+
+engine: omnivoice            # omnivoice | gpt_sovits
+
+omnivoice:
+  adapter: omnivoice
+  port: 9880
+  num_step: 16               # diffusion steps (8 = faster, 32 = max quality)
+  flashinfer: true           # 2.4x speedup, RTF ~0.10 on RTX 3050
+  vram_budget_mb: 2600
+  voices: [qiqi, mi, design, auto]
+  emotions: [neutral, happy, excited, calm, sad, whisper, playful,
+             surprised, thoughtful, affectionate, auto]
+  prompts_dir: engines/tts/omnivoice_prompts
 
 qiqi:
   adapter: gpt_sovits_opt

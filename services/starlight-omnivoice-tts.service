@@ -1,0 +1,17 @@
+[Unit]
+Description=Starlight OmniVoice TTS engine (Qiqi + Mi clone, design, auto, emotions — :9880)
+After=network.target
+Conflicts=moonlight-tts.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/starlight/Projects/starlight
+ExecStart=/home/starlight/Projects/starlight/engines/tts/run_omnivoice_tts.sh
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=OMNIVOICE_STEPS=16
+Environment=OMNIVOICE_FLASHINFER=1
+
+[Install]
+WantedBy=default.target
