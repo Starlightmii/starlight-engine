@@ -1,0 +1,13 @@
+[Unit]
+Description=OmniRoute Daemon — LLM router proxy (:20128)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/starlight/.npm-global/bin/omniroute
+Restart=on-failure
+RestartSec=3
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=default.target

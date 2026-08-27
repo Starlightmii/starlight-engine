@@ -1,0 +1,11 @@
+[Unit]
+Description=Set Mic Capture Gain to 56% (one-shot, post PipeWire)
+After=pipewire.service wireplumber.service
+
+[Service]
+Type=oneshot
+ExecStart=/home/starlight/Projects/starlight/engines/audio/run.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target

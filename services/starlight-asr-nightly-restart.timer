@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly ASR restart at 04:00 (pre-swap-bloat, off-peak)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=false
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=default.target

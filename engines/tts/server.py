@@ -18,15 +18,19 @@ import os
 import sys
 import json
 import time
+import queue as _queue
 import threading
 import tempfile
 import traceback
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 # ── Performance: TF32 matmul + cuDNN autotune (applied before voice engines import torch) ──
 import torch as _torch
-_torch.backends.cudnn.benchmark = True
+# cudnn.benchmark=False for REAL-TIME VOICE: benchmark=True re-tunes conv algorithms
+# on every new VITS input shape (GPT output length varies per call), causing ~3s
+# latency spikes. Deterministic heuristic selection is consistent (no re-tune).
+_torch.backends.cudnn.benchmark = False
 _torch.backends.cuda.matmul.allow_tf32 = True
 _torch.backends.cudnn.allow_tf32 = True
 
@@ -74,6 +78,31 @@ VOICE_LRU = []  # access order; front = oldest
 
 # Barge-in support (spec §15): set by POST /stop to halt playback mid-sentence.
 STOP_PLAYBACK = threading.Event()
+
+# Real playback-end tracking (2026-08-16): sd.play(blocking=False) returns
+# instantly after queueing, so the pipeline needs a way to know when audio
+# actually stops — otherwise the mic re-opens while she's still speaking and
+# she hears herself. PLAYING_UNTIL = epoch time when the last queued audio ends.
+PLAYING_UNTIL = 0.0
+PLAYING_LOCK = threading.Lock()
+
+# Turn gating (2026-08-16): fixes "repeats last 2-3 words of previous reply".
+# Each voice turn gets a monotonically-increasing id. /begin_turn flushes the
+# sounddevice buffer and bumps the id; /say carries the caller's turn id and is
+# DISCARDED if it no longer matches (stale threads from a barged-in turn can no
+# longer queue tail audio into the next reply).
+TURN_ID = 0
+TURN_LOCK = threading.Lock()
+
+# Keep-warm coordination: count of in-flight syntheses. Keep-warm pauses while >0
+# so it never competes with real TTS work for SMs.
+SYNTH_BUSY = 0
+SYNTH_BUSY_LOCK = threading.Lock()
+# GPU inference is NOT thread-safe: two concurrent _run_inference calls on the
+# same (or even different) GPT-SoVITS models share one CUDA context and can
+# corrupt each other's tensors. The server is threaded (parallel /say from the
+# voice loop's sentence threads), so serialize all GPU synthesis here.
+GPU_SYNTH_LOCK = threading.Lock()
 
 
 def _note_voice_used(voice_name: str):
@@ -227,7 +256,54 @@ def _write_yaml_stream(f, cfg: dict):
             f.write(f"{k}: {cfg[k]}\n")
 
 
-def _engine_for(voice_name: str):
+def _voice_alive(engine) -> bool:
+    """True if the engine's pipeline + core models are present (not freed/corrupted).
+
+    A 'zombie' engine stays registered in VOICES but its internal model is
+    None (e.g. after a CUDA OOM mid-synth or a partial free) — /health would
+    claim it's loaded while every /say 500s. Detect it so we can auto-reload.
+    """
+    try:
+        p = getattr(engine, "_pipeline", None)
+        if p is None:
+            return False
+        for attr in ("t2s_model", "vits_model"):
+            if getattr(p, attr, None) is None:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _loaded_voices() -> list:
+    """Honest voices_loaded: only voices whose engine is actually alive."""
+    return [v for v, e in list(VOICES.items()) if _voice_alive(e)]
+
+
+def _drop_voice(voice_name: str):
+    """Remove a voice from the registry and free its VRAM (best-effort)."""
+    eng = VOICES.pop(voice_name, None)
+    VOICE_LOCKS.pop(voice_name, None)
+    if voice_name in VOICE_LRU:
+        VOICE_LRU.remove(voice_name)
+    if eng is not None:
+        try:
+            if hasattr(eng, "free_models"):
+                eng.free_models()
+        except Exception:
+            pass
+        del eng
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _engine_for(voice_name: str, _reload_depth: int = 0):
     if voice_name not in VOICES:
         _ensure_headroom(voice_name)
         voice_dir = _voice_dir(voice_name)
@@ -280,13 +356,40 @@ def _engine_for(voice_name: str):
             import traceback
             return None, f"Failed to load {voice_name}: {e}\n{traceback.format_exc()}"
     else:
+        # Zombie-engine self-heal: if the registered engine's model is None
+        # (CUDA OOM / partial free), drop it and reload ONCE so /say works
+        # again instead of 500-ing forever.
+        if not _voice_alive(VOICES[voice_name]):
+            if _reload_depth >= 1:
+                return None, f"Voice '{voice_name}' failed to reload (model is None)"
+            print(f"[Moonlight] Zombie engine detected for '{voice_name}' — dropping + reloading", flush=True)
+            _drop_voice(voice_name)
+            return _engine_for(voice_name, _reload_depth=_reload_depth + 1)
         _note_voice_used(voice_name)
     return VOICES.get(voice_name), None
 
 
 def _generate_audio(engine, text: str, streaming: bool = False):
-    sr, audio = engine._run_inference(text, streaming_mode=streaming)
-    return sr, audio
+    # Pass explicit inference params matching the spec:
+    # speed=1.15, top_k=5, sample_steps=12, cut0, streaming=False
+    global SYNTH_BUSY
+    with SYNTH_BUSY_LOCK:
+        SYNTH_BUSY += 1
+    try:
+        # Serialize GPU inference across the threaded server (see GPU_SYNTH_LOCK).
+        with GPU_SYNTH_LOCK:
+            sr, audio = engine._run_inference(
+                text,
+                streaming_mode=streaming,
+                speed_factor=1.15,
+                top_k=5,
+                sample_steps=12,
+                text_split_method="cut0",
+            )
+        return sr, audio
+    finally:
+        with SYNTH_BUSY_LOCK:
+            SYNTH_BUSY -= 1
 
 
 def _audio_to_wav_bytes(sr, audio) -> bytes:
@@ -300,18 +403,242 @@ def _audio_to_wav_bytes(sr, audio) -> bytes:
     return buf.getvalue()
 
 
-def _play_audio(sr, audio):
+# ── Synthesis cache (2026-08-16, latency) ────────────────────────────────
+# Fixed replies (intent acks, fast replies, wake acks) are re-synthesized from
+# scratch every time (~0.6-1.4s of GPT-SoVITS inference). Caching the audio for
+# short, repeated texts makes those replies play INSTANTLY (cache hit skips the
+# model entirely). Only short texts are cached — long LLM replies are unique.
+SYNTH_CACHE_DIR = os.path.join(MOONLIGHT_DIR, "synth_cache")
+SYNTH_CACHE_MAX_CHARS = 120   # only cache short fixed strings
+SYNTH_CACHE_MAX_FILES = 400   # LRU cap
+os.makedirs(SYNTH_CACHE_DIR, exist_ok=True)
+
+
+def _cache_key(text: str, voice: str) -> str:
+    import hashlib
+    norm = " ".join(text.lower().split())
+    # NOTE: deliberately NOT keyed by streaming_mode — the same cached audio is
+    # valid for both modes (short fixed replies), and voice_loop's tts_speak()
+    # sends streaming_mode=False while the global default is True; keying by
+    # mode would split the cache and make live calls miss the prewarmed entries.
+    return hashlib.sha1(f"{voice}|{norm}".encode()).hexdigest()[:20]
+
+
+# Dynamic content that must NEVER be cached (would replay stale values).
+import re as _re
+_NO_CACHE_RE = _re.compile(
+    r"\d{1,2}:\d{2}|\b\d{1,2}\s*(am|pm)\b|\b(january|february|march|april|may|june|july|"
+    r"august|september|october|november|december)\s+\d{1,2}\b|\b(monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday)\b",
+    _re.IGNORECASE,
+)
+
+
+def _cacheable(text: str) -> bool:
+    return len(text) <= SYNTH_CACHE_MAX_CHARS and not _NO_CACHE_RE.search(text)
+
+
+def _cache_get(text: str, voice: str):
+    """Return (sr, audio) on cache hit, else None. Touches file for LRU."""
+    if not _cacheable(text):
+        return None
+    path = os.path.join(SYNTH_CACHE_DIR, f"{_cache_key(text, voice)}.npz")
+    if not os.path.isfile(path):
+        return None
     try:
         import numpy as np
-        import sounddevice as sd
+        with np.load(path) as d:
+            sr = int(d["sr"])
+            audio = d["audio"]
+        os.utime(path)  # LRU touch
+        return sr, audio
+    except Exception:
+        return None
+
+
+def _cache_put(text: str, voice: str, sr: int, audio):
+    """Store synthesized audio for a short text (best-effort, LRU-evicted)."""
+    if not _cacheable(text):
+        return
+    try:
+        import numpy as np
+        path = os.path.join(SYNTH_CACHE_DIR, f"{_cache_key(text, voice)}.npz")
+        np.savez_compressed(path, sr=np.int32(sr), audio=np.asarray(audio))
+        # LRU eviction when over cap
+        files = sorted(
+            (os.path.join(SYNTH_CACHE_DIR, f) for f in os.listdir(SYNTH_CACHE_DIR)
+             if f.endswith(".npz")),
+            key=lambda p: os.path.getmtime(p),
+        )
+        while len(files) > SYNTH_CACHE_MAX_FILES:
+            os.remove(files.pop(0))
+    except Exception as e:
+        print(f"[Moonlight] synth cache put failed: {e}", flush=True)
+
+
+# ── Sequential playback queue (2026-08-16, fixes TTS speech cutting) ──────────
+# BUG: the voice loop synthesizes sentences in PARALLEL threads and each calls
+# sd.play(blocking=False). sounddevice's play() REPLACES the active output
+# buffer — it does NOT queue. So when sentence N+1 finished synthesizing while
+# sentence N was still playing, it stomped the buffer and cut sentence N
+# mid-word. Fix: a single playback worker drains a FIFO queue and plays each
+# chunk with blocking=True, so chunks can never overlap. Synthesis stays
+# parallel (fast); only playback is serialized.
+#
+# ORDERING: because synthesis is parallel, a cache-hit sentence can finish (and
+# try to play) BEFORE an earlier sentence. Each /say carries a `seq` (sentence
+# index within its turn); a reorder buffer holds out-of-order chunks and only
+# releases them to the play queue in seq order. A gap-timeout skips a seq that
+# never arrives (its synth failed) so later sentences aren't stuck forever.
+PLAY_QUEUE = _queue.Queue()
+REORDER_LOCK = threading.Lock()
+# turn_id -> {"next": int, "pending": {seq: (sr, audio)}, "wait_since": float}
+REORDER = {}
+REORDER_GAP_TIMEOUT = 4.0  # s — skip a missing seq after this long.
+# Must exceed the slowest realistic per-sentence synth (typically 0.5–1s once the
+# voice is loaded) so a slow-but-successful sentence is never mistaken for a
+# failed one and dropped. Only a genuinely failed synth (whose /say never
+# arrives) waits this long before playback moves past it.
+
+
+def _drain_play_queue():
+    """Drop all not-yet-played chunks + clear reorder state (barge-in/new turn)."""
+    dropped = 0
+    while True:
+        try:
+            PLAY_QUEUE.get_nowait()
+            dropped += 1
+        except _queue.Empty:
+            break
+    with REORDER_LOCK:
+        REORDER.clear()
+    return dropped
+
+
+def _release_locked(state):
+    """Flush consecutive in-order chunks from the reorder buffer to the queue.
+
+    Caller holds REORDER_LOCK. Advances state["next"] and, if we've been waiting
+    on a missing seq past the gap timeout, skips it so playback keeps moving.
+    """
+    while True:
+        nxt = state["next"]
+        if nxt in state["pending"]:
+            sr, audio = state["pending"].pop(nxt)
+            state["next"] += 1
+            state["wait_since"] = time.time()
+            PLAY_QUEUE.put((sr, audio, state["turn_id"]))
+            continue
+        # nxt not ready yet — maybe its synth failed and will never arrive.
+        if state["pending"] and (time.time() - state["wait_since"]) > REORDER_GAP_TIMEOUT:
+            # Skip the gap: advance past the missing seq.
+            state["next"] += 1
+            state["wait_since"] = time.time()
+            continue
+        break
+
+
+def _playback_worker():
+    """Single consumer: play queued chunks one at a time, in order.
+
+    Also sweeps the reorder buffer while idle so a missing seq (a failed synth
+    whose /say never arrives) can't stall later sentences forever — after
+    REORDER_GAP_TIMEOUT the gap is skipped and playback moves on.
+
+    The whole loop body is wrapped so an unexpected exception can NEVER kill
+    the worker silently (that would mute every later sentence).
+    """
+    import numpy as np
+    import sounddevice as sd
+    while True:
+        try:
+            try:
+                item = PLAY_QUEUE.get(timeout=0.5)
+            except _queue.Empty:
+                # Idle sweep: release chunks whose gap has timed out, prune old turns.
+                now = time.time()
+                with REORDER_LOCK:
+                    for tid in list(REORDER.keys()):
+                        state = REORDER[tid]
+                        if state["pending"]:
+                            if (now - state["wait_since"]) > REORDER_GAP_TIMEOUT:
+                                _release_locked(state)
+                        elif (now - state["wait_since"]) > 60:
+                            # Finished turn, nothing pending — drop the state.
+                            REORDER.pop(tid, None)
+                continue
+            try:
+                sr, audio, turn_id = item
+            except Exception:
+                continue
+            # Turn gate: a barge-in bumped TURN_ID after this chunk was queued —
+            # discard it so a stale turn's tail can't leak into the next reply.
+            if turn_id is not None:
+                with TURN_LOCK:
+                    current = TURN_ID
+                if int(turn_id) != current:
+                    print(f"[Moonlight][PLAY-DBG] worker DROP chunk turn={turn_id} != current={current}", flush=True)
+                    continue
+            if STOP_PLAYBACK.is_set():
+                print(f"[Moonlight][PLAY-DBG] worker DROP chunk turn={turn_id} STOP_PLAYBACK set", flush=True)
+                continue
+            if audio.dtype != np.float32:
+                audio = audio.astype(np.float32)
+                if audio.max() > 1.0:
+                    audio = audio / 32767.0
+            # blocking=True: wait until this chunk fully finishes before the
+            # next one starts — this is what prevents the cut.
+            dur = len(audio) / float(sr)
+            t_play = time.time()
+            sd.play(audio, sr, blocking=True)
+            # wall≈dur proves the chunk played to completion (no cut).
+            print(f"[Moonlight][PLAY] chunk turn={turn_id} dur={dur:.2f}s wall={time.time()-t_play:.2f}s qleft={PLAY_QUEUE.qsize()}", flush=True)
+        except Exception as e:
+            # Never let the worker die — log and keep consuming the queue.
+            import traceback
+            print(f"[Moonlight] Playback worker error (continuing): {e}\n{traceback.format_exc()}", flush=True)
+
+
+def _play_audio(sr, audio, turn_id=None, seq=None):
+    """Enqueue audio for sequential, in-order playback (non-blocking).
+
+    Returns True once accepted. Actual playback happens in the worker thread.
+    seq (sentence index within the turn) drives the reorder buffer so parallel
+    synthesis can't play sentences out of order. seq=None plays immediately
+    (backward compat for callers that don't track ordering).
+    """
+    try:
         if STOP_PLAYBACK.is_set():
+            print(f"[Moonlight][PLAY-DBG] _play_audio REJECT turn={turn_id} seq={seq} STOP_PLAYBACK set", flush=True)
             return False
-        if audio.dtype != np.float32:
-            audio = audio.astype(np.float32)
-            if audio.max() > 1.0:
-                audio = audio / 32767.0
-        sd.play(audio, sr, blocking=False)
-        time.sleep(0.1)
+        # Predictive playback-end tracking: extend PLAYING_UNTIL by this chunk's
+        # duration so /playing stays true until the whole queued reply finishes
+        # (the voice loop gates the mic on this — prevents her hearing herself).
+        global PLAYING_UNTIL
+        with PLAYING_LOCK:
+            base = max(PLAYING_UNTIL, time.time())
+            PLAYING_UNTIL = base + len(audio) / float(sr) + 0.15  # +150ms safety
+
+        if seq is None or turn_id is None:
+            PLAY_QUEUE.put((sr, audio, turn_id))
+            return True
+
+        with REORDER_LOCK:
+            state = REORDER.get(turn_id)
+            if state is None:
+                state = {"turn_id": turn_id, "next": 0, "pending": {},
+                         "wait_since": time.time()}
+                REORDER[turn_id] = state
+            if seq == state["next"]:
+                PLAY_QUEUE.put((sr, audio, turn_id))
+                state["next"] += 1
+                state["wait_since"] = time.time()
+                _release_locked(state)  # flush any consecutive pending chunks
+            elif seq > state["next"]:
+                state["pending"][seq] = (sr, audio)
+                _release_locked(state)  # may skip a timed-out gap
+            else:
+                print(f"[Moonlight][PLAY-DBG] _play_audio DROP late/dup turn={turn_id} seq={seq} next={state['next']}", flush=True)
         return True
     except Exception as e:
         print(f"[Moonlight] Speaker playback failed: {e}", flush=True)
@@ -350,15 +677,32 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 pass
             self._send_json(200, {
                 "status": "ok",
-                "voices_loaded": list(VOICES.keys()),
+                "voices_loaded": _loaded_voices(),
                 "vram_mb": vram_mb,
                 "port": PORT,
             })
+        elif path == "/playing":
+            # Real playback state (2026-08-16): the voice pipeline polls this to
+            # know when she has actually FINISHED speaking, so it can keep the
+            # mic gated until then (prevents her hearing her own voice).
+            with PLAYING_LOCK:
+                remaining = PLAYING_UNTIL - time.time()
+            self._send_json(200, {
+                "playing": remaining > 0,
+                "remaining_s": round(max(0.0, remaining), 3),
+            })
+        elif path == "/turn":
+            # Current turn id (2026-08-16): streaming voice-loop threads poll
+            # this after a barge-in to notice their turn was invalidated and
+            # stop generating/sending further sentences immediately.
+            with TURN_LOCK:
+                current = TURN_ID
+            self._send_json(200, {"turn_id": current})
         elif path == "/config":
             self._send_json(200, {
                 "streaming_mode": CONFIG.get("streaming_mode", True),
                 "is_half": CONFIG.get("is_half", True),
-                "voices_loaded": list(VOICES.keys()),
+                "voices_loaded": _loaded_voices(),
             })
         elif path == "/voices":
             info = {}
@@ -368,7 +712,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                     vdir = os.path.join(MOONLIGHT_DIR, "mi_tts")
                 cfg_path = os.path.join(vdir, "config.yaml")
                 info[v] = {
-                    "loaded": v in VOICES,
+                    "loaded": v in VOICES and _voice_alive(VOICES[v]),
                     "config": cfg_path,
                     "ref_audio": os.path.join(vdir, "ref_audio", "ref.wav"),
                     "weights": os.listdir(os.path.join(vdir, "weights")) if os.path.isdir(os.path.join(vdir, "weights")) else [],
@@ -413,16 +757,98 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"status": "error", "state": "ready", "error": err})
                 return
             self._send_json(200, {"status": "ok", "state": "ready", "voice": "qiqi",
-                                  "loaded": list(VOICES.keys())})
+                                  "loaded": _loaded_voices()})
         elif path == "/admin/abort":
             # Barge-in: stop current playback immediately (spec §15).
             STOP_PLAYBACK.set()
+            _drain_play_queue()  # drop queued-but-unplayed chunks
             try:
                 import sounddevice as sd
                 sd.stop()
             except Exception:
                 pass
             self._send_json(200, {"status": "ok", "aborted": True})
+        elif path == "/admin/vram":
+            # HOLO-DECK H1: VRAM audit endpoint. Per-process + torch-allocated
+            # breakdown, is_half proof, LRU order (for the hub's watchdog).
+            import subprocess
+            gpu_used = gpu_total = gpu_free = 0
+            tts_pid_mb = 0
+            try:
+                out = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=memory.used,memory.total,memory.free",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=5)
+                gpu_used, gpu_total, gpu_free = [int(x) for x in out.stdout.strip().split(",")]
+                out2 = subprocess.run(
+                    ["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=5)
+                for line in out2.stdout.strip().splitlines():
+                    parts = [x.strip() for x in line.split(",")]
+                    if len(parts) == 2 and parts[0] == str(os.getpid()):
+                        tts_pid_mb = int(parts[1])
+            except Exception:
+                pass
+            torch_alloc = 0
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch_alloc = int(torch.cuda.memory_allocated() / (1024 * 1024))
+            except Exception:
+                pass
+            self._send_json(200, {
+                "status": "ok",
+                "is_half": CONFIG.get("is_half", True),
+                "voices_loaded": _loaded_voices(),
+                "voice_lru": list(VOICE_LRU),
+                "tts_process_mb": tts_pid_mb,
+                "torch_allocated_mb": torch_alloc,
+                "gpu_used_mb": gpu_used,
+                "gpu_total_mb": gpu_total,
+                "gpu_free_mb": gpu_free,
+            })
+        elif path == "/admin/evict_lru":
+            # HOLO-DECK H1 watchdog hook: unload the LEAST-recently-used voice
+            # to free VRAM. Never evicts the active (most-recent) voice and
+            # never drops below one resident voice. Returns the evicted voice.
+            qs = urlparse(self.path).query
+            keep = None
+            if qs:
+                import urllib.parse as _up
+                k = _up.parse_qs(qs).get("keep")
+                if k:
+                    keep = k[0].lower()
+            candidates = [v for v in VOICE_LRU if v in VOICES and v != keep]
+            if not candidates:
+                candidates = [v for v in VOICES if v != keep]
+            if len(candidates) <= 0 or len(VOICES) <= 1:
+                self._send_json(200, {"status": "ok", "evicted": None,
+                                      "reason": "only one voice resident",
+                                      "loaded": _loaded_voices()})
+                return
+            victim = candidates[0]  # front of LRU = least recently used
+            try:
+                eng = VOICES.pop(victim)
+                VOICE_LOCKS.pop(victim, None)
+                if victim in VOICE_LRU:
+                    VOICE_LRU.remove(victim)
+                if hasattr(eng, "free_models"):
+                    try:
+                        eng.free_models()
+                    except Exception:
+                        pass
+                del eng
+                import gc
+                gc.collect()
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                print(f"[Moonlight] WATCHDOG evicted '{victim}' (keep={keep}) to free VRAM", flush=True)
+                self._send_json(200, {"status": "ok", "evicted": victim,
+                                      "loaded": _loaded_voices()})
+            except Exception as e:
+                self._send_json(500, {"status": "error", "error": str(e)})
         elif path == "/admin/switch_voice":
             # GET variant for the RemoteEngineAdapter (uses GET everywhere).
             voice = "qiqi"
@@ -437,7 +863,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"status": "error", "error": err})
                 return
             self._send_json(200, {"status": "ok", "voice": voice,
-                                  "loaded": list(VOICES.keys())})
+                                  "loaded": _loaded_voices()})
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -470,12 +896,42 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         elif path == "/stop":
             # Barge-in (spec §15): halt current TTS playback immediately.
             STOP_PLAYBACK.set()
+            global PLAYING_UNTIL, TURN_ID
+            _drain_play_queue()  # drop queued-but-unplayed chunks first
+            with PLAYING_LOCK:
+                PLAYING_UNTIL = 0.0  # audio halted → nothing playing anymore
+            # Invalidate the current turn (2026-08-16): the interrupted turn's
+            # streaming threads may still be mid-synthesis with leftover sentences
+            # (e.g. a trailing "Hahaha!"). Bumping TURN_ID makes their in-flight
+            # /say calls hit the stale-turn gate and get DISCARDED, so tail audio
+            # can't leak into whatever the user says next. This is the fix for the
+            # "she laughs right after I cut her off" bug.
+            with TURN_LOCK:
+                TURN_ID += 1
             try:
                 import sounddevice as sd
                 sd.stop()
             except Exception:
                 pass
             self._send_json(200, {"status": "ok", "stopped": True})
+        elif path == "/begin_turn":
+            # Turn gating: flush any queued audio from a previous turn and bump
+            # the turn id. Stale /say calls (old turn id) are then discarded,
+            # so a barged-in turn's tail words can't leak into the next reply.
+            # (TURN_ID global already declared in the /stop branch above.)
+            _drain_play_queue()  # drop queued-but-unplayed chunks from old turn
+            try:
+                import sounddevice as sd
+                sd.stop()  # flush the output buffer
+            except Exception:
+                pass
+            with PLAYING_LOCK:
+                PLAYING_UNTIL = 0.0  # flushed → previous audio no longer playing
+            STOP_PLAYBACK.clear()
+            with TURN_LOCK:
+                TURN_ID += 1
+                new_id = TURN_ID
+            self._send_json(200, {"status": "ok", "turn_id": new_id})
         elif path == "/evict":
             # Resource manager (spec §16): unload ALL voices, free VRAM.
             evicted = []
@@ -503,41 +959,27 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             STOP_PLAYBACK.clear()
             self._send_json(200, {"status": "ok", "resumed": True})
         elif path == "/admin/switch_voice":
-            # Dual-persona hot-swap (POST variant): unload ALL voices,
-            # empty_cache, load the requested voice. One server, N voices.
+            # Dual-persona hot-swap (POST variant).
+            # T3: NON-EVICTING — both qiqi+mi stay resident. Switching is just
+            # selecting the already-loaded engine (dict lookup, <50ms). We no
+            # longer unload-all-then-reload; _engine_for returns instantly for a
+            # resident voice and only loads on demand for a missing one.
             voice = (payload.get("voice_id") or payload.get("voice") or "qiqi").lower()
             if voice not in ("qiqi", "mi", "zero_two"):
                 self._send_json(400, {"status": "error",
                                       "error": f"unknown voice {voice}; "
                                                f"supported: qiqi, mi, zero_two"})
                 return
-            for v in list(VOICES):
-                try:
-                    eng = VOICES.pop(v)
-                    VOICE_LOCKS.pop(v, None)
-                    if v in VOICE_LRU:
-                        VOICE_LRU.remove(v)
-                    if hasattr(eng, "free_models"):
-                        try:
-                            eng.free_models()
-                        except Exception:
-                            pass
-                except Exception as e:
-                    print(f"[Moonlight] switch_voice unload {v} failed: {e}", flush=True)
-            import gc
-            gc.collect()
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.synchronize()
             engine, err = _engine_for(voice)
             if err:
                 self._send_json(500, {"status": "error", "error": err})
                 return
+            # Mark this voice most-recently-used (never evicted while resident)
+            _note_voice_used(voice)
             CONFIG["admin_state"] = "ready"
             STOP_PLAYBACK.clear()
             self._send_json(200, {"status": "ok", "voice": voice,
-                                  "loaded": list(VOICES.keys())})
+                                  "loaded": _loaded_voices()})
         elif path == "/telegram":
             self._handle_telegram(payload)
         elif path == "/admin/update":
@@ -552,6 +994,26 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         return_file = payload.get("file", False)
         streaming_mode = payload.get("streaming_mode")
         is_half = payload.get("is_half")
+
+        # Turn gating: discard audio from a stale (barged-in) turn so its tail
+        # words can't leak into the next reply. Callers without a turn_id are
+        # unaffected (backward compatible).
+        caller_turn = payload.get("turn_id")
+        # Sentence index within the turn — drives the reorder buffer so parallel
+        # synthesis plays in order. None → play immediately (no ordering).
+        caller_seq = payload.get("seq")
+        if caller_seq is not None:
+            try:
+                caller_seq = int(caller_seq)
+            except Exception:
+                caller_seq = None
+        if caller_turn is not None:
+            with TURN_LOCK:
+                current = TURN_ID
+            if int(caller_turn) != current:
+                self._send_json(200, {"status": "discarded", "reason": "stale_turn",
+                                      "turn_id": caller_turn, "current_turn": current})
+                return
 
         if not text:
             self._send_json(400, {"error": "text required"})
@@ -581,17 +1043,12 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             free_vram = 9999
 
         other_voice = "mi" if voice == "qiqi" else "qiqi"
-        # Evict other voices ONLY if we'd exceed MAX_LOADED_VOICES or VRAM budget.
-        # FP16 allows both qiqi+mi resident (~1.5GB each). _ensure_headroom already
-        # handles the LRU eviction via _engine_for, so only evict here if the
-        # explicit VRAM check fails.
+        # T3: both qiqi+mi are resident (FP16, ~4.4GB total with ASR). Evict
+        # ONLY when the slot count is exceeded — never on a free-VRAM heuristic,
+        # which wrongly evicted a resident voice whenever another process
+        # (e.g. MiniCPM5 fallback) temporarily used VRAM.
         if voice not in VOICES:
-            import torch as _torch2
-            try:
-                free_mb = _torch2.cuda.mem_get_info()[0] / (1024 * 1024) if _torch2.cuda.is_available() else 99999
-            except Exception:
-                free_mb = 99999
-            if len(VOICES) >= MAX_LOADED_VOICES or free_mb < 2200:
+            if len(VOICES) >= MAX_LOADED_VOICES:
                 for other in list(VOICES):
                     if other != voice:
                         try:
@@ -603,7 +1060,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                                 eng.free_models()
                             import torch
                             torch.cuda.empty_cache()
-                            print(f"[Moonlight] Unloaded '{other}' to load '{voice}' (free {free_mb:.0f}MB, loaded={len(VOICES)})", flush=True)
+                            print(f"[Moonlight] Unloaded '{other}' to load '{voice}' (slots full, loaded={len(VOICES)})", flush=True)
                         except Exception:
                             pass
 
@@ -611,15 +1068,27 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         stream_mode = _as_bool(payload.get("streaming_mode"), CONFIG.get("streaming_mode", False)) if stream_on is None else stream_on
         try:
             t0 = time.time()
-            sr, audio = _generate_audio(engine, text, streaming=stream_mode)
+            cached = _cache_get(text, voice)
+            if cached is not None:
+                sr, audio = cached
+                cache_hit = True
+            else:
+                sr, audio = _generate_audio(engine, text, streaming=stream_mode)
+                cache_hit = False
+                _cache_put(text, voice, sr, audio)
             t1 = time.time()
             played = False
             if play:
-                played = _play_audio(sr, audio)
+                # turn_id tags the chunk so the playback worker can discard it
+                # if a barge-in bumps the turn before it reaches the speakers.
+                # seq (sentence index) drives the reorder buffer so parallel
+                # synthesis plays sentences in the right order.
+                played = _play_audio(sr, audio, turn_id=caller_turn, seq=caller_seq)
             resp = {
                 "status": "ok",
                 "voice": voice,
                 "synth_time_s": round(t1 - t0, 2),
+                "cache_hit": cache_hit,
                 "sample_rate": sr,
                 "played": played,
                 "samples": len(audio),
@@ -762,9 +1231,91 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             self._send_json(code, resp)
 
 
+def _keep_warm_loop():
+    """Keep GPU clocks boosted between TTS calls.
+
+    Laptop RTX 3050 has persistence_mode=Disabled (needs sudo), so the GPU
+    drops to 210MHz idle between calls and takes ~1-2s to ramp back to
+    1965MHz. That ramp is the bimodal VITS-decode latency (0.05s vs 3.0s).
+    A periodic CUDA matmul with a real duty cycle keeps the SMs active so
+    clocks stay boosted. ~25% duty (0.1s work / 0.4s cycle) holds ~1800MHz
+    while leaving 75% of the GPU free for actual synthesis.
+    """
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return
+        dev = torch.device("cuda")
+        # Modest persistent tensors — enough work to hold clocks, tiny VRAM
+        a = torch.randn(1024, 1024, device=dev, dtype=torch.float16)
+        b = torch.randn(1024, 1024, device=dev, dtype=torch.float16)
+        print("[Moonlight] Keep-warm thread started (GPU clock hold, 25% duty, idle-aware)", flush=True)
+        while True:
+            # Pause while a real synthesis is running — never compete for SMs
+            with SYNTH_BUSY_LOCK:
+                busy = SYNTH_BUSY > 0
+            if busy:
+                time.sleep(0.2)
+                continue
+            try:
+                t_end = time.time() + 0.10  # 100ms of work
+                while time.time() < t_end:
+                    _ = a @ b
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+            time.sleep(0.30)  # 300ms rest -> ~25% duty cycle
+    except Exception as e:
+        print(f"[Moonlight] Keep-warm failed to start: {e}", flush=True)
+
+
+def _startup_preload():
+    """Preload BOTH voices (qiqi + mi) at boot with one warmup synth each.
+
+    T3 spec: both voices resident, never unloaded between turns.
+    FP16 budget: qiqi ~1.4GB + mi ~1.3GB + ASR ~1.5GB ≈ 4.2GB < 5GB.
+    Warmup synth compiles CUDA kernels + cuDNN heuristics so the first real
+    turn is fast (no cold-load penalty). Runs in a background thread so the
+    HTTP server comes up immediately.
+    """
+    for voice in ("qiqi", "mi"):
+        try:
+            t0 = time.time()
+            engine, err = _engine_for(voice)
+            if err:
+                print(f"[Moonlight] Startup preload '{voice}' failed: {err}", flush=True)
+                continue
+            # One dummy warmup synth (compiles kernels, warms cuDNN heuristic cache)
+            try:
+                _generate_audio(engine, "Warmup.", streaming=False)
+            except Exception as e:
+                print(f"[Moonlight] Warmup synth '{voice}' failed (non-fatal): {e}", flush=True)
+            print(f"[Moonlight] Startup preload '{voice}' ready in {time.time()-t0:.1f}s", flush=True)
+        except Exception as e:
+            print(f"[Moonlight] Startup preload '{voice}' error: {e}", flush=True)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            used = torch.cuda.memory_allocated() / (1024*1024)
+            print(f"[Moonlight] Both voices resident. Torch VRAM allocated: {used:.0f}MB", flush=True)
+    except Exception:
+        pass
+
+
 def run_server(port=PORT):
-    server = HTTPServer(("0.0.0.0", port), MoonlightHandler)
+    # Start keep-warm BEFORE loading voices so clocks are boosted during load too
+    kw = threading.Thread(target=_keep_warm_loop, daemon=True, name="gpu-keep-warm")
+    kw.start()
+    # Sequential playback worker (fixes TTS speech cutting): one consumer plays
+    # queued chunks in order with blocking=True so parallel /say can't overlap.
+    pw = threading.Thread(target=_playback_worker, daemon=True, name="playback-worker")
+    pw.start()
+    server = ThreadingHTTPServer(("0.0.0.0", port), MoonlightHandler)
+    server.daemon_threads = True
     print(f"[Moonlight] Server listening on http://0.0.0.0:{port}", flush=True)
+    # Preload both voices in background (server stays responsive during load)
+    pl = threading.Thread(target=_startup_preload, daemon=True, name="startup-preload")
+    pl.start()
     server.serve_forever()
 
 

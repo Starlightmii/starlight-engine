@@ -1,0 +1,6 @@
+[Unit]
+Description=Moonlight TTS guardian — restart engine if :9880 goes down
+
+[Service]
+Type=oneshot
+ExecStart=/home/starlight/.local/bin/moonlight-guardian.sh

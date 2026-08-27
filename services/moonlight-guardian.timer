@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Moonlight TTS guardian every minute
+
+[Timer]
+OnCalendar=*:0/1
+Persistent=true
+Unit=moonlight-guardian.service
+
+[Install]
+WantedBy=timers.target

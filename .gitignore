@@ -40,3 +40,16 @@ engines/tts/mi_tts
 *.gguf
 # Node
 node_modules/
+
+# ── Storage policy (2026-08-27) ──────────────────────────────
+# data/ = runtime data + caches. Regenerable — never commit contents.
+data/audio_cache/
+data/cache/*
+!data/cache/.gitkeep
+data/logs/*
+!data/logs/.gitkeep
+# Models live OUTSIDE the repo (see MANIFEST.md):
+#   TTS voices  → ~/.hermes/moonlight-tts/ (symlinked into engines/tts/)
+#   Voice data  → ~/.hermes/moonlight-voice/data/ (symlinked into engines/voice/data)
+#   ASR .nemo   → ~/.cache/huggingface/hub/
+#   LLM GGUF    → /opt/starlight-venvs/models/

@@ -1,0 +1,10 @@
+[Unit]
+Description=Starlight ASR nightly restart (clears swap bloat before it grows)
+After=starlight-asr.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --user restart starlight-asr.service
+
+[Install]
+WantedBy=default.target

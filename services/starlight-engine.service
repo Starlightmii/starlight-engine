@@ -1,16 +1,20 @@
 [Unit]
-Description=Starlight Engine — unified AI voice runtime
-After=network.target pipewire.service wireplumber.service
-Wants=pipewire.service
+Description=Starlight Engine Core Orchestrator (:8771)
+After=network.target moonlight-tts.service starlight-asr.service starlight-llm.service omniroute.service
 
 [Service]
 Type=simple
-ExecStart=/home/starlight/Projects/starlight/.venv/bin/python /home/starlight/Projects/starlight/main.py
+ExecStart=/home/starlight/Projects/starlight/engines/core/run_engine.sh
 WorkingDirectory=/home/starlight/Projects/starlight
 Restart=always
 RestartSec=3
-WatchdogSec=30
-Environment=PYTHONUNBUFFERED=1
+Environment=ENGINE_PORT=8771
+Environment=LLM_ROUTER_URL=http://127.0.0.1:20128/v1
+Environment=LOCAL_LLM_URL=http://127.0.0.1:8081/v1
+Environment=ASR_URL=ws://127.0.0.1:8765/ws
+Environment=ASR_HTTP=http://127.0.0.1:8766
+Environment=TTS_QUALITY_URL=http://127.0.0.1:9880
+Environment=TTS_FAST_URL=http://127.0.0.1:9881
 
 [Install]
 WantedBy=default.target

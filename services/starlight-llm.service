@@ -1,0 +1,45 @@
+[Unit]
+Description=Qwen3.5-0.8B LLM Server (llama.cpp-cuda :8081, offline fallback)
+After=network.target
+
+[Service]
+Type=simple
+# OFFLINE FALLBACK ONLY (2026-08-17): cloud "Fastest" via OmniRouter is primary
+# (mode=omni, zero VRAM, ~0.8s). This local server starts on demand when cloud
+# fails, and is idle-stopped by the voice-loop watchdog to free VRAM.
+#
+# Model: Qwen3.5-0.8B-Q4_K_M (~528MB file, 794 MiB VRAM at -ngl 99). Small
+# enough to full-offload alongside ASR + both TTS voices without eviction.
+# Canonical copy on ext4: /opt/starlight-venvs/models/ (2026-08-25) —
+# survives Data Storage unmounts; original kept on Data Storage as backup.
+#
+# Flags per user spec, adapted to llama.cpp build 10433:
+#   --no-cb removed (not a valid flag; context-shift is the modern equivalent)
+#   --cache-prompt is default-on but kept explicit.
+# --parallel 1 REQUIRED: multiple slots split the KV cache and tank tok/s.
+ExecStart=/usr/bin/llama-server \
+  -m "/opt/starlight-venvs/models/Qwen3.5-0.8B-Q4_K_M.gguf" \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --alias moonlight-qwen35-0.8b \
+  -ngl 99 \
+  -c 32768 \
+  -b 64 \
+  -ub 32 \
+  -fa on \
+  -ctk q4_0 \
+  -ctv q4_0 \
+  -kvo \
+  --repack \
+  -np 1 \
+  --cache-prompt \
+  --reasoning off \
+  --warmup \
+  -t 6 \
+  -tb 6
+WorkingDirectory=/home/starlight
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

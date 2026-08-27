@@ -1,0 +1,13 @@
+[Unit]
+Description=Kokoro Fast TTS Wrapper (:9881, CPU)
+After=network.target moonlight-tts.service
+
+[Service]
+Type=simple
+ExecStart=/home/starlight/Projects/starlight/engines/tts/run_kokoro.sh
+WorkingDirectory=/home/starlight/Projects/starlight
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
