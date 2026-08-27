@@ -43,6 +43,21 @@ CATALOG = (
     ("Mintaka",    5.533,  -0.30,  2.23),
 )
 
+# Asterisms: pairs of star names to connect with faint lines.
+# Only draws when BOTH stars are above the horizon.
+ASTERISMS = (
+    # The Summer Triangle — dominant in the northern summer sky
+    ("Vega", "Deneb"),
+    ("Deneb", "Altair"),
+    ("Altair", "Vega"),
+    # Orion's Belt
+    ("Alnitak", "Alnilam"),
+    ("Alnilam", "Mintaka"),
+    # The Great Square of Pegasus (partial — Fomalhaut anchors the south)
+    # Orion's shoulders to belt
+    ("Betelgeuse", "Bellatrix"),
+)
+
 
 def _gmst_hours(dt_utc):
     """Greenwich mean sidereal time in hours for a UTC datetime."""
@@ -84,3 +99,36 @@ def visible_stars(now=None, min_alt_deg=2.0):
         out.append((name, az, alt, mag))
     out.sort(key=lambda s: s[3])
     return out
+
+
+def asterism_segments(now=None, min_alt_deg=2.0):
+    """Return [(az1, alt1, az2, alt2)] for asterism lines with BOTH stars up.
+
+    Uses the same horizon math as visible_stars so the lines land exactly
+    on the plotted star positions.
+    """
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    lst_hours = (_gmst_hours(now) + LON_DEG / 15.0) % 24.0
+    pos = {}
+    for name, ra_h, dec_deg, mag in CATALOG:
+        dec = math.radians(dec_deg)
+        H = math.radians((lst_hours - ra_h) * 15.0)
+        e = -math.cos(dec) * math.sin(H)
+        n = math.sin(dec) * math.cos(LAT) - math.cos(dec) * math.sin(LAT) * math.cos(H)
+        u = math.sin(dec) * math.sin(LAT) + math.cos(dec) * math.cos(LAT) * math.cos(H)
+        alt = math.degrees(math.asin(max(-1.0, min(1.0, u))))
+        az = math.degrees(math.atan2(e, n)) % 360.0
+        pos[name] = (az, alt)
+    segs = []
+    for a, b in ASTERISMS:
+        if a not in pos or b not in pos:
+            continue
+        az1, alt1 = pos[a]
+        az2, alt2 = pos[b]
+        if alt1 < min_alt_deg or alt2 < min_alt_deg:
+            continue
+        # skip lines that would wrap across the az=0/360 seam
+        if abs(az1 - az2) > 180.0:
+            continue
+        segs.append((az1, alt1, az2, alt2))
+    return segs

@@ -218,12 +218,28 @@ class Moon:
         # onto the sky around the moon (az -> x, alt -> y). Stars never
         # fall on the disc or halo — the moon owns her sky. A few faint
         # noise stars fill the gaps so the sky isn't empty.
-        from .stars import visible_stars
+        from .stars import visible_stars, asterism_segments
         clear_r = R * 1.28
+
+        def _proj(az, alt):
+            return (az / 360.0) * dw, dh * (1.0 - alt / 90.0) * 0.92
+
+        # asterism lines first (under the stars): faint connective tissue
+        for az1, alt1, az2, alt2 in asterism_segments():
+            x1, y1 = _proj(az1, alt1)
+            x2, y2 = _proj(az2, alt2)
+            dist = math.hypot(x2 - x1, (y2 - y1) * ASPECT)
+            steps = max(2, int(dist / 3.0))
+            for k in range(1, steps):
+                f = k / steps
+                lx = x1 + (x2 - x1) * f
+                ly = y1 + (y2 - y1) * f
+                if math.hypot(lx - cx, (ly - cy) * ASPECT) < clear_r:
+                    continue                      # lines never cross her sky
+                buf.put(int(lx), int(ly), 1)
+
         for name, az, alt, mag in visible_stars():
-            # az 0..360 -> x across the sky; alt 0..90 -> y (up)
-            sx = (az / 360.0) * dw
-            sy = dh * (1.0 - alt / 90.0) * 0.92
+            sx, sy = _proj(az, alt)
             if math.hypot(sx - cx, (sy - cy) * ASPECT) < clear_r:
                 continue                          # keep the moon's sky clear
             tw = NOISE.noise2(az * 0.13, t * 0.4 * persona_speed)
