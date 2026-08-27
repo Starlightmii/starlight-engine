@@ -96,8 +96,11 @@ class Moon:
         dw = buf.cols * 2
         dh = buf.rows * 4
         cx, cy = dw / 2.0, dh / 2.0
-        # radius in dot units, aspect-corrected so the disc is round
-        R = min(dw * 0.5, dh * ASPECT * 0.5) * 0.72
+        # radius in dot units, aspect-corrected so the disc is round.
+        # Scaled by the Moon's REAL apparent size (distance from Earth):
+        # perigee she swells, apogee she shrinks. size_scale ~0.86..1.14.
+        from .moonpos import size_scale
+        R = min(dw * 0.5, dh * ASPECT * 0.5) * 0.72 * size_scale()
 
         # ── breathing: a living thing at rest ──
         breathe = 1.0 + 0.018 * math.sin(t * 0.9)
@@ -171,6 +174,16 @@ class Moon:
                 if sign * nx < term_x:
                     if d > rr * 0.965:            # dark limb edge still shows
                         buf.put(dx, dy, 1)
+                        continue
+                    # ── earthshine: the dark side faintly glows with light
+                    # reflected from Earth. Strongest at crescent (Earth is
+                    # nearly full as seen from the Moon), gone near full. ──
+                    es = (1.0 - phase) * 0.9      # 0 at full, ~0.9 at new
+                    if es > 0.12:
+                        n = NOISE.fbm(nx * 0.09, ny * 0.09, t * 0.05, octaves=2)
+                        eb = es * (0.55 + 0.45 * n) * birth
+                        if eb > 0.30:
+                            buf.put(dx, dy, 1)
                     continue
                 # ── lit surface: maria mottling + center glow ──
                 n = NOISE.fbm(nx * 0.09, ny * 0.09, t * 0.05, octaves=2)

@@ -34,12 +34,12 @@
     "warmup_steps": 0,
 
     "attn_implementation": "sdpa",
-    "max_sample_tokens": 2000,
+    "max_sample_tokens": 800,
     "min_sample_tokens": 50,
-    "max_batch_size": 8,
+    "max_batch_size": 2,
 
-    "batch_tokens": 2048,
-    "gradient_accumulation_steps": 4,
+    "batch_tokens": 800,
+    "gradient_accumulation_steps": 8,
     "num_workers": 1,
 
     "mixed_precision": "bf16",
