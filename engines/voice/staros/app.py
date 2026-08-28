@@ -28,7 +28,7 @@ from ..cockpit.state import AppState, Persona, State
 from ..moon.app import Win, circadian_rgb, moon_extinction_rgb, PERSONA_RGB
 from ..moon.moon import DotBuffer, Moon, phase_name
 from ..tui3.data import SpectrumFeed
-from .data import Poller, UNITS
+from .data import Poller, EventFeed, UNITS
 from . import control as C
 from . import panels as P
 
@@ -45,6 +45,7 @@ class StarOS:
         self.st.set_persona(persona)
         self.moon = Moon()
         self.poller = Poller(interval=0.5)
+        self.events = EventFeed()
         self.spectrum = SpectrumFeed(bars=16)
         self.win = None
         self._prev = {}
@@ -84,6 +85,7 @@ class StarOS:
             pass
         finally:
             self.poller.stop()
+            self.events.stop()
             try:
                 self.spectrum.stop()
             except Exception:
@@ -101,6 +103,7 @@ class StarOS:
         self.win.init(self.st.persona)
         self._boot_sequence(stdscr)
         self.poller.start()
+        self.events.start()
         try:
             self.spectrum.start()
         except Exception:
@@ -126,20 +129,29 @@ class StarOS:
 
     # ── boot sequence ──────────────────────────────────────────────────
     def _boot_sequence(self, stdscr):
-        """Futuristic staggered boot lines, then hand off to the live UI."""
+        """Futuristic boot: live-probe each link, mark ✓/✗ honestly."""
+        import urllib.request
+
         persona = self.st.persona.value.lower()
-        lines = [
-            ("STARLIGHT OS", 4),
-            ("initializing control deck", 2),
-            ("linking engine core :8771", 2),
-            ("linking voice loop  :8760", 2),
-            ("loading master.yaml toggles", 2),
-            (f"persona · {persona}", 4),
-            ("ready", 3),
-        ]
+
+        def probe(url):
+            try:
+                with urllib.request.urlopen(url, timeout=1.2) as r:
+                    return r.status == 200
+            except Exception:
+                return False
+
         rows, cols = stdscr.getmaxyx()
-        cy = max(2, rows // 2 - len(lines))
-        for i, (txt, lvl) in enumerate(lines):
+        header = ("STARLIGHT OS", 4)
+        links = [
+            ("engine core :8771", "http://127.0.0.1:8771/health"),
+            ("voice loop  :8760", "http://127.0.0.1:8760/health"),
+            ("tts engine  :9880", "http://127.0.0.1:9880/voices"),
+        ]
+        total = 2 + len(links) + 2
+        cy = max(2, rows // 2 - total // 2)
+
+        def line(i, txt, lvl):
             x = max(0, (cols - len(txt)) // 2)
             attr = self.win.attrs.get(lvl, 0)
             try:
@@ -147,8 +159,20 @@ class StarOS:
                 self.win.s.refresh()
             except curses.error:
                 pass
-            time.sleep(0.16 if i < len(lines) - 1 else 0.4)
+
+        line(0, header[0], header[1])
+        line(1, "initializing control deck", 2)
         time.sleep(0.2)
+        for i, (name, url) in enumerate(links):
+            line(2 + i, f"linking {name} …", 2)
+            ok = probe(url)
+            mark = "✓" if ok else "✗"
+            line(2 + i, f"linking {name} {mark}", 4 if ok else 5)
+            time.sleep(0.1)
+        line(2 + len(links), f"persona · {persona}", 4)
+        time.sleep(0.15)
+        line(3 + len(links), "ready", 3)
+        time.sleep(0.4)
         stdscr.erase()
 
     # ── per frame ──────────────────────────────────────────────────────
@@ -265,7 +289,9 @@ class StarOS:
             P.draw_services(win, 2, top, snap,
                             sel_idx=self._sel["services"],
                             focused=(focus == "services"), t=self._field_t)
-            P.draw_gpu(win, 2, top + len(UNITS) + 2, snap, w=left_w - 2)
+            gy = top + len(UNITS) + 2
+            gn = P.draw_gpu(win, 2, gy, snap, w=left_w - 2)
+            P.draw_mic(win, 2, gy + gn + 1, snap, w=left_w - 2)
             ry = top
             n = P.draw_features(win, cols - right_w, ry, snap,
                                 sel_idx=self._sel["features"],
@@ -275,7 +301,10 @@ class StarOS:
                                  sel_idx=self._sel["providers"],
                                  focused=(focus == "providers"))
             ry += n + 1
-            P.draw_activity(win, cols - right_w, ry, snap, w=right_w - 2)
+            n = P.draw_activity(win, cols - right_w, ry, snap, w=right_w - 2)
+            ry += n + 1
+            P.draw_events(win, cols - right_w, ry, self.events,
+                          w=right_w - 2, max_rows=6, now=now)
 
         # the moon owns the center column
         mx0 = left_w + 2 if wide else 1
@@ -480,9 +509,18 @@ class StarOS:
         arg = parts[1].strip() if len(parts) > 1 else ""
         try:
             if cmd == "help":
-                self._notify("/toggle /llm /tts /start /stop /restart /turn /persona /quit", 4)
+                self._notify("/say /status /toggle /llm /tts /start /stop /restart /turn /persona /quit", 4)
             elif cmd == "quit":
                 raise SystemExit
+            elif cmd == "say":
+                if not arg:
+                    self._notify("usage: /say <text>")
+                    return
+                self._notify("… synthesizing", 1.0)
+                ok, msg = C.say(arg)
+                self._notify(("✓ " if ok else "✗ ") + msg)
+            elif cmd == "status":
+                self._notify(C.status_report(), 4)
             elif cmd == "toggle":
                 if not arg:
                     self._notify("usage: /toggle <key>")

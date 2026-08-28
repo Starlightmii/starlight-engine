@@ -15,6 +15,7 @@ import subprocess
 import urllib.request
 
 ENGINE = "http://127.0.0.1:8771"
+VOICE = "http://127.0.0.1:8760"
 PERSONA_FILE = os.path.expanduser("~/.hermes/starlight/moon_persona")
 
 # toggles the OS exposes, with human labels + description
@@ -102,3 +103,59 @@ def load_persona(default="moonlight"):
             return f.read().strip() or default
     except Exception:
         return default
+
+
+TTS = "http://127.0.0.1:9880"
+
+
+def say(text, voice=None):
+    """Speak text through Moonlight TTS (:9880 /synthesize -> paplay).
+
+    Returns (ok, msg). voice defaults to the active persona's voice.
+    """
+    voice = voice or load_persona()
+    # persona name -> tts voice id
+    vmap = {"moonlight": "qiqi", "zero_two": "zero_two"}
+    vid = vmap.get(voice, voice)
+    wav = "/tmp/staros_say.wav"
+    payload = json.dumps({"text": text, "voice": vid, "format": "wav"})
+    try:
+        r = subprocess.run(
+            ["curl", "-sf", "-X", "POST", f"{TTS}/synthesize",
+             "-H", "Content-Type: application/json",
+             "-d", payload, "-o", wav, "--max-time", "45"],
+            capture_output=True, text=True, timeout=50)
+        if r.returncode != 0 or not os.path.exists(wav) \
+                or os.path.getsize(wav) < 1000:
+            err = ""
+            try:
+                err = json.load(open(wav)).get("error", "")[:60]
+            except Exception:
+                err = (r.stderr or "synthesize failed")[:60]
+            return False, err or "synthesize failed"
+        subprocess.Popen(["paplay", wav],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True, f"{vid} speaking"
+    except Exception as e:
+        return False, str(e)[:60]
+
+
+def status_report():
+    """One-line truth of the whole stack. Returns a string."""
+    def up(url):
+        try:
+            with urllib.request.urlopen(url, timeout=1.0) as r:
+                return r.status == 200
+        except Exception:
+            return False
+    checks = [
+        ("engine", up(f"{ENGINE}/health")),
+        ("voice", up(f"{VOICE}/health")),
+        ("tts", up(f"{TTS}/voices")),
+    ]
+    on = [name for name, ok in checks if ok]
+    off = [name for name, ok in checks if not ok]
+    s = "up: " + (" ".join(on) if on else "none")
+    if off:
+        s += " · down: " + " ".join(off)
+    return s

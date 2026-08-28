@@ -220,3 +220,63 @@ def draw_activity(win, x, y, snap, w=26, max_rows=5):
         _text(win, x, row, "· quiet", 1)
         row += 1
     return row - y
+
+
+# ── MIC (left, under GPU) ────────────────────────────────────────────
+
+
+def draw_mic(win, x, y, snap, w=22):
+    """Live mic energy sparkline from the voice loop's VAD RMS."""
+    _label(win, x, y, "MIC")
+    hist = snap.get("rms_hist") or []
+    row = y + 1
+    if hist:
+        # normalize: voice RMS is usually 0..~0.3 when speaking
+        vals = [min(1.0, v / 0.25) for v in hist]
+        _spark(win, x, row, w, vals, 0.0, 1.0, level=3)
+        peak = max(vals[-8:]) if len(vals) >= 8 else (max(vals) if vals else 0)
+        word = "voice" if peak > 0.35 else ("hum" if peak > 0.08 else "quiet")
+        _text(win, x, row + 1, word, 3 if word == "voice" else 1)
+        row += 2
+    else:
+        _text(win, x, row, "· no signal", 1)
+        row += 1
+    return row - y
+
+
+# ── EVENTS (live SSE feed) ───────────────────────────────────────────
+
+# glyph + level per event type
+_EV_STYLE = {
+    "WakeDetected":    ("◉", 4),
+    "SpeakerVerified": ("✓", 3),
+    "ASRCompleted":    ("“", 3),
+    "LLMStarted":      ("…", 2),
+    "TTSStarted":      ("♪", 4),
+    "TTSFinished":     ("·", 1),
+    "TurnComplete":    ("⏎", 3),
+    "UserInterrupted": ("✂", 5),
+    "ToggleChanged":   ("⇄", 2),
+    "VramWatchdog":    ("⚠", 5),
+}
+
+
+def draw_events(win, x, y, feed, w=26, max_rows=6, now=None):
+    """Live event feed from the engine's SSE stream. Returns rows drawn."""
+    _label(win, x, y, "EVENTS")
+    row = y + 1
+    evs = feed.recent(max_rows) if feed else []
+    if not evs:
+        state = "· linking…" if (feed and not feed.connected) else "· quiet"
+        _text(win, x, row, state, 1)
+        return 2
+    for ts, etype, detail in evs:
+        glyph, lvl = _EV_STYLE.get(etype, ("·", 2))
+        _text(win, x, row, glyph, lvl)
+        name = etype.replace("Detected", "").replace("Completed", "") \
+                    .replace("Started", "▸").replace("Finished", "▪")
+        _text(win, x + 2, row, name, lvl, maxw=13)
+        if detail:
+            _text(win, x + 16, row, detail, 2, maxw=max(0, w - 16))
+        row += 1
+    return row - y

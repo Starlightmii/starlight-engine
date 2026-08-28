@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from collections import deque
 
 ENGINE = "http://127.0.0.1:8771"
 VOICE = "http://127.0.0.1:8760"
@@ -155,3 +156,100 @@ class Poller:
     def get(self):
         with self._lock:
             return self.snapshot
+
+
+class EventFeed:
+    """Streams live pipeline events from the engine's SSE /events endpoint.
+
+    Keeps a rolling deque of (ts, event, detail) tuples for the event
+    panel. Runs on its own daemon thread; reconnects with backoff if
+    the engine drops. Never blocks the render loop.
+    """
+
+    # events worth showing (skip high-frequency noise)
+    SHOW = {
+        "WakeDetected", "SpeakerVerified", "ASRCompleted", "LLMStarted",
+        "TTSStarted", "TTSFinished", "TurnComplete", "UserInterrupted",
+        "ToggleChanged", "VramWatchdog",
+    }
+
+    def __init__(self, maxlen=40):
+        self.events = deque(maxlen=maxlen)
+        self._stop = threading.Event()
+        self._thread = None
+        self.connected = False
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _loop(self):
+        backoff = 1.0
+        while not self._stop.is_set():
+            try:
+                self._stream()
+                backoff = 1.0
+            except Exception:
+                self.connected = False
+            if self._stop.is_set():
+                break
+            self._stop.wait(backoff)
+            backoff = min(backoff * 2, 15.0)
+
+    def _stream(self):
+        req = urllib.request.Request(f"{ENGINE}/events",
+                                     headers={"Accept": "text/event-stream"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.connected = True
+            frame = []
+            while not self._stop.is_set():
+                line = r.readline()
+                if not line:
+                    break
+                line = line.decode("utf-8", "ignore").rstrip("\r\n")
+                if line == "":
+                    if frame:
+                        self._handle_frame(frame)
+                        frame = []
+                else:
+                    frame.append(line)
+
+    def _handle_frame(self, lines):
+        for line in lines:
+            if not line.startswith("data:"):
+                continue
+            try:
+                ev = json.loads(line[5:].strip())
+            except Exception:
+                continue
+            etype = ev.get("event", "")
+            if etype not in self.SHOW:
+                continue
+            detail = self._detail(etype, ev)
+            self.events.append((ev.get("ts") or time.time(), etype, detail))
+
+    @staticmethod
+    def _detail(etype, ev):
+        if etype == "ASRCompleted":
+            return (ev.get("transcript") or "")[:40]
+        if etype == "WakeDetected":
+            return ev.get("persona", "")
+        if etype == "TTSStarted":
+            return ev.get("voice", "")
+        if etype == "SpeakerVerified":
+            s = ev.get("score")
+            return f"score {s:.2f}" if isinstance(s, (int, float)) else ""
+        if etype == "ToggleChanged":
+            return f"{ev.get('key')}={ev.get('value')}"
+        if etype == "VramWatchdog":
+            return f"{ev.get('used_mb')}MB"
+        return ""
+
+    def recent(self, n=8):
+        return list(self.events)[-n:]
