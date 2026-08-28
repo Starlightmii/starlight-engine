@@ -62,6 +62,12 @@ VOICE_DEFS = {
         "ref_text": "One client, two clients, three clients.",
         "persona": "female",
     },
+    "zerotwo": {
+        "kind": "clone", "prompt": "zerotwo_voice.pt",
+        "ref_audio": "/home/starlight/.hermes/moonlight-tts/zerotwo_tts/ref_audio/ref.wav",
+        "ref_text": "Is that how you feel, darling? Because I'm the opposite.",
+        "persona": "female, young adult",
+    },
     "design": {"kind": "design", "persona": "female"},
     "auto": {"kind": "auto", "persona": ""},
 }
