@@ -75,6 +75,7 @@ class Poller:
             "engine_up": False,
             "voice_up": False,
             "status": None,        # engine /status
+            "metrics": None,       # engine /metrics (counters, uptime)
             "toggles": {},         # master.yaml toggles
             "providers": {},       # master.yaml providers
             "resources": None,     # engine /resources (gpu + engines)
@@ -116,6 +117,8 @@ class Poller:
         if tog:
             snap["toggles"] = tog.get("toggles", {}) or {}
             snap["providers"] = tog.get("providers", {}) or {}
+
+        snap["metrics"] = _get(f"{ENGINE}/metrics")
 
         res = _get(f"{ENGINE}/resources")
         if res:

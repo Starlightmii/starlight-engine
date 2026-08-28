@@ -27,6 +27,7 @@ import time
 from ..cockpit.state import AppState, Persona, State
 from ..moon.app import Win, circadian_rgb, moon_extinction_rgb, PERSONA_RGB
 from ..moon.moon import DotBuffer, Moon, phase_name
+from ..moon.weather import WeatherFeed
 from ..tui3.data import SpectrumFeed
 from .data import Poller, EventFeed, UNITS
 from . import control as C
@@ -47,6 +48,10 @@ class StarOS:
         self.poller = Poller(interval=0.5)
         self.events = EventFeed()
         self.spectrum = SpectrumFeed(bars=16)
+        self.weather = WeatherFeed()
+        # cached real-sky snapshot (pure math, refreshed every 30s)
+        self._sky = {}
+        self._sky_ts = 0.0
         self.win = None
         self._prev = {}
         self._size = None
@@ -104,6 +109,7 @@ class StarOS:
         self._boot_sequence(stdscr)
         self.poller.start()
         self.events.start()
+        self.weather.start()
         try:
             self.spectrum.start()
         except Exception:
@@ -251,6 +257,36 @@ class StarOS:
             else:
                 self._pulse = (0.3 + age * 1.3, 1.0 - age / 1.2)
 
+    # ── real sky (cached, pure math) ───────────────────────────────────
+    def _sky_snapshot(self, now):
+        """Real astronomy over Jaipur, refreshed every 30s (pure math).
+
+        Weather rides along: while it's still unknown (first fetch takes
+        a few seconds) we refresh every 5s so the line appears promptly.
+        """
+        ttl = 30.0 if (self._sky.get("weather") or {}).get("temp_c") is not None else 5.0
+        if now - self._sky_ts < ttl and self._sky:
+            return self._sky
+        try:
+            from ..moon.moonpos import moon_state, sun_state, sky_darkness
+            from ..moon.stars import visible_stars
+            from ..moon.planets import visible_planets
+            self._sky = {
+                "moon": moon_state(),
+                "sun": sun_state(),
+                "darkness": sky_darkness(),
+                "planets": visible_planets(),
+                "n_stars": len(visible_stars()),
+                "weather": {
+                    "temp_c": self.weather.temp_c,
+                    "cloud_cover": self.weather.cloud_cover,
+                },
+            }
+            self._sky_ts = now
+        except Exception:
+            pass
+        return self._sky
+
     # ── drawing ────────────────────────────────────────────────────────
     def _draw(self, snap, rows, cols, now):
         win = self.win
@@ -291,7 +327,9 @@ class StarOS:
                             focused=(focus == "services"), t=self._field_t)
             gy = top + len(UNITS) + 2
             gn = P.draw_gpu(win, 2, gy, snap, w=left_w - 2)
-            P.draw_mic(win, 2, gy + gn + 1, snap, w=left_w - 2)
+            mn = P.draw_mic(win, 2, gy + gn + 1, snap, w=left_w - 2)
+            P.draw_sky(win, 2, gy + gn + mn + 2, self._sky_snapshot(now),
+                       w=left_w - 2)
             ry = top
             n = P.draw_features(win, cols - right_w, ry, snap,
                                 sel_idx=self._sel["features"],
@@ -303,8 +341,10 @@ class StarOS:
             ry += n + 1
             n = P.draw_activity(win, cols - right_w, ry, snap, w=right_w - 2)
             ry += n + 1
-            P.draw_events(win, cols - right_w, ry, self.events,
-                          w=right_w - 2, max_rows=6, now=now)
+            n = P.draw_events(win, cols - right_w, ry, self.events,
+                              w=right_w - 2, max_rows=6, now=now)
+            ry += n + 1
+            P.draw_pipeline(win, cols - right_w, ry, snap, w=right_w - 2)
 
         # the moon owns the center column
         mx0 = left_w + 2 if wide else 1

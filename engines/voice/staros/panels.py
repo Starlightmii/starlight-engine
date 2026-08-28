@@ -280,3 +280,88 @@ def draw_events(win, x, y, feed, w=26, max_rows=6, now=None):
             _text(win, x + 16, row, detail, 2, maxw=max(0, w - 16))
         row += 1
     return row - y
+
+
+# ── SKY (real astronomy over Jaipur) ─────────────────────────────────
+
+
+def draw_sky(win, x, y, sky, w=22):
+    """Real sky: moon/sun position, darkness, weather, planets, stars.
+
+    `sky` is a dict from app._sky_snapshot() — pure math, cached.
+    Returns rows drawn.
+    """
+    _label(win, x, y, "SKY")
+    row = y + 1
+    if not sky:
+        _text(win, x, row, "· computing…", 1)
+        return 2
+
+    dark = sky.get("darkness", 0.0)
+    if dark > 0.7:
+        tod, lvl = "night", 4
+    elif dark > 0.2:
+        tod, lvl = "twilight", 3
+    else:
+        tod, lvl = "day", 2
+    _text(win, x, row, tod, lvl)
+    _text(win, x + 10, row, f"dark {dark:.2f}", 1)
+    row += 1
+
+    m = sky.get("moon") or {}
+    malt = m.get("alt_deg")
+    if malt is not None:
+        up = "up" if malt > 0 else "set"
+        _text(win, x, row, f"☾ {up} {malt:+.0f}°", 3 if malt > 0 else 1)
+        illum = m.get("illum_frac", 0)
+        _text(win, x + 11, row, f"{illum*100:.0f}% lit", 2)
+        row += 1
+    s = sky.get("sun") or {}
+    salt = s.get("alt_deg")
+    if salt is not None:
+        _text(win, x, row, f"☉ {salt:+.0f}°", 2 if salt > 0 else 1)
+        row += 1
+
+    wx = sky.get("weather") or {}
+    if wx.get("temp_c") is not None:
+        cc = wx.get("cloud_cover")
+        cloud = f" · {cc*100:.0f}% cloud" if cc is not None else ""
+        _text(win, x, row, f"{wx['temp_c']:.0f}°C{cloud}", 2, maxw=w)
+        row += 1
+
+    planets = sky.get("planets") or []
+    if planets:
+        names = " ".join(p[0][:3] for p in planets[:4])
+        _text(win, x, row, f"✦ {names}", 3, maxw=w)
+        row += 1
+    nstars = sky.get("n_stars")
+    if nstars:
+        _text(win, x, row, f"· {nstars} stars up", 1)
+        row += 1
+    return row - y
+
+
+# ── PIPELINE (engine counters) ───────────────────────────────────────
+
+
+def draw_pipeline(win, x, y, snap, w=22):
+    """Lifetime pipeline counters from engine /metrics."""
+    _label(win, x, y, "PIPELINE")
+    row = y + 1
+    met = snap.get("metrics") or {}
+    counters = met.get("event_counters") or {}
+    if not counters:
+        _text(win, x, row, "· no data", 1)
+        return 2
+    wakes = counters.get("WakeDetected", 0) + counters.get("ClapWake", 0)
+    turns = counters.get("TurnComplete", 0)
+    ups = met.get("uptime_s") or 0
+    _text(win, x, row, f"wakes {wakes}", 3)
+    _text(win, x + 12, row, f"turns {turns}", 3)
+    row += 1
+    if ups:
+        h, rem = divmod(int(ups), 3600)
+        mm = rem // 60
+        _text(win, x, row, f"engine up {h}h{mm:02d}m", 1)
+        row += 1
+    return row - y
