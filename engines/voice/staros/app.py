@@ -327,9 +327,20 @@ class StarOS:
                             focused=(focus == "services"), t=self._field_t)
             gy = top + len(UNITS) + 2
             gn = P.draw_gpu(win, 2, gy, snap, w=left_w - 2)
-            mn = P.draw_mic(win, 2, gy + gn + 1, snap, w=left_w - 2)
-            P.draw_sky(win, 2, gy + gn + mn + 2, self._sky_snapshot(now),
-                       w=left_w - 2)
+            y = gy + gn + 1
+            if y + 3 < bottom:
+                mn = P.draw_mic(win, 2, y, snap, w=left_w - 2)
+                y += mn + 1
+            else:
+                mn = 0
+            if y + 6 < bottom:
+                sn = P.draw_sky(win, 2, y, self._sky_snapshot(now),
+                                w=left_w - 2)
+                y += sn + 1
+            else:
+                sn = 0
+            if y + 2 < bottom:
+                P.draw_mind(win, 2, y, snap, w=left_w - 2, t=self._field_t)
             ry = top
             n = P.draw_features(win, cols - right_w, ry, snap,
                                 sel_idx=self._sel["features"],
@@ -339,12 +350,18 @@ class StarOS:
                                  sel_idx=self._sel["providers"],
                                  focused=(focus == "providers"))
             ry += n + 1
-            n = P.draw_activity(win, cols - right_w, ry, snap, w=right_w - 2)
-            ry += n + 1
-            n = P.draw_events(win, cols - right_w, ry, self.events,
-                              w=right_w - 2, max_rows=6, now=now)
-            ry += n + 1
-            P.draw_pipeline(win, cols - right_w, ry, snap, w=right_w - 2)
+            if ry + 3 < bottom:
+                n = P.draw_activity(win, cols - right_w, ry, snap, w=right_w - 2)
+                ry += n + 1
+            if ry + 2 < bottom:
+                n = P.draw_events(win, cols - right_w, ry, self.events,
+                                  w=right_w - 2, max_rows=6, now=now)
+                ry += n + 1
+            if ry + 3 < bottom:
+                n = P.draw_pipeline(win, cols - right_w, ry, snap, w=right_w - 2)
+                ry += n + 1
+            if ry + 4 < bottom:
+                P.draw_audio(win, cols - right_w, ry, snap, w=right_w - 2)
 
         # the moon owns the center column
         mx0 = left_w + 2 if wide else 1

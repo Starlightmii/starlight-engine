@@ -341,6 +341,79 @@ def draw_sky(win, x, y, sky, w=22):
     return row - y
 
 
+# ── MIND (live LLM thinking stream) ──────────────────────────────────
+
+
+def draw_mind(win, x, y, snap, w=26, t=0.0):
+    """Her live thought stream from the voice loop's /thinking."""
+    _label(win, x, y, "MIND")
+    row = y + 1
+    th = snap.get("thinking") or {}
+    active = bool(th.get("active"))
+    text = (th.get("text") or "").strip()
+    if not text:
+        text = (th.get("last_text") or "").strip()
+    if active and text:
+        # scroll the thought if it's wider than the panel
+        maxw = w - 2
+        if len(text) > maxw:
+            off = int(t * 6) % max(1, len(text) - maxw + 4)
+            text = text[off:off + maxw]
+        _text(win, x, row, "…", 4)
+        _text(win, x + 2, row, text, 3, maxw=maxw)
+        row += 1
+    elif text:
+        _text(win, x, row, text, 1, maxw=w)
+        row += 1
+    else:
+        _text(win, x, row, "· still", 1)
+        row += 1
+    return row - y
+
+
+# ── AUDIO (voice pipeline internals) ─────────────────────────────────
+
+
+def draw_audio(win, x, y, snap, w=22):
+    """Live audio chain from /stats: input, AEC, wake, ASR, verifier."""
+    _label(win, x, y, "AUDIO")
+    row = y + 1
+    stats = snap.get("stats") or {}
+    if not stats:
+        _text(win, x, row, "· loop offline", 1)
+        return 2
+    cap = stats.get("capture") or {}
+    dev = cap.get("device_label") or "?"
+    rate = (cap.get("target_rate") or 0) // 1000
+    _text(win, x, row, f"in {dev} {rate}k", 2, maxw=w)
+    row += 1
+
+    aec = stats.get("aec") or {}
+    vad = stats.get("vad") or {}
+    aec_s = "aec✓" if aec.get("enabled") else "aec✗"
+    vad_s = "voice" if vad.get("is_speaking") else "silence"
+    _text(win, x, row, f"{aec_s} · {vad_s}",
+          3 if vad.get("is_speaking") else 1, maxw=w)
+    row += 1
+
+    wake = stats.get("wake") or {}
+    mode = wake.get("mode") or "?"
+    lasr = stats.get("live_asr") or {}
+    partial = (lasr.get("last_partial") or "").strip()
+    if lasr.get("active") and partial:
+        _text(win, x, row, f"asr▸ {partial}", 3, maxw=w)
+        row += 1
+    else:
+        ver = stats.get("verifier") or {}
+        score = ver.get("last_score")
+        s = f"wake {mode}"
+        if isinstance(score, (int, float)) and score > 0:
+            s += f" · id {score:.2f}"
+        _text(win, x, row, s, 1, maxw=w)
+        row += 1
+    return row - y
+
+
 # ── PIPELINE (engine counters) ───────────────────────────────────────
 
 
