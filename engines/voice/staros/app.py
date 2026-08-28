@@ -76,6 +76,7 @@ class StarOS:
         self._toast_until = 0.0
         self._history = []
         self._hindex = None
+        self._help = False          # ? toggles the help overlay
         # wake ripple counters
         self._last_wake_ts = 0.0
         self._last_thinking = False
@@ -310,6 +311,15 @@ class StarOS:
         elif self._toast and now < self._toast_until:
             self._draw_toast(cols, foot_y - 1)
 
+        # help overlay sits on top of everything
+        if self._help:
+            self._draw_help(rows, cols)
+            try:
+                self.win.s.refresh()
+            except curses.error:
+                pass
+            return
+
         # body region between header and status
         top = 3
         bottom = status_y - 1
@@ -340,7 +350,10 @@ class StarOS:
             else:
                 sn = 0
             if y + 2 < bottom:
-                P.draw_mind(win, 2, y, snap, w=left_w - 2, t=self._field_t)
+                mn2 = P.draw_mind(win, 2, y, snap, w=left_w - 2, t=self._field_t)
+                y += mn2 + 1
+            if y + 4 < bottom:
+                P.draw_system(win, 2, y, snap, w=left_w - 2)
             ry = top
             n = P.draw_features(win, cols - right_w, ry, snap,
                                 sel_idx=self._sel["features"],
@@ -416,7 +429,7 @@ class StarOS:
         for x in range(1, cols - 1):
             win.put(x, row, "─", 1)
         focus = FOCUS[self._focus]
-        keys = f"tab focus[{focus}] · ↑↓ move · ⏎ run · / cmd · q quit"
+        keys = f"tab focus[{focus}] · ↑↓ move · ⏎ run · / cmd · ? help · q quit"
         P._text(win, max(0, cols - len(keys) - 1), row + 1, keys, 1)
         up = int(now - self._boot) // 60
         left = f"{self._fps:.0f}fps · up {up}m"
@@ -436,6 +449,41 @@ class StarOS:
         x = max(1, (cols - len(t)) // 2)
         P._text(win, x, row, t, 4)
 
+    def _draw_help(self, rows, cols):
+        """Centered help overlay — keys + commands. Any key closes."""
+        win = self.win
+        lines = [
+            ("STARLIGHT OS — HELP", 4),
+            ("", 0),
+            ("tab        cycle focus (services/features/providers)", 2),
+            ("↑ ↓        move selection", 2),
+            ("⏎ / space  run: start/stop unit · flip toggle · cycle provider", 2),
+            ("p          flip persona (moonlight ⇄ zero_two)", 2),
+            ("/          command line", 2),
+            ("?          this help", 2),
+            ("q          quit", 2),
+            ("", 0),
+            ("/say <text>      speak through her voice", 3),
+            ("/status          live stack health", 3),
+            ("/toggle <key>    flip a master.yaml toggle", 3),
+            ("/llm /tts <mode> switch provider", 3),
+            ("/start|stop|restart <unit>", 3),
+            ("/turn            fire a synthetic wake", 3),
+            ("/persona <name>  switch persona", 3),
+            ("", 0),
+            ("any key to close", 1),
+        ]
+        h = len(lines)
+        w = max(len(t) for t, _ in lines) + 4
+        y0 = max(1, (rows - h) // 2)
+        x0 = max(1, (cols - w) // 2)
+        # dim backdrop block so it reads as an overlay
+        for i in range(h):
+            for x in range(x0, min(cols - 1, x0 + w)):
+                win.put(x, y0 + i, " ", 0)
+        for i, (txt, lvl) in enumerate(lines):
+            P._text(win, x0 + 2, y0 + i, txt, lvl)
+
     # ── notify / toast ─────────────────────────────────────────────────
     def _notify(self, msg, dur=2.2):
         self._toast = msg
@@ -445,8 +493,16 @@ class StarOS:
     def _key(self, ch):
         if self._input:
             return self._input_key(ch)
+        if self._help:                       # any key closes help
+            self._help = False
+            self._prev = {}
+            return True
         if ch in (3, 17, ord("q")):
             return False
+        if ch == ord("?"):
+            self._help = True
+            self._prev = {}
+            return True
         if ch == ord("/"):
             self._input = True
             self._buf = ""

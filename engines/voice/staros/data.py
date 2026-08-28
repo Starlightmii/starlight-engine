@@ -53,6 +53,49 @@ def _unit_states():
         return {}
 
 
+def _system_vitals():
+    """Host vitals from /proc: load, memory, CPU%. Cheap, no subprocess."""
+    import os
+    v = {}
+    try:
+        v["load1"] = os.getloadavg()[0]
+        v["cpus"] = os.cpu_count() or 1
+    except Exception:
+        pass
+    try:
+        mem = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, val = line.split(":", 1)
+                mem[k] = int(val.strip().split()[0])
+        tot, avail = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
+        if tot:
+            v["mem_used_pct"] = round((tot - avail) / tot * 100)
+            v["mem_used_gb"] = round((tot - avail) / 1024 / 1024, 1)
+            v["mem_total_gb"] = round(tot / 1024 / 1024, 1)
+    except Exception:
+        pass
+    return v
+
+
+def _cpu_pct(prev):
+    """CPU usage % since prev sample (two /proc/stat reads). Returns (pct, new)."""
+    try:
+        with open("/proc/stat") as f:
+            parts = f.readline().split()[1:]
+        nums = [int(x) for x in parts]
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+        if prev:
+            dt = total - prev[0]
+            di = idle - prev[1]
+            if dt > 0:
+                return round((1 - di / dt) * 100), (total, idle)
+        return None, (total, idle)
+    except Exception:
+        return None, prev
+
+
 class Poller:
     """Polls all sources on a background thread; exposes .snapshot."""
 
@@ -64,6 +107,7 @@ class Poller:
         self.snapshot = self._empty()
         self._unit_cache = {}
         self._unit_ts = 0.0
+        self._cpu_prev = None
         # rolling histories for sparklines
         self.gpu_hist = []      # (util, temp, vram_used)
         self.rms_hist = []      # mic energy
@@ -85,6 +129,7 @@ class Poller:
             "tts": None,           # voice /tts
             "last_result": None,   # voice /last_result
             "units": {},           # {unit: active/inactive/...}
+            "system": {},          # host vitals: load, mem, cpu
             "gpu_hist": [],
             "rms_hist": [],
         }
@@ -149,6 +194,13 @@ class Poller:
             self._unit_cache = _unit_states()
             self._unit_ts = now
         snap["units"] = dict(self._unit_cache)
+
+        # host vitals (cheap /proc reads)
+        vit = _system_vitals()
+        cpu, self._cpu_prev = _cpu_pct(self._cpu_prev)
+        if cpu is not None:
+            vit["cpu_pct"] = cpu
+        snap["system"] = vit
 
         snap["gpu_hist"] = list(self.gpu_hist)
         snap["rms_hist"] = list(self.rms_hist)

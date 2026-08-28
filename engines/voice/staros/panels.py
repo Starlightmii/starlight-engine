@@ -341,6 +341,52 @@ def draw_sky(win, x, y, sky, w=22):
     return row - y
 
 
+# ── SYSTEM (host vitals) ─────────────────────────────────────────────
+
+
+def draw_system(win, x, y, snap, w=22):
+    """Host vitals: CPU%, load, RAM. From /proc — no subprocess."""
+    _label(win, x, y, "SYSTEM")
+    row = y + 1
+    sysv = snap.get("system") or {}
+    if not sysv:
+        _text(win, x, row, "· no data", 1)
+        return 2
+    bw = max(8, w - 12)
+
+    cpu = sysv.get("cpu_pct")
+    _text(win, x, row, "cpu", 2)
+    if cpu is not None:
+        lvl = 5 if cpu > 90 else (4 if cpu > 70 else 3)
+        _bar(win, x + 5, row, bw, cpu / 100.0, level=lvl)
+        _text(win, x + 6 + bw, row, f"{cpu:3d}%", lvl)
+    else:
+        _text(win, x + 5, row, "·", 1)
+    row += 1
+
+    mem = sysv.get("mem_used_pct")
+    _text(win, x, row, "ram", 2)
+    if mem is not None:
+        lvl = 5 if mem > 90 else (4 if mem > 75 else 3)
+        _bar(win, x + 5, row, bw, mem / 100.0, level=lvl)
+        gb = sysv.get("mem_used_gb")
+        _text(win, x + 6 + bw, row, f"{gb:.0f}G" if gb else "", lvl)
+    else:
+        _text(win, x + 5, row, "·", 1)
+    row += 1
+
+    load = sysv.get("load1")
+    cpus = sysv.get("cpus") or 1
+    if load is not None:
+        frac = min(1.0, load / cpus)
+        lvl = 5 if frac > 0.9 else (4 if frac > 0.7 else 2)
+        _text(win, x, row, "load", 2)
+        _bar(win, x + 5, row, bw, frac, level=lvl)
+        _text(win, x + 6 + bw, row, f"{load:.1f}", lvl)
+        row += 1
+    return row - y
+
+
 # ── MIND (live LLM thinking stream) ──────────────────────────────────
 
 
