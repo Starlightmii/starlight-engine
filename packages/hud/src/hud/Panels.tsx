@@ -41,17 +41,16 @@ function TopBarVitals() {
 // ─── TopBar ─────────────────────────────────────────────────────────────────
 export function TopBar() {
   const persona = useHolo((s) => s.persona);
-  const phase = useHolo((s) => s.phase);
-  const online = useHolo((s) => s.online);
+  const lifeState = useHolo((s) => s.lifeState);
   const projected = useHolo((s) => s.projected);
   const uiMode = useHolo((s) => s.uiMode);
   const shellDensity = useHolo((s) => s.shellDensity);
   // AUDIT §35/§36 — STATE (what she is doing) is distinct from MODE (how she
-  // is drawn). BUILDING while a construct is fresh; ERROR when the engine
-  // link is down. The 1s clock tick re-renders this, so the time-based
-  // BUILDING window settles on its own.
+  // is drawn). P2 — the living state machine now owns this: lifeState is the
+  // full OFFLINE/BOOTING/…/INTERRUPTED/ERROR truth, derived in the store.
+  // BUILDING still rides the projection window.
   const building = projected !== null && Date.now() - projected.ts < 6000;
-  const state = !online ? "ERROR" : building ? "BUILDING" : phase;
+  const state = building ? "BUILDING" : lifeState;
   const uptimeS = useHolo((s) => s.uptimeS);
   const wsConnected = useHolo((s) => s.wsConnected);
   const sessionStart = useHolo((s) => s.sessionStart);

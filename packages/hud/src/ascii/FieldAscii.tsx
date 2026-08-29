@@ -76,6 +76,19 @@ export default function FieldAscii() {
       const dt = prevT ? Math.max(0.001, t - prevT) : 1 / FPS;
       prevT = t;
 
+      // ── P2: drive the field's LIFE UNIFORMS from the living state machine ──
+      // rate = ASR partial rate (LISTENING) or LLM token rate (THINKING),
+      // measured over the last ~1.5s window from the event ticker.
+      const life = st.lifeState;
+      const nowMs = performance.now();
+      let rate = 0;
+      if (life === "LISTENING") {
+        rate = st.events.filter((e) => e.raw.toLowerCase().includes("asrpartial") && nowMs - e.ts * 1000 < 1500).length;
+      } else if (life === "THINKING") {
+        rate = st.events.filter((e) => e.raw.toLowerCase().includes("llmtoken") && nowMs - e.ts * 1000 < 1500).length;
+      }
+      engine.applyLife(life, rate, st.persona === "zero_two");
+
       // ── 1) paint the field onto the offscreen canvas ──
       engine.render(fieldCtx, {
         persona: st.persona,
@@ -156,9 +169,19 @@ export default function FieldAscii() {
   }, []);
 
   const rgb = PERSONA_RGB[persona] ?? PERSONA_RGB.moonlight;
+  const lifeState = useHolo((s) => s.lifeState);
+  const online = useHolo((s) => s.online);
   return (
     <div className="ascii-mode">
       <canvas ref={outRef} className="ascii-canvas" />
+      {/* P2 — life label under the field; offline demo is clearly labeled */}
+      <div className="mono" style={{
+        position: "absolute", bottom: 64, left: 0, right: 0, textAlign: "center",
+        fontSize: 10, letterSpacing: "0.22em", pointerEvents: "none",
+        color: lifeState === "ERROR" ? "var(--alert)" : lifeState === "OFFLINE" ? "var(--text-dim)" : "var(--text)",
+      }}>
+        {lifeState}{!online && lifeState !== "ERROR" ? " · DEMO" : ""}
+      </div>
       <ModeMeta pcolor={`rgb(${rgb[0]},${rgb[1]},${rgb[2]})`} />
     </div>
   );

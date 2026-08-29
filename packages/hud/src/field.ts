@@ -50,6 +50,21 @@ export interface FieldPulse {
   instability: number;
 }
 
+// P2 — LIFE UNIFORMS. State changes ONLY mutate these scalars (never nodes,
+// never allocations). render() reads them every frame and folds them into
+// the existing motion/brightness math.
+export interface LifeUniforms {
+  breathRate: number;    // multiplier on the heartbeat rate
+  flowIn: number;        // 0..1 inward pull (LISTENING absorbs)
+  flowOut: number;       // 0..1 outward push (SPEAKING radiates)
+  turbulence: number;    // additive instability (THINKING churns, ERROR strains)
+  dissolve: number;      // 0..1 graph-ness (THINKING constellation dissolve)
+  contract: number;      // 0..1 sharp contraction (INTERRUPTED flinch)
+  colorTemp: number;      // 0 cool … 1 warm (persona crossfade target)
+  dim: number;           // 0..1 overall dimming (OFFLINE sleeps, BOOTING warms)
+  label: string;         // current life state name (introspection/tests)
+}
+
 // Task-shaped clusters that live INSIDE the field (THINKING constellation).
 interface Cluster {
   // anchor point inside the field
@@ -95,6 +110,39 @@ export class FieldEngine {
   // speech convolution: a short window of recent mouth values
   private speechWin: number[] = new Array(24).fill(0);
   private speechIdx = 0;
+
+  // P2 — LIFE UNIFORMS: the only mutable channel for state changes. One
+  // pre-allocated object, mutated in place. No per-frame allocation.
+  readonly uniforms: LifeUniforms = {
+    breathRate: 1, flowIn: 0, flowOut: 0, turbulence: 0, dissolve: 0,
+    contract: 0, colorTemp: 0.5, dim: 0, label: "BOOTING",
+  };
+  private uSmooth: LifeUniforms = { ...this.uniforms }; // eased copy
+
+  /**
+   * P2 — apply a life-state to the uniforms (state machine → field, cheap).
+   * Returns the uniforms for chaining/tests. Rate hints (tokens/s, partials/s)
+   * scale the effect continuously instead of snapping.
+   */
+  applyLife(life: string, rate = 0, warmPersona = false): LifeUniforms {
+    const u = this.uniforms;
+    u.label = life;
+    switch (life) {
+      case "OFFLINE":    u.breathRate = 0.35; u.flowIn = 0; u.flowOut = 0; u.turbulence = 0; u.dissolve = 0; u.contract = 0; u.dim = 0.45; break;
+      case "BOOTING":    u.breathRate = 1.6;  u.flowIn = 0.2; u.flowOut = 0; u.turbulence = 0.05; u.dissolve = 0.15; u.contract = 0; u.dim = 0.15; break;
+      case "LISTENING":  u.breathRate = 1.3;  u.flowIn = 0.85; u.flowOut = 0; u.turbulence = 0.04; u.dissolve = 0.08; u.contract = 0; u.dim = 0; break;
+      case "THINKING":   u.breathRate = 0.8;  u.flowIn = 0.1; u.flowOut = 0; u.turbulence = 0.12 + Math.min(0.5, rate / 40); u.dissolve = 0.8; u.contract = 0; u.dim = 0; break;
+      case "SPEAKING":   u.breathRate = 1.5;  u.flowIn = 0; u.flowOut = 0.9; u.turbulence = 0.08; u.dissolve = 0.05; u.contract = 0; u.dim = 0; break;
+      case "INTERRUPTED": u.breathRate = 2.6; u.flowIn = 0.6; u.flowOut = 0; u.turbulence = 0.25; u.dissolve = 0; u.contract = 1; u.dim = 0.1; break;
+      case "ERROR":      u.breathRate = 0.5;  u.flowIn = 0; u.flowOut = 0; u.turbulence = 0.35; u.dissolve = 0.3; u.contract = 0.35; u.dim = 0.5; break;
+      default:           u.breathRate = 1;    u.flowIn = 0; u.flowOut = 0; u.turbulence = 0; u.dissolve = 0; u.contract = 0; u.dim = 0; break; // IDLE
+    }
+    // LISTENING partial rate → stronger inward current; THINKING token rate
+    // already feeds turbulence above; SPEAKING rides the mouth envelope.
+    if (life === "LISTENING") u.flowIn = 0.55 + Math.min(0.4, rate / 30);
+    u.colorTemp = warmPersona ? 0.85 : 0.15;
+    return u;
+  }
 
   constructor(count = 1400) {
     this.count = count;
@@ -161,9 +209,10 @@ export class FieldEngine {
     this.sHumor = l(this.sHumor, s.emotion.humor, 0.1);
     this.sConfidence = l(this.sConfidence, s.emotion.confidence, 0.1);
 
-    // persona tint cross-fade (a mood, never a costume)
+    // persona tint cross-fade (a mood, never a costume). P2 spec colors:
+    // moonlight #C4B5FD (soft violet), zero_two #F472B6 (warm pink).
     const target: [number, number, number] =
-      s.persona === "zero_two" ? [248, 130, 150] : [110, 231, 160];
+      s.persona === "zero_two" ? [244, 114, 182] : [196, 181, 253];
     this.tintTarget = target;
     for (let i = 0; i < 3; i++) this.tint[i] = l(this.tint[i], target[i], 0.06);
 
@@ -175,17 +224,29 @@ export class FieldEngine {
     speechEnergy /= this.speechWin.length;
     const burst = clamp((s.energyBurst ?? 0) + this.sMouth, 0, 1);
 
-    // ── instability: emotional turbulence + seriousness pressure crack the
-    //    surface. It is TRUTHFUL: derived from real emotion, not a knob. ──
+    // ── P2: ease the smoothed uniforms toward targets (state flows, never snaps) ──
+    const su = this.uSmooth, tu = this.uniforms;
+    const kU = Math.min(1, dt * 5);
+    su.breathRate += (tu.breathRate - su.breathRate) * kU;
+    su.flowIn += (tu.flowIn - su.flowIn) * kU;
+    su.flowOut += (tu.flowOut - su.flowOut) * kU;
+    su.turbulence += (tu.turbulence - su.turbulence) * kU;
+    su.dissolve += (tu.dissolve - su.dissolve) * kU;
+    su.contract += (tu.contract - su.contract) * kU;
+    su.dim += (tu.dim - su.dim) * kU;
+
+    // ── instability: emotional turbulence + life turbulence + speech burst.
+    //    TRUTHFUL: derived from real state + emotion, not a knob. ──
     const turbulence =
       s.emotion.energy * 0.4 +
       Math.abs(s.emotion.seriousness - 0.5) * 0.7 +
       s.emotion.humor * 0.25 +
-      burst * 0.3;
+      burst * 0.3 +
+      su.turbulence;
     this.instability = l(this.instability, clamp(turbulence, 0, 1), 0.08);
 
-    // ── heartbeat: the field is never still, even at rest ──
-    const beatRate = 0.6 + this.sEnergy * 1.2 + burst * 2.0; // Hz-ish
+    // ── heartbeat: breathRate uniform scales the resting pulse ──
+    const beatRate = (0.6 + this.sEnergy * 1.2 + burst * 2.0) * su.breathRate;
     this.beatPh += dt * beatRate * Math.PI * 2;
     this.beat = 0.5 + 0.5 * Math.sin(this.beatPh);
 
@@ -201,12 +262,13 @@ export class FieldEngine {
 
     // coherence target by phase: high in IDLE, dips during THINKING (field
     // partially dissolves into a graph), surges with speech, tightens when
-    // listening.
+    // listening. P2: the dissolve uniform deepens the graph-ness directly.
     let coherTarget = 0.9;
     if (thinking) coherTarget = 0.45;
     else if (speaking) coherTarget = 0.7;
     else if (listening) coherTarget = 1.0;
-    this.coherence = l(this.coherence, coherTarget, 0.07);
+    coherTarget -= su.dissolve * 0.25;
+    this.coherence = l(this.coherence, clamp(coherTarget, 0.1, 1), 0.07);
 
     // attention rotation: slow constant drift + curiosity spin + speech push
     this.rotY += dt * (0.16 + this.sCuriosity * 0.5 + burst * 0.9);
@@ -227,11 +289,15 @@ export class FieldEngine {
 
     ctx.globalCompositeOperation = "lighter";
 
-    // breathing radius — the field inhales into a core on wake, exhales on speech
+    // breathing radius — the field inhales into a core on wake, exhales on speech.
+    // P2 uniforms: flowIn contracts the whole field (listening absorbs),
+    // flowOut expands it (speaking radiates), contract is the INTERRUPTED
+    // flinch — a sharp radial squeeze.
     const breathe = 1 + 0.03 * Math.sin(this.beatPh) * (0.4 + this.sEnergy);
-    const speakSpread = 1 + this.sMouth * 0.22;         // scattered while talking
-    const listenTight = 1 - (listening ? 0.16 : 0);      // tightens when listening
-    const fieldR = R * breathe * speakSpread * listenTight;
+    const speakSpread = 1 + this.sMouth * 0.22 + su.flowOut * 0.10;   // radiates while talking
+    const listenTight = 1 - (listening ? 0.16 : 0) - su.flowIn * 0.12; // tightens when absorbing
+    const contractR = 1 - su.contract * 0.22;                          // flinch squeeze
+    const fieldR = R * breathe * speakSpread * listenTight * contractR;
 
     // ── update + draw nodes ──
     const n = this.nodes.length;
@@ -267,6 +333,16 @@ export class FieldEngine {
         tx = hx * (1 - pull) + (mx + ox) * pull;
         ty = hy * (1 - pull) + (my + oy) * pull;
         tz = hz * (1 - pull) + (mz + oz) * pull;
+      }
+
+      // ── P2 radial life-flow: speaking pushes outward from the core,
+      //    listening draws inward — a gentle current, not a snap. ──
+      if (su.flowOut > 0.01 || su.flowIn > 0.01) {
+        const nl = Math.hypot(hx, hy, hz) || 1;
+        const dir = (su.flowOut - su.flowIn) * 26 * dt;
+        p.vx += (hx / nl) * dir;
+        p.vy += (hy / nl) * dir;
+        p.vz += (hz / nl) * dir;
       }
 
       // spring toward target (this is what makes motion feel fluid, not linear)
@@ -328,7 +404,7 @@ export class FieldEngine {
         0, 1.5
       );
 
-      const bright = p.temp * (0.55 + frontness * 1.1);
+      const bright = p.temp * (0.55 + frontness * 1.1) * (1 - su.dim);
       if (bright <= 0.04) continue;
       const size = (1.0 + p.temp * 2.2 + p.excite * 1.6) * persp;
 

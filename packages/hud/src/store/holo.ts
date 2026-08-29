@@ -5,6 +5,20 @@ import { SoundFX } from "../sound/SoundFX";
 export type PersonaId = "moonlight" | "zero_two";
 export type Phase = "IDLE" | "LISTENING" | "THINKING" | "SPEAKING";
 export type UiMode = "holo" | "ascii" | "wave";
+
+// P2 — LIVING STATE MACHINE. The full life of the being, event-driven.
+// `phase` stays as the engine's 4-state pipeline; `lifeState` is the richer
+// derived life: OFFLINE (no engine), BOOTING (UI cold start), the 4 pipeline
+// states, INTERRUPTED (user cut in — sharp contraction), ERROR (fault).
+export type LifeState =
+  | "OFFLINE" | "BOOTING" | "IDLE" | "LISTENING"
+  | "THINKING" | "SPEAKING" | "INTERRUPTED" | "ERROR";
+
+// P2 — persona crossfade colors (spec: moonlight #C4B5FD, zero_two #F472B6)
+export const LIFE_PERSONA_RGB: Record<PersonaId, [number, number, number]> = {
+  moonlight: [196, 181, 253],
+  zero_two: [244, 114, 182],
+};
 // BLUEPRINT #8 — AUDIT §34: the voice pipeline as a status line.
 export type PipelineStage = "idle" | "mic" | "wake" | "verify" | "asr" | "llm" | "tts" | "speak";
 export const PIPELINE_ORDER: PipelineStage[] = ["mic", "wake", "verify", "asr", "llm", "tts", "speak"];
@@ -100,6 +114,8 @@ export interface HoloState {
   // core
   persona: PersonaId;
   phase: Phase;
+  /** P2 — the full life state (richer than the engine's 4-state phase). */
+  lifeState: LifeState;
   online: boolean;
   uiMode: UiMode;
   // BLUEPRINT #6 — TRANSITION state. Mode switches are DISSOLVE → REFORM,
@@ -236,6 +252,12 @@ export interface HoloState {
   // or "persona" (anime girl ASCII bust of the active persona).
   asciiStyle: "circle" | "persona";
 
+  /** P2 — lifeState transient: UserInterrupted holds INTERRUPTED briefly. */
+  interruptedUntil?: number;
+  /** P2 — system fault latch (SystemFault event / ErrorBoundary). */
+  faultActive?: boolean;
+  setLifeFault: (f: boolean) => void;
+
   // actions
   summonObject: (id: string, seed?: number) => void;
   clearObject: () => void;
@@ -274,6 +296,23 @@ function pushPhase(hist: Array<{ ts: number; phase: Phase }>, phase: Phase, ts: 
   return [...hist, { ts, phase }].filter((p) => ts - p.ts <= PHASE_WINDOW_S);
 }
 
+// P2 — LIVING STATE MACHINE derivation. Pure: computes lifeState from the
+// live store snapshot. INTERRUPTED is handled as a timed transient in the
+// store (interruptedUntil), so derivation reads it here.
+function deriveLife(s: {
+  booted: boolean; online: boolean; phase: Phase;
+  interruptedUntil?: number; faultActive?: boolean;
+}): LifeState {
+  if (s.faultActive) return "ERROR";
+  if (!s.booted) return "BOOTING";
+  if (!s.online) return "OFFLINE";
+  if ((s.interruptedUntil ?? 0) > Date.now() / 1000) return "INTERRUPTED";
+  if (s.phase === "LISTENING") return "LISTENING";
+  if (s.phase === "THINKING") return "THINKING";
+  if (s.phase === "SPEAKING") return "SPEAKING";
+  return "IDLE";
+}
+
 const DEFAULT_EMOTION: EmotionEvent = {
   energy: 0.3, warmth: 0.6, humor: 0.2, confidence: 0.5, curiosity: 0.4, seriousness: 0.3,
 };
@@ -284,6 +323,7 @@ const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 export const useHolo = create<HoloState>((set, get) => ({
   persona: "moonlight",
   phase: "IDLE",
+  lifeState: "BOOTING",
   online: false,
   uiMode: "holo",
   transition: null,
@@ -417,10 +457,19 @@ export const useHolo = create<HoloState>((set, get) => ({
   },
   setAsciiStyle: (s) => set({ asciiStyle: s }),
 
+  // P2 — fault latch; ErrorBoundary + SystemFault events set/clear it.
+  setLifeFault: (f) => set({ faultActive: f, lifeState: deriveLife({ ...get(), faultActive: f }) }),
+
   ingest: (rawName, data, ts) => {
     const n = norm(rawName);
     const now = ts ?? Date.now() / 1000;
     const s = get();
+
+    // P2 — SystemFault events latch ERROR until the next healthy phase event.
+    if (n === "systemfault" || n === "systemerror") {
+      set({ faultActive: true, lifeState: "ERROR", events: [{ id: ++evId, name: rawName, raw: rawName, ts: now, data } as HoloEvent, ...s.events].slice(0, EVENT_CAP) });
+      return;
+    }
 
     // push to ticker (unknown events still land here — tolerant parser).
     // High-frequency streams (avatar_state @10Hz, audio_level @20Hz) are
@@ -431,6 +480,14 @@ export const useHolo = create<HoloState>((set, get) => ({
       : [{ id: ++evId, name: rawName, raw: rawName, ts: now, data } as HoloEvent, ...s.events].slice(0, EVENT_CAP);
 
     let patch: Partial<HoloState> = HF ? {} : { events };
+
+    // P2 — LIVING STATE MACHINE: every ingest recomputes lifeState. Events
+    // that change phase/online/faults flow through the same pure derivation.
+    const reLife = (p: Partial<HoloState>, over?: Partial<HoloState>) => {
+      const merged = { ...get(), ...p, ...over };
+      p.lifeState = deriveLife(merged as typeof merged & Parameters<typeof deriveLife>[0]);
+      return p;
+    };
 
     // BLUEPRINT #8 (§34) — advance the live pipeline stage from engine events.
     // "mic" lights when she's actively listening (ambient capture pre-wake).
@@ -471,6 +528,9 @@ export const useHolo = create<HoloState>((set, get) => ({
         }
       }
       set(patch);
+      // P2 — avatar_state can flip phase (and thus lifeState) at 10Hz; derive.
+      const next = { ...get(), ...patch };
+      set({ lifeState: deriveLife(next) });
       return;
     }
 
@@ -537,7 +597,11 @@ export const useHolo = create<HoloState>((set, get) => ({
         patch = { ...patch, speaking: true, phase: "SPEAKING" };
         break;
       case "userinterrupted":
-        patch = { ...patch, phase: "IDLE", speaking: false, mouth: 0, shockwave: s.shockwave + 1, thinkingSince: null, pendingResponse: "", phaseHist: pushPhase(s.phaseHist, "IDLE", now) };
+        // P2 — INTERRUPTED is a visible transient: the field contracts sharp,
+        // then eases to LISTENING. Hold INTERRUPTED for 600ms.
+        patch = { ...patch, phase: "IDLE", speaking: false, mouth: 0, shockwave: s.shockwave + 1, thinkingSince: null, pendingResponse: "", interruptedUntil: now + 0.6, phaseHist: pushPhase(s.phaseHist, "IDLE", now) };
+        // schedule the release back to LISTENING so the UI sees it land
+        setTimeout(() => useHolo.setState({ lifeState: deriveLife(useHolo.getState()) }), 700);
         break;
       case "speakerrejected":
         patch = { ...patch, hexLock: s.hexLock + 1, bioState: "rejected", bioScore: typeof data.score === "number" ? data.score : null, bioTs: now };
@@ -558,13 +622,20 @@ export const useHolo = create<HoloState>((set, get) => ({
         // unknown → ticker only (already pushed)
         break;
     }
+    // P2 — re-derive the living state from whatever this event changed.
+    // Healthy wake/talk events clear a latched fault.
+    if (n === "wakedetected" && patch.faultActive === undefined && get().faultActive) patch.faultActive = false;
+    reLife(patch);
     set(patch);
   },
 
   setVitals: (v) => set({ vitals: v }),
   setWake: (w) => set({ wake: { ...get().wake, ...w } }),
   setService: (k, up) => set({ services: { ...get().services, [k]: up } }),
-  setOnline: (o) => set({ online: o }),
+  setOnline: (o) => {
+    set({ online: o });
+    set({ lifeState: deriveLife(get()) });
+  },
   setUiMode: (m) => {
     const s = get();
     if (m === s.uiMode) return;
@@ -584,7 +655,10 @@ export const useHolo = create<HoloState>((set, get) => ({
     set({ transitionTimer: timer });
   },
   setShellDensity: (d) => set({ shellDensity: d }),
-  setBooted: (b) => set({ booted: b }),
+  setBooted: (b) => {
+    set({ booted: b });
+    set({ lifeState: deriveLife(get()) });
+  },
   setHelpOpen: (o) => set({ helpOpen: o }),
   setFps: (f, frameMs, info) => set({
     fps: f,

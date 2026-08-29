@@ -151,6 +151,19 @@ export default function WavePersona() {
       const t = now / 1000;
       const dt = Math.min(0.05, dtMs / 1000);
 
+      // ── P2: drive the field's LIFE UNIFORMS from the living state machine ──
+      {
+        const life = st.lifeState;
+        const nowMs = performance.now();
+        let rate = 0;
+        if (life === "LISTENING") {
+          rate = st.events.filter((e) => e.raw.toLowerCase().includes("asrpartial") && nowMs - e.ts * 1000 < 1500).length;
+        } else if (life === "THINKING") {
+          rate = st.events.filter((e) => e.raw.toLowerCase().includes("llmtoken") && nowMs - e.ts * 1000 < 1500).length;
+        }
+        fieldEngine.applyLife(life, rate, st.persona === "zero_two");
+      }
+
       // ── persona morph detection (§28) ────────────────────────────────────
       if (st.persona !== curPersona) {
         prevPalette = PALETTES[curPersona];
@@ -630,6 +643,7 @@ export default function WavePersona() {
   const phase = useHolo((s) => s.phase);
   const zen = useHolo((s) => s.zen);
   const online = useHolo((s) => s.online);
+  const lifeState = useHolo((s) => s.lifeState);
   const pcolor = persona === "zero_two" ? "#FFC2D4" : "#B8FFE8";
   const name = persona === "zero_two" ? "ZERO TWO" : "MOONLIGHT";
 
@@ -641,6 +655,16 @@ export default function WavePersona() {
         aria-label={`${name} rendered as a live waveform`}
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
       />
+      {/* P2 — life label under the field; offline demo is clearly labeled */}
+      {!zen && (
+        <div className="mono" style={{
+          position: "absolute", bottom: 64, left: 0, right: 0, textAlign: "center",
+          fontSize: 10, letterSpacing: "0.22em", pointerEvents: "none",
+          color: lifeState === "ERROR" ? "var(--alert)" : lifeState === "OFFLINE" ? "var(--text-dim)" : "var(--text)",
+        }}>
+          {lifeState}{!online && lifeState !== "ERROR" ? " · DEMO" : ""}
+        </div>
+      )}
       {!zen && (
         <div style={{
           position: "absolute", bottom: 22, left: 0, right: 0, textAlign: "center",
