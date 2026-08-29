@@ -80,6 +80,8 @@ export interface GraphData {
   hubs: Record<Exclude<ClusterId, "core">, number>; // cluster → hub node id
   adjacency: Map<number, number[]>;                 // node → neighbor ids
   edgeByPair: Map<string, number>;                   // "a_b" (a<b) → edge idx
+  /** P4: memory-entry index → node id (real graphs; synthetic leaves it empty) */
+  memNodeIds?: number[];
 }
 
 // deterministic-ish rand keeps tiers comparable across rebuilds
@@ -254,4 +256,213 @@ export function hubSummary(g: GraphData | null, tier: Tier): Array<{ label: stri
     label: c.toUpperCase(),
     count: g.nodes.filter((n) => n.cluster === c).length,
   }));
+}
+
+// ─── P4 — REAL DATA (read-only; engine :8771 + live services) ────────────────
+//
+// Data sources → clusters:
+//   MEMORY  : engine /memory/recent (vault log entries) + /memory/search hits
+//   AGENTS  : static registry {ENG,ASR,TTS-Q,RTR} + 10s health probes
+//   TASKS   : loop :8760 /timeline VoiceLoopComplete turns (cap 20)
+//   SIGNALS : engine /resources + /debug/wake (vram, gpu, temp, wake rms)
+// All builders emit the SAME GNode/GEdge shapes — the renderer is untouched.
+
+export interface RealMemoryEntry { id: string; title: string; desc: string; ts: number; }
+export interface RealTurnEntry { ts: number; persona: string; snippet: string; totalMs: number | null; }
+export interface RealSignal { id: string; label: string; value: number; norm: number; }
+
+/** Parse engine /memory/recent → memory entries (newest first). */
+export function parseMemoryRecent(json: unknown): RealMemoryEntry[] {
+  const o = (json ?? {}) as { entries?: Array<{ ts?: string; title?: string; desc?: string }> };
+  const entries = Array.isArray(o.entries) ? o.entries : [];
+  return entries.map((e, i) => ({
+    id: `mem_${e.ts ?? i}`,
+    title: String(e.title ?? "untitled"),
+    desc: String(e.desc ?? ""),
+    ts: Date.parse(String(e.ts ?? "").replace(" ", "T") + "Z") / 1000 || 0,
+  }));
+}
+
+/** Parse loop :8760 /timeline → recent turn entries (VoiceLoopComplete). */
+export function parseTimelineTurns(json: unknown, cap = 20): RealTurnEntry[] {
+  const o = (json ?? {}) as { timeline?: Array<{ event?: string; timestamp?: number; data?: Record<string, unknown> }> };
+  const tl = Array.isArray(o.timeline) ? o.timeline : [];
+  const turns: RealTurnEntry[] = [];
+  for (const e of tl) {
+    if (String(e.event ?? "").toLowerCase() !== "voiceloopcomplete") continue;
+    const d = e.data ?? {};
+    const ts = typeof e.timestamp === "number" ? e.timestamp : 0;
+    const persona = String(d.persona ?? "moonlight");
+    const transcript = String(d.transcript ?? "");
+    turns.push({
+      ts,
+      persona,
+      snippet: transcript.length > 22 ? transcript.slice(0, 21) + "…" : transcript || "(no transcript)",
+      totalMs: typeof d.latency === "number" ? d.latency : null,
+    });
+  }
+  // newest first, cap
+  return turns.sort((a, b) => b.ts - a.ts).slice(0, cap);
+}
+
+export const AGENT_REGISTRY: Array<{ id: string; label: string; clusterColor: "agents" }> = [
+  { id: "eng", label: "ENG", clusterColor: "agents" },
+  { id: "asr", label: "ASR", clusterColor: "agents" },
+  { id: "tts", label: "TTS-Q", clusterColor: "agents" },
+  { id: "rtr", label: "RTR", clusterColor: "agents" },
+];
+
+/** Build a REAL graph from fetched data (called once online, then incrementally). */
+export function buildRealGraph(
+  memories: RealMemoryEntry[],
+  turns: RealTurnEntry[],
+  agents: Array<{ id: string; label: string; up: boolean }>,
+  signals: RealSignal[],
+): GraphData {
+  const nodes: GNode[] = [];
+  const edges: GEdge[] = [];
+  const push = (n: Omit<GNode, "id">) => { nodes.push({ ...n, id: nodes.length }); return nodes.length - 1; };
+
+  push({ type: "core", label: "MOONLIGHT", importance: 1, activity: 1, phase: 0, cluster: "core", x: 0, y: 0, z: 0 });
+
+  const hubs: Partial<Record<Exclude<ClusterId, "core">, number>> = {};
+  const hubIds: number[] = [];
+  (Object.keys(HUB_DIR) as Array<Exclude<ClusterId, "core">>).forEach((c) => {
+    const [dx, dy, dz] = HUB_DIR[c];
+    const id = push({ type: "hub", label: c.toUpperCase(), importance: 0.9, activity: 0.7, phase: 0.5, cluster: c, x: dx * HUB_DIST, y: dy * HUB_DIST, z: dz * HUB_DIST });
+    hubs[c] = id;
+    hubIds.push(id);
+    edges.push({ a: 0, b: id, w: 0.9, active: true });
+  });
+
+  const usedPairs = new Set<string>();
+  const pairKey = (a: number, b: number) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+  const addEdge = (a: number, b: number, w: number, active = false) => {
+    const k = pairKey(a, b);
+    if (a === b || usedPairs.has(k)) return;
+    usedPairs.add(k);
+    edges.push({ a, b, w, active });
+  };
+  const memNodeIds: number[] = [];
+
+  // ── MEMORY nodes: vault log entries around the memory hub ──
+  // Budget: >120 → fold oldest into an "archive" meta-node (M2).
+  const memHub = hubs.memory!;
+  let mems = memories;
+  let archive: RealMemoryEntry[] = [];
+  if (mems.length > 120) {
+    archive = mems.slice(120);
+    mems = mems.slice(0, 120);
+  }
+  const memPos = (i: number, n: number) => {
+    // spiral around the hub — deterministic from index, volume ball
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    const y = 1 - (i / Math.max(1, n - 1)) * 2;
+    const rad = Math.sqrt(Math.max(0, 1 - y * y));
+    const th = golden * i;
+    const r = CLUSTER_RADIUS[0] + ((i * 0.37) % 1) * (CLUSTER_RADIUS[1] - CLUSTER_RADIUS[0]);
+    return {
+      x: nodes[memHub].x + Math.cos(th) * rad * r,
+      y: nodes[memHub].y + y * r * 0.7,
+      z: nodes[memHub].z + Math.sin(th) * rad * r,
+    };
+  };
+  mems.forEach((m, i) => {
+    const p = memPos(i, mems.length);
+    const id = push({
+      type: "memory", label: m.title.length > 22 ? m.title.slice(0, 21) + "…" : m.title,
+      importance: 0.4 + 0.6 * Math.max(0, 1 - i / Math.max(1, mems.length)), // newer = brighter
+      activity: 0.15 + 0.35 * Math.max(0, 1 - i / Math.max(1, mems.length)),
+      phase: (i * 0.618) % 1, cluster: "memory",
+      x: p.x, y: p.y, z: p.z,
+    });
+    memNodeIds.push(id);
+    addEdge(id, memHub, 0.3 + (id % 3) * 0.1, i < 3);
+  });
+  if (archive.length) {
+    const p = memPos(mems.length, mems.length + 1);
+    const id = push({
+      type: "memory", label: `archive ×${archive.length}`,
+      importance: 0.5, activity: 0.1, phase: 0.9, cluster: "memory",
+      x: p.x, y: p.y, z: p.z,
+    });
+    memNodeIds.push(id);
+    addEdge(id, memHub, 0.25);
+  }
+
+  // ── AGENT nodes: registry + live health ──
+  const agHub = hubs.agents!;
+  agents.forEach((a, i) => {
+    const ang = (i / Math.max(1, agents.length)) * Math.PI * 2;
+    const r = 6.5;
+    const id = push({
+      type: "agent", label: a.label,
+      importance: a.up ? 0.85 : 0.35, activity: a.up ? 0.7 : 0.08,
+      phase: (i * 0.73) % 1, cluster: "agents",
+      x: nodes[agHub].x + Math.cos(ang) * r,
+      y: nodes[agHub].y + Math.sin(ang * 1.3) * r * 0.45,
+      z: nodes[agHub].z + Math.sin(ang) * r,
+    });
+    addEdge(id, agHub, a.up ? 0.7 : 0.2, a.up);
+  });
+
+  // ── TASK nodes: recent turns, newest bright ──
+  const tHub = hubs.tasks!;
+  turns.forEach((t, i) => {
+    const ang = (i / Math.max(1, turns.length)) * Math.PI * 2 + 0.4;
+    const r = 6.5 + (i % 3) * 1.4;
+    const id = push({
+      type: "task", label: t.snippet || `turn ${i + 1}`,
+      importance: Math.max(0.2, 0.9 - i * 0.04), // newest brightest
+      activity: Math.max(0.1, 0.8 - i * 0.035),
+      phase: (i * 0.39) % 1, cluster: "tasks",
+      x: nodes[tHub].x + Math.cos(ang) * r,
+      y: nodes[tHub].y + Math.sin(ang) * r * 0.5,
+      z: nodes[tHub].z + Math.sin(ang) * r,
+    });
+    addEdge(id, tHub, 0.35, i === 0); // newest = active edge
+  });
+
+  // ── SIGNAL nodes: live resource values ──
+  const sHub = hubs.signals!;
+  signals.forEach((sg, i) => {
+    const ang = (i / Math.max(1, signals.length)) * Math.PI * 2 + 1.1;
+    const r = 5.5;
+    const id = push({
+      type: "signal", label: sg.label,
+      importance: 0.6, activity: sg.norm, // live value drives the pulse
+      phase: (i * 0.51) % 1, cluster: "signals",
+      x: nodes[sHub].x + Math.cos(ang) * r,
+      y: nodes[sHub].y + Math.sin(ang) * r * 0.5,
+      z: nodes[sHub].z + Math.sin(ang) * r,
+    });
+    addEdge(id, sHub, 0.4, sg.norm > 0.5);
+  });
+
+  // ── adjacency + pair index ──
+  const adjacency = new Map<number, number[]>();
+  const edgeByPair = new Map<string, number>();
+  edges.forEach((e, i) => {
+    edgeByPair.set(pairKey(e.a, e.b), i);
+    if (!adjacency.has(e.a)) adjacency.set(e.a, []);
+    if (!adjacency.has(e.b)) adjacency.set(e.b, []);
+    adjacency.get(e.a)!.push(e.b);
+    adjacency.get(e.b)!.push(e.a);
+  });
+
+  return { nodes, edges, hubs: hubs as Record<Exclude<ClusterId, "core">, number>, adjacency, edgeByPair, memNodeIds };
+}
+
+/** Append one incremental node to an EXISTING graph (no rebuild). Returns new node id. */
+export function appendNode(g: GraphData, n: Omit<GNode, "id">, linkTo: number, w = 0.4, active = false): number {
+  const id = g.nodes.length;
+  g.nodes.push({ ...n, id });
+  g.edges.push({ a: id, b: linkTo, w, active });
+  const k = id < linkTo ? `${id}_${linkTo}` : `${linkTo}_${id}`;
+  g.edgeByPair.set(k, g.edges.length - 1);
+  if (!g.adjacency.has(id)) g.adjacency.set(id, []);
+  if (!g.adjacency.has(linkTo)) g.adjacency.set(linkTo, []);
+  g.adjacency.get(id)!.push(linkTo);
+  g.adjacency.get(linkTo)!.push(id);
+  return id;
 }
