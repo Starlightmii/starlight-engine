@@ -51,6 +51,10 @@ export function TopBar() {
   // BUILDING still rides the projection window.
   const building = projected !== null && Date.now() - projected.ts < 6000;
   const state = building ? "BUILDING" : lifeState;
+  // P3g — view badge + tier when the mind graph is active
+  const graphView = useHolo((s) => s.graphView);
+  const graphTier = useHolo((s) => s.graphTier);
+  const graphStats = useHolo((s) => s.graphStats);
   const uptimeS = useHolo((s) => s.uptimeS);
   const wsConnected = useHolo((s) => s.wsConnected);
   const sessionStart = useHolo((s) => s.sessionStart);
@@ -101,6 +105,23 @@ export function TopBar() {
       >
         {state}
       </span>
+      {/* P3g — mind-graph view badge: PERSONA/GLOBAL/WARP + tier + counts.
+          Only shown when the graph is out of PERSONA view (no noise at rest). */}
+      {graphView !== "PERSONA" && (
+        <span
+          className="mono"
+          role="status"
+          aria-label={`graph view: ${graphView.toLowerCase()}`}
+          title="mind graph — G to enter/leave global view"
+          style={{
+            fontSize: 10, letterSpacing: "0.03em", padding: "2px 8px",
+            border: "1px solid var(--glass-border)",
+            color: graphView === "WARP" ? "var(--warn)" : "var(--violet, #C4B5FD)",
+          }}
+        >
+          {graphView} · {graphTier} · {graphStats.nodes}N {graphStats.edges}E {graphStats.fps}FPS
+        </span>
+      )}
       <span className="mono" style={{ fontSize: 10, color: "var(--text-dim)" }}>UP {uptime}</span>
       <span className="mono" style={{ fontSize: 10, color: "var(--text-dim)" }} title="this UI session">SESS {sessLabel}</span>
       {avgLat !== null && (

@@ -10,6 +10,7 @@ import { startWs } from "./net/ws";
 import Scene from "./three/Scene";
 import AsciiMode from "./ascii/AsciiMode";
 import WavePersona from "./wave/WavePersona";
+import MindGraph from "./graph/MindGraph";
 import Boot from "./Boot";
 import {
   TopBar, Vitals, WakeMeter, Transcript, EventTicker, LatencyPanel, Controls,
@@ -106,6 +107,8 @@ export default function App() {
   const showDebug = shellDensity === "debug";
   const persona = useHolo((s) => s.persona);
   const phase = useHolo((s) => s.phase);
+  const graphTier = useHolo((s) => s.graphTier);
+  const graphView = useHolo((s) => s.graphView);
   // BLUEPRINT #6 — TRANSITION: while a mode switch is dissolving the outgoing
   // renderer, tag it with .mode-out so it fades instead of vanishing.
   const transition = useHolo((s) => s.transition);
@@ -180,6 +183,10 @@ export default function App() {
       {/* 3D scene — ALWAYS mounted (ascii mode samples its live canvas);
           the raw canvas hides itself when uiMode === "ascii" */}
       {booted && <Scene />}
+      {/* P3 — the mind graph lives BEHIND everything: invisible in PERSONA
+          view (uDim=1), ENTERING GLOBAL fades it in + pulls the camera back.
+          Only mounted in holo mode (ascii/wave own their full canvas). */}
+      {booted && uiMode === "holo" && <div style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: zen ? 0 : "var(--input-band-h)", zIndex: 1 }}><MindGraph tier={graphTier} /></div>}
       {/* AUDIT §41 — mode switches are recompositions, not instant swaps:
           the incoming renderer dissolves in via .mode-in (450ms).
           BLUEPRINT #5 — every renderer sits ABOVE the composer band. */}

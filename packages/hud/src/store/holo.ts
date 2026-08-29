@@ -258,6 +258,15 @@ export interface HoloState {
   faultActive?: boolean;
   setLifeFault: (f: boolean) => void;
 
+  /** P3 — mind-graph view (PERSONA / WARP / GLOBAL) + perf tier. */
+  graphView: "PERSONA" | "WARP" | "GLOBAL";
+  setGraphView: (v: "PERSONA" | "WARP" | "GLOBAL") => void;
+  graphTier: "FULL" | "MED" | "LOW" | "TEXT";
+  setGraphTier: (t: "FULL" | "MED" | "LOW" | "TEXT") => void;
+  /** P3 — live graph counts + fps (published by MindGraph @2s). */
+  graphStats: { nodes: number; edges: number; fps: number };
+  setGraphStats: (s: { nodes: number; edges: number; fps: number }) => void;
+
   // actions
   summonObject: (id: string, seed?: number) => void;
   clearObject: () => void;
@@ -459,6 +468,14 @@ export const useHolo = create<HoloState>((set, get) => ({
 
   // P2 — fault latch; ErrorBoundary + SystemFault events set/clear it.
   setLifeFault: (f) => set({ faultActive: f, lifeState: deriveLife({ ...get(), faultActive: f }) }),
+
+  // P3 — mind-graph view + tier
+  graphView: "PERSONA",
+  setGraphView: (v) => set({ graphView: v }),
+  graphTier: "FULL",
+  setGraphTier: (t) => set({ graphTier: t }),
+  graphStats: { nodes: 0, edges: 0, fps: 60 },
+  setGraphStats: (s) => set({ graphStats: s }),
 
   ingest: (rawName, data, ts) => {
     const n = norm(rawName);
