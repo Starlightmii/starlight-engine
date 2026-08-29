@@ -34,6 +34,7 @@ import { useEffect, useRef } from "react";
 import { useHolo, type PersonaId } from "../store/holo";
 import ModeMeta from "../hud/ModeMeta";
 import { drawAnimeFace, FACE_W, FACE_H } from "../ascii/animeFace";
+import { FieldEngine } from "../field";
 
 // §3 — color language. moonlight: mint/emerald. zero_two: red-pink (love).
 const PALETTES: Record<PersonaId, { core: [number, number, number]; mid: [number, number, number]; deep: [number, number, number] }> = {
@@ -72,6 +73,16 @@ export default function WavePersona() {
 
     const reduced = useHolo.getState().calmMode ||
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    // identity engine — the Living Intelligence Field (P1). The filaments no
+    // longer trace a face; they trace THIS. Rendered to a low-res grid, then
+    // the wave field samples its luminance.
+    const fieldEngine = new FieldEngine(900);
+    fieldEngine.resize(FIELD_W, FIELD_H);
+    const fieldSrc = document.createElement("canvas");
+    fieldSrc.width = FIELD_W; fieldSrc.height = FIELD_H;
+    const fieldSrcCtx = fieldSrc.getContext("2d");
+    if (!fieldSrcCtx) return;
 
     let raf = 0, last = 0, alive = true;
     const FPS = 60;
@@ -257,13 +268,14 @@ export default function WavePersona() {
       emo.curiosity += (tgt.curiosity - emo.curiosity) * k;
       emo.seriousness += (tgt.seriousness - emo.seriousness) * k;
 
-      // ── paint the IDENTITY FIELD (§5) — the stable sculpture ─────────────
-      drawAnimeFace(faceCtx, {
-        persona: st.persona, t, blink, mouth: st.mouth, emotion: emo,
-        gazeX, gazeY, poke, present,
+      // ── paint the IDENTITY FIELD (P1) — the Living Intelligence Field ──
+      // The filaments trace a persistent field of intelligence, not a face.
+      fieldEngine.render(fieldSrcCtx, {
+        persona: st.persona, phase: st.phase, mouth: st.mouth, emotion: emo,
+        energyBurst: st.speaking ? st.mouth : 0, now: t, dt,
       });
       fieldCtx.clearRect(0, 0, FIELD_W, FIELD_H);
-      fieldCtx.drawImage(faceCanvas, 0, 0, FIELD_W, FIELD_H);
+      fieldCtx.drawImage(fieldSrc, 0, 0, FIELD_W, FIELD_H);
       let img: ImageData;
       try { img = fieldCtx.getImageData(0, 0, FIELD_W, FIELD_H); } catch { return; }
       const d = img.data;

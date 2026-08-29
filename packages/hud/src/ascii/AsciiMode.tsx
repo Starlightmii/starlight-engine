@@ -22,6 +22,7 @@ import { useHolo, type PersonaId } from "../store/holo";
 import ModeMeta from "../hud/ModeMeta";
 import { DiamondSampler, paintCells, computeAsciiGrid } from "./diamond";
 import { drawAnimeFace, FACE_W, FACE_H } from "./animeFace";
+import FieldAscii from "./FieldAscii";
 
 const PERSONA_ASCII: Record<PersonaId, { rgb: [number, number, number]; name: string }> = {
   moonlight: { rgb: [110, 231, 160], name: "MOONLIGHT" },
@@ -509,6 +510,13 @@ export default function AsciiMode() {
 
   const pcolor = persona === "zero_two" ? "var(--zero-two)" : "var(--moonlight)";
   const name = PERSONA_ASCII[persona].name;
+
+  // P1 — the persona ASCII style IS the Living Intelligence Field now.
+  // The legacy anime-face painter is retired (graveyard below, unused). The
+  // circle style still rasterizes the 3D scene.
+  if (asciiStyle === "persona") {
+    return <FieldAscii />;
+  }
 
   return (
     <div style={{ position: "absolute", inset: 0, zIndex: 2 }}>
