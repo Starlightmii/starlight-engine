@@ -154,6 +154,10 @@ def make_header(mode):
     title.append(mode.upper(), style=f"bold {mode_color}")
     title.append(f"  │  ", style=C_DIM)
     title.append(now, style=C_DIM)
+    who = curl_json("http://127.0.0.1:8760/whoami")
+    if who and who.get("is_starlight"):
+        title.append("  │  ", style=C_DIM)
+        title.append("🔒 Starlight", style=f"bold {C_HEALTHY}")
     return Panel(Align.center(title), border_style=C_MOONLIGHT, box=box.DOUBLE)
 
 
@@ -241,8 +245,9 @@ def make_services():
         ("starlight-voice-loop", "Voice Loop", "bg"),
         ("parakeet-asr", "ASR Parakeet", "8765"),
         ("moonlight-tts", "TTS GPT-SoVITS", "9880"),
-        ("kokoro-tts", "TTS Kokoro Fast", "9881"),
-        ("starlight-llm", "LLM MiniCPM5", "8081"),
+        ("pocket-persona-adapter", "TTS Pocket Adapter", "9881"),
+        ("pocket-tts", "TTS Pocket (CPU fb)", "9890"),
+        ("starlight-llm", "LLM Qwen3.5-0.8B", "8081"),
         ("starlight-engine", "Engine", "8771"),
     ]
 
@@ -425,15 +430,29 @@ def _input_thread():
     try:
         tty.setcbreak(fd)
         while True:
-            ch = sys.stdin.read(1)
-            if not ch:
+            # os.read (unbuffered) — sys.stdin.read(1) BUFFERS ahead and
+            # swallows the [B of an arrow sequence before _palette_key's
+            # select-peek can see it (the ^B leak).
+            try:
+                b = os.read(fd, 1)
+            except OSError:
                 time.sleep(0.05)
+                continue
+            if not b:
+                time.sleep(0.05)
+                continue
+            try:
+                ch = b.decode("utf-8", "ignore")
+            except Exception:
+                continue
+            if not ch:
                 continue
             # Ctrl+P → toggle palette
             if ch == "\x10":
                 UI_STATE["mode"] = "palette" if UI_STATE["mode"] == "dash" else "dash"
                 UI_STATE["sel"] = 0
                 UI_STATE["ack"] = ""
+                CHAT["buffer"] = ""   # no half-typed text leaks into palette nav
                 continue
             # palette mode: keys go to the palette
             if UI_STATE["mode"] == "palette":
@@ -531,6 +550,7 @@ def palette_items():
         ("VOICE", "Barge-in RMS", f"{float(bi.get('rms_threshold', 0.06)):.2f}", "cycle", "bi_rms"),
         ("PIPELINE", "LLM mode", cur_mode, "cycle", "llm_mode"),
         ("PIPELINE", "GPU models", "loaded" if is_active("parakeet-asr") else "off", "toggle", "gpu"),
+        ("PIPELINE", "Pocket TTS fallback", "on" if is_active("pocket-tts") else "off", "toggle", "pocket"),
         ("PIPELINE", "Mic input", mic_lbl, "cycle", "mic"),
         ("TEST", "Fire wake · moonlight", "→", "action", "test_moon"),
         ("TEST", "Fire wake · zero_two", "→", "action", "test_zt"),
@@ -592,6 +612,11 @@ def do_palette_action(kind):
                 subprocess.run(["systemctl", "--user", "start" if on else "stop", svc],
                                capture_output=True)
             _ack(f"gpu models {'loaded' if on else 'unloaded'} ✓")
+        elif key == "pocket":
+            on = val != "on"
+            subprocess.run(["systemctl", "--user", "start" if on else "stop",
+                            "pocket-tts", "pocket-persona-adapter"], capture_output=True)
+            _ack(f"pocket fallback {'on' if on else 'off'} ✓")
         elif key == "mic":
             dev = "analog" if val == "default" else "default"
             _post("http://127.0.0.1:8760/mic", {"device": dev})
@@ -613,17 +638,40 @@ def do_palette_action(kind):
 
 
 def _palette_key(ch, fd):
-    """Handle a key while the palette is open."""
+    """Handle a key while the palette is open.
+
+    Arrows arrive as 3-byte sequences (ESC [ A / ESC [ B). Consume the
+    WHOLE sequence — treating the leading ESC as 'close' leaks the
+    leftover [ / B bytes into the chat buffer (the '^B' bug). Bare ESC
+    (no continuation within 30ms) = user pressed Esc → close.
+    """
+    import select
     n = len(palette_items())
-    if ch in ("\x1b[A",):  # up (bare ESC followed by [A handled by drain; simple k/j primary)
+    if ch == "\x1b":
+        r, _, _ = select.select([fd], [], [], 0.03)
+        if r:
+            b2 = os.read(fd, 1)
+            if b2 == b"[":
+                b3 = os.read(fd, 1)
+                f = b3.decode("utf-8", "ignore")
+                if f == "A":
+                    UI_STATE["sel"] = max(0, UI_STATE["sel"] - 1)
+                elif f == "B":
+                    UI_STATE["sel"] = min(n - 1, UI_STATE["sel"] + 1)
+                return
+            while True:  # unknown sequence — drain quietly
+                r, _, _ = select.select([fd], [], [], 0.02)
+                if not r:
+                    break
+                os.read(fd, 1)
+            return
+        UI_STATE["mode"] = "dash"  # bare ESC → close
+        return
+    if ch == "k":
         UI_STATE["sel"] = max(0, UI_STATE["sel"] - 1)
-    elif ch == "k":
-        UI_STATE["sel"] = max(0, UI_STATE["sel"] - 1)
-    elif ch in ("\x1b[B",):
-        UI_STATE["sel"] = min(n - 1, UI_STATE["sel"] + 1)
     elif ch == "j":
         UI_STATE["sel"] = min(n - 1, UI_STATE["sel"] + 1)
-    elif ch in ("\x1b", "q"):
+    elif ch == "q":
         UI_STATE["mode"] = "dash"
     elif ch in ("\r", "\n", " "):
         do_palette_action("toggle")
@@ -683,6 +731,42 @@ def build_palette():
     return layout
 
 
+def make_tts_panel():
+    """Persona voice registry — who speaks, on which engine, fallback state."""
+    h = curl_json("http://127.0.0.1:9880/health") or {}
+    loaded = h.get("voices_loaded", [])
+    pocket = is_active("pocket-tts") and is_active("pocket-persona-adapter")
+    content = Text()
+    rows = [
+        ("🌙 moonlight", "qiqi", C_MOONLIGHT, "qiqi"),
+        ("🩷 zero_two", "mi* borrowed", C_ZERO_TWO, "mi"),
+        ("✨ mi", "mi (Hu Tao)", C_WAITING, "mi"),
+    ]
+    for name, voice, col, check in rows:
+        content.append(f"  {name}", style=col)
+        resident = check in loaded
+        content.append(f"  {voice:<14}", style=C_DIM)
+        content.append("resident\n" if resident else "cold\n",
+                       style=C_HEALTHY if resident else C_DIM)
+    content.append("  fallback ", style=C_DIM)
+    content.append("Pocket TTS ✓\n" if pocket else "Pocket TTS ✗\n",
+                   style=C_HEALTHY if pocket else C_FAILED)
+    return Panel(content, title="[bold]TTS VOICES[/]", border_style=C_ZERO_TWO, box=box.ROUNDED)
+
+
+def make_her_mind():
+    """Live reasoning buffer — what she's thinking right now."""
+    d = curl_json("http://127.0.0.1:8760/thinking")
+    content = Text()
+    if d and d.get("active") and d.get("text"):
+        content.append(f"  {d['text'][:44]}", style=f"italic {C_ACCENT}")
+    elif d and d.get("last_text"):
+        content.append(f"  {d['last_text'][:44]}", style=C_DIM)
+    else:
+        content.append("  (quiet)", style=C_DIM)
+    return Panel(content, title="[bold]HER MIND[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
 def make_last_turn():
     """Last transcript + response from the voice loop."""
     data = curl_json("http://127.0.0.1:8760/last_result")
@@ -697,6 +781,13 @@ def make_last_turn():
         content.append(f"  her:  {response[:44]}\n", style=her_color)
     else:
         content.append("(no turns yet — say 'moonlight')\n", style=C_DIM)
+
+    # Anticipation — her top prediction as a subtle next-up suggestion
+    pred = curl_json("http://127.0.0.1:8760/predict")
+    p = (pred or {}).get("predictions") or []
+    if p:
+        top = p[0]
+        content.append(f"\n  ▶ next: {top.get('suggestion', '')[:40]}", style=f"dim {C_MOONLIGHT}")
 
     return Panel(content, title="[bold]LAST TURN[/]", border_style=C_ACCENT, box=box.ROUNDED)
 
@@ -729,7 +820,7 @@ def make_pipeline_flow():
     llm_local = is_active("starlight-llm")
     omni_ok = curl_json("http://127.0.0.1:20128/v1/models") is not None
     tts_q = is_active("moonlight-tts")
-    tts_f = is_active("kokoro-tts")
+    tts_fb = is_active("pocket-tts") and is_active("pocket-persona-adapter")
 
     mode = get_mode()
     # Which LLM is active?
@@ -749,8 +840,8 @@ def make_pipeline_flow():
         ("VERIFY", wake_ok, C_ZERO_TWO),
         ("ASR", asr_ok, C_ACCENT),
         (llm_label, llm_active, C_WAITING),
-        ("TTS", tts_q or tts_f, C_ZERO_TWO),
-        ("SPEAK", tts_q or tts_f, C_HEALTHY),
+        ("TTS", tts_q or tts_fb, C_ZERO_TWO),
+        ("SPEAK", tts_q or tts_fb, C_HEALTHY),
     ]
 
     content = Text()
@@ -794,8 +885,8 @@ def make_llm_mode():
     content = Text()
 
     mode_info = {
-        "both": ("CLOUD + LOCAL", C_MOONLIGHT, "OmniRouter primary, MiniCPM5 fallback"),
-        "local": ("LOCAL ONLY", C_HEALTHY, "MiniCPM5-1B GPU, 200 tok/s, zero cloud"),
+        "both": ("CLOUD + LOCAL", C_MOONLIGHT, "OmniRouter primary · Qwen3.5-0.8B fallback"),
+        "local": ("LOCAL ONLY", C_HEALTHY, "Qwen3.5-0.8B GPU · ~100ms short turns · zero cloud"),
         "omni": ("CLOUD ONLY", C_ACCENT, "OmniRouter, smart, zero VRAM"),
     }
     label, color, desc = mode_info.get(mode, ("???", C_WAITING, "unknown"))
@@ -807,7 +898,15 @@ def make_llm_mode():
     content.append(f"\n  Switch: ", style=C_DIM)
     content.append("starlight voice mode <local|omni|both>\n", style="white")
 
-    return Panel(content, title="[bold]LLM MODE[/]", border_style=color, box=box.ROUNDED)
+    # Organism vitality (from /body — the living self-model)
+    body = curl_json("http://127.0.0.1:8760/body")
+    if body:
+        alive = len((body.get("cells") or {}).get("alive", []))
+        content.append("\n  ❤ vitality ", style=C_DIM)
+        content.append(f"{body.get('vitality', 0)}", style=f"bold {C_HEALTHY}")
+        content.append(f" · {alive} cells", style=C_DIM)
+
+    return Panel(content, title="[bold]HER STATE[/]", border_style=color, box=box.ROUNDED)
 
 
 def make_footer():
@@ -844,10 +943,11 @@ def build_dashboard():
         Layout(name="right"),
     )
 
-    # Left: VRAM + Memory + Services
+    # Left: VRAM + Memory + TTS Voices + Services
     layout["left"].split_column(
         Layout(make_vram_bar(), name="vram"),
         Layout(make_memory(), name="memory"),
+        Layout(make_tts_panel(), name="tts_voices"),
         Layout(make_services(), name="services"),
     )
 
@@ -860,9 +960,10 @@ def build_dashboard():
         Layout(make_textbox(), name="textbox"),
     )
 
-    # Right: EventBus
+    # Right: EventBus + Her Mind
     layout["right"].split_column(
         Layout(make_events(), name="events"),
+        Layout(make_her_mind(), name="her_mind"),
     )
 
     layout["header"].update(make_header(mode))
