@@ -22,10 +22,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "voice"))
 try:
-    from persona import pocket_ref, persona_names  # noqa (registry-driven)
+    from persona import pocket_ref, persona_names, load_workers  # noqa (registry-driven)
 except ImportError:
     pocket_ref = None
     persona_names = lambda: ["moonlight", "mi", "zero_two"]
+    load_workers = lambda: {}
 
 PORT = 9881
 POCKET = os.environ.get("POCKET_TTS_URL", "http://127.0.0.1:9890/tts")
@@ -52,6 +53,9 @@ def load_refs():
         cfg = yaml.safe_load(open(os.path.join(MOONLIGHT_DIR, "voices.yaml")))
         vid = cfg["personas"][name]["voice_id"]
         VOICE_REFS[vid] = (mode, val)
+    # Workers tier: all Pocket built-in voices, addressable by worker name
+    for wname, wcfg in load_workers().items():
+        VOICE_REFS[wname] = ("builtin", wcfg["pocket_voice"])
 
 
 def pocket_tts(text: str, voice_id: str) -> bytes:

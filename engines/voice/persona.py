@@ -76,3 +76,29 @@ def pocket_ref(persona: str):
 def wake_words(persona: str) -> list:
     p = load_personas().get(persona)
     return p.get("wake_words", []) if p else []
+
+
+# ── Workers tier: named Pocket built-in voices serving under the personas ──
+
+def load_workers() -> dict:
+    """Return the full workers registry (name -> {pocket_voice, supervisor, role})."""
+    cfg = yaml.safe_load(open(REGISTRY_PATH))
+    return cfg.get("workers", {})
+
+
+def worker_pocket_voice(worker: str):
+    """Worker name -> its Pocket built-in voice name (None if unknown)."""
+    w = load_workers().get(worker)
+    return w["pocket_voice"] if w else None
+
+
+def worker_supervisor(worker: str):
+    """Worker name -> supervisor persona ('moonlight' | 'zero_two' | 'mi' | None)."""
+    w = load_workers().get(worker)
+    return w.get("supervisor") if w else None
+
+
+def workers_by_supervisor(supervisor: str) -> dict:
+    """Supervisor persona name -> {worker: pocket_voice} for its staff."""
+    return {k: v["pocket_voice"] for k, v in load_workers().items()
+            if v.get("supervisor") == supervisor}

@@ -29,3 +29,10 @@ personas:
 
 fallback:
   on_crash: pocket_via_adapter   # voice_loop._pocket_emergency -> :9881
+
+# Workers (2026-08-31): ALL 26 Pocket built-in voices are named staff under the personas.
+# Dispatch: POST :9881/synthesize {"voice":"<worker>","text":"..."}
+# Registry: ~/.hermes/moonlight-tts/voices.yaml (workers: tier) — yaml-only reassignment.
+# moonlight staff: cosette fantine jean javert juergen mary jane george vera anna estelle bill_boerst stuart_bell paul
+# zero_two staff: marius giovanni alba eponine azelma caro_davy rafael eve peter_yearsley michael charles
+# mi: lola (her fallback voice)

@@ -436,7 +436,8 @@ def is_addressed(transcript: str, persona: str) -> bool:
     # Named the persona → definitely addressed
     names = {
         "moonlight": ["moonlight", "moon light", "moon lite", "qiqi"],
-        "zero_two": ["zero two", "zero2", "002", "darling", "mi "],
+        "zero_two": ["zero two", "zero2", "002", "darling"],
+        "mi": ["mi", "hey mi"],
     }
     if any(n in t for n in names.get(persona, [])):
         return True
