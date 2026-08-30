@@ -193,6 +193,9 @@ interface HoloState {
   showRings: boolean;
   showWave: boolean;
   showCaption: boolean;
+  /** P8a: mind-graph view (shared — the sphere scene fades when GLOBAL) */
+  graphView: "PERSONA" | "WARP" | "GLOBAL";
+  setGraphView: (v: "PERSONA" | "WARP" | "GLOBAL") => void;
 
   // actions
   ingestEvent: (name: string, data: Record<string, unknown>, ts?: number, demo?: boolean) => void;
@@ -322,6 +325,7 @@ export const useHolo = create<HoloState>((set, get) => ({
   showRings: true,
   showWave: true,
   showCaption: true,
+  graphView: "PERSONA",
 
   ingestEvent: (name, data, ts, demo) => {
     const now = ts ?? Date.now() / 1000;
@@ -488,6 +492,7 @@ export const useHolo = create<HoloState>((set, get) => ({
   setShowRings: (v) => set({ showRings: v }),
   setShowWave: (v) => set({ showWave: v }),
   setShowCaption: (v) => set({ showCaption: v }),
+  setGraphView: (v) => set({ graphView: v }),
 }));
 
 function num(v: unknown, fallback: number): number {

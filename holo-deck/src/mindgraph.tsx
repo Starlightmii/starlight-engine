@@ -394,7 +394,10 @@ export default function MindGraph() {
 
     // ── warp state ──
     let warpT = -1, warpDir = 1;
-    const setViewBoth = (v: GraphView) => { viewRef.current = v; setView(v); };
+    const setViewBoth = (v: GraphView) => {
+      viewRef.current = v; setView(v);
+      useHolo.getState().setGraphView(v); // P8a: shared view — sphere scene fades
+    };
 
     // ── recall timeline ──
     let recall: { t: number; candidates: number[]; winner: number; pathEdges: number[] } | null = null;

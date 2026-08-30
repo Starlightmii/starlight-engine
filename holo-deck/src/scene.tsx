@@ -379,6 +379,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     let sphereYaw = 0;
     let colorTick = 0; // P8: emotion recolor throttle (~10Hz)
     let connTick = 0;  // P8: connection web rebuild throttle (~6Hz)
+    let globalFade = 0; // P8a: sphere-scene fade during GLOBAL view
     // P8: preallocated spatial-hash scratch for the connection web
     let cellCounts: Int32Array | null = null;
     let cellItems: Int32Array | null = null;
@@ -662,8 +663,21 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         else { shock.scale.setScalar(RIPPLE_START + kk * 8.5); shockMat.opacity = 0.85 * (1 - kk); }
       }
 
+      // ── P8a: fade OUT during GLOBAL — the graph is the star then.
+      // Global opacity ramps toward 0 as graphView leaves PERSONA.
+      const gv = st.graphView;
+      const globalK = gv === "GLOBAL" ? 1 : gv === "WARP" ? 0.55 : 0;
+      globalFade += (globalK - globalFade) * Math.min(1, dt * 3.2);
+      const fadeOut = 1 - globalFade;
+      sphereMat.opacity = fadeOut * (flashT > 0 ? 1.0 : 0.9) * (1 - su.dim * 0.5);
+      connMat.uniforms.uDim.value = Math.min(1, su.dim * 0.55 + globalFade);
+      for (const r of rings) r.mat.opacity = fadeOut * (0.34 + st.emotion.energy * 0.22 - su.dim * 0.2);
+      waveMat.opacity = fadeOut * (0.14 + st.mouth * 0.5) * (1 - su.dim * 0.6);
+      for (const rp of [...micRipples, ...clickRipples]) if (rp.active) rp.mat.opacity *= 0.96; // fade faster
+      sphere.scale.setScalar(fadeOut > 0.5 ? 1 : 1 - (0.5 - fadeOut) * 0.2);
+
       // camera
-      const camZ = CAM_Z * zoom * (1 + su.dim * 0.15);
+      const camZ = CAM_Z * zoom * (1 + su.dim * 0.15) * (1 + globalFade * 0.35);
       camera.position.set(0, 2.6 * zoom, camZ);
       camera.lookAt(0, 0, 0);
 
