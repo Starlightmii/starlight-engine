@@ -23,6 +23,7 @@ import {
   GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, type ShapeIdx,
 } from "./universe";
 import { buildLoreCatalog, layoutConstellation, loreWeight } from "./lore";
+import { GestureBus } from "./gesture";
 
 const MOONLIGHT = UNIVERSE_COLORS.moonlight;
 const ZERO_TWO = UNIVERSE_COLORS.zero_two;
@@ -312,6 +313,48 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     renderer.domElement.addEventListener("wheel", onWheel, { passive: false });
     renderer.domElement.addEventListener("click", onClick);
 
+    // ── P8d: GESTURE CONDUCTOR — same interaction rig as mouse ──────────
+    // GestureBus events drive spin/zoom/spread/warp/return exactly like
+    // drag/wheel do (unified camera rig, §3 contract).
+    const unsubGesture = GestureBus.on((e) => {
+      switch (e.type) {
+        case "rotate":
+          spinVel = THREE.MathUtils.clamp(spinVel + (e.dx ?? 0) * 26, -6, 6);
+          break;
+        case "zoom": {
+          const z = (e.scale ?? 1) - 1;
+          zoom = THREE.MathUtils.clamp(zoom + z * 0.5, 0.55, 2.4);
+          break;
+        }
+        case "spread":
+          zoom = THREE.MathUtils.clamp(zoom * (1 - ((e.scale ?? 1) - 1) * 0.35), 0.55, 2.4);
+          break;
+        case "warp": {
+          // lateral swipe → switch the ACTIVE persona universe
+          const next = useHolo.getState().persona === "moonlight" ? "zero_two" : "moonlight";
+          useHolo.getState().togglePersona();
+          useHolo.getState().pushActivity("system", `gesture warp → ${next}`);
+          break;
+        }
+        case "return":
+          // FIST → back to core: sphere shape + default zoom
+          zoom = 1;
+          useHolo.getState().setShapeLock(0);
+          useHolo.getState().pushActivity("system", "gesture return → core");
+          break;
+        case "select":
+          // PINCH tap → click ripple in the nearest universe
+          onClick();
+          break;
+        case "global":
+          // BOTH PALMS UP → GLOBAL (dispatch a G keypress-equivalent via store)
+          useHolo.getState().setGraphView(useHolo.getState().graphView === "GLOBAL" ? "PERSONA" : "GLOBAL");
+          break;
+        default:
+          break;
+      }
+    });
+
     // ── smooth state uniforms + morph state ─────────────────────────────
     const su = { ...STATE_UNIFORMS.IDLE };
     let lastWake = 0, lastShock = 0, lastVerify = 0, lastReject = 0;
@@ -468,6 +511,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       ro.disconnect();
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("mouseup", onUp);
+      unsubGesture();
       renderer.domElement.removeEventListener("mousemove", onMove);
       renderer.domElement.removeEventListener("mousemove", onDrag);
       renderer.domElement.removeEventListener("mousedown", onDown);

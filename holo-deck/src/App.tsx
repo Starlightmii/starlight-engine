@@ -6,6 +6,8 @@ import { HoloScene } from "./scene";
 import AsciiAvatar from "./ascii";
 import MindGraph from "./mindgraph";
 import Boot from "./boot";
+import { WebcamPip } from "./pip";
+import { useGesture, startConductor, stopConductor } from "./gesture";
 import "./styles.css";
 
 /**
@@ -61,6 +63,16 @@ export default function App() {
       if (k === "2") useHolo.getState().setShapeLock(1);
       if (k === "3") useHolo.getState().setShapeLock(2);
       if (k === "4") useHolo.getState().setShapeLock(3);
+      // P8d: C toggles the gesture conductor (camera permission-gated)
+      if (k === "c") {
+        const gs = useGesture.getState();
+        if (gs.state.on) { stopConductor(); }
+        else {
+          const video = document.querySelector("video");
+          if (video) startConductor(video as HTMLVideoElement);
+          else gs.set({ on: true, camStatus: "no-cam" });
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
 
@@ -167,6 +179,9 @@ export default function App() {
 
       {/* P8: options panel (key O) */}
       <OptionsPanel />
+
+      {/* P8d: gesture conductor + webcam pip (camera off by default) */}
+      <WebcamPip />
 
       {/* debug overlay */}
       <DebugTicker open={debugOpen} />
