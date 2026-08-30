@@ -4,6 +4,7 @@ import { startConnections } from "./connections";
 import { PersonaNameplate, Vitals, WakeMeter, Transcript, EventTicker, Latency } from "./panels";
 import { HoloScene } from "./scene";
 import AsciiAvatar from "./ascii";
+import Boot from "./boot";
 import "./styles.css";
 
 // P1 = shell + panels; P2 adds the 3D core/rings; P3 waveform+ripples live in
@@ -25,8 +26,7 @@ export default function App() {
       startConnections(); // SSE + GET polls — read-only
     }
     startMouthTicker();
-    const t = setTimeout(() => setBooted(true), 900); // boot fade (P5 polishes)
-    return () => { clearTimeout(t); stopMouthTicker(); };
+    return () => { stopMouthTicker(); };
   }, []);
 
   // ── P4: keyboard V/A + FPS meter + auto-switch (FPS<24 sustained, GPU>85%) ──
@@ -111,17 +111,8 @@ export default function App() {
         </div>
       )}
 
-      {/* boot fade */}
-      {!booted && (
-        <div className="boot">
-          <div className="head-font" style={{ fontSize: 22, letterSpacing: "0.5em", color: "var(--moonlight)" }}>
-            HOLO-DECK
-          </div>
-          <div className="mono" style={{ fontSize: 10, color: "var(--text-dim)", letterSpacing: "0.3em" }}>
-            {online ? "ENGINE LINK ESTABLISHED" : "ENGINE OFFLINE — RENDERING OBSERVER MODE"}
-          </div>
-        </div>
-      )}
+      {/* boot sequence (P5) */}
+      {!booted && <Boot onDone={() => setBooted(true)} />}
 
       {/* HUD */}
       <div className="hud">

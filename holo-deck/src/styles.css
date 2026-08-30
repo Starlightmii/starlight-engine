@@ -111,4 +111,10 @@ body { overflow: hidden; }
   .panel { min-width: 120px; padding: 6px 9px; }
   .ticker-row .ev-data { max-width: 140px; }
   .transcript { max-width: 300px; font-size: 11px; }
+  .ascii-pre { font-size: 10px; }
+}
+@media (max-width: 520px) {
+  .hud-row { flex-wrap: wrap; }
+  .panel { min-width: 104px; }
+  .ticker { max-height: 90px; }
 }
