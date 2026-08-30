@@ -1,8 +1,9 @@
 # Starlight Engine TTS Config
-# Branch omnivoice-engine: OmniVoice is the primary engine (10x realtime,
-# 600+ languages, clone/design/auto/emotions). GPT-SoVITS kept as fallback.
+# 2026-08-30: GPT-SoVITS is the primary engine — it won the head-to-head A/B
+# (voice quality + emotion rendering vs OmniVoice retrained 3x). OmniVoice
+# archived to HF (pankajis95/omnivoice-trained-models) and removed locally.
 
-engine: omnivoice            # omnivoice | gpt_sovits
+engine: gpt_sovits          # gpt_sovits (primary; omnivoice archived off-box)
 
 omnivoice:
   adapter: omnivoice
