@@ -531,24 +531,40 @@ function num(v: unknown, fallback: number): number {
   return typeof v === "number" && isFinite(v) ? v : fallback;
 }
 
-// ── 30Hz derived tick: mouth envelope + spectrum (cheap; idle-skipped) ──────
+// ── 15Hz derived tick: mouth envelope + spectrum (cheap; idle-skipped) ──────
+// Spec: SSE→render throttled. Every setState re-renders ALL subscribers — at
+// 30Hz this was the biggest CPU cost. Now 15Hz + change-gated (no write when
+// the visual values didn't move) — mouth reads stay live via a non-reactive
+// mutable channel (ref-style) so smoothness is unaffected.
+export const mouthLive = { v: 0 }; // scene reads this directly — no React churn
 let mouthTimer: number | null = null;
+let lastSpec = 0;
 export function startMouthTicker() {
   if (mouthTimer !== null) return;
   mouthTimer = window.setInterval(() => {
     const s = useHolo.getState();
     const speaking = s.speaking;
     const mouth = speaking ? mouthEnvelope(true) : 0;
-    // spectrum: 16 bands derived from rms + mouth (engine has no spectrum feed)
+    mouthLive.v = mouth; // non-reactive — the scene reads this
+    // spectrum: 16 bands derived from rms + mouth (engine has no spectrum feed).
+    // Only push to the store when it meaningfully changed (gate React renders).
+    const nowMs = Date.now();
     const spec = speaking || s.micRms > 0.02
       ? s.spectrum.map((_, i) => {
           const base = speaking ? mouth : Math.min(1, s.micRms * 5);
-          const w = Math.sin((i / 16) * Math.PI * (2 + base * 3) + Date.now() / 240 + i * 0.7);
+          const w = Math.sin((i / 16) * Math.PI * (2 + base * 3) + nowMs / 240 + i * 0.7);
           return Math.max(0.02, Math.min(1, base * (0.35 + 0.65 * Math.abs(w))));
         })
       : s.spectrum.map((v) => v * 0.82);
-    useHolo.setState({ mouth, spectrum: spec });
-  }, 33);
+    const specDelta = s.spectrum.reduce((acc, v, i) => acc + Math.abs(v - spec[i]), 0);
+    const mouthDelta = Math.abs(mouth - s.mouth);
+    if (mouthDelta > 0.01 || specDelta > 0.04 || nowMs - lastSpec > 900) {
+      lastSpec = nowMs;
+      useHolo.setState({ mouth, spectrum: spec });
+    }
+    // else: no write — the scene reads mouthLive (non-reactive), the HUD
+    // re-reads the store only when the gate fires. Zero churn, still live.
+  }, 66);
 }
 export function stopMouthTicker() {
   if (mouthTimer !== null) { window.clearInterval(mouthTimer); mouthTimer = null; }

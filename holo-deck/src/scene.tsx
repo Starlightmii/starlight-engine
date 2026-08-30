@@ -17,7 +17,7 @@
  */
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
-import { useHolo, STATE_UNIFORMS } from "./store";
+import { useHolo, STATE_UNIFORMS, mouthLive } from "./store";
 import {
   buildShapeTargets, makeUniverseUniforms, shapeWeightsMorph,
   GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, CORE_COLORS, type ShapeIdx,
@@ -513,7 +513,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         // state/emotion uniforms
         u.uniforms.uTime.value = t;
         u.uniforms.uBreathRate.value = su.breathRate * (u.key === "zero_two" ? 1.25 : 1);
-        u.uniforms.uAudio.value = st.mouth * (u.key === st.persona ? 1 : 0.35);
+        u.uniforms.uAudio.value = (mouthLive.v) * (u.key === st.persona ? 1 : 0.35);
         u.uniforms.uListen.value = su.flowIn;
         u.uniforms.uThink.value = su.turbulence * 1.2;
         u.uniforms.uSpeak.value = su.flowOut;

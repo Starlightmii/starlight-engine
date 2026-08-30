@@ -623,15 +623,23 @@ def handle_cli(action, *args):
         else:
             print(f"  ✗ Invalid: {sub}. Use: on | off")
     elif action == "ui":
-        # Launch terminal dashboard — v3 (Jarvis/Ultron rebuild, tui3 pkg);
-        # falls back to v2 then v1 if import fails.
+        # Launch terminal dashboard — v1 ORIGINAL (the first beautiful UI,
+        # 09372c1: purple STARLIGHT VOICE LIVE, pipeline chips, mic/wake
+        # meters) per Starlight's request 2026-08-30; v2/tui3 as fallbacks.
         try:
-            from engines.voice.tui3 import main as tui_main
+            from engines.voice.voice_tui import main as tui_main
         except Exception:
             try:
                 from engines.voice.voice_tui_v2 import main as tui_main
             except Exception:
-                from engines.voice.voice_tui import main as tui_main
+                from engines.voice.tui3 import main as tui_main
+        tui_main()
+    elif action == "ui2":
+        # The v2 dashboard (LIVE ASR / PERF / MEMORY / AGENTS panels)
+        try:
+            from engines.voice.voice_tui_v2 import main as tui_main
+        except Exception:
+            from engines.voice.voice_tui import main as tui_main
         tui_main()
     elif action == "test-wake":
         # Fire synthetic wake for both personas and show results
