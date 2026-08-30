@@ -109,6 +109,20 @@ export const STATE_CAPTION: Record<LifeState, string> = {
   ERROR: "FAULT / SEE DEBUG (E)",
 };
 
+// ── P7b+ emotion helpers: dominant axis → word + color engine ─────────────
+export const EMOTION_WORDS: Record<keyof Emotion, string> = {
+  energy: "ALERT", warmth: "WARM", humor: "PLAYFUL", confidence: "ASSURED",
+  curiosity: "CURIOUS", seriousness: "FOCUSED",
+};
+export function dominantEmotion(e: Emotion): string {
+  let best: keyof Emotion = "energy";
+  let max = -1;
+  for (const k of Object.keys(EMOTION_WORDS) as Array<keyof Emotion>) {
+    if (e[k] > max) { max = e[k]; best = k; }
+  }
+  return EMOTION_WORDS[best];
+}
+
 interface HoloState {
   // connection
   sseOpen: boolean;
@@ -169,6 +183,17 @@ interface HoloState {
   autoAscii: boolean;
   fps: number;
 
+  // P8 — deck options (key O) + UI hide (key H)
+  uiVisible: boolean;
+  optionsOpen: boolean;
+  shapeLock: number | null;     // null = auto-cycle; 0-5 = locked shape
+  connDensity: number;          // 0..1 — dot-connection line density
+  colorIntensity: number;       // 0..1 — emotion→color engine strength
+  calmMode: boolean;            // reduced motion
+  showRings: boolean;
+  showWave: boolean;
+  showCaption: boolean;
+
   // actions
   ingestEvent: (name: string, data: Record<string, unknown>, ts?: number, demo?: boolean) => void;
   setVitals: (v: Partial<Vitals>) => void;
@@ -179,9 +204,19 @@ interface HoloState {
   setBooted: (b: boolean) => void;
   setView: (v: ViewMode, automatic?: boolean) => void;
   setFps: (f: number) => void;
-  setReconnect: (s: number) => void;
+  setReconnect: (sec: number) => void;
   pushActivity: (kind: ActivityLine["kind"], text: string, demo?: boolean) => void;
   togglePersona: () => void;
+  // P8 options
+  setUiVisible: (v: boolean) => void;
+  setOptionsOpen: (v: boolean) => void;
+  setShapeLock: (i: number | null) => void;
+  setConnDensity: (v: number) => void;
+  setColorIntensity: (v: number) => void;
+  setCalmMode: (v: boolean) => void;
+  setShowRings: (v: boolean) => void;
+  setShowWave: (v: boolean) => void;
+  setShowCaption: (v: boolean) => void;
 }
 
 let evId = 0;
@@ -273,9 +308,20 @@ export const useHolo = create<HoloState>((set, get) => ({
   lastResponse: "",
   activity: [],
 
-  view: "sphere", // P7a: the dotted sphere IS the deck. ASCII never default.
+  view: "sphere", // P7a: sphere default; B = both side by side; ascii = fallback/A
   autoAscii: false,
   fps: 60,
+
+  // P8 options defaults
+  uiVisible: true,
+  optionsOpen: false,
+  shapeLock: null,
+  connDensity: 0.5,
+  colorIntensity: 0.6,
+  calmMode: false,
+  showRings: true,
+  showWave: true,
+  showCaption: true,
 
   ingestEvent: (name, data, ts, demo) => {
     const now = ts ?? Date.now() / 1000;
@@ -433,6 +479,15 @@ export const useHolo = create<HoloState>((set, get) => ({
     const p = get().persona === "moonlight" ? "zero_two" : "moonlight";
     set({ persona: p, personaColor: PERSONA_COLORS[p], wakePhrase: PERSONA_WAKE[p] });
   },
+  setUiVisible: (v) => set({ uiVisible: v }),
+  setOptionsOpen: (v) => set({ optionsOpen: v }),
+  setShapeLock: (i) => set({ shapeLock: i }),
+  setConnDensity: (v) => set({ connDensity: Math.max(0, Math.min(1, v)) }),
+  setColorIntensity: (v) => set({ colorIntensity: Math.max(0, Math.min(1, v)) }),
+  setCalmMode: (v) => set({ calmMode: v }),
+  setShowRings: (v) => set({ showRings: v }),
+  setShowWave: (v) => set({ showWave: v }),
+  setShowCaption: (v) => set({ showCaption: v }),
 }));
 
 function num(v: unknown, fallback: number): number {

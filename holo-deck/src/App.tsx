@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useHolo, startMouthTicker, stopMouthTicker, startMock, startObserverHeartbeat } from "./store";
 import { startConnections } from "./connections";
-import { TopBar, StateCaption, VoicePanel, PerfPanel, BottomPanel, DebugTicker } from "./panels";
+import { TopBar, StateCaption, VoicePanel, PerfPanel, BottomPanel, DebugTicker, OptionsPanel } from "./panels";
 import { HoloScene } from "./scene";
 import AsciiAvatar from "./ascii";
 import MindGraph from "./mindgraph";
@@ -20,6 +20,8 @@ import "./styles.css";
  */
 export default function App() {
   const view = useHolo((s) => s.view);
+  const uiVisible = useHolo((s) => s.uiVisible);
+  const showCaption = useHolo((s) => s.showCaption);
   const [booted, setBooted] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
   const [toast, setToast] = useState("");
@@ -51,6 +53,9 @@ export default function App() {
       if (k === "a") { lowStreak = 0; useHolo.getState().setView("ascii"); setToast(""); }
       if (k === "b") { lowStreak = 0; useHolo.getState().setView("both"); setToast(""); }
       if (k === "e") setDebugOpen((d) => !d);
+      // P8: H hide UI · O options
+      if (k === "h") useHolo.getState().setUiVisible(!useHolo.getState().uiVisible);
+      if (k === "o") useHolo.getState().setOptionsOpen(!useHolo.getState().optionsOpen);
     };
     window.addEventListener("keydown", onKey);
 
@@ -110,8 +115,8 @@ export default function App() {
       {/* MindGraph layer (GLOBAL view; hidden in PERSONA via uniforms) */}
       <MindGraph />
 
-      {/* state caption under the sphere */}
-      {(showSphere || showAscii) && <StateCaption />}
+      {/* state caption under the sphere (option-gated) */}
+      {(showSphere || showAscii) && showCaption && <StateCaption />}
 
       {/* mode toast */}
       {toast && (
@@ -128,21 +133,35 @@ export default function App() {
       {/* boot sequence */}
       {!booted && <Boot onDone={() => { setBooted(true); useHolo.getState().setBooted(true); }} />}
 
-      {/* HUD vision layout */}
-      <div className="hud">
-        <TopBar />
-        <div className="hud-row" style={{ flex: 1, alignItems: "flex-start" }}>
-          <VoicePanel />
-          <div style={{ flex: 1 }} />
-          <PerfPanel />
-        </div>
-        <BottomPanel />
-        <div className="hud-row" style={{ justifyContent: "center" }}>
-          <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.22em" }}>
-            V SPHERE · A ASCII · B BOTH · G GLOBAL MIND · E DEBUG
+      {/* HUD vision layout (H hides all chrome) */}
+      {uiVisible && (
+        <div className="hud">
+          <TopBar />
+          <div className="hud-row" style={{ flex: 1, alignItems: "flex-start" }}>
+            <VoicePanel />
+            <div style={{ flex: 1 }} />
+            <PerfPanel />
+          </div>
+          <BottomPanel />
+          <div className="hud-row" style={{ justifyContent: "center" }}>
+            <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.22em" }}>
+              V SPHERE · A ASCII · B BOTH · G MIND · E EVENTS · O OPTIONS · H HIDE UI
+            </div>
           </div>
         </div>
-      </div>
+      )}
+      {!uiVisible && (
+        <div className="mono" style={{
+          position: "absolute", bottom: 14, left: 0, right: 0, textAlign: "center",
+          fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.28em", opacity: 0.55,
+          pointerEvents: "none",
+        }}>
+          H SHOW UI
+        </div>
+      )}
+
+      {/* P8: options panel (key O) */}
+      <OptionsPanel />
 
       {/* debug overlay */}
       <DebugTicker open={debugOpen} />

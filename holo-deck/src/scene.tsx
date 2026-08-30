@@ -195,13 +195,57 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     const sphereGeo = new THREE.BufferGeometry();
     const posAttr = new THREE.BufferAttribute(pos, 3);
     sphereGeo.setAttribute("position", posAttr);
+    // P8: per-dot color attribute (emotion→color engine paints per-dot)
+    const dotColors = new Float32Array(N * 3);
+    const colorAttr = new THREE.BufferAttribute(dotColors, 3);
+    sphereGeo.setAttribute("color", colorAttr);
     const sphereMat = new THREE.PointsMaterial({
       size: 0.14, map: glowTex, color: MOONLIGHT.clone(),
+      vertexColors: true,
       transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
       sizeAttenuation: true,
     });
     const sphere = new THREE.Points(sphereGeo, sphereMat);
     scene.add(sphere);
+
+    // ── P8: DOT-CONNECTION WEB — dots link to near neighbors into a living
+    // network (think constellation plexus). One LineSegments draw call;
+    // positions updated per frame; connection density is a slider (0=off).
+    const MAX_CONN = 2100; // pairs — slider trims the draw range
+    const connPos = new Float32Array(MAX_CONN * 6);
+    const connAlpha = new Float32Array(MAX_CONN * 2);
+    const connGeo = new THREE.BufferGeometry();
+    const connPosAttr = new THREE.BufferAttribute(connPos, 3);
+    const connAlphaAttr = new THREE.BufferAttribute(connAlpha, 1);
+    connGeo.setAttribute("position", connPosAttr);
+    connGeo.setAttribute("aAlpha", connAlphaAttr);
+    const connMat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: { uDim: { value: 1 }, uColor: { value: new THREE.Color("#C4B5FD") } },
+      vertexShader: `
+        attribute float aAlpha; varying float vA;
+        void main() { vA = aAlpha; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `
+        varying float vA; uniform vec3 uColor; uniform float uDim;
+        void main() { gl_FragColor = vec4(uColor, vA * 0.32 * (1.0 - uDim)); }`,
+    });
+    const connections = new THREE.LineSegments(connGeo, connMat);
+    connections.frustumCulled = false;
+    scene.add(connections);
+
+    // ── P8: EMOTION→COLOR ENGINE ──────────────────────────────────────────
+    // Each emotion axis owns a hue; the live vector mixes them. High axes
+    // paint their dots brighter, breathing life into the surface.
+    const EMOTION_HUES: Record<string, THREE.Color> = {
+      energy: new THREE.Color("#FDE68A"),   // alert gold
+      warmth: new THREE.Color("#F9A8D4"),   // warm pink
+      humor: new THREE.Color("#86EFAC"),    // playful green
+      confidence: new THREE.Color("#93C5FD"), // assured blue
+      curiosity: new THREE.Color("#C4B5FD"),  // curious violet
+      seriousness: new THREE.Color("#94A3B8"), // focused slate
+    };
+    const scratchColor = new THREE.Color();
+    const scratch2 = new THREE.Color();
 
     // ── 3 tilted rings (outside the sphere + wave) ──
     const rings: Array<{ pts: THREE.Points; mat: THREE.PointsMaterial; y0: number; speed: number }> = [];
@@ -333,6 +377,14 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     const onVis = () => { hidden = document.hidden; };
     document.addEventListener("visibilitychange", onVis);
     let sphereYaw = 0;
+    let colorTick = 0; // P8: emotion recolor throttle (~10Hz)
+    let connTick = 0;  // P8: connection web rebuild throttle (~6Hz)
+    // P8: preallocated spatial-hash scratch for the connection web
+    let cellCounts: Int32Array | null = null;
+    let cellItems: Int32Array | null = null;
+    let cellStart: Int32Array | null = null;
+    let cellFill: Int32Array | null = null;
+    let cellFillPos: Int32Array | null = null;
 
     const tick = (nowMs: number) => {
       raf = requestAnimationFrame(tick);
@@ -352,35 +404,49 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       su.contract += (tu.contract - su.contract) * k;
       su.dim += (tu.dim - su.dim) * k;
 
-      // ── SHAPE MORPH TIMELINE ──
-      morphT -= dt;
+      // ── SHAPE MORPH TIMELINE (respect shapeLock + calmMode) ──
+      const st0 = st;
       let mixK = 0; // 0 = homesA, 1 = homesB
-      if (morphT <= 0) {
-        // inside the morph window (negative time = progress)
-        const prog = -morphT / SHAPE_MORPH;
-        if (prog >= 1) {
-          // morph complete → advance
-          shapeIdx = nextIdx;
-          nextIdx = (nextIdx + 1) % SHAPES.length;
+      if (st0.shapeLock !== null) {
+        // locked shape: force homesA to the locked shape, no morph
+        if (shapeIdx !== st0.shapeLock || nextIdx !== st0.shapeLock) {
+          shapeIdx = st0.shapeLock;
+          nextIdx = st0.shapeLock;
+          computeHomes(shapeIdx, homesA);
           computeHomes(nextIdx, homesB);
-          morphT = SHAPE_DWELL;
           mixK = 0;
-        } else {
-          mixK = prog * prog * (3 - 2 * prog); // smoothstep
+        }
+        morphT = 1; // hold
+      } else {
+        const dwell = st0.calmMode ? SHAPE_DWELL * 2 : SHAPE_DWELL;
+        morphT -= dt;
+        if (morphT <= 0) {
+          const prog = -morphT / SHAPE_MORPH;
+          if (prog >= 1) {
+            shapeIdx = nextIdx;
+            nextIdx = (nextIdx + 1) % SHAPES.length;
+            computeHomes(nextIdx, homesB);
+            morphT = dwell;
+            mixK = 0;
+          } else {
+            mixK = prog * prog * (3 - 2 * prog);
+          }
         }
       }
 
-      // persona color + emotion hue
+      // persona color + emotion hue (colorIntensity slider blends)
       targetColor.set(st.persona === "zero_two" ? ZERO_TWO : MOONLIGHT);
       const warm = st.emotion.warmth * 0.5 + st.emotion.energy * 0.3;
-      targetColor.lerp(new THREE.Color("#F9A8D4"), warm * 0.22);
+      targetColor.lerp(new THREE.Color("#F9A8D4"), warm * 0.22 * st.colorIntensity);
       curColor.lerp(targetColor, Math.min(1, dt * 2.5));
       sphereMat.color.copy(curColor);
       waveMat.color.copy(curColor);
       for (const r of rings) r.mat.color.copy(curColor);
+      connMat.uniforms.uColor.value.copy(curColor);
 
-      // spin inertia
-      spinVel += (0.4 - spinVel) * Math.min(1, dt * 0.5);
+      // spin inertia (calm mode slows the drift)
+      const spinBase = st.calmMode ? 0.12 : 0.4;
+      spinVel += (spinBase - spinVel) * Math.min(1, dt * 0.5);
       sphereYaw += spinVel * dt;
 
       // ── per-dot physics: morph home + breath + state flow + hover repel ──
@@ -435,6 +501,109 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       posAttr.needsUpdate = true;
       sphere.rotation.y = sphereYaw;
 
+      // ── P8: EMOTION→COLOR ENGINE — paint each dot by its dominant emotion
+      // region (seed-banded, smoothly mixed with the persona base color).
+      // Runs at ~10Hz (cheap), not per frame.
+      colorTick += dt;
+      if (colorTick > 0.1) {
+        colorTick = 0;
+        const ci = st.colorIntensity;
+        const e = st.emotion;
+        // weighted emotion mix → one blend color per axis band
+        const axes = Object.keys(EMOTION_HUES);
+        for (let i = 0; i < N; i++) {
+          // each dot owns an emotion axis (stable, from its seed)
+          const ax = axes[Math.floor(seeds[i] * axes.length) % axes.length];
+          const strength = (e[ax as keyof typeof e] ?? 0.3) * ci;
+          scratchColor.copy(curColor);
+          if (strength > 0.05) {
+            scratch2.copy(EMOTION_HUES[ax]);
+            scratchColor.lerp(scratch2, Math.min(0.85, strength * 0.9));
+          }
+          dotColors[i * 3] = scratchColor.r;
+          dotColors[i * 3 + 1] = scratchColor.g;
+          dotColors[i * 3 + 2] = scratchColor.b;
+        }
+        colorAttr.needsUpdate = true;
+      }
+
+      // ── P8: DOT-CONNECTION WEB — scan near neighbors @~6Hz, rebuild line
+      // segments between them; density slider sets how many pairs draw.
+      // The spatial hash is PREALLOCATED (cells array reused; no per-scan
+      // Map churn — heap stays flat).
+      connTick += dt;
+      if (connTick > 0.16) {
+        connTick = 0;
+        const density = st.connDensity;
+        const budget = Math.floor(MAX_CONN * density);
+        if (budget > 0) {
+          const CELL = 1.05;
+          // grid bounds: dot cloud spans ~±6.5 → ±7 cells at CELL=1.05
+          const GX = 14, GY = 14, GZ = 14;
+          if (!cellCounts) cellCounts = new Int32Array(GX * GY * GZ);
+          if (!cellItems) cellItems = new Int32Array(N);
+          if (!cellStart) cellStart = new Int32Array(GX * GY * GZ + 1);
+          cellCounts.fill(0);
+          const off = (CELL * GX) / 2;
+          const gkey = (x: number, y: number, z: number) => {
+            const gx = Math.min(GX - 1, Math.max(0, Math.floor((x + off) / CELL)));
+            const gy = Math.min(GY - 1, Math.max(0, Math.floor((y + off) / CELL)));
+            const gz = Math.min(GZ - 1, Math.max(0, Math.floor((z + off) / CELL)));
+            return (gx * GY + gy) * GZ + gz;
+          };
+          for (let i = 0; i < N; i++) {
+            cellItems[i] = gkey(dots[i * 3], dots[i * 3 + 1], dots[i * 3 + 2]);
+            cellCounts[cellItems[i]]++;
+          }
+          // prefix-sum starts
+          let acc = 0;
+          for (let c = 0; c < cellCounts.length; c++) {
+            cellStart[c] = acc;
+            acc += cellCounts[c];
+          }
+          cellStart[cellCounts.length] = acc;
+          // fill: reuse a scratch list per cell via counting sort
+          if (!cellFill) cellFill = new Int32Array(N);
+          if (!cellFillPos) cellFillPos = new Int32Array(cellCounts.length);
+          cellFillPos.fill(0);
+          for (let i = 0; i < N; i++) {
+            const c = cellItems[i];
+            cellFill[cellStart[c] + cellFillPos[c]++] = i;
+          }
+          // link pairs within each cell
+          let ci2 = 0;
+          const maxD2 = CELL * CELL * 1.44;
+          for (let c = 0; c < cellCounts.length && ci2 < budget; c++) {
+            const s0 = cellStart[c], e0 = cellStart[c] + cellCounts[c];
+            const cnt = e0 - s0;
+            if (cnt < 2) continue;
+            for (let a = s0; a < e0 && ci2 < budget; a++) {
+              for (let b = a + 1; b < e0 && ci2 < budget; b++) {
+                const iA = cellFill[a] * 3, iB = cellFill[b] * 3;
+                const dx = dots[iA] - dots[iB], dy = dots[iA + 1] - dots[iB + 1], dz = dots[iA + 2] - dots[iB + 2];
+                const d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > maxD2) continue;
+                const alpha = Math.max(0, 1 - d2 / maxD2) * (0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * 0.7 + seeds[cellFill[a]] * 6.28)));
+                connPos[ci2 * 6] = dots[iA]; connPos[ci2 * 6 + 1] = dots[iA + 1]; connPos[ci2 * 6 + 2] = dots[iA + 2];
+                connPos[ci2 * 6 + 3] = dots[iB]; connPos[ci2 * 6 + 4] = dots[iB + 1]; connPos[ci2 * 6 + 5] = dots[iB + 2];
+                connAlpha[ci2 * 2] = alpha; connAlpha[ci2 * 2 + 1] = alpha;
+                ci2++;
+              }
+            }
+          }
+          connGeo.setDrawRange(0, ci2 * 2);
+        } else {
+          connGeo.setDrawRange(0, 0);
+        }
+        connPosAttr.needsUpdate = true;
+        connAlphaAttr.needsUpdate = true;
+      }
+      connMat.uniforms.uDim.value = su.dim * 0.55; // web dims with state, stays visible
+
+      // option toggles: rings / wave visibility
+      for (const r of rings) r.pts.visible = st.showRings;
+      wave.visible = st.showWave;
+
       // wake flash / verify / reject
       if (st.wakeFlash !== lastWake) { lastWake = st.wakeFlash; flashT = 0.45; }
       if (flashT > 0) {
@@ -456,9 +625,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         sphere.scale.setScalar(1 - 0.08 * kk);
       }
 
-      // rings orbit
+      // rings orbit (hidden when showRings off; slower in calm mode)
+      const ringMul = st.calmMode ? 0.4 : 1;
       for (const r of rings) {
-        r.pts.rotation.y = r.y0 + t * r.speed * (0.6 + st.emotion.energy * 0.8);
+        r.pts.rotation.y = r.y0 + t * r.speed * (0.6 + st.emotion.energy * 0.8) * ringMul;
         r.mat.opacity = 0.34 + st.emotion.energy * 0.22 - su.dim * 0.2;
       }
 

@@ -3,7 +3,7 @@
  * BOTTOM transcript·activity. Raw event stream = debug overlay (key E).
  */
 import { useEffect, useState } from "react";
-import { useHolo, STATE_CAPTION, type LifeState, type ActivityLine } from "./store";
+import { useHolo, STATE_CAPTION, dominantEmotion, type LifeState, type ActivityLine } from "./store";
 
 const fmtMs = (v: number | null) => (v === null ? "—" : v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${Math.round(v)}ms`);
 const hexA = (hex: string, a: number) => {
@@ -41,6 +41,9 @@ export function TopBar() {
           {persona === "zero_two" ? "ZERO TWO" : "MOONLIGHT"}
         </span>
         <span className="mono" style={{ fontSize: 9, color: "var(--text-dim)" }}>"{wakePhrase}"</span>
+        <span className="mono" style={{ fontSize: 8, color, letterSpacing: "0.14em", opacity: 0.8, border: "1px solid var(--glass-border)", borderRadius: 3, padding: "1px 6px" }}>
+          {dominantEmotion(useHolo.getState().emotion)}
+        </span>
       </div>
       <span className="mono panel" style={{ fontSize: 9, padding: "3px 8px", color: "var(--cyan, #7DD3FC)" }}>
         MODE {view.toUpperCase()}
@@ -335,7 +338,99 @@ export function DebugTicker({ open }: { open: boolean }) {
   );
 }
 
-// ─── shared bar ─────────────────────────────────────────────────────────────
+// ─── P8: OPTIONS panel (key O) — engine/scene controls ─────────────────────
+export function OptionsPanel() {
+  const s = useHolo();
+  const open = s.optionsOpen;
+  useEffect(() => {
+    if (!open) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.stopPropagation(); useHolo.getState().setOptionsOpen(false); }
+    };
+    window.addEventListener("keydown", onEsc, true); // capture — beats the app's G handler
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [open]);
+  if (!open) return null;
+  const close = () => s.setOptionsOpen(false);
+  return (
+    <div
+      className="panel mono"
+      role="dialog"
+      aria-label="deck options"
+      style={{
+        position: "absolute", top: 70, left: "50%", transform: "translateX(-50%)",
+        width: 300, padding: "12px 16px", zIndex: 40, pointerEvents: "auto",
+        background: "rgba(8,11,18,0.94)",
+      }}
+      onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+        <span className="head-font" style={{ fontSize: 13, letterSpacing: "0.2em", color: "var(--moonlight)" }}>DECK OPTIONS</span>
+        <button className="mono" onClick={close} aria-label="close options"
+          style={{ background: "none", border: "1px solid var(--glass-border)", color: "var(--text-dim)", borderRadius: 3, cursor: "pointer", padding: "1px 7px", fontSize: 10 }}>
+          ESC ✕
+        </button>
+      </div>
+
+      {/* shape lock */}
+      <div style={{ marginBottom: 9 }}>
+        <div style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.18em", marginBottom: 3 }}>SHAPE</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+          <OptBtn active={s.shapeLock === null} onClick={() => s.setShapeLock(null)}>AUTO</OptBtn>
+          {["SPHERE", "TORUS", "HELIX", "CUBE", "GALAXY", "WAVE"].map((name, i) => (
+            <OptBtn key={name} active={s.shapeLock === i} onClick={() => s.setShapeLock(i)}>{name}</OptBtn>
+          ))}
+        </div>
+      </div>
+
+      {/* sliders */}
+      <Slider label="CONNECT WEB" value={s.connDensity} onChange={(v) => s.setConnDensity(v)} />
+      <Slider label="EMOTION COLOR" value={s.colorIntensity} onChange={(v) => s.setColorIntensity(v)} />
+
+      {/* toggles */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4, marginTop: 8 }}>
+        <OptBtn active={s.showRings} onClick={() => s.setShowRings(!s.showRings)}>RINGS {s.showRings ? "ON" : "OFF"}</OptBtn>
+        <OptBtn active={s.showWave} onClick={() => s.setShowWave(!s.showWave)}>WAVE {s.showWave ? "ON" : "OFF"}</OptBtn>
+        <OptBtn active={s.showCaption} onClick={() => s.setShowCaption(!s.showCaption)}>CAPTION {s.showCaption ? "ON" : "OFF"}</OptBtn>
+        <OptBtn active={s.calmMode} onClick={() => s.setCalmMode(!s.calmMode)}>CALM {s.calmMode ? "ON" : "OFF"}</OptBtn>
+      </div>
+
+      <div style={{ fontSize: 8.5, color: "var(--text-dim)", marginTop: 9, letterSpacing: "0.1em", lineHeight: 1.7 }}>
+        H hide UI · V sphere · A ascii · B both · G mind graph · E events
+      </div>
+    </div>
+  );
+}
+
+function OptBtn({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button className="mono" onClick={onClick}
+      style={{
+        fontSize: 9, padding: "3px 8px", letterSpacing: "0.08em", cursor: "pointer",
+        color: active ? "var(--bg)" : "var(--text-dim)",
+        background: active ? "var(--moonlight)" : "rgba(255,255,255,0.04)",
+        border: `1px solid ${active ? "var(--moonlight)" : "var(--glass-border)"}`,
+        borderRadius: 3,
+      }}>
+      {children}
+    </button>
+  );
+}
+
+function Slider({ label, value, onChange }: { label: string; value: number; onChange: (v: number) => void }) {
+  return (
+    <div style={{ marginBottom: 7 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.18em" }}>
+        <span>{label}</span><span>{Math.round(value * 100)}%</span>
+      </div>
+      <input type="range" min={0} max={100} value={Math.round(value * 100)}
+        onChange={(e) => onChange(Number(e.target.value) / 100)}
+        aria-label={label}
+        style={{ width: "100%", accentColor: "#C4B5FD", cursor: "pointer", height: 16 }} />
+    </div>
+  );
+}
+
 function Bar({ label, value, max, color, warn, valueText, flash }: {
   label: string; value: number | null; max: number; color: string;
   warn?: boolean; valueText?: string | null; flash?: boolean;
