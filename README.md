@@ -105,12 +105,28 @@ Both voices dual-reside on a single 6GB GPU (~4.3 GB total with ASR). 🎯
 | Port | Service | Emoji |
 |---|---|---|
 | `:8760` | voice loop (health/stats/events/perf) | 🎤 |
-| `:8765` | ASR WebSocket (Nemotron bilingual) | 👂 |
+| `:8765` | ASR WebSocket (Parakeet-Unified EN) | 👂 |
 | `:8771` | engine core (REST/WS/SSE) | 🧠 |
-| `:9880` | TTS GPT-SoVITS (Qiqi + Mi) | 🗣️ |
+| `:9880` | TTS **GPT-SoVITS** — primary (Qiqi + Mi trained voices) | 🗣️ |
+| `:9881` | TTS **Pocket TTS persona adapter** — CPU fallback (persona-aware) | 🔋 |
+| `:9890` | TTS **Pocket TTS** engine (kyutai 100M, quantized, CPU-only) | 🎧 |
 | `:20128` | LLM router (OmniRouter) | 🤖 |
 | `:4300` | status dashboard | 📊 |
 | `:5199` / `:5174` | HUD dev / prod | 🎨 |
+
+### 🎭 Persona system
+
+Three personas, one registry (`~/.hermes/moonlight-tts/voices.yaml` + `engines/voice/persona.py`):
+
+| Persona | GPT-SoVITS (:9880) | Pocket fallback (:9881) |
+|---|---|---|
+| **Moonlight** | Qiqi (trained ckpt) | Qiqi clone |
+| **Mi** | Hu Tao (trained ckpt) | built-in `lola` |
+| **Zero Two** | borrows Mi engine (placeholder) | real Zero Two clone |
+
+Each persona carries its own LLM system prompt, emotion vocabulary, and fast-reply banks.
+Wake models exist for Moonlight + Zero Two (`moonlight_v2`, `zero_two_v1`); a Mi wakeword model is future work.
+If the GPU engine dies, the voice loop transparently falls back to Pocket TTS on CPU — same personas, zero code changes.
 
 ---
 
