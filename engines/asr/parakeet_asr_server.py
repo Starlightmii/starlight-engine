@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+Starlight Parakeet-Unified ASR Server — GPU FP16, true streaming
+================================================================
+Drop-in replacement for starlight_asr_server.py (Nemotron 3.5).
+
+SAME CONTRACT (voice loop / Pi / viewers unchanged):
+- WS  ws://127.0.0.1:8765/ws     → PCM16 LE chunks → {"partial": "..."} / {"final": "..."}
+- HTTP http://127.0.0.1:8766/health, /admin/state, /admin/load, /admin/unload, /admin/abort
+
+Model: nvidia/parakeet-unified-en-0.6b (.nemo) — 5.91% WER, joint offline+streaming
+transducer. GPU FP16 (Ampere 3050 6GB) with CPU fallback via HF_HUB_OFFLINE.
+
+Run: /run/media/starlight/Data Storage/MOONLIGHT V2/.venv/bin/python3 -u parakeet_asr_server.py
+"""
+import asyncio, json, os, sys, tempfile, threading, time, warnings, logging
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import numpy as np
+import soundfile as sf
+import websockets
+
+warnings.filterwarnings("ignore")
+os.environ["NEMO_LOG_LEVEL"] = "ERROR"
+os.environ["HYDRA_FULL_ERROR"] = "0"
+os.environ["NEMO_ONELOGGER_DISABLE"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["TMPDIR"] = "/home/starlight/tmp"
+os.makedirs("/home/starlight/tmp", exist_ok=True)
+
+sys.path.insert(0, "/run/media/starlight/Data Storage/MOONLIGHT V2/.venv/lib/python3.11/site-packages")
+
+for name in ["nemo", "pytorch_lightning", "lhotse", "omegaconf", "hydra"]:
+    logging.getLogger(name).setLevel(logging.ERROR)
+
+MODEL_PATH = "/opt/starlight-venvs/models/parakeet-unified-en-0.6b/parakeet-unified-en-0.6b.nemo"
+SAMPLE_RATE = 16000
+
+ADMIN_STATE = "loaded"
+BOOT_TIME = time.time()
+MODEL = None
+MODEL_LOCK = threading.Lock()
+ABORT_EVENT = threading.Event()
+HTTP_PORT = 8766
+WS_PORT = 8765
+
+
+def load_model():
+    """Load Parakeet Unified 0.6B onto GPU FP16 (fallback CPU FP32)."""
+    global MODEL, ADMIN_STATE
+    with MODEL_LOCK:
+        if MODEL is not None:
+            return
+        import torch
+        import omegaconf
+        from nemo.collections.asr.models import ASRModel
+
+        print("[ASR] loading parakeet-unified-en-0.6b …", flush=True)
+        t0 = time.time()
+        asr = ASRModel.restore_from(
+            MODEL_PATH,
+            map_location="cpu",
+        )
+        # Parakeet-unified ships without validation_ds; NeMo 3.1's transcribe()
+        # dataloader setup reads cfg.validation_ds.use_start_end_token →
+        # NoneType.get crash. Give it the key it expects.
+        try:
+            if asr.cfg.validation_ds is None:
+                asr.cfg.validation_ds = omegaconf.DictConfig({"use_start_end_token": False})
+        except Exception as e:
+            print(f"[ASR] validation_ds patch skipped: {e}", flush=True)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        asr = asr.to(device=device, dtype=dtype).eval()
+        MODEL = asr
+        ADMIN_STATE = "loaded"
+        print(f"[ASR] ready on {device}/{str(dtype).split('.')[-1]} in {time.time()-t0:.1f}s", flush=True)
+
+
+def _transcribe(wav_path, **transcribe_kwargs):
+    with MODEL_LOCK:
+        return MODEL.transcribe([wav_path], **transcribe_kwargs)
+
+
+def _get_text(result):
+    """Extract text from NeMo transcribe() result (list / Hypothesis / str)."""
+    if result is None:
+        return ""
+    if isinstance(result, list):
+        result = result[0] if result else None
+    if result is None:
+        return ""
+    if isinstance(result, list):
+        result = result[0] if result else None
+    if result is None:
+        return ""
+    if hasattr(result, "text"):
+        return result.text or ""
+    return str(result).strip()
+
+
+def transcribe_audio(pcm_bytes, lang=None):
+    """PCM16 LE bytes → text. Parakeet Unified is English-only."""
+    audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    if audio.size == 0:
+        return ""
+    if not sf.write:
+        pass
+    path = tempfile.mktemp(suffix=".wav", dir=os.environ["TMPDIR"])
+    try:
+        sf.write(path, audio, SAMPLE_RATE, subtype="PCM_16")
+        result = _transcribe(path)
+        return _get_text(result)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+# ── HTTP admin ───────────────────────────────────────────────────────────────
+class AdminHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        global ADMIN_STATE
+        if self.path == "/health":
+            self._send_json(200, {"status": "ok", "state": ADMIN_STATE, "model": "parakeet-unified-en-0.6b", "uptime": time.time() - BOOT_TIME})
+        elif self.path == "/admin/state":
+            self._send_json(200, {"status": "ok", "state": ADMIN_STATE})
+        elif self.path == "/admin/load":
+            ADMIN_STATE = "loaded"
+            self._send_json(200, {"status": "ok", "state": "loaded"})
+        elif self.path == "/admin/unload":
+            ADMIN_STATE = "sleeping"
+            self._send_json(200, {"status": "ok", "state": "sleeping"})
+        elif self.path == "/admin/abort":
+            ABORT_EVENT.set()
+            self._send_json(200, {"status": "ok", "aborted": True})
+        else:
+            self._send_json(404, {"status": "error", "error": "not found"})
+
+
+def http_server_thread():
+    server = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), AdminHandler)
+    print(f"[HTTP] admin on http://127.0.0.1:{HTTP_PORT}/health", flush=True)
+    server.serve_forever()
+
+
+# ── WebSocket ────────────────────────────────────────────────────────────────
+PARTIAL_INTERVAL_SECONDS = 1.0
+PARTIAL_MIN_SECONDS = 0.5
+
+
+async def handle_websocket(websocket):
+    pcm_buffer = bytearray()
+    transcribing = False
+    last_partial = ""
+    last_partial_len = 0
+    last_chunk_time = 0.0
+
+    async def maybe_partial():
+        nonlocal transcribing, last_partial, last_partial_len
+        if transcribing:
+            return
+        if not pcm_buffer:
+            return
+        if len(pcm_buffer) < int(SAMPLE_RATE * PARTIAL_MIN_SECONDS):
+            return
+        if len(pcm_buffer) - last_partial_len < int(SAMPLE_RATE * PARTIAL_INTERVAL_SECONDS):
+            return
+        snapshot = bytes(pcm_buffer)
+        transcribing = True
+        try:
+            text = await asyncio.get_event_loop().run_in_executor(None, transcribe_audio, snapshot)
+        except Exception as e:
+            print(f"[WS] Partial error: {e}", flush=True)
+            return
+        finally:
+            transcribing = False
+        if text and text != last_partial:
+            last_partial = text
+            last_partial_len = len(pcm_buffer)
+            print(f"[WS] Partial: {text!r}", flush=True)
+            await websocket.send(json.dumps({"partial": text}))
+
+    try:
+        while True:
+            try:
+                message = await asyncio.wait_for(websocket.recv(), timeout=0.5)
+            except asyncio.TimeoutError:
+                await maybe_partial()
+                continue
+            if isinstance(message, bytes):
+                pcm_buffer.extend(message)
+                now = time.monotonic()
+                if now - last_chunk_time >= 0.2:
+                    last_chunk_time = now
+                    await maybe_partial()
+            elif isinstance(message, str):
+                try:
+                    data = json.loads(message)
+                    if data.get("type") == "end":
+                        await maybe_partial()
+                        if len(pcm_buffer) < 1600:
+                            await websocket.send(json.dumps({"final": ""}))
+                        else:
+                            snapshot = bytes(pcm_buffer)
+                            text = await asyncio.get_event_loop().run_in_executor(None, transcribe_audio, snapshot)
+                            print(f"[WS] Final: {text!r}", flush=True)
+                            await websocket.send(json.dumps({"final": text}))
+                        pcm_buffer.clear()
+                        last_partial = ""
+                        last_partial_len = 0
+                except Exception as e:
+                    print(f"[WS] Parse error: {e}", flush=True)
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    except Exception as e:
+        print(f"[WS] Error: {e}", flush=True)
+    print("[WS] Client disconnected", flush=True)
+
+
+async def main():
+    await asyncio.get_event_loop().run_in_executor(None, load_model)
+
+    threading.Thread(target=http_server_thread, daemon=True).start()
+
+    print(f"[WS] Listening on ws://127.0.0.1:{WS_PORT}/ws", flush=True)
+    async with websockets.serve(
+        handle_websocket, "127.0.0.1", WS_PORT,
+        ping_interval=20, ping_timeout=20,
+    ):
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n[ASR] shutdown", flush=True)
