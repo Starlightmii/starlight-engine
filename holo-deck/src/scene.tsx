@@ -22,6 +22,7 @@ import {
   buildShapeTargets, makeUniverseUniforms, shapeWeightsMorph,
   GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, type ShapeIdx,
 } from "./universe";
+import { buildLoreCatalog, layoutConstellation, loreWeight } from "./lore";
 
 const MOONLIGHT = UNIVERSE_COLORS.moonlight;
 const ZERO_TWO = UNIVERSE_COLORS.zero_two;
@@ -93,16 +94,36 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     const universes: Universe[] = [];
 
     const buildUniverse = (key: "moonlight" | "zero_two") => {
-      // constellation layout placeholder (graph data arrives via P8c; unit
-      // sphere ring until then — a readable stand-in that the morph engine
-      // replaces with real force-layout positions)
+      // P8c: CONSTELLATION layout from the LORE CATALOG — real node homes
+      // (clusters on orbital shells; shared bridges face the other universe).
+      const catalog = buildLoreCatalog();
+      const baseLayout = layoutConstellation(catalog, key);
+      // expand the node layout to per-dot homes (loreWeight dots per node,
+      // deterministic sub-scatter), then pad to N_PER
       const layout = new Float32Array(N_PER * 3);
-      for (let i = 0; i < N_PER; i++) {
-        const a = (i / N_PER) * Math.PI * 2 * 3;
-        const r = 0.35 + 0.6 * ((i * 0.618) % 1);
-        layout[i * 3] = Math.cos(a) * r;
-        layout[i * 3 + 1] = Math.sin(a * 1.3) * r * 0.8;
-        layout[i * 3 + 2] = Math.sin(a) * r;
+      const h = (x: number) => {
+        const s = Math.sin(x * 127.1 + 311.7) * 43758.5453;
+        return s - Math.floor(s);
+      };
+      const mine = catalog.filter((n) => n.persona === key || n.persona === "shared");
+      let di = 0;
+      for (let ni = 0; ni < mine.length && di < N_PER; ni++) {
+        const w = loreWeight(mine[ni]);
+        for (let k = 0; k < w && di < N_PER; k++, di++) {
+          layout[di * 3] = baseLayout[ni * 3] + (h(di * 1.7) - 0.5) * 0.12;
+          layout[di * 3 + 1] = baseLayout[ni * 3 + 1] + (h(di * 3.1) - 0.5) * 0.12;
+          layout[di * 3 + 2] = baseLayout[ni * 3 + 2] + (h(di * 7.3) - 0.5) * 0.12;
+        }
+      }
+      // pad the rest with a loose outer halo (deterministic)
+      for (; di < N_PER; di++) {
+        const u = h(di * 11.1), v = h(di * 13.7), w2 = h(di * 17.3);
+        const r = 0.55 + 0.5 * w2;
+        const th = u * Math.PI * 2;
+        const ph = Math.acos(2 * v - 1);
+        layout[di * 3] = r * Math.sin(ph) * Math.cos(th);
+        layout[di * 3 + 1] = r * Math.sin(ph) * Math.sin(th) * 0.8;
+        layout[di * 3 + 2] = r * Math.cos(ph);
       }
       const seeds = new Float32Array(N_PER);
       for (let i = 0; i < N_PER; i++) seeds[i] = Math.random();

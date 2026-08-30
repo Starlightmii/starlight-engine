@@ -48,11 +48,16 @@ const HUB_DIR: Record<Exclude<GNode["cluster"], "core">, [number, number, number
 const HUB_DIST = 27;
 
 const LORE: Record<"memory" | "agents" | "tasks" | "signals", string[]> = {
-  memory: ["qiqi first words", "starlight embedding", "int16 wake fix", "warm window 120s",
-    "moon phase math", "demucs vocal clean", "omnivoice lora", "braille moon v2"],
-  agents: ["hermes", "omnirouter", "guardian", "nemo asr", "openwakeword"],
-  tasks: ["rvc training", "asr watchdog", "fp16 squeeze", "latency budget", "vram diet", "recall demo"],
-  signals: ["wake score", "mic rms", "vad state", "llm ttft", "tts latency", "gpu util"],
+  // P8c §6.2 lore catalog (real nodes; read-only sources override when live)
+  memory: [
+    "qiqi_first_words", "int16_wake_fix", "fp16_squeeze_1375MB", "starlight_embedding_0.98",
+    "warm_window_120s", "hu_tao_e50_s5200", "mi_fp16_1258MB", "holo_P1_field",
+    "holo_P2_lifestate", "holo_P3_mindgraph", "holo_P4_realdata", "gesture_universe_p8",
+    "shared_starlight_mem",
+  ],
+  agents: ["omniroute_fastest", "guardian_timer", "hermes", "nemo asr", "openwakeword"],
+  tasks: ["asr_watchdog_5.7s", "vram_budget_5500", "phrase_cache_20", "latency budget", "voice_loop_complete"],
+  signals: ["wake_model_moonlight_v1", "zero_two_wake_0.84_0.94", "semantic_vad_0.3s", "barge_in_400ms", "wake score", "mic rms"],
 };
 
 // ── graph builders (fake now, real-shaped — same GNode schema) ──────────────
@@ -409,6 +414,54 @@ export default function MindGraph() {
     };
 
     // ── keyboard ──
+    // ── P8c: REAL RECALL on ASRCompleted (debounce 300ms → /memory/search).
+    // Lights the recall timeline with REAL vault hits mapped onto memory
+    // nodes by label scoring. <1 result → skip silently. Runs only in GLOBAL.
+    let recallDebounce: number | null = null;
+    let unsubRecall: (() => void) | null = null;
+    unsubRecall = useHolo.subscribe((st, prev) => {
+      if (st.events === prev.events || !st.transcript) return;
+      const latest = st.events[0];
+      if (!latest || latest.name.toLowerCase() !== "asrcompleted") return;
+      if (viewRef.current !== "GLOBAL") return;
+      const transcript = st.transcript;
+      if (recallDebounce) window.clearTimeout(recallDebounce);
+      recallDebounce = window.setTimeout(async () => {
+        if (!g) return;
+        try {
+          const r = await fetch(`/engine/memory/search?q=${encodeURIComponent(transcript.slice(0, 80))}`);
+          const j = await r.json();
+          const results = String(j?.results ?? "");
+          if (!results || results.includes("No results")) return; // <1 hit → silent skip
+          // score lore/memory nodes by keyword overlap with transcript + results
+          const words = (transcript.toLowerCase() + " " + results.toLowerCase()).split(/\W+/).filter((w: string) => w.length > 3);
+          const scored = g.nodes
+            .map((n, i) => {
+              const l = n.label.toLowerCase();
+              let score = 0;
+              for (const w of words) if (l.includes(w)) score++;
+              return { i, score };
+            })
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 4);
+          if (!scored.length || recall) return;
+          const winner = scored[0].i;
+          const pathEdges: number[] = [];
+          const seg = (a: number, b: number) => g!.edgeByPair.get(a < b ? `${a}_${b}` : `${b}_${a}`);
+          const memHub = g.hubs.memory;
+          const e1 = seg(winner, memHub);
+          const e2 = seg(memHub, 0);
+          if (e1 !== undefined) pathEdges.push(e1);
+          if (e2 !== undefined) pathEdges.push(e2);
+          recall = { t: 0, candidates: scored.map((s) => s.i), winner, pathEdges };
+          useHolo.getState().pushActivity("recall", `${transcript.slice(0, 24)} → ${g.nodes[winner].label}`);
+        } catch {
+          /* offline → silent */
+        }
+      }, 300);
+    });
+
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
@@ -608,6 +661,8 @@ export default function MindGraph() {
       ro.disconnect();
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("keydown", onKey);
+      if (recallDebounce) window.clearTimeout(recallDebounce);
+      unsubRecall?.();
       window.removeEventListener("mouseup", onUp);
       renderer.domElement.removeEventListener("mousemove", onMove);
       renderer.domElement.removeEventListener("mousemove", onDrag);
