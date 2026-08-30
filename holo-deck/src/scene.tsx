@@ -20,7 +20,7 @@ import * as THREE from "three";
 import { useHolo, STATE_UNIFORMS } from "./store";
 import {
   buildShapeTargets, makeUniverseUniforms, shapeWeightsMorph,
-  GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, type ShapeIdx,
+  GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, CORE_COLORS, type ShapeIdx,
 } from "./universe";
 import { buildLoreCatalog, layoutConstellation, loreWeight } from "./lore";
 import { GestureBus } from "./gesture";
@@ -28,14 +28,15 @@ import { GestureBus } from "./gesture";
 const MOONLIGHT = UNIVERSE_COLORS.moonlight;
 const ZERO_TWO = UNIVERSE_COLORS.zero_two;
 
-// layout: binary star — moonlight orbits -3.2 on x, zero two +3.2
-const UNIVERSE_OFFSET = { moonlight: -3.2, zero_two: 3.2 } as const;
-const UNIVERSE_SCALE = 0.62;
-const N_PER = 2600; // per universe (tier draw-range scales the visible count)
+// layout: binary star — moonlight orbits -3.6 on x, zero two +3.6 (wide
+// enough for two full galaxies); scale keeps each galaxy ~6 world units
+const UNIVERSE_OFFSET = { moonlight: -3.6, zero_two: 3.6 } as const;
+const UNIVERSE_SCALE = 3.4;
+const N_PER = 12000; // per universe — DENSITY IS THE LOOK (research: 10-30k)
 
 // P8f tier budgets — visible dots per universe (drawRange; buffers stay
 // allocated, we just render fewer). Edges/rings scale similarly.
-const TIER_DOTS: Record<string, number> = { FULL: N_PER, MED: 1500, LOW: 600, TEXT: 0 };
+const TIER_DOTS: Record<string, number> = { FULL: N_PER, MED: 6000, LOW: 2400, TEXT: 0 };
 const TIER_RING_DOTS: Record<string, number> = { FULL: 1, MED: 0.66, LOW: 0.4, TEXT: 0 };
 
 // cluster hues (§2.1) — dots carry their cluster color attribute
@@ -64,7 +65,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     mount.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(50, W() / H(), 0.1, 400);
-    camera.position.set(0, 2.6, 17);
+    camera.position.set(0, 9, 17);
     camera.lookAt(0, 0, 0);
 
     const glowTex = (() => {
@@ -98,6 +99,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       group: THREE.Group;
     }
     const universes: Universe[] = [];
+    let starfield: THREE.Points | null = null;
 
     const buildUniverse = (key: "moonlight" | "zero_two") => {
       // P8c: CONSTELLATION layout from the LORE CATALOG — real node homes
@@ -145,22 +147,37 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       const size = new Float32Array(N_PER);
       const cluster = new Float32Array(N_PER);
       const color = new Float32Array(N_PER * 3);
+      const density = new Float32Array(N_PER);
+      const h2 = (x: number) => {
+        const s = Math.sin(x * 127.1 + 311.7) * 43758.5453;
+        return s - Math.floor(s);
+      };
       for (let i = 0; i < N_PER; i++) {
         phase[i] = Math.random();
-        size[i] = 2.2 + Math.random() * 2.6;
+        size[i] = 1.7 + Math.random() * 2.2;
         const ck = CLUSTER_KEYS[Math.floor(seeds[i] * CLUSTER_KEYS.length) % CLUSTER_KEYS.length];
         cluster[i] = CLUSTER_KEYS.indexOf(ck);
         const c = CLUSTER_HUES[ck];
         color[i * 3] = c.r; color[i * 3 + 1] = c.g; color[i * 3 + 2] = c.b;
+        // density: bulge (18%) and inner-arm dots are DENSE → glow stacks;
+        // outer scatter reads as sparse dust. Power-bias for the film look.
+        const isBulge = i < N_PER * 0.18;
+        density[i] = isBulge
+          ? 0.85 + h2(i * 3.3) * 0.15
+          : Math.pow(1 - h2(i * 7.7), 2.2) * (0.9 - 0.5 * h2(i * 5.1));
       }
       geo.setAttribute("aPhase", new THREE.BufferAttribute(phase, 1));
       geo.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
       geo.setAttribute("aCluster", new THREE.BufferAttribute(cluster, 1));
       geo.setAttribute("aColor", new THREE.BufferAttribute(color, 3));
+      geo.setAttribute("aDensity", new THREE.BufferAttribute(density, 1));
       // never cull (morph moves dots far from the origin bbox)
       geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 50);
 
-      const uniforms = makeUniverseUniforms(key === "moonlight" ? MOONLIGHT : ZERO_TWO);
+      const uniforms = makeUniverseUniforms(
+        key === "moonlight" ? MOONLIGHT : ZERO_TWO,
+        key === "moonlight" ? CORE_COLORS.moonlight : CORE_COLORS.zero_two,
+      );
       const mat = new THREE.ShaderMaterial({
         vertexShader: GALAXY_VERT, fragmentShader: GALAXY_FRAG,
         transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -170,6 +187,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       points.frustumCulled = false;
       const group = new THREE.Group();
       group.position.x = UNIVERSE_OFFSET[key];
+      group.rotation.z = key === "zero_two" ? 0.4 : 0; // curious tilt
       group.add(points);
       scene.add(group);
 
@@ -184,6 +202,55 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     };
     buildUniverse("moonlight");
     buildUniverse("zero_two");
+
+    // ── P8 v2: BACKGROUND STARFIELD — depth + layering (film-HUD trick) ────
+    // 1400 far stars, tiny + dim, both hues: makes the two galaxies feel
+    // like they float in a real void instead of on a black rectangle.
+    {
+      const STAR_N = 1400;
+      const sp = new Float32Array(STAR_N * 3);
+      const sc = new Float32Array(STAR_N * 3);
+      const ss = new Float32Array(STAR_N);
+      for (let i = 0; i < STAR_N; i++) {
+        // far shell 40-90 units, biased away from the galactic plane
+        const r = 42 + Math.random() * 48;
+        const th = Math.random() * Math.PI * 2;
+        const ph = Math.acos(2 * Math.random() - 1);
+        sp[i * 3] = r * Math.sin(ph) * Math.cos(th);
+        sp[i * 3 + 1] = r * Math.sin(ph) * Math.sin(th);
+        sp[i * 3 + 2] = r * Math.cos(ph);
+        const hue = Math.random() < 0.55 ? MOONLIGHT : ZERO_TWO;
+        const dim = 0.25 + Math.random() * 0.5;
+        sc[i * 3] = hue.r * dim; sc[i * 3 + 1] = hue.g * dim; sc[i * 3 + 2] = hue.b * dim;
+        ss[i] = 0.5 + Math.random() * 1.1;
+      }
+      const sgeo = new THREE.BufferGeometry();
+      sgeo.setAttribute("position", new THREE.BufferAttribute(sp, 3));
+      sgeo.setAttribute("color", new THREE.BufferAttribute(sc, 3));
+      // starfield uses plain PointsMaterial (vertexColors) — 1 draw call
+      starfield = new THREE.Points(sgeo, new THREE.PointsMaterial({
+        size: 0.09, sizeAttenuation: true, vertexColors: true,
+        transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      starfield.frustumCulled = false;
+      scene.add(starfield);
+    }
+
+    // ── P8 v2: CORE GLOW SPRITES — the white-hot binary hearts ────────────
+    // One large additive sprite at each galaxy center (scaled with breath):
+    // additive density stacks into the film's blown-out hot core.
+    const mkCoreGlow = (key: "moonlight" | "zero_two"): THREE.Sprite => {
+      const mat = new THREE.SpriteMaterial({
+        map: glowTex, color: (key === "moonlight" ? CORE_COLORS.moonlight : CORE_COLORS.zero_two).clone(),
+        transparent: true, opacity: 0.5, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const spr = new THREE.Sprite(mat);
+      spr.scale.setScalar(2.6);
+      spr.position.x = UNIVERSE_OFFSET[key];
+      scene.add(spr);
+      return spr;
+    };
+    const coreGlows: THREE.Sprite[] = [mkCoreGlow("moonlight"), mkCoreGlow("zero_two")];
 
     // ── shared-memory edge bundle (joins the two universes) ─────────────
     const BRIDGE_N = 90;
@@ -255,10 +322,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       scene.add(group);
       tickRings.push({ pts, mat, speed, group });
     };
-    mkTickRing("moonlight", 3.0, [0.42, 0, 0.3], 0.16);
-    mkTickRing("zero_two", 2.8, [-0.28, 0.25, -0.44], -0.24);
-    mkTickRing("moonlight", 3.8, [0.2, -0.5, 0.15], 0.09);
-    mkTickRing("zero_two", 3.6, [0.5, 0.1, 0.4], -0.14);
+    mkTickRing("moonlight", 7.4, [0.42, 0, 0.3], 0.16);
+    mkTickRing("zero_two", 6.9, [-0.28, 0.25, -0.44], -0.24);
+    mkTickRing("moonlight", 9.4, [0.2, -0.5, 0.15], 0.09);
+    mkTickRing("zero_two", 8.8, [0.5, 0.1, 0.4], -0.14);
 
     // ── binary orbit state (the two galaxies circle the shared center) ──
     let binaryAngle = 0;
@@ -456,7 +523,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         u.uniforms.uCnf.value = st.emotion.confidence;
         u.uniforms.uDim.value = Math.min(1, su.dim * 0.85 + globalFade * 0.92);
         u.uniforms.uOpacity.value = 0.9 * (u.key === st.persona ? 1 : 0.72);
-        u.uniforms.uScale.value = UNIVERSE_SCALE * (1 - su.contract * 0.18);
+        u.uniforms.uScale.value = (u.key === "moonlight" ? UNIVERSE_SCALE : UNIVERSE_SCALE * 0.74) * (1 - su.contract * 0.18);
 
         // click ripple progress
         if (u.uniforms.uRipple.value > 0) {
@@ -517,10 +584,30 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       bridgeMat.uniforms.uDim.value = globalFade;
       bridge.visible = st.showRings;
 
+      // ── P8 v2: core glow sprites pulse with breath + speaking; halo biases
+      // cluster hues in graph-ish shapes; starfield dims in GLOBAL.
+      const glowPulse = 2.6 * (1 + st.mouth * 0.35) * (1 + 0.06 * Math.sin(t * 1.4 * su.breathRate));
+      coreGlows[0].scale.setScalar(glowPulse);
+      coreGlows[1].scale.setScalar(glowPulse);
+      (coreGlows[0].material as THREE.SpriteMaterial).opacity = 0.42 * (1 - globalFade) * (1 - su.dim * 0.5) * (st.persona === "moonlight" ? 1.15 : 0.85);
+      (coreGlows[1].material as THREE.SpriteMaterial).opacity = 0.42 * (1 - globalFade) * (1 - su.dim * 0.5) * (st.persona === "zero_two" ? 1.15 : 0.85);
+      for (const u of universes) {
+        // constellation weight → show cluster hues; sphere/spiral keep the
+        // clean persona gradient
+        const haloMix = Math.min(1, u.weights.z * 1.1 + u.weights.w * 0.35);
+        u.uniforms.uHalo.value += (haloMix - u.uniforms.uHalo.value) * Math.min(1, dt * 3);
+      }
+      if (starfield) {
+        (starfield.material as THREE.PointsMaterial).opacity = 0.8 * (1 - globalFade) * (1 - su.dim * 0.4);
+      }
+      // core glows follow the binary orbit positions
+      coreGlows[0].position.x = universes[0].group.position.x;
+      coreGlows[1].position.x = universes[1].group.position.x;
+
       // camera: zoom + breathing + global pull-back (never dizzy)
       const camZ = 17 * zoom * (1 + su.dim * 0.1) * (1 + globalFade * 0.5)
         + (st.speaking ? Math.sin(t * 0.9) * 0.25 : 0);
-      camera.position.set(0, 2.6 * zoom, camZ);
+      camera.position.set(0, camZ * 0.55, camZ);
       camera.lookAt(0, 0, 0);
 
       renderer.render(scene, camera);

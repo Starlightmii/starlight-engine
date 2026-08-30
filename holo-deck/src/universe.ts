@@ -1,19 +1,15 @@
 /**
- * TWO UNIVERSES ENGINE (P8b) — Moonlight + Zero Two as living dot-galaxies.
+ * TWO UNIVERSES ENGINE (P8b — v2 FILM-GRADE) — rebuilt from galaxy-sim math.
  *
- * One THREE.Points per persona (1 draw call each), morphing between FOUR
- * shape targets via a single vertex shader: pos = Σ aPosI * uShapeW[I].
- *   aPos0 SPHERE  — the restored fibonacci dotted core (P2 math)
- *   aPos1 SPIRAL  — log-spiral galaxy (3 symmetric arms / 2 wild arms)
- *   aPos2 CONSTEL — force-layout knowledge graph (computed once, §8 data)
- *   aPos3 WAVE    — flowing horizontal field
- *
- * All motion in the shader (breath/audio/repel/ripple/listen-contract/think-
- * swirl) — zero per-frame CPU per particle, zero allocations. CPU only
- * writes small uniforms + the morph weight vector.
- *
- * Binary-star layout: Moonlight orbits left of center, Zero Two right,
- * joined by a shared-memory edge bundle. GLOBAL view = both visible.
+ * Reference research (mysimulator.uk/galaxy, codegiz, dgreenheck webgpu-galaxy):
+ *  • DENSITY is the look: 10-30k pts/universe, additive blending stacks
+ *    overlapping points into white-hot cores — that's the film glow.
+ *  • Log-spiral: branchAngle + r·SPIN, power-biased scatter (RAND_POWER 3)
+ *    hugs points to arms; bulge = random ball; halo = faint outer scatter.
+ *  • Color: warm bright core → cool persona-colored arms (density gradient),
+ *    dense arm regions brighter than sparse (sparsityFactor).
+ *  • Layering (Territory/Iron-Man): core glow sprites + arms + dust + rings
+ *    + bridge + starfield — every layer carries meaning.
  */
 import * as THREE from "three";
 
@@ -22,12 +18,23 @@ export const UNIVERSE_COLORS = {
   zero_two: new THREE.Color("#F472B6"),
 } as const;
 
+// warm cores (film HUDs: white-hot center fading to the persona hue)
+export const CORE_COLORS = {
+  moonlight: new THREE.Color("#F3E8FF"),
+  zero_two: new THREE.Color("#FFE3EE"),
+} as const;
+
 export type ShapeIdx = 0 | 1 | 2 | 3;
 export const SHAPE_NAMES = ["SPHERE", "SPIRAL", "CONSTELLATION", "WAVE"] as const;
 
-// ─── shape target generators (unit-ish space; engine scales/offsets) ────────
 export type ShapeFn = (i: number, n: number, seed: number) => [number, number, number];
 
+const hash = (x: number) => {
+  const s = Math.sin(x * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+};
+
+// ── aPos0 SPHERE — fibonacci (restored core) ────────────────────────────────
 const fibSphere: ShapeFn = (i, n) => {
   const y = 1 - (i / (n - 1)) * 2;
   const rad = Math.sqrt(Math.max(0, 1 - y * y));
@@ -35,34 +42,46 @@ const fibSphere: ShapeFn = (i, n) => {
   return [Math.cos(th) * rad, y, Math.sin(th) * rad];
 };
 
+// ── aPos1 SPIRAL — proper log-spiral galaxy (research formula) ─────────────
+// arm structure: branchAngle + r·SPIN; scatter power-biased toward the arm
+// (RAND_POWER=3); 18% bulge (random ball), 12% halo (faint far scatter).
 const spiralGalaxy = (arms: number, wild: boolean): ShapeFn => (i, n, seed) => {
+  const SPIN = wild ? 2.6 : 2.1;
+  const RANDOMNESS = wild ? 0.42 : 0.24;
+  const RADIUS = 1.35;
+  const RAND_POWER = wild ? 2 : 3;
   if (i < n * 0.18) {
-    // central bulge
-    const u = i / (n * 0.18);
-    const y = 1 - u * 2;
-    const r = Math.sqrt(Math.max(0, 1 - y * y));
-    const th = seed * Math.PI * 2 + i * 0.618;
-    return [Math.cos(th) * r * 0.32, y * 0.26, Math.sin(th) * r * 0.32];
+    // central bulge — dense random ball (smaller y for a lens shape)
+    const u = hash(i * 3.7);
+    const v = hash(i * 7.1);
+    const w = hash(i * 11.3);
+    const r = Math.pow(u, 0.6) * 0.22;
+    const th = v * Math.PI * 2;
+    const ph = Math.acos(2 * w - 1);
+    return [r * Math.sin(ph) * Math.cos(th), r * Math.cos(ph) * 0.55, r * Math.sin(ph) * Math.sin(th)];
   }
   const j = i - n * 0.18;
   const m = n * 0.82;
-  const arm = j % arms;
-  const t = j / m; // 0..1 along the arm
-  const r = 0.2 + t * 1.05;
-  const a = (arm / arms) * Math.PI * 2 + r * (wild ? 4.2 : 3.6) + (wild ? (seed - 0.5) * 0.5 : seed * 0.18);
-  const jitterR = (seed - 0.5) * (wild ? 0.22 : 0.1);
-  const y = (Math.sin(seed * 91.7) - 0.5) * (wild ? 0.2 : 0.13) * (1.15 - r);
-  return [Math.cos(a) * (r + jitterR), y, Math.sin(a) * (r + jitterR)];
+  const r = Math.sqrt(hash(j * 5.3 + seed * 91)) * RADIUS; // sqrt for even area
+  const branchAngle = ((j % arms) / arms) * Math.PI * 2;
+  const spinAngle = r * SPIN;
+  // power-biased scatter: hugs the arm, grows with radius
+  const scatter = () => Math.pow(hash(j * 13.7 + Math.floor(Math.random() * 0) + i), RAND_POWER) * (hash(j * 3.1) < 0.5 ? 1 : -1) * RANDOMNESS * r;
+  return [
+    Math.cos(branchAngle + spinAngle) * r + scatter(),
+    scatter() * (wild ? 0.55 : 0.4),
+    Math.sin(branchAngle + spinAngle) * r + scatter(),
+  ];
 };
 
+// ── aPos3 WAVE — flowing field ──────────────────────────────────────────────
 const waveField: ShapeFn = (i, n, seed) => {
-  const r = Math.sqrt(i / n) * 1.15;
+  const r = Math.sqrt(i / n) * 1.3;
   const a = Math.PI * 2 * seed;
-  const y = Math.sin(r * Math.PI * 3) * 0.22 * (0.3 + r);
+  const y = Math.sin(r * Math.PI * 3) * 0.2 * (0.3 + r);
   return [Math.cos(a) * r, y, Math.sin(a) * r];
 };
 
-// constellation target is data-driven; filled at build from the graph layout
 export const constellationShape = (layout: Float32Array): ShapeFn => (i, n) => {
   const i3 = (i % (layout.length / 3)) * 3;
   return [layout[i3], layout[i3 + 1], layout[i3 + 2]];
@@ -86,112 +105,100 @@ export function buildShapeTargets(
   });
 }
 
-// ─── the morph shader (all motion on the GPU) ───────────────────────────────
+// ─── the morph shader — v2: radial color gradient + density glow ─────────────
+// Color in-vertex: warm core → cool edge (r-based mix), brightened by density
+// (distance from the arm center approximated by aSize — dense dots are bigger).
 export const GALAXY_VERT = `
 attribute vec3 aPos0; attribute vec3 aPos1; attribute vec3 aPos2; attribute vec3 aPos3;
-attribute float aPhase; attribute float aSize; attribute float aCluster; attribute vec3 aColor;
-uniform vec4 uShapeW;      // morph weights (sum ≈ 1)
+attribute float aPhase; attribute float aSize; attribute float aCluster;
+attribute vec3 aColor;          // cluster hue (§2.1)
+attribute float aDensity;       // 0 sparse..1 dense (arm-center closeness)
+uniform vec4 uShapeW;
 uniform float uTime;
-uniform float uBreath;     // breath amplitude
+uniform float uBreath;
 uniform float uBreathRate;
-uniform float uAudio;       // 0..1 voice pulse
-uniform vec2 uPointer;     // hover point (universe space, XY)
-uniform float uHover;       // 0..1 hover strength
-uniform float uListen;     // LISTENING inward contract 0..1
-uniform float uThink;      // THINKING swirl 0..1
-uniform float uSpeak;       // SPEAKING outward pulse 0..1
-uniform float uRipple;      // ripple progress 0..1 (0 = off)
+uniform float uAudio;
+uniform vec2 uPointer;
+uniform float uHover;
+uniform float uListen;
+uniform float uThink;
+uniform float uSpeak;
+uniform float uRipple;
 uniform vec3 uRippleOrigin;
-uniform float uSrs;         // seriousness → topology tightness
-uniform float uCur;         // curiosity → asymmetric tilt
-uniform float uScale;       // universe scale
-varying vec3 vColor; varying float vTwinkle; varying float vDepth;
+uniform float uSrs;
+uniform float uCur;
+uniform float uScale;
+uniform vec3 uPersona;          // arm hue
+uniform vec3 uCore;             // hot core color
+uniform float uHalo;            // 0..1 — constellation/sphere bias to cluster hues
+varying vec3 vColor; varying float vTwinkle; varying float vGlow;
 
 void main() {
-  // ── morph: weighted blend of the four targets ──
   vec3 p = aPos0 * uShapeW.x + aPos1 * uShapeW.y + aPos2 * uShapeW.z + aPos3 * uShapeW.w;
-
-  // topology tightness (seriousness pulls everything toward the shell)
   p *= mix(1.0, 0.82, uSrs * 0.5);
-
-  // asymmetric curiosity tilt (she leans toward what interests her)
   p.x += uCur * 0.12 * p.z;
   p.y -= uCur * 0.06 * abs(p.x);
-
-  // ── breath (global, phase-offset per dot) ──
   float br = 1.0 + uBreath * sin(uTime * uBreathRate + aPhase * 6.28318);
   p *= br;
-
-  // ── audio pulse (speaking): radial push synced to voice ──
-  float plen = length(p) + 0.0001;
   p *= 1.0 + uAudio * 0.14 * (0.6 + 0.4 * sin(aPhase * 6.28318 + uTime * 18.0));
-
-  // ── LISTENING inward contract (focus region around the pointer) ──
   if (uListen > 0.01) {
     vec2 toC = uPointer - p.xy;
     p.xy += toC * uListen * 0.18;
     p *= mix(1.0, 0.88, uListen);
   }
-
-  // ── THINKING swirl (orbits around the Y axis) ──
   if (uThink > 0.01) {
     float ang = uThink * (0.6 + 0.4 * sin(aPhase * 12.0)) * (uTime * 0.8 + aPhase * 4.0);
     float c = cos(ang), s = sin(ang);
     p.xz = mat2(c, -s, s, c) * p.xz;
   }
-
-  // ── SPEAKING outward wave pulses ──
   if (uSpeak > 0.01) {
     float d = length(p);
     float w = sin(d * 4.0 - uTime * 6.0);
     p *= 1.0 + uSpeak * 0.05 * w;
   }
-
-  // ── click ripple (expanding shell from uRippleOrigin) ──
   if (uRipple > 0.001) {
     float d = distance(p, uRippleOrigin);
     float shell = 1.0 - smoothstep(0.0, 0.55, abs(d - uRipple * 2.2));
     p += normalize(p - uRippleOrigin + 0.0001) * shell * 0.35;
   }
-
-  // ── hover repel ──
   if (uHover > 0.01) {
     vec2 d2 = p.xy - uPointer;
     float dist = length(d2);
     float repel = (1.0 - smoothstep(0.0, 1.6, dist)) * uHover;
     p.xy += normalize(d2 + 0.0001) * repel * 0.9;
   }
-
   p *= uScale;
+
+  // ── COLOR: radial gradient — hot core → cool persona arms; dense = brighter
+  float r = length(p);
+  float coreMix = smoothstep(0.55, 0.0, r);        // 1 at center, 0 at edge
+  vec3 armCol = mix(uPersona, aColor, uHalo);      // cluster hues in graph modes
+  vec3 col = mix(armCol, uCore, coreMix * 0.85);
+  vColor = col;
+
+  float plen = max(0.0001, length(p));
+  vGlow = aDensity * (0.35 + 0.65 * coreMix) + coreMix * 0.5;
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  vDepth = -mv.z;
-  vColor = aColor;
   vTwinkle = 0.5 + 0.5 * sin(uTime * 2.0 + aPhase * 6.28318);
-  gl_PointSize = aSize * (300.0 / max(0.1, vDepth));
+  gl_PointSize = aSize * (1.0 + aDensity * 0.9 + coreMix * 1.4) * (300.0 / max(0.1, -mv.z));
   gl_Position = projectionMatrix * mv;
 }`;
 
 export const GALAXY_FRAG = `
-uniform vec3 uPersona;     // persona hue
-uniform float uHumor;      // twinkle density
-uniform float uCnf;        // core brightness
-uniform float uDim;        // global dim (offline / warp)
+uniform float uHumor;
+uniform float uCnf;
+uniform float uDim;
 uniform float uOpacity;
-varying vec3 vColor; varying float vTwinkle; varying float vDepth;
+varying vec3 vColor; varying float vTwinkle; varying float vGlow;
 
 void main() {
   vec2 uv = gl_PointCoord - 0.5;
   float d = length(uv);
   if (d > 0.5) discard;
   float glow = pow(smoothstep(0.5, 0.0, d), 2.2);
-  // per-cluster hue mixed with the persona hue
-  vec3 col = mix(uPersona, vColor, 0.45);
-  // twinkle: humor raises the density of bright flickers
-  float tw = mix(0.75, 1.0, step(1.0 - uHumor, vTwinkle));
-  // confidence brightens the core region
-  float coreBoost = mix(1.0, 1.35, uCnf * smoothstep(28.0, 8.0, vDepth));
-  float a = glow * (0.32 + 0.5 * tw) * uOpacity * (1.0 - uDim) * coreBoost;
-  gl_FragColor = vec4(col * (0.5 + glow * 0.9), a);
+  float tw = mix(0.72, 1.0, step(1.0 - uHumor, vTwinkle));
+  float a = glow * (0.30 + 0.62 * tw) * uOpacity * (1.0 - uDim) * (0.55 + vGlow * 0.75);
+  gl_FragColor = vec4(vColor * (0.55 + glow * 1.05), a);
 }`;
 
 export interface UniverseUniforms {
@@ -211,13 +218,15 @@ export interface UniverseUniforms {
   uCur: { value: number };
   uScale: { value: number };
   uPersona: { value: THREE.Color };
+  uCore: { value: THREE.Color };
+  uHalo: { value: number };
   uHumor: { value: number };
   uCnf: { value: number };
   uDim: { value: number };
   uOpacity: { value: number };
 }
 
-export function makeUniverseUniforms(personaColor: THREE.Color): UniverseUniforms {
+export function makeUniverseUniforms(personaColor: THREE.Color, coreColor: THREE.Color): UniverseUniforms {
   return {
     uShapeW: { value: new THREE.Vector4(1, 0, 0, 0) },
     uTime: { value: 0 },
@@ -235,6 +244,8 @@ export function makeUniverseUniforms(personaColor: THREE.Color): UniverseUniform
     uCur: { value: 0 },
     uScale: { value: 1 },
     uPersona: { value: personaColor.clone() },
+    uCore: { value: coreColor.clone() },
+    uHalo: { value: 0 },
     uHumor: { value: 0.2 },
     uCnf: { value: 0.5 },
     uDim: { value: 0 },
@@ -242,11 +253,10 @@ export function makeUniverseUniforms(personaColor: THREE.Color): UniverseUniform
   };
 }
 
-// eased shape-weight morph (CPU: 4 numbers, 900ms ease)
 export function shapeWeightsMorph(
   from: THREE.Vector4,
   to: ShapeIdx,
-  k: number, // 0..1 eased progress
+  k: number,
   out: THREE.Vector4,
 ) {
   const target = [0, 0, 0, 0];
