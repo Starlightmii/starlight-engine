@@ -17,7 +17,7 @@ def _run(cmd, timeout=15):
 
 SERVICE_MAP = {
     "voice": "starlight-voice-loop",
-    "asr": "starlight-asr",
+    "asr": "parakeet-asr",
     "tts": "moonlight-tts",
     "llm": "starlight-llm",
     "loop": "starlight-voice-loop",

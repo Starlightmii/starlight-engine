@@ -21,7 +21,11 @@ import json
 import subprocess
 import urllib.request
 import shutil
+import threading
 from datetime import datetime
+from collections import deque
+import termios
+import tty
 
 # ── Rich TUI ─────────────────────────────────────────────
 try:
@@ -346,6 +350,376 @@ def make_events():
     return Panel(content, title="[bold]EVENT BUS[/]", border_style=C_HEALTHY, box=box.ROUNDED)
 
 
+# ── Text-box chat state (shared with input thread) ──────────────
+CHAT = {
+    "buffer": "",
+    "persona": "moonlight",
+    "speak": True,
+    "busy": False,
+    "status": "",
+}
+
+# ── Ctrl+P palette state ──────────────────────────────────────
+UI_STATE = {
+    "mode": "dash",        # 'dash' | 'palette'
+    "sel": 0,              # selected palette row
+    "ack": "",             # last action feedback
+    "ack_ts": 0.0,         # when the ack landed (auto-fade 3s)
+}
+REFRESH_CYCLES = [100, 200, 300, 500, 800, 1000]
+
+
+def send_chat(text: str):
+    """POST typed text to the voice loop /chat endpoint (full persona pipeline)."""
+    CHAT["busy"] = True
+    CHAT["status"] = "thinking…"
+    persona = CHAT["persona"]
+    speak = CHAT["speak"]
+
+    def _worker():
+        try:
+            body = json.dumps({"text": text, "persona": persona,
+                               "speak": speak, "wait": True}).encode()
+            req = urllib.request.Request(
+                "http://127.0.0.1:8760/chat", data=body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                json.loads(resp.read())
+            CHAT["status"] = "replied — see LAST TURN"
+        except Exception:
+            CHAT["status"] = "error — is the voice loop running?"
+        finally:
+            CHAT["busy"] = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _drain_escape(fd):
+    """Consume a full escape sequence so arrow/mouse keys don't leak junk."""
+    import select
+    seq = ["\x1b"]
+    for _ in range(6):
+        r, _, _ = select.select([fd], [], [], 0.02)
+        if not r:
+            if len(seq) > 1:
+                break
+            continue
+        try:
+            ch = os.read(fd, 1)
+        except OSError:
+            break
+        if not ch:
+            break
+        seq.append(ch.decode("utf-8", "ignore"))
+        last = seq[-1]
+        if len(seq) >= 2 and seq[1] == "[" and "@" <= last <= "~":
+            break
+        if len(seq) >= 2 and seq[1] == "O" and len(seq) == 3:
+            break
+
+
+def _input_thread():
+    """Raw-mode keyboard: type-to-talk + Ctrl+P palette."""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        while True:
+            ch = sys.stdin.read(1)
+            if not ch:
+                time.sleep(0.05)
+                continue
+            # Ctrl+P → toggle palette
+            if ch == "\x10":
+                UI_STATE["mode"] = "palette" if UI_STATE["mode"] == "dash" else "dash"
+                UI_STATE["sel"] = 0
+                UI_STATE["ack"] = ""
+                continue
+            # palette mode: keys go to the palette
+            if UI_STATE["mode"] == "palette":
+                _palette_key(ch, fd)
+                continue
+            # dash mode: type-to-talk
+            if ch == "\x1b":
+                _drain_escape(fd)
+                continue
+            if ch in ("\r", "\n"):
+                text = CHAT["buffer"].strip()
+                CHAT["buffer"] = ""
+                if text:
+                    if text in ("/q", "/mute"):
+                        CHAT["speak"] = not CHAT["speak"]
+                        CHAT["status"] = "voice ON" if CHAT["speak"] else "voice MUTED (text only)"
+                    elif text in ("/m", "/moonlight"):
+                        CHAT["persona"] = "moonlight"
+                        CHAT["status"] = "persona → moonlight"
+                    elif text in ("/z", "/zero", "/zerotwo"):
+                        CHAT["persona"] = "zero_two"
+                        CHAT["status"] = "persona → zero_two"
+                    elif CHAT["busy"]:
+                        CHAT["status"] = "still thinking — one moment"
+                        CHAT["buffer"] = text
+                    else:
+                        send_chat(text)
+            elif ch == "\t":
+                CHAT["persona"] = "zero_two" if CHAT["persona"] == "moonlight" else "moonlight"
+                CHAT["status"] = f"persona → {CHAT['persona']}"
+            elif ch in ("\x7f", "\x08"):
+                CHAT["buffer"] = CHAT["buffer"][:-1]
+            elif ch == "\x03":
+                raise KeyboardInterrupt
+            elif ch >= " " or ord(ch) > 127:
+                CHAT["buffer"] += ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def make_textbox():
+    """The text box: live input buffer + persona/mute indicators."""
+    persona = CHAT["persona"]
+    pcolor = C_MOONLIGHT if persona == "moonlight" else C_ZERO_TWO
+    prompt = "002" if persona == "zero_two" else "🌙"
+    line = Text()
+    line.append(f" {prompt} ", style=f"bold {pcolor}")
+    line.append("│ ", style=C_DIM)
+    if CHAT["busy"]:
+        line.append("⠋ ", style=C_WAITING)
+    line.append(CHAT["buffer"], style="bold white")
+    line.append("▌", style=C_ACCENT)
+    status = Text()
+    status.append(" ", style=C_DIM)
+    if CHAT["status"]:
+        status.append(CHAT["status"], style=C_DIM)
+    if not CHAT["speak"]:
+        status.append("  🔇 muted", style=C_WAITING)
+    content = Text()
+    content.append_text(line)
+    content.append("\n")
+    content.append_text(status)
+    border = C_WAITING if CHAT["busy"] else pcolor
+    return Panel(content, title="[bold]TYPE TO TALK[/]", border_style=border, box=box.ROUNDED)
+
+
+# ── Ctrl+P palette ────────────────────────────────────────────
+def get_config():
+    return curl_json("http://127.0.0.1:8760/config")
+
+
+def palette_items():
+    """Live registry: (section, label, value, kind, key). Values are REAL."""
+    cfg = get_config() or {}
+    try:
+        cur_mode = open("/tmp/starlight_voice_mode").read().strip() or "both"
+    except OSError:
+        cur_mode = "both"
+    wake_thr = (cfg.get("wake") or {}).get("threshold", {})
+    wm = float(wake_thr.get("moonlight", 0.3))
+    wz = float(wake_thr.get("zero_two", 0.3))
+    vad = (cfg.get("vad") or {})
+    bi = (cfg.get("barge_in") or {})
+    mic_lbl = "analog"
+    try:
+        st = get_voice_loop_stats() or {}
+        mic_lbl = (st.get("capture") or {}).get("device_label", "analog")
+    except Exception:
+        pass
+    return [
+        ("VOICE", "Wake words", "on" if wm <= 0.5 else "off", "toggle", "wake"),
+        ("VOICE", "Wake thr · moonlight", f"{wm:.2f}", "cycle", "wake_moon"),
+        ("VOICE", "Wake thr · zero_two", f"{wz:.2f}", "cycle", "wake_zt"),
+        ("VOICE", "VAD silence", f"{float(vad.get('silence_threshold', 0.9)):.1f}s", "cycle", "vad_sil"),
+        ("VOICE", "Barge-in RMS", f"{float(bi.get('rms_threshold', 0.06)):.2f}", "cycle", "bi_rms"),
+        ("PIPELINE", "LLM mode", cur_mode, "cycle", "llm_mode"),
+        ("PIPELINE", "GPU models", "loaded" if is_active("parakeet-asr") else "off", "toggle", "gpu"),
+        ("PIPELINE", "Mic input", mic_lbl, "cycle", "mic"),
+        ("TEST", "Fire wake · moonlight", "→", "action", "test_moon"),
+        ("TEST", "Fire wake · zero_two", "→", "action", "test_zt"),
+        ("UI", "Refresh interval", f"{int(REFRESH_INTERVAL*1000)}ms", "cycle", "refresh"),
+    ]
+
+
+def _post(url, payload):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=5)
+
+
+def _cycle_f(cur, lo, hi, step):
+    v = float(cur) + step
+    return round(lo, 2) if v > hi else round(v, 2)
+
+
+def _ack(msg):
+    UI_STATE["ack"] = msg
+    UI_STATE["ack_ts"] = time.time()
+
+
+def do_palette_action(kind):
+    """Execute the selected row: 'toggle' (Enter/Space) or 'cycle' (Tab)."""
+    items = palette_items()
+    if not items or UI_STATE["sel"] >= len(items):
+        return
+    sec, label, val, vkind, key = items[UI_STATE["sel"]]
+    try:
+        if key == "wake":
+            on = not (val == "on")
+            _post("http://127.0.0.1:8760/config", {"wake_enabled": on})
+            _ack(f"wake {'on' if on else 'off'} ✓")
+        elif key in ("wake_moon", "wake_zt"):
+            who = "moonlight" if key == "wake_moon" else "zero_two"
+            v = _cycle_f(val, 0.10, 0.90, 0.05) if kind == "cycle" else float(val)
+            _post("http://127.0.0.1:8760/config",
+                  {"wake": {"threshold": {who: v}}})
+            _ack(f"{who} thr {v:.2f} ✓")
+        elif key == "vad_sil":
+            v = _cycle_f(val.rstrip("s"), 0.3, 3.0, 0.1)
+            _post("http://127.0.0.1:8760/config",
+                  {"vad": {"silence_threshold": v}})
+            _ack(f"vad silence {v:.1f}s ✓")
+        elif key == "bi_rms":
+            v = _cycle_f(val, 0.02, 0.20, 0.01)
+            _post("http://127.0.0.1:8760/config",
+                  {"barge_in": {"rms_threshold": v}})
+            _ack(f"barge-in rms {v:.2f} ✓")
+        elif key == "llm_mode":
+            nxt = {"local": "omni", "omni": "both", "both": "local"}[val]
+            with open("/tmp/starlight_voice_mode", "w") as f:
+                f.write(nxt)
+            _ack(f"llm mode → {nxt} ✓")
+        elif key == "gpu":
+            on = val != "loaded"
+            for svc in ("parakeet-asr", "moonlight-tts"):
+                subprocess.run(["systemctl", "--user", "start" if on else "stop", svc],
+                               capture_output=True)
+            _ack(f"gpu models {'loaded' if on else 'unloaded'} ✓")
+        elif key == "mic":
+            dev = "analog" if val == "default" else "default"
+            _post("http://127.0.0.1:8760/mic", {"device": dev})
+            _ack(f"mic → {dev} (voice loop restarting)")
+        elif key == "test_moon":
+            _post("http://127.0.0.1:8760/wake/test", {"persona": "moonlight"})
+            _ack("moonlight wake fired — speak now")
+        elif key == "test_zt":
+            _post("http://127.0.0.1:8760/wake/test", {"persona": "zero_two"})
+            _ack("zero_two wake fired — speak now")
+        elif key == "refresh":
+            global REFRESH_INTERVAL
+            i = REFRESH_CYCLES.index(int(REFRESH_INTERVAL * 1000)) if int(REFRESH_INTERVAL * 1000) in REFRESH_CYCLES else 0
+            nxt = REFRESH_CYCLES[(i + 1) % len(REFRESH_CYCLES)] if kind == "cycle" else REFRESH_CYCLES[0]
+            REFRESH_INTERVAL = nxt / 1000.0
+            _ack(f"refresh {nxt}ms ✓")
+    except Exception as e:
+        _ack(f"✗ {e}")
+
+
+def _palette_key(ch, fd):
+    """Handle a key while the palette is open."""
+    n = len(palette_items())
+    if ch in ("\x1b[A",):  # up (bare ESC followed by [A handled by drain; simple k/j primary)
+        UI_STATE["sel"] = max(0, UI_STATE["sel"] - 1)
+    elif ch == "k":
+        UI_STATE["sel"] = max(0, UI_STATE["sel"] - 1)
+    elif ch in ("\x1b[B",):
+        UI_STATE["sel"] = min(n - 1, UI_STATE["sel"] + 1)
+    elif ch == "j":
+        UI_STATE["sel"] = min(n - 1, UI_STATE["sel"] + 1)
+    elif ch in ("\x1b", "q"):
+        UI_STATE["mode"] = "dash"
+    elif ch in ("\r", "\n", " "):
+        do_palette_action("toggle")
+    elif ch == "\t":
+        do_palette_action("cycle")
+
+
+def build_palette():
+    """The Ctrl+P overlay: a scrollable live-value control table."""
+    items = palette_items()
+    table = Table.grid(padding=(0, 2, 0, 1))
+    table.add_column(width=2, justify="center")  # cursor
+    table.add_column(min_width=24)               # label
+    table.add_column(min_width=12, justify="right")  # value
+
+    # 12-row scroll window around the selection
+    win = items[max(0, UI_STATE["sel"] - 5):max(0, UI_STATE["sel"] - 5) + 12]
+    offset = items.index(win[0]) if win else 0
+    last_sec = None
+    for i, (sec, label, val, vkind, key) in enumerate(win):
+        idx = offset + i
+        row = []
+        if sec != last_sec:
+            table.add_row(Text("─", style=C_DIM), Text(sec, style=f"bold {C_ACCENT}"), Text(""))
+            last_sec = sec
+        sel = idx == UI_STATE["sel"]
+        cur = Text("●" if sel else "○", style=f"bold {C_MOONLIGHT}" if sel else C_DIM)
+        lab = Text(label, style=f"bold white on {C_BG}" if sel else "white")
+        if vkind == "toggle":
+            col = C_HEALTHY if val == "on" or val == "loaded" else C_FAILED
+        else:
+            col = C_ACCENT
+        valt = Text(val, style=f"{col} on {C_BG}" if sel else col)
+        row = [cur, lab, valt]
+        table.add_row(*row)
+
+    hidden = len(items) - len(win)
+    foot = Text()
+    foot.append(" ↑↓/jk move · ⏎/space toggle · tab cycle · esc close ", style=C_DIM)
+    if hidden > 0:
+        foot.append(f"· {hidden} more ", style=C_WAITING)
+    if UI_STATE["ack"] and (time.time() - UI_STATE["ack_ts"] < 3.0):
+        foot.append(f"  {UI_STATE['ack']}", style=C_HEALTHY)
+
+    content = Text.assemble(Text(" "))
+    layout = Layout()
+    layout.split_column(
+        Layout(name="title", size=3),
+        Layout(name="body"),
+        Layout(name="foot", size=3),
+    )
+    layout["title"].update(Panel(
+        Align.center(Text("⚙ CONTROL PALETTE", style=f"bold {C_MOONLIGHT}")),
+        border_style=C_MOONLIGHT, box=box.ROUNDED))
+    layout["body"].update(Panel(table, border_style=C_DIM, box=box.ROUNDED))
+    layout["foot"].update(Align.center(foot))
+    return layout
+
+
+def make_last_turn():
+    """Last transcript + response from the voice loop."""
+    data = curl_json("http://127.0.0.1:8760/last_result")
+
+    content = Text()
+    if data and data.get("transcript"):
+        transcript = str(data.get("transcript", ""))
+        response = str(data.get("response", ""))
+        persona = data.get("persona", "")
+        her_color = C_MOONLIGHT if persona == "moonlight" else C_ZERO_TWO
+        content.append(f"  you:  {transcript[:44]}\n", style=C_DIM)
+        content.append(f"  her:  {response[:44]}\n", style=her_color)
+    else:
+        content.append("(no turns yet — say 'moonlight')\n", style=C_DIM)
+
+    return Panel(content, title="[bold]LAST TURN[/]", border_style=C_ACCENT, box=box.ROUNDED)
+
+
+def make_memory():
+    """Per-persona memory context + persistent log stats."""
+    data = curl_json("http://127.0.0.1:8760/memory")
+
+    content = Text()
+    if data:
+        turns = data.get("turns_per_persona") or {}
+        log_entries = data.get("log_entries", 0)
+        content.append("  🌙 moonlight  ", style=C_MOONLIGHT)
+        content.append(f"{turns.get('moonlight', 0)} in ctx\n", style=C_DIM)
+        content.append("  🩷 zero_two   ", style=C_ZERO_TWO)
+        content.append(f"{turns.get('zero_two', 0)} in ctx\n", style=C_DIM)
+        content.append(f"  log {log_entries} turns · persists ✓\n", style=C_DIM)
+    else:
+        content.append("  memory offline\n", style=C_DIM)
+
+    return Panel(content, title="[bold]MEMORY[/]", border_style=C_MOONLIGHT, box=box.ROUNDED)
+
+
 def make_pipeline_flow():
     """Visual pipeline flow diagram with live state."""
     # Check each stage
@@ -391,6 +765,19 @@ def make_pipeline_flow():
             content.append(" ")
     content.append("\n")
 
+    # PERF latency from voice loop
+    perf = curl_json("http://127.0.0.1:8760/perf")
+    if perf and perf.get("avg_total_ms", 0) > 0:
+        stage_ms = perf.get("avg_stage_ms") or {}
+        content.append(
+            f"   ASR {stage_ms.get('asr', 0):.0f}ms"
+            f" · LLM ttft {stage_ms.get('llm_ttft', 0):.0f}ms"
+            f" · total {perf.get('avg_total_ms', 0):.0f}ms\n",
+            style=C_DIM,
+        )
+    else:
+        content.append("   Latency: no turns yet\n", style=C_DIM)
+
     # Latency estimate
     content.append(f"\n  Latency (warm): ", style=C_DIM)
     if wake_ok and asr_ok and llm_active and (tts_q or tts_f):
@@ -427,13 +814,15 @@ def make_footer():
     """Footer with controls."""
     footer = Text()
     footer.append("  ", style=C_DIM)
+    footer.append("type + Enter", style="bold white")
+    footer.append(" send  │  ", style=C_DIM)
+    footer.append("Tab", style="bold white")
+    footer.append(" persona  │  ", style=C_DIM)
+    footer.append("Ctrl+P", style="bold white")
+    footer.append(" palette  │  ", style=C_DIM)
     footer.append("Ctrl+C", style="bold white")
     footer.append(" exit  │  ", style=C_DIM)
     footer.append("starlight voice mode <local|omni|both>", style=C_ACCENT)
-    footer.append("  │  ", style=C_DIM)
-    footer.append("starlight voice gpu <on|off>", style=C_HEALTHY)
-    footer.append("  │  ", style=C_DIM)
-    footer.append("starlight voice stop", style=C_FAILED)
     return Align.center(footer)
 
 
@@ -455,17 +844,20 @@ def build_dashboard():
         Layout(name="right"),
     )
 
-    # Left: VRAM + Services
+    # Left: VRAM + Memory + Services
     layout["left"].split_column(
         Layout(make_vram_bar(), name="vram"),
+        Layout(make_memory(), name="memory"),
         Layout(make_services(), name="services"),
     )
 
-    # Center: Pipeline + Mic + LLM mode
+    # Center: Pipeline + Mic + Last Turn + LLM mode + textbox
     layout["center"].split_column(
         Layout(make_pipeline_flow(), name="flow"),
         Layout(make_mic_meter(), name="mic"),
+        Layout(make_last_turn(), name="last_turn"),
         Layout(make_llm_mode(), name="llm_mode"),
+        Layout(make_textbox(), name="textbox"),
     )
 
     # Right: EventBus
@@ -480,7 +872,7 @@ def build_dashboard():
 
 
 def main():
-    """Run the live dashboard."""
+    """Run the live dashboard (type-to-talk + Ctrl+P palette)."""
     console.clear()
 
     # Check voice loop is running
@@ -491,14 +883,21 @@ def main():
         time.sleep(2)
 
     console.print(f"  [{C_MOONLIGHT}]🌙 Launching Starlight Voice Live Dashboard...[/{C_MOONLIGHT}]")
-    console.print(f"  [{C_DIM}]Press Ctrl+C to exit[/]")
+    console.print(f"  [{C_DIM}]Type to talk · Tab persona · Ctrl+P palette · Ctrl+C exit[/]")
     time.sleep(1)
+
+    # Raw-mode input thread only on a real TTY
+    if sys.stdin.isatty():
+        threading.Thread(target=_input_thread, daemon=True).start()
 
     try:
         with Live(build_dashboard(), console=console, refresh_per_second=4, screen=True) as live:
             while True:
                 time.sleep(REFRESH_INTERVAL)
-                live.update(build_dashboard())
+                if UI_STATE["mode"] == "palette":
+                    live.update(build_palette())
+                else:
+                    live.update(build_dashboard())
     except KeyboardInterrupt:
         console.print(f"\n  [{C_MOONLIGHT}]🌙 Dashboard closed. Voice loop still running in background.[/]")
         console.print(f"  [{C_DIM}]Stop it with: [white]starlight voice stop[/]")

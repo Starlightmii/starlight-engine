@@ -322,7 +322,7 @@ def tool_sysstatus(args=""):
 
 def tool_services(args=""):
     """Starlight service status."""
-    svcs = ["moonlight-tts", "starlight-voice-loop", "starlight-asr", "starlight-llm", "pi-telegram"]
+    svcs = ["moonlight-tts", "starlight-voice-loop", "parakeet-asr", "starlight-llm", "pi-telegram"]
     lines = []
     for s in svcs:
         rc, out = _run(f"systemctl --user is-active {s} 2>/dev/null")

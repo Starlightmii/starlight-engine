@@ -245,4 +245,4 @@ if __name__ == "__main__":
     p.sample()
     print(p.report())
     print("crash loops:", p.check_crash_loops(
-        ["starlight-voice-loop", "starlight-asr", "moonlight-tts", "starlight-engine"]))
+        ["starlight-voice-loop", "parakeet-asr", "moonlight-tts", "starlight-engine"]))

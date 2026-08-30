@@ -408,7 +408,7 @@ def llm_complete(user_text, persona, max_tokens=200):
 # ── GPU Control ──────────────────────────────────────────
 
 GPU_SERVICES = {
-    "starlight-asr": {
+    "parakeet-asr": {
         "vram": "~1500 MB",
         "desc": "Parakeet-Unified ASR (FP16, :8765)",
     },
@@ -680,13 +680,13 @@ def handle_cli(action, *args):
         # Toggle ASR on/off
         sub = args[0] if args else ""
         if sub == "on":
-            subprocess.run(["systemctl", "--user", "start", "starlight-asr"], capture_output=True)
-            print("  ✓ ASR enabled (starlight-asr started)")
+            subprocess.run(["systemctl", "--user", "start", "parakeet-asr"], capture_output=True)
+            print("  ✓ ASR enabled (parakeet-asr started)")
         elif sub == "off":
-            subprocess.run(["systemctl", "--user", "stop", "starlight-asr"], capture_output=True)
-            print("  ✓ ASR disabled (starlight-asr stopped)")
+            subprocess.run(["systemctl", "--user", "stop", "parakeet-asr"], capture_output=True)
+            print("  ✓ ASR disabled (parakeet-asr stopped)")
         else:
-            r = subprocess.run(["systemctl", "--user", "is-active", "starlight-asr"], capture_output=True, text=True)
+            r = subprocess.run(["systemctl", "--user", "is-active", "parakeet-asr"], capture_output=True, text=True)
             print(f"  ASR: {r.stdout.strip()}")
             print(f"  Usage: starlight voice asr <on|off>")
     elif action == "wake":

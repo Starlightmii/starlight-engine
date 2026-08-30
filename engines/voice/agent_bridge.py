@@ -173,7 +173,7 @@ def prime_sessions(limit=6):
 
 def running_services():
     """Starlight/Moonlight systemd services that are active right now."""
-    svcs = ["moonlight-tts", "starlight-voice-loop", "starlight-asr",
+    svcs = ["moonlight-tts", "starlight-voice-loop", "parakeet-asr",
             "starlight-llm", "starlight-engine", "pi-telegram", "kokoro-tts"]
     out = []
     for s in svcs:

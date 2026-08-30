@@ -35,7 +35,7 @@ LOAD_WARN_PER_CORE = 2.0
 # we heal whichever engine is active on :9880 — gptsovits OR omnivoice).
 CRITICAL_SERVICES_BASE = [
     "starlight-voice-loop",
-    "starlight-asr",
+    "parakeet-asr",
 ]
 
 

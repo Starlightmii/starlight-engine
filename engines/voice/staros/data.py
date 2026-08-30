@@ -23,7 +23,7 @@ VOICE = "http://127.0.0.1:8760"
 UNITS = [
     ("starlight-engine", "engine"),
     ("starlight-voice-loop", "voice"),
-    ("starlight-asr", "asr"),
+    ("parakeet-asr", "asr"),
     ("moonlight-tts", "tts"),
     ("starlight-llm", "llm"),
     ("starlight-gpu-manager", "gpu-mgr"),

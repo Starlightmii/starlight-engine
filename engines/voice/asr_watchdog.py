@@ -73,7 +73,7 @@ def asr_swap_excessive() -> bool:
 
 
 def asr_service_recovering() -> bool:
-    """True if systemd is already restarting/activating starlight-asr.service.
+    """True if systemd is already restarting/activating parakeet-asr.service.
 
     The unit has Restart=always, so a kill -9 is self-healed by systemd within
     ~5s + model-load time. When that's in flight we must NOT issue our own
