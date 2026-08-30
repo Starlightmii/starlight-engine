@@ -542,6 +542,16 @@ export default function MindGraph() {
       const t = nowMs / 1000;
       const st = useHolo.getState();
 
+      // P8b-perf: the MindGraph renders ONLY when not PERSONA — with our
+      // heavier 12k-point universes, rendering an invisible graph every frame
+      // was the hidden 60fps→30fps drag (P8a regression lesson).
+      const inGlobal = st.graphView !== "PERSONA" || warpT >= 0;
+      if (!inGlobal) {
+        // still monitor the store (view flips need to wake us) but skip all
+        // render work — renderer.render skipped → zero GPU cost
+        return;
+      }
+
       frames++; fpsWin += dtMs;
       if (fpsWin >= 2000) { frames = 0; fpsWin = 0; }
 

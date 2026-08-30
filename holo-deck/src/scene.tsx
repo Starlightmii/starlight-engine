@@ -36,7 +36,7 @@ const N_PER = 12000; // per universe — DENSITY IS THE LOOK (research: 10-30k)
 
 // P8f tier budgets — visible dots per universe (drawRange; buffers stay
 // allocated, we just render fewer). Edges/rings scale similarly.
-const TIER_DOTS: Record<string, number> = { FULL: N_PER, MED: 6000, LOW: 2400, TEXT: 0 };
+const TIER_DOTS: Record<string, number> = { FULL: N_PER, MED: 6000, LOW: 1400, TEXT: 0 };
 const TIER_RING_DOTS: Record<string, number> = { FULL: 1, MED: 0.66, LOW: 0.4, TEXT: 0 };
 
 // cluster hues (§2.1) — dots carry their cluster color attribute
