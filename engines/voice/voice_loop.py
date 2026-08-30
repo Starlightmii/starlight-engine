@@ -154,6 +154,19 @@ PERSONA_PROMPTS = {
         "the intended meaning and answer the question helpfully — never refuse or ask "
         "for clarification just because the text has typos."
     ),
+    "mi": (
+        "You are Mi, a cheerful and energetic AI companion. "
+        "You're upbeat, a little chaotic, and genuinely caring. "
+        "Keep responses concise (1-3 sentences) unless asked for more. "
+        "Never use markdown. Speak naturally. "
+        "CRITICAL: Always respond in English only. Never use Hindi or Devanagari script. "
+        "The user's speech may be transcribed from Hindi+English bilingual audio "
+        "and may appear in Devanagari or mixed text — but you MUST respond in English. "
+        "The transcript comes from speech recognition and often contains typos, "
+        "misspellings, or garbled words (e.g. 'terminla' = 'terminal'). Always infer "
+        "the intended meaning and answer the question helpfully — never refuse or ask "
+        "for clarification just because the text has typos."
+    ),
 }
 
 # ── Persistent conversation memory (2026-08-16) ─────────
@@ -1123,32 +1136,32 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
 
 # ── TTS via GPT-SoVITS ───────────────────────────────────
 
-def _kokoro_emergency(text: str, voice: str) -> dict:
-    """T6: Kokoro emergency fallback — ONLY when GPT-SoVITS :9880 is unreachable.
+def _pocket_emergency(text: str, voice: str) -> dict:
+    """T6: Pocket TTS emergency fallback — ONLY when GPT-SoVITS :9880 is unreachable.
 
     Never primary. CPU-only, used solely so the voice loop can still speak if
-    the GPU TTS server is down/crashed. Maps persona voices to Kokoro voices.
+    the GPU TTS server is down/crashed. :9881 is the persona adapter, which
+    resolves the same persona voices (qiqi/mi/zero_two) via Pocket TTS.
     """
-    kokoro_voice = "af_heart" if voice == "mi" else "af_sky"  # qiqi->af_sky, mi->af_heart
     try:
-        payload = json.dumps({"voice": kokoro_voice, "text": text}).encode()
+        payload = json.dumps({"voice": voice, "text": text}).encode()
         req = urllib.request.Request(
             "http://127.0.0.1:9881/synthesize",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read())
-        # Kokoro returns wav_hex — decode and play via aplay
+        # Adapter returns wav_hex — decode and play via aplay
         wav_bytes = bytes.fromhex(data["wav_hex"])
         import subprocess as _sp
         p = _sp.Popen(["aplay", "-q", "-"], stdin=_sp.PIPE)
-        p.communicate(input=wav_bytes, timeout=30)
-        logger.warning(f"[TTS] EMERGENCY: spoke via Kokoro ({kokoro_voice}) — GPT-SoVITS was down")
-        return {"status": "ok", "voice": kokoro_voice, "engine": "kokoro_emergency"}
+        p.communicate(input=wav_bytes, timeout=60)
+        logger.warning(f"[TTS] EMERGENCY: spoke via Pocket TTS ({voice}) — GPT-SoVITS was down")
+        return {"status": "ok", "voice": voice, "engine": "pocket_fallback"}
     except Exception as e:
-        logger.error(f"[TTS] Kokoro emergency also failed: {e}")
+        logger.error(f"[TTS] Pocket emergency also failed: {e}")
         return {"status": "error", "voice": voice, "error": f"both engines down: {e}"}
 
 
@@ -1272,7 +1285,7 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
                 continue
             # :9880 unreachable after retries — Kokoro emergency only
             logger.warning(f"[TTS] GPT-SoVITS :9880 unreachable ({e}) — Kokoro emergency fallback")
-            return _kokoro_emergency(text, voice)
+            return _pocket_emergency(text, voice)
     return {"status": "error", "voice": voice, "error": str(last_err)}
 
 

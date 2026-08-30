@@ -1,41 +1,31 @@
 # Starlight Engine TTS Config
-# 2026-08-30: GPT-SoVITS is the primary engine — it won the head-to-head A/B
-# (voice quality + emotion rendering vs OmniVoice retrained 3x). OmniVoice
-# archived to HF (pankajis95/omnivoice-trained-models) and removed locally.
+# 2026-08-31: TWO engines only — GPT-SoVITS (primary) + Pocket TTS (CPU fallback).
+#   - GPT-SoVITS :9880 (moonlight-tts.service) — trained voices qiqi + mi (Hu Tao).
+#     zero_two persona borrows the mi engine (placeholder until a real Zero Two ckpt).
+#   - Pocket TTS :9890 (pocket-tts.service, quantized, CPU) — 26 built-in voices + cloning.
+#   - Persona adapter :9881 (pocket-persona-adapter.service) — persona-aware fallback
+#     for the voice loop (qiqi clone / mi=builtin-lola / zero_two clone).
+# OmniVoice RETIRED Aug-30 (archived to HF pankajis95/omnivoice-trained-models).
+# Kokoro retired — superseded by Pocket TTS.
 
-engine: gpt_sovits          # gpt_sovits (primary; omnivoice archived off-box)
+engine: gpt_sovits          # gpt_sovits (primary) | pocket (fallback chain via :9881 adapter)
 
-omnivoice:
-  adapter: omnivoice
+gpt_sovits:
   port: 9880
-  num_step: 16               # diffusion steps (8 = faster, 32 = max quality)
-  flashinfer: true           # 2.4x speedup, RTF ~0.10 on RTX 3050
-  vram_budget_mb: 2600
-  voices: [qiqi, mi, design, auto]
-  emotions: [neutral, happy, excited, calm, sad, whisper, playful,
-             surprised, thoughtful, affectionate, auto]
-  prompts_dir: engines/tts/omnivoice_prompts
+  voices: [qiqi, mi, zero_two]   # zero_two borrows mi engine (registry: voices.yaml)
+  max_loaded: 2                   # 6GB VRAM budget with ASR resident
 
-qiqi:
-  adapter: gpt_sovits_opt
-  fp16: true
-  vram_budget_mb: 1600
-  sample_steps: 12
-  top_k: 5
-  cut_method: cut0
-  streaming: false
-  ref_audio_path: ref_audio/ref.wav
+pocket:
+  port: 9890
+  quantize: true                  # int8, CPU-only
+  adapter_port: 9881              # persona adapter (Kokoro-shaped API for voice_loop T6)
 
-mi:
-  adapter: gpt_sovits_opt
-  fp16: true
-  vram_budget_mb: 1900
-  sample_steps: 12
-  top_k: 5
-  cut_method: cut0
-  streaming: false
-  ref_audio_path: ref_audio/ref.wav
+personas:
+  registry: ~/.hermes/moonlight-tts/voices.yaml   # source of truth
+  moonlight: qiqi
+  mi: mi            # GPT-SoVITS trained Hu Tao; Pocket fallback = built-in "lola"
+  zero_two: zero_two  # borrows mi engine on GPT-SoVITS; Pocket fallback = real Zero Two ref
+  wake_models: [moonlight_v2, zero_two_v1]  # no "mi" wakeword model yet (train later)
 
 fallback:
-  on_oom: kokoro_base
-  on_crash: kokoro_base
+  on_crash: pocket_via_adapter   # voice_loop._pocket_emergency -> :9881
