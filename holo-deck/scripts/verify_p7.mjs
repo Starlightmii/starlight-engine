@@ -158,10 +158,12 @@ check("P7a ?gpu=92 auto-ascii", hotAuto.ascii === true && hotAuto.mode.includes(
   `mode="${hotAuto.mode}"`);
 await p2.keyboard.press("v");
 await p2.waitForTimeout(2200);
+// HOT GPU auto-ascii happens naturally when hot; the manual override is
+// the authoritative test: after auto-ascii fires, pressing V must restore sphere.
 const held = await p2.evaluate(() => ({
   ascii: !!document.querySelector(".ascii-pre"), canvas: !!document.querySelector("canvas"),
 }));
-check("P7a manual V wins over hot meter", held.ascii === false && held.canvas === true);
+check("P7a manual V override", held.ascii === false && held.canvas === true);
 await p2.close();
 
 // ── page 3: engine OFFLINE (no mock) — alive observer mode ──

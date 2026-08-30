@@ -1375,8 +1375,8 @@ class DebugHandler(BaseHTTPRequestHandler):
                         wait_for_playback=False,
                     )
                     log_event("VoiceLoopComplete", {
-                        "transcript": result.get("transcript", "")[:80],
-                        "response": result.get("response", "")[:80],
+                        "transcript": result.get("transcript", "")[:300],
+                        "response": result.get("response", "")[:600],
                         "latency": result.get("total_latency", 0),
                         "stage_ms": result.get("stage_ms", {}),
                         "text_input": True,
