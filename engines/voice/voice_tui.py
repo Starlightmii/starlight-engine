@@ -311,11 +311,11 @@ def make_vram_bar():
                 if "moonlight_server" in cmdline or "tts" in cmdline.lower():
                     label = "TTS (GPT-SoVITS FP16)"
                 elif "asr" in cmdline.lower():
-                    label = "ASR (Nemotron FP16)"
+                    label = "ASR (Parakeet-Unified FP16)"
                 elif vram > 2000:
                     label = "TTS (GPT-SoVITS FP16)"
                 else:
-                    label = "ASR (Nemotron FP16)"
+                    label = "ASR (Parakeet-Unified FP16)"
             else:
                 label = name[:30]
             content.append(f"    {label:<25} ", style=C_DIM)
@@ -335,7 +335,7 @@ def make_services():
 
     services = [
         ("starlight-voice-loop", "Voice Loop", "bg"),
-        ("starlight-asr", "ASR Nemotron", "8765"),
+        ("parakeet-asr", "ASR Parakeet", "8765"),
         ("moonlight-tts", "TTS Qiqi FP16", "9880"),
         ("starlight-llm", "LLM Qwen3.5-0.8B", "8081"),
         ("starlight-engine", "Engine", "8771"),

@@ -410,7 +410,7 @@ def llm_complete(user_text, persona, max_tokens=200):
 GPU_SERVICES = {
     "starlight-asr": {
         "vram": "~1500 MB",
-        "desc": "Nemotron ASR (FP16, :8765)",
+        "desc": "Parakeet-Unified ASR (FP16, :8765)",
     },
     "moonlight-tts": {
         "vram": "~2900 MB",

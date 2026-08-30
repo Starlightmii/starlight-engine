@@ -1,5 +1,5 @@
 # engines/asr/client.py
-"""Streaming ASR client for Nemotron."""
+"""Streaming ASR client (WS :8765 — Parakeet-Unified)."""
 import asyncio
 import logging
 

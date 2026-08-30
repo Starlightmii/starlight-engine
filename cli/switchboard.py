@@ -68,8 +68,8 @@ SERVICES = {
     },
 
     # ─── ASR WebSocket Server ───
-    "starlight-asr": {
-        "description": "Nemotron 3.5 ASR WebSocket Server (:8765, CPU)",
+    "parakeet-asr": {
+        "description": "Parakeet-Unified EN 0.6B ASR WebSocket Server (:8765, GPU FP16)",
         "type": "service",
         "enabled": True,
         "deps": ["moonlight-tts"],
@@ -83,7 +83,7 @@ SERVICES = {
         "description": "Starlight Engine Core Orchestrator (:8771, REST/WS/SSE)",
         "type": "service",
         "enabled": True,
-        "deps": ["moonlight-tts", "starlight-asr", "starlight-llm"],
+        "deps": ["moonlight-tts", "parakeet-asr", "starlight-llm"],
         "critical": True,
         "health_url": "http://127.0.0.1:8771/health",
     },
@@ -518,7 +518,7 @@ class Switchboard:
         """Start a service or all services."""
         if name == "all":
             # Start in dependency order
-            order = ["starlight-llm", "starlight-asr", "moonlight-tts", "starlight-voice-loop",
+            order = ["starlight-llm", "parakeet-asr", "moonlight-tts", "starlight-voice-loop",
                      "starlight-tg-companion",
                      "starlight-dashboard", "starlight-ui", "pi-telegram"]
             for svc in order:
@@ -602,7 +602,7 @@ class Switchboard:
     _AI_STACK = [
         "starlight-voice-loop.service",
         "moonlight-tts.service",          # the big GPU holder
-        "starlight-asr.service",
+        "parakeet-asr.service",
         "kokoro-tts.service",
         "starlight-llm.service",
         "starlight-llm-qwen15b.service",
@@ -730,7 +730,7 @@ class Switchboard:
         print(f"{'='*72}\n")
         order = [
             "moonlight-tts.service",       # voices first (dep of everything)
-            "starlight-asr.service",
+            "parakeet-asr.service",
             "starlight-voice-loop.service",
             "starlight-engine.service",    # watchdog back on duty
         ]
@@ -1222,7 +1222,7 @@ WantedBy=default.target
         asr_ok = 1100 <= asr_vram_mb <= 2500
         llm_ok = 1800 <= llm_vram_mb <= 2600
         print(f"    TTS (Qiqi+Mi FP16): measured={tts_vram_mb}MB  expected ~2,889MB  {'✓' if tts_ok else '✗'}")
-        print(f"    ASR (Nemotron FP16): measured={asr_vram_mb}MB  expected ~1,236MB  {'✓' if asr_ok else '✗'}")
+        print(f"    ASR (Parakeet-Unified FP16): measured={asr_vram_mb}MB  expected ~1,236MB  {'✓' if asr_ok else '✗'}")
         print(f"    LLM (Qwen2.5-3B GPU): measured={llm_vram_mb}MB  expected ~2,100MB  {'✓' if llm_ok else '✗'}")
         print(f"    Total GPU used: {used}MB / {total}MB")
         print(f"    Headroom: {free} MB for spikes")
@@ -1298,7 +1298,7 @@ WantedBy=default.target
         print()
 
     def test_asr(self, lang="auto"):
-        """Test ASR end-to-end: synthesize test audio → stream to Nemotron → measure latency."""
+        """Test ASR end-to-end: synthesize test audio → stream to Parakeet → measure latency."""
         import time as _time
         print(f"\n{'='*80}")
         print(f"  🎧 ASR REAL-TIME TEST (lang={lang})")
@@ -1308,7 +1308,7 @@ WantedBy=default.target
         out, _, _ = self._run("curl -sf http://127.0.0.1:8766/health --max-time 3", timeout=5)
         if not out:
             print(f"  {self.COLOR_FAILED}✗ ASR server not responding on :8766{self.COLOR_RESET}")
-            print(f"    Fix: switchboard start starlight-asr")
+            print(f"    Fix: switchboard start parakeet-asr")
             return
         try:
             data = json.loads(out)
@@ -1356,8 +1356,8 @@ WantedBy=default.target
         elapsed_tts = _time.monotonic() - t0
         print(f"  ✓ Generated {wav_size} bytes in {elapsed_tts:.2f}s")
 
-        # 3. Stream WAV through Nemotron ASR via WebSocket
-        print(f"\n  Step 2: Stream to Nemotron ASR via WS")
+        # 3. Stream WAV through Parakeet ASR via WebSocket
+        print(f"\n  Step 2: Stream to Parakeet ASR via WS")
         try:
             import websocket  # type: ignore
         except ImportError:
@@ -1386,7 +1386,7 @@ WantedBy=default.target
 
             print(f"  WAV: {rate}Hz, {channels}ch, {sampwidth*8}-bit, {n_frames} frames")
 
-            # Resample to 16kHz mono if needed (Nemotron expects 16kHz PCM)
+            # Resample to 16kHz mono if needed (Parakeet expects 16kHz PCM)
             target_rate = 16000
             if rate != target_rate or channels != 1:
                 try:
@@ -2029,7 +2029,7 @@ def show_usage():
   ── REAL-TIME TESTS ─────────────────────────────────────────────
     test gpu            GPU diagnostic: VRAM, consumers, temp, util
     test audio          Mic capture + RMS probe + voice-loop activity
-    test asr [lang]     Stream test audio → Nemotron ASR (latency + WER)
+    test asr [lang]     Stream test audio → Parakeet ASR (latency + WER)
     test tts [voice] [text]  Synthesize in quality + fast modes
     test llm [prompt]   Local Qwen2.5-3B + Cloud OmniRouter speed test
     test pipeline       Full e2e: synthetic wake → ASR → LLM → TTS
@@ -2078,7 +2078,7 @@ def show_usage():
 
   ── SERVICES ────────────────────────────────────────────────────
     starlight-engine        Engine core (:8771)
-    starlight-asr           ASR Nemotron GPU (:8765/:8766)
+    parakeet-asr           ASR Parakeet-Unified GPU (:8765/:8766)
     moonlight-tts           TTS GPT-SoVITS (:9880)
     kokoro-tts              TTS Kokoro Fast (:9881)
     starlight-llm           LLM Qwen2.5-3B GPU (:8081)

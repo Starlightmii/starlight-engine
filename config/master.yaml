@@ -7,7 +7,7 @@ toggles:
   gpu_juggler: false
   auto_ack_backchannel: true
 providers:
-  asr: nemotron_stream
+  asr: parakeet_unified
   llm: cloud_omni
   tts: gpt_sovits_opt
   tts_endpoint: http://localhost:9880

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU Juggler: Coordinates ASR and TTS sharing a single 6GB GPU.
 
-ASR (Nemotron ~1.5GB) and TTS (GPT-SoVITS ~2.2GB/voice) cannot coexist.
+ASR (Parakeet ~1.3GB) and TTS (GPT-SoVITS ~2.2GB/voice) cannot coexist.
 This juggler switches between them via HTTP admin endpoints.
 
 TTS base stays in VRAM (~3.5GB). ASR adds ~1.5GB. Voices add ~2.2GB each.

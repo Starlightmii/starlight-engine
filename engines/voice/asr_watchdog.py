@@ -1,6 +1,6 @@
 """ASR self-healing watchdog — Phase 8 P0.
 
-Two layers of protection so a dead/hung Nemotron ASR never silences Starlight:
+Two layers of protection so a dead/hung Parakeet ASR never silences Starlight:
 
 1. ASRServiceWatchdog — background thread pings the ASR HTTP admin health
    endpoint every `interval` seconds; `max_misses` consecutive failures →
@@ -25,7 +25,7 @@ import requests
 logger = logging.getLogger("moonlight.asr_watchdog")
 
 ASR_HEALTH_URL = "http://127.0.0.1:8766/health"
-ASR_SERVICE = "starlight-asr.service"
+ASR_SERVICE = "parakeet-asr.service"
 
 
 def asr_is_healthy(timeout: float = 2.0) -> bool:
@@ -40,7 +40,7 @@ def asr_is_healthy(timeout: float = 2.0) -> bool:
         return False
 
 
-# Swap-bloat guard (2026-08-18): the Nemotron ASR process can accumulate
+# Swap-bloat guard (2026-08-18): the Parakeet ASR process can accumulate
 # gigabytes of swap (observed 10.7 GB) while its /health endpoint still
 # answers "ok". The model weights then page in from disk on every transcribe,
 # so live partials can't keep up with real-time speech and finals come back
@@ -127,7 +127,7 @@ def wait_asr_green(timeout: float = 20.0, poll: float = 0.5) -> bool:
 class ASRServiceWatchdog:
     """Ping ASR health every `interval`s; `max_misses` in a row → restart.
 
-    Grace period (P0): the Nemotron model takes ~125s to cold-load (CPU
+    Grace period (P0): the Parakeet model takes ~125s to cold-load (CPU
     deserialization of the 2.4GB .nemo dominates). During that window the
     service is `active/running` but health is not-ok — indistinguishable from
     a genuine hang. So after ANY restart (ours or systemd's Restart=always) we

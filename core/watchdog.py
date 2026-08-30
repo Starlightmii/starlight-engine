@@ -26,7 +26,7 @@ logger = logging.getLogger("starlight.watchdog")
 # ── Configuration ────────────────────────────────────────────────────
 
 SERVICES: Dict[str, str] = {
-    "asr": "nemotron_websocket_server",     # :8765
+    "asr": "parakeet-asr.service",           # :8765 (Parakeet-Unified EN 0.6B GPU fp16)
     "tts": "moonlight-tts.service",          # :9880
     "rvc": "moonlight-tts-rvc.service",      # :9882 (optional)
     "kokoro": "moonlight-tts-kokoro.service",# :9881 (optional)
