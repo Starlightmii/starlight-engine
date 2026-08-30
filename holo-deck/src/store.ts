@@ -85,12 +85,19 @@ interface HoloState {
   response: string; // streamed LLM tokens
   lastResponse: string;
 
+  // render mode (P4): holo | ascii; auto-switch can flip to ascii under load
+  view: "holo" | "ascii";
+  autoAscii: boolean; // true when the LAST switch was automatic (shows a toast)
+  fps: number;
+
   // actions
   ingestEvent: (name: string, data: Record<string, unknown>, ts?: number) => void;
   setVitals: (v: Partial<Vitals>) => void;
   setWake: (w: Partial<WakeInfo>) => void;
   setSseOpen: (o: boolean) => void;
   setOnline: (o: boolean) => void;
+  setView: (v: "holo" | "ascii", automatic?: boolean) => void;
+  setFps: (f: number) => void;
 }
 
 let evId = 0;
@@ -143,6 +150,10 @@ export const useHolo = create<HoloState>((set, get) => ({
   transcript: "",
   response: "",
   lastResponse: "",
+
+  view: "holo",
+  autoAscii: false,
+  fps: 60,
 
   ingestEvent: (name, data, ts) => {
     const now = ts ?? Date.now() / 1000;
@@ -232,6 +243,8 @@ export const useHolo = create<HoloState>((set, get) => ({
   setWake: (w) => set({ wake: { ...get().wake, ...w, ts: Date.now() / 1000 } }),
   setSseOpen: (o) => { set({ sseOpen: o }); if (o) set({ online: true }); },
   setOnline: (o) => set({ online: o }),
+  setView: (v, automatic = false) => set({ view: v, autoAscii: automatic && v === "ascii" }),
+  setFps: (f) => set({ fps: f }),
 }));
 
 // ── 30Hz mouth tick (drives the speaking envelope; cheap; skipped when idle) ─
@@ -249,18 +262,24 @@ export function stopMouthTicker() {
 }
 
 // ── mock generator (?mock=1) — hermetic frontend testing without the engine ─
+// Extra knobs (deterministic testing / demo):
+//   ?gpu=NN   pins GPU util at NN (e.g. ?gpu=92 → auto-switch trips)
+//   ?fpsHot=1 makes the mock report a collapsing fps (not needed — CPU
+//             throttling covers that path)
 let mockStarted = false;
 export function startMock() {
   if (mockStarted) return;
   mockStarted = true;
+  const params = new URLSearchParams(window.location.search);
+  const pinGpu = params.get("gpu");
   useHolo.setState({ mock: true, online: true, sseOpen: true });
   const push = (name: string, data: Record<string, unknown> = {}) =>
     useHolo.getState().ingestEvent(name, data);
 
-  // rolling fake vitals
+  // rolling fake vitals (pinned when ?gpu=NN)
   window.setInterval(() => {
     useHolo.getState().setVitals({
-      gpuUtil: 35 + Math.random() * 30,
+      gpuUtil: pinGpu !== null ? Number(pinGpu) : 35 + Math.random() * 30,
       gpuTemp: 52 + Math.random() * 8,
       vramUsedMb: 2100 + Math.random() * 500,
       vramTotalMb: 6144,
