@@ -56,6 +56,11 @@ export default function App() {
       // P8: H hide UI · O options
       if (k === "h") useHolo.getState().setUiVisible(!useHolo.getState().uiVisible);
       if (k === "o") useHolo.getState().setOptionsOpen(!useHolo.getState().optionsOpen);
+      // P8b: 1-4 shape morph (pins the shape; LifeState bias yields)
+      if (k === "1") useHolo.getState().setShapeLock(0);
+      if (k === "2") useHolo.getState().setShapeLock(1);
+      if (k === "3") useHolo.getState().setShapeLock(2);
+      if (k === "4") useHolo.getState().setShapeLock(3);
     };
     window.addEventListener("keydown", onKey);
 
