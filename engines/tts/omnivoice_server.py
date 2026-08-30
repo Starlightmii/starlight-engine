@@ -391,7 +391,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             wav, sr, gen_ms, dur, resolved_emo = generate(
                 text, b.get("voice", "qiqi"),
-                emotion=b.get("emotion"), instruct=b.get("instruct"))
+                emotion=b.get("emotion"), instruct=b.get("instruct"),
+                num_step=int(b.get("num_step") or NUM_STEP))
         except Exception as e:
             stats["errors"] += 1
             traceback.print_exc()

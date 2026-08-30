@@ -128,6 +128,8 @@ uniform vec3 uRippleOrigin;
 uniform float uSrs;
 uniform float uCur;
 uniform float uScale;
+uniform float uSleep;   // 0..1 — dissolve into a resting constellation
+uniform float uCnf;      // confidence → core brightness
 uniform vec3 uPersona;          // arm hue
 uniform vec3 uCore;             // hot core color
 uniform float uHalo;            // 0..1 — constellation/sphere bias to cluster hues
@@ -147,14 +149,14 @@ void main() {
     p *= mix(1.0, 0.88, uListen);
   }
   if (uThink > 0.01) {
-    float ang = uThink * (0.6 + 0.4 * sin(aPhase * 12.0)) * (uTime * 0.8 + aPhase * 4.0);
+    float ang = uThink * (uTime * 0.8 + aPhase * 4.0);
     float c = cos(ang), s = sin(ang);
     p.xz = mat2(c, -s, s, c) * p.xz;
   }
   if (uSpeak > 0.01) {
-    float d = length(p);
-    float w = sin(d * 4.0 - uTime * 6.0);
-    p *= 1.0 + uSpeak * 0.05 * w;
+    // cheap voice pulse: one sin per dot, phase-offset — reads as rolling
+    // waves without the radial sin(d*4) cost
+    p *= 1.0 + uSpeak * 0.05 * sin(aPhase * 6.28318 - uTime * 6.0);
   }
   if (uRipple > 0.001) {
     float d = distance(p, uRippleOrigin);
@@ -167,17 +169,25 @@ void main() {
     float repel = (1.0 - smoothstep(0.0, 1.6, dist)) * uHover;
     p.xy += normalize(d2 + 0.0001) * repel * 0.9;
   }
+  // THE DREAM — SLEEP: dissolve toward the constellation homes (a sky at
+  // rest), staggered per-dot, still breathing faintly. WAKE = reverse.
+  if (uSleep > 0.001) {
+    vec3 sky = aPos2;                        // constellation graph home
+    float settle = uSleep * (0.55 + 0.45 * aPhase); // staggered drift
+    p = mix(p, sky * 1.15, settle);
+  }
+
   p *= uScale;
 
   // ── COLOR: radial gradient — hot core → cool persona arms; dense = brighter
   float r = length(p);
   float coreMix = smoothstep(0.55, 0.0, r);        // 1 at center, 0 at edge
   vec3 armCol = mix(uPersona, aColor, uHalo);      // cluster hues in graph modes
-  vec3 col = mix(armCol, uCore, coreMix * 0.85);
+  vec3 col = mix(armCol, uCore, min(1.0, coreMix * (0.85 + uCnf * 0.45)));
   vColor = col;
 
   float plen = max(0.0001, length(p));
-  vGlow = aDensity * (0.35 + 0.65 * coreMix) + coreMix * 0.5;
+  vGlow = aDensity * (0.35 + 0.65 * coreMix) + coreMix * (0.5 + uCnf * 0.8);
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
   vTwinkle = 0.5 + 0.5 * sin(uTime * 2.0 + aPhase * 6.28318);
   gl_PointSize = aSize * (1.0 + aDensity * 0.9 + coreMix * 1.4) * (300.0 / max(0.1, -mv.z));
@@ -220,6 +230,7 @@ export interface UniverseUniforms {
   uPersona: { value: THREE.Color };
   uCore: { value: THREE.Color };
   uHalo: { value: number };
+  uSleep: { value: number };
   uHumor: { value: number };
   uCnf: { value: number };
   uDim: { value: number };
@@ -246,6 +257,7 @@ export function makeUniverseUniforms(personaColor: THREE.Color, coreColor: THREE
     uPersona: { value: personaColor.clone() },
     uCore: { value: coreColor.clone() },
     uHalo: { value: 0 },
+    uSleep: { value: 0 },
     uHumor: { value: 0.2 },
     uCnf: { value: 0.5 },
     uDim: { value: 0 },

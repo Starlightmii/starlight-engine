@@ -22,7 +22,7 @@ import { create } from "zustand";
 export type Persona = "moonlight" | "zero_two";
 export type LifeState =
   | "OFFLINE" | "BOOTING" | "IDLE" | "LISTENING"
-  | "THINKING" | "SPEAKING" | "INTERRUPTED" | "ERROR";
+  | "THINKING" | "SPEAKING" | "INTERRUPTED" | "SLEEPING" | "ERROR";
 export type ViewMode = "sphere" | "ascii" | "both";
 
 export interface EngineEvent {
@@ -95,6 +95,7 @@ export const STATE_UNIFORMS: Record<LifeState, SphereUniforms> = {
   SPEAKING:   { breathRate: 1.5, flowIn: 0, flowOut: 0.9, turbulence: 0.06, dissolve: 0.04, contract: 0, dim: 0 },
   INTERRUPTED:{ breathRate: 2.6, flowIn: 0.6, flowOut: 0, turbulence: 0.25, dissolve: 0, contract: 1, dim: 0.1 },
   ERROR:      { breathRate: 0.5, flowIn: 0, flowOut: 0, turbulence: 0.3, dissolve: 0.2, contract: 0.35, dim: 0.45 },
+  SLEEPING:   { breathRate: 0.45, flowIn: 0, flowOut: 0, turbulence: 0, dissolve: 0.1, contract: 0, dim: 0.3 },
 };
 
 // captions under the sphere (the iconic build's voice)
@@ -107,6 +108,7 @@ export const STATE_CAPTION: Record<LifeState, string> = {
   SPEAKING: "RESPONDING / VOICE SYNTHESIS LIVE",
   INTERRUPTED: "INTERRUPTED / YIELDING TO VOICE",
   ERROR: "FAULT / SEE DEBUG (E)",
+  SLEEPING: "SLEEPING / A SKY AT REST",
 };
 
 // ── P7b+ emotion helpers: dominant axis → word + color engine ─────────────
@@ -140,6 +142,7 @@ interface HoloState {
   // life state machine (P7b)
   lifeState: LifeState;
   thinking: boolean;
+  sleeping: boolean;
   interruptedUntil: number;
   fault: boolean;
   speakStartTs: number; // for "RESPONDING ~Ns"
@@ -248,12 +251,13 @@ const PERSONA_WAKE: Record<Persona, string> = {
 // ── P7b: pure life-state derivation ────────────────────────────────────────
 function deriveLife(s: {
   booted: boolean; online: boolean; sseOpen: boolean; fault: boolean;
-  interruptedUntil: number; thinking: boolean; speaking: boolean; listening: boolean;
+  interruptedUntil: number; thinking: boolean; sleeping: boolean; speaking: boolean; listening: boolean;
 }): LifeState {
   if (s.fault) return "ERROR";
   if (!s.booted) return "BOOTING";
   if (!s.online && !s.sseOpen) return "OFFLINE";
   if (Date.now() / 1000 < s.interruptedUntil) return "INTERRUPTED";
+  if (s.sleeping) return "SLEEPING";
   if (s.speaking) return "SPEAKING";
   if (s.thinking) return "THINKING";
   if (s.listening) return "LISTENING";
@@ -287,6 +291,7 @@ export const useHolo = create<HoloState>((set, get) => ({
 
   lifeState: "BOOTING",
   thinking: false,
+  sleeping: false,
   interruptedUntil: 0,
   fault: false,
   speakStartTs: 0,
@@ -400,6 +405,18 @@ export const useHolo = create<HoloState>((set, get) => ({
         patch.shockwave = s.shockwave + 1;
         patch.mouth = 0;
         patch.interruptedUntil = Date.now() / 1000 + 0.6;
+        break;
+      // THE DREAM — sleep/wake: dissolve into a resting sky, gather back
+      case "coresleep":
+        patch.sleeping = true;
+        patch.listening = false;
+        patch.thinking = false;
+        patch.speaking = false;
+        patch.mouth = 0;
+        break;
+      case "corewake":
+        patch.sleeping = false;
+        patch.wakeFlash = s.wakeFlash + 1; // the wake moment: flash + spin-up
         break;
       case "speakerverified":
         patch.verifyPulse = s.verifyPulse + 1;
@@ -626,6 +643,12 @@ export function startMock() {
       latency: 3600 + Math.random() * 900,
       stage_ms: { ack_ms: 520 },
     }), 6500);
+    // THE DREAM: she sleeps — the sphere dissolves into a resting
+    // constellation — then gathers herself back on wake
+    if (demoTurn % 2 === 1) {
+      setTimeout(() => push("CoreSleep", {}), 8600);
+      setTimeout(() => push("CoreWake", {}), 13800);
+    }
     if (demoTurn % 5 === 4) setTimeout(() => push("UserInterrupted", {}), 7400);
     if (demoTurn % 7 === 6) setTimeout(() => push("SpeakerRejected", { score: 0.21 }), 800);
   };

@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""
+Starlight Parakeet ASR Server — sherpa-onnx CPU (INT8 streaming 240ms)
+======================================================================
+Zero-GPU variant. Same contract as parakeet_asr_server.py:
+
+- WS  ws://127.0.0.1:8765/ws  → PCM16 chunks → {"partial":...}/{"final":...}
+- HTTP :8766 /health /admin/state /admin/load /admin/unload /admin/abort
+
+True streaming via sherpa-onnx OnlineRecognizer (chunked transducer, 240ms
+latency budget). Partials emit as they decode — no 1s re-transcribe loop.
+
+Run: python3 -u parakeet_asr_server_cpu.py   (system python3, sherpa-onnx wheel)
+"""
+import asyncio, json, os, sys, threading, time, warnings, logging
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import numpy as np
+import websockets
+
+warnings.filterwarnings("ignore")
+
+MODEL_DIR = "/opt/starlight-venvs/models/sherpa-parakeet-unified-int8"
+SAMPLE_RATE = 16000
+
+ADMIN_STATE = "booting"
+BOOT_TIME = time.time()
+ABORT_EVENT = threading.Event()
+HTTP_PORT = 8766
+WS_PORT = 8765
+RECOGNIZER = None
+
+
+def load_model():
+    global ADMIN_STATE, RECOGNIZER
+    import sherpa_onnx
+    print("[ASR] loading sherpa-onnx parakeet-unified int8 240ms …", flush=True)
+    t0 = time.time()
+    RECOGNIZER = sherpa_onnx.OnlineRecognizer.from_transducer(
+        tokens=os.path.join(MODEL_DIR, "tokens.txt"),
+        encoder=os.path.join(MODEL_DIR, "encoder.int8.onnx"),
+        decoder=os.path.join(MODEL_DIR, "decoder.int8.onnx"),
+        joiner=os.path.join(MODEL_DIR, "joiner.int8.onnx"),
+        num_threads=4,
+        sample_rate=SAMPLE_RATE,
+        feature_dim=80,
+        provider="cpu",
+    )
+    ADMIN_STATE = "loaded"
+    print(f"[ASR] ready on CPU in {time.time()-t0:.1f}s", flush=True)
+
+
+def http_server_thread():
+    class AdminHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            global ADMIN_STATE
+            if self.path == "/health":
+                self._send_json(200, {"status": "ok", "state": ADMIN_STATE, "model": "parakeet-unified-int8-240ms (sherpa-onnx CPU)", "uptime": time.time() - BOOT_TIME})
+            elif self.path == "/admin/state":
+                self._send_json(200, {"status": "ok", "state": ADMIN_STATE})
+            elif self.path == "/admin/load":
+                ADMIN_STATE = "loaded"
+                self._send_json(200, {"status": "ok", "state": "loaded"})
+            elif self.path == "/admin/unload":
+                ADMIN_STATE = "sleeping"
+                self._send_json(200, {"status": "ok", "state": "sleeping"})
+            elif self.path == "/admin/abort":
+                ABORT_EVENT.set()
+                self._send_json(200, {"status": "ok", "aborted": True})
+            else:
+                self._send_json(404, {"status": "error", "error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), AdminHandler)
+    print(f"[HTTP] admin on http://127.0.0.1:{HTTP_PORT}/health", flush=True)
+    server.serve_forever()
+
+
+async def handle_websocket(websocket):
+    """Streaming ASR session using sherpa OnlineStream — true incremental decoding."""
+    recognizer = RECOGNIZER
+    if recognizer is None:
+        await websocket.send(json.dumps({"final": ""}))
+        return
+
+    stream = recognizer.create_stream()
+    last_text = ""
+    last_emit = time.monotonic()
+    pcm_since_final = 0
+
+    try:
+        while True:
+            try:
+                message = await asyncio.wait_for(websocket.recv(), timeout=0.05)
+            except asyncio.TimeoutError:
+                # No new audio: drain what we have, emit partial if changed
+                is_ready = recognizer.is_ready(stream)
+                while is_ready:
+                    recognizer.decode_stream(stream)
+                    is_ready = recognizer.is_ready(stream)
+                text = recognizer.get_result(stream)
+                if text and text != last_text:
+                    await websocket.send(json.dumps({"partial": text}))
+                    last_text = text
+                continue
+            if isinstance(message, bytes):
+                samples = np.frombuffer(message, dtype=np.int16).astype(np.float32) / 32768.0
+                stream.accept_waveform(SAMPLE_RATE, samples)
+                pcm_since_final += len(message) / 2
+                # decode as much as the chunks allow
+                while recognizer.is_ready(stream):
+                    recognizer.decode_stream(stream)
+                text = recognizer.get_result(stream)
+                now = time.monotonic()
+                if text and text != last_text and now - last_emit > 0.15:
+                    await websocket.send(json.dumps({"partial": text}))
+                    last_text = text
+                    last_emit = now
+            elif isinstance(message, str):
+                try:
+                    data = json.loads(message)
+                except json.JSONDecodeError:
+                    continue
+                if data.get("type") == "end":
+                    stream.input_finished()
+                    while recognizer.is_ready(stream):
+                        recognizer.decode_stream(stream)
+                    text = recognizer.get_result(stream) or ""
+                    await websocket.send(json.dumps({"final": text}))
+                    # reset per-utterance tracker
+                    last_text = ""
+                    pcm_since_final = 0
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    except Exception as e:
+        print(f"[WS] Error: {e}", flush=True)
+    print("[WS] Client disconnected", flush=True)
+
+
+async def main():
+    await asyncio.get_event_loop().run_in_executor(None, load_model)
+
+    threading.Thread(target=http_server_thread, daemon=True).start()
+    print(f"[WS] Listening on ws://127.0.0.1:{WS_PORT}/ws", flush=True)
+    async with websockets.serve(
+        handle_websocket, "127.0.0.1", WS_PORT,
+        ping_interval=20, ping_timeout=20,
+    ):
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n[ASR] shutdown", flush=True)

@@ -32,6 +32,7 @@ export function TopBar() {
     OFFLINE: "var(--text-dim)", BOOTING: "var(--warn)", IDLE: "var(--text)",
     LISTENING: "var(--ok)", THINKING: "var(--warn)", SPEAKING: "var(--moonlight)",
     INTERRUPTED: "var(--alert)", ERROR: "var(--alert)",
+    SLEEPING: "var(--text-dim)",
   };
 
   return (
@@ -97,15 +98,37 @@ function SpeakSeconds() {
 export function StateCaption() {
   const lifeState = useHolo((s) => s.lifeState);
   const color = useHolo((s) => s.personaColor);
+  const persona = useHolo((s) => s.persona);
+  const wakeFlash = useHolo((s) => s.wakeFlash);
+  // THE DREAM - WAKE: her name flares bright on wake, then settles to a glow
+  const [flashK, setFlashK] = useState(0);
+  useEffect(() => {
+    if (!wakeFlash) return;
+    setFlashK(1);
+    const t = setInterval(() => setFlashK((k) => Math.max(0, k - 0.05)), 60);
+    return () => clearInterval(t);
+  }, [wakeFlash]);
+  const nameGlow = 0.55 + flashK * 0.45;
+  const sleeping = lifeState === "SLEEPING";
   return (
-    <div id="state-caption" className="mono" style={{
-      position: "absolute", bottom: 118, left: 0, right: 0, textAlign: "center",
-      fontSize: 10, letterSpacing: "0.28em", pointerEvents: "none",
-      color: lifeState === "OFFLINE" ? "var(--text-dim)" : lifeState === "ERROR" || lifeState === "INTERRUPTED" ? "var(--alert)" : color,
-      opacity: 0.9,
-    }}>
-      {STATE_CAPTION[lifeState]}
-      {lifeState === "SPEAKING" && <SpeakSeconds />}
+    <div id="state-caption" style={{ position: "absolute", bottom: 112, left: 0, right: 0, textAlign: "center", pointerEvents: "none" }}>
+      <div className="head-font" style={{
+        fontSize: 21, letterSpacing: "0.42em",
+        color, opacity: sleeping ? 0.35 : nameGlow,
+        textShadow: `0 0 ${14 + flashK * 26}px ${color}`,
+        transition: "opacity 1.2s ease",
+        marginBottom: 6,
+      }}>
+        {persona === "zero_two" ? "ZERO TWO" : "MOONLIGHT"}
+      </div>
+      <div className="mono" style={{
+        fontSize: 10, letterSpacing: "0.28em",
+        color: lifeState === "OFFLINE" || sleeping ? "var(--text-dim)" : lifeState === "ERROR" || lifeState === "INTERRUPTED" ? "var(--alert)" : color,
+        opacity: 0.9,
+      }}>
+        {STATE_CAPTION[lifeState]}
+        {lifeState === "SPEAKING" && <SpeakSeconds />}
+      </div>
     </div>
   );
 }

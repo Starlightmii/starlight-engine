@@ -520,6 +520,9 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         u.uniforms.uSrs.value = st.emotion.seriousness;
         u.uniforms.uCur.value = st.emotion.curiosity * (u.key === "zero_two" ? 1.4 : 0.8);
         u.uniforms.uHumor.value = st.emotion.humor;
+        // THE DREAM - SLEEP dissolves into a resting constellation; WAKE gathers back
+        const sleepT = st.lifeState === "SLEEPING" ? 1 : 0;
+        u.uniforms.uSleep.value += (sleepT - u.uniforms.uSleep.value) * Math.min(1, dt * 1.6);
         u.uniforms.uCnf.value = st.emotion.confidence;
         u.uniforms.uDim.value = Math.min(1, su.dim * 0.85 + globalFade * 0.92);
         u.uniforms.uOpacity.value = 0.9 * (u.key === st.persona ? 1 : 0.72);
@@ -552,7 +555,12 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       universes[1].group.position.x = UNIVERSE_OFFSET.zero_two + Math.sin(binaryAngle + Math.PI) * 0.5;
 
       // wake flash / verify / reject on the ACTIVE persona's universe
-      if (st.wakeFlash !== lastWake) { lastWake = st.wakeFlash; flashT = 0.45; }
+      // THE DREAM - WAKE: flash + spin-up surge on her universe
+      if (st.wakeFlash !== lastWake) {
+        lastWake = st.wakeFlash; flashT = 0.45;
+        const wu = universes.find((x) => x.key === st.persona)!;
+        spinVel = wu.key === "zero_two" ? 2.6 : 1.8; // spin-up, decays to drift
+      }
       if (flashT > 0) flashT -= dt;
       if (st.verifyPulse !== lastVerify) { lastVerify = st.verifyPulse; verifyT = 0.8; }
       if (verifyT > 0) verifyT -= dt;
