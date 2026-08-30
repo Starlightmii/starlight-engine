@@ -35,7 +35,7 @@ export function TopBar() {
   };
 
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 14, width: "100%", pointerEvents: "auto" }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 14, width: "100%", maxWidth: "100%", flexWrap: "wrap", pointerEvents: "auto" }}>
       <div className="panel" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: "0 0 auto" }}>
         <span className="head-font" style={{ fontSize: 18, letterSpacing: "0.16em", color, transition: "color 0.8s" }}>
           {persona === "zero_two" ? "ZERO TWO" : "MOONLIGHT"}
@@ -74,7 +74,7 @@ export function TopBar() {
       >
         {sseOpen ? "● LIVE" : demoMode ? `◐ DEMO · retry ${reconnectIn}s` : `○ OFFLINE · retry ${reconnectIn}s`}
       </span>
-      <div style={{ flex: 1 }} />
+      <div style={{ flex: 1, minWidth: 0 }} />
       <span className="mono" style={{ fontSize: 12, color: "var(--text-dim)" }}>{clock}</span>
     </div>
   );

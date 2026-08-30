@@ -72,9 +72,9 @@ export function WebcamPip() {
   };
 
   return (
-    <div style={{ position: "absolute", right: 14, bottom: 14, zIndex: 30, pointerEvents: "auto" }}>
+    <div style={{ position: "absolute", right: 14, bottom: 14, zIndex: 30, pointerEvents: "auto", maxWidth: "calc(100vw - 28px)" }}>
       {/* GESTURE panel */}
-      <div className="panel mono" style={{ marginBottom: 8, minWidth: 170, textAlign: "left" }}>
+      <div className="panel mono" style={{ marginBottom: 8, minWidth: 0, width: 170, maxWidth: "calc(100vw - 28px)", textAlign: "left" }}>
         <div className="panel-title">Gesture Conductor</div>
         <div style={{ fontSize: 10, display: "flex", justifyContent: "space-between" }}>
           <span style={{ color: state.camStatus === "live" ? "var(--ok)" : state.camStatus === "no-cam" ? "var(--alert)" : "var(--text-dim)" }}>

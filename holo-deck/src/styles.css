@@ -115,6 +115,9 @@ body { overflow: hidden; }
 }
 @media (max-width: 520px) {
   .hud-row { flex-wrap: wrap; }
-  .panel { min-width: 104px; }
+  .panel { min-width: 104px; max-width: calc(100vw - 24px); }
   .ticker { max-height: 90px; }
+  /* small screens: hide the corner pip panel (the universes need the space);
+     gesture key C still works — the pip renders scaled */
+  .hud .panel-title { font-size: 9px; }
 }
