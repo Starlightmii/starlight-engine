@@ -39,6 +39,11 @@ REPLY_BANK = {
                 "Hi hi! Zero Two, reporting in. What mischief today?",
                 "Hello~! Took you long enough. What do you want, darling?",
             ],
+            "mi": [
+                "Hehe, hi Starlight! Mi here — what's up?",
+                "Hey hey! You called? Mi's ready to go!",
+                "Hi! Perfect timing, I was getting bored. What do you need?",
+            ],
         },
     },
     "how_are_you": {
@@ -61,6 +66,11 @@ REPLY_BANK = {
                 "Better now that you're talking to me~. You?",
                 "Running hot and happy! What about you, Starlight?",
             ],
+            "mi": [
+                "Super good! Charging at full power. How about you?",
+                "Hehe, I'm great! All engines warm. You?",
+                "Feeling bouncy and ready! What about you, Starlight?",
+            ],
         },
     },
     "thanks": {
@@ -79,6 +89,11 @@ REPLY_BANK = {
                 "Anything for you, darling~!",
                 "You're welcome! That's what I'm here for.",
                 "Hehe, no problem. Got anything else for me?",
+            ],
+            "mi": [
+                "Hehe, anytime! That's what friends are for!",
+                "No problem at all! Glad to help.",
+                "You're welcome! What's next?",
             ],
         },
     },
@@ -99,6 +114,11 @@ REPLY_BANK = {
                 "Goodnight! Don't keep me waiting too long~.",
                 "Later, Starlight! Come back soon!",
             ],
+            "mi": [
+                "Byeee! Come back soon, okay?",
+                "Goodnight Starlight! I'll be right here, promise.",
+                "See you! Don't have too much fun without me, hehe.",
+            ],
         },
     },
     "who_are_you": {
@@ -117,6 +137,10 @@ REPLY_BANK = {
                 "I'm Zero Two, darling! Your favorite, obviously~.",
                 "Zero Two! Playful, loyal, and all yours. Don't you forget it~.",
             ],
+            "mi": [
+                "I'm Mi! Your cheerful sidekick, always up to something.",
+                "Mi! Energy supplier, chaos manager, and your friend, of course.",
+            ],
         },
     },
     "love": {
@@ -134,6 +158,10 @@ REPLY_BANK = {
             "zero_two": [
                 "I love you too, darling~! More than anything.",
                 "Hehe~ I know, I know. I love you too!",
+            ],
+            "mi": [
+                "Aww! I love you too, Starlight!",
+                "Hehe, you're the best! I love you too!",
             ],
         },
     },

@@ -34,11 +34,27 @@ TTS_BASE = "http://127.0.0.1:9880"
 LLM_BASE = "http://127.0.0.1:20128/v1"
 LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "Fastest")  # T5: cloud "Fastest" primary
 
-# Persona → TTS voice mapping
-PERSONA_VOICES = {
-    "moonlight": "qiqi",
-    "zero_two": "mi",
-}
+# Persona → TTS voice mapping (registry-driven — see voices.yaml / persona.py)
+try:
+    from engines.voice.persona import voice_for as _registry_voice_for
+except ImportError:  # direct-import fallback when run as a script from engines/voice/
+    try:
+        from persona import voice_for as _registry_voice_for
+    except ImportError:
+        _registry_voice_for = None
+
+if _registry_voice_for is not None:
+    PERSONA_VOICES = {
+        "moonlight": _registry_voice_for("moonlight"),   # -> qiqi
+        "mi":        _registry_voice_for("mi"),          # -> mi
+        "zero_two":  _registry_voice_for("zero_two"),    # -> zero_two (borrows mi engine)
+    }
+else:
+    PERSONA_VOICES = {
+        "moonlight": "qiqi",
+        "mi": "mi",
+        "zero_two": "zero_two",
+    }
 
 # ── Self-echo guard (2026-08-18) ─────────────────────────────────────────────
 # The mic picks up her own speaker output → ASR transcribes her own reply →

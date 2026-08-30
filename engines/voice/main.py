@@ -227,7 +227,7 @@ class VoicePipeline:
         self.verifier.load()
 
         # P0 (Phase 8): ASR self-healing watchdog — pings :8766/health every
-        # 10s; 3 consecutive misses → systemctl restart starlight-asr.service.
+        # 10s; 3 consecutive misses → systemctl restart parakeet-asr.service.
         from asr_watchdog import ASRServiceWatchdog
         self.asr_watchdog = ASRServiceWatchdog(interval=10.0, max_misses=3,
                                                on_event=log_event)
@@ -356,8 +356,16 @@ class VoicePipeline:
                         self.backchannel.add_speech_time(chunk_dt)
                     else:
                         # User paused — maybe play an engagement ack.
-                        bc_voice = {"moonlight": "qiqi", "zero_two": "mi"}.get(
-                            self.last_wake_persona or "moonlight", "qiqi")
+                        # Registry-driven persona→voice (voices.yaml); default qiqi.
+                        try:
+                            from engines.voice.persona import voice_for as _pvf
+                        except ImportError:
+                            try:
+                                from persona import voice_for as _pvf
+                            except ImportError:
+                                _pvf = lambda p: {"moonlight": "qiqi", "mi": "mi",
+                                                  "zero_two": "zero_two"}.get(p, "qiqi")
+                        bc_voice = _pvf(self.last_wake_persona or "moonlight")
                         self.backchannel.maybe_play(
                             bc_voice, vad_result.get("silence_duration", 0.0))
 
