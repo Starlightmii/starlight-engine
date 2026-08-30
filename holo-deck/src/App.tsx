@@ -1,35 +1,42 @@
 import { useEffect, useState } from "react";
-import { useHolo, startMouthTicker, stopMouthTicker, startMock } from "./store";
+import { useHolo, startMouthTicker, stopMouthTicker, startMock, startObserverHeartbeat } from "./store";
 import { startConnections } from "./connections";
-import { PersonaNameplate, Vitals, WakeMeter, Transcript, EventTicker, Latency } from "./panels";
+import { TopBar, StateCaption, VoicePanel, PerfPanel, BottomPanel, DebugTicker } from "./panels";
 import { HoloScene } from "./scene";
 import AsciiAvatar from "./ascii";
+import MindGraph from "./mindgraph";
 import Boot from "./boot";
 import "./styles.css";
 
-// P1 = shell + panels; P2 adds the 3D core/rings; P3 waveform+ripples live in
-// the same scene; P4 adds ASCII mode + auto-switch + keyboard; P5 boot polish.
+/**
+ * HOLO-DECK (P7) — the vision layout:
+ *   TOP    persona + wake phrase + MODE + STATE pill + LIVE/DEMO + clock
+ *   LEFT   VOICE (rms, VAD, wake scores, spectrum, emotion)
+ *   CENTER the dotted sphere (DEFAULT) — B shows ascii beside it
+ *   RIGHT  PERFORMANCE (gpu/vram/temp + trend + latency + services)
+ *   BOTTOM TRANSCRIPT · ACTIVITY (meaningful lines)
+ *   G      warp to the MIND GRAPH (GLOBAL); ESC returns
+ *   E      raw event stream debug overlay
+ */
 export default function App() {
-  const online = useHolo((s) => s.online);
   const view = useHolo((s) => s.view);
-  const autoAscii = useHolo((s) => s.autoAscii);
-  const fps = useHolo((s) => s.fps);
   const [booted, setBooted] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
   const [toast, setToast] = useState("");
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const mock = params.get("mock") === "1";
-    if (mock) {
-      startMock(); // hermetic: no engine needed
+    if (params.get("mock") === "1") {
+      startMock();
     } else {
-      startConnections(); // SSE + GET polls — read-only
+      startConnections();
+      startObserverHeartbeat(); // P7e: alive observer mode
     }
     startMouthTicker();
     return () => { stopMouthTicker(); };
   }, []);
 
-  // ── P4: keyboard V/A + FPS meter + auto-switch (FPS<24 sustained, GPU>85%) ──
+  // ── keyboard: V sphere / A ascii / B both / E debug / auto-switch meter ──
   useEffect(() => {
     let frames = 0;
     let winStart = performance.now();
@@ -39,10 +46,11 @@ export default function App() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const k = e.key.toLowerCase();
-      // manual override wins: reset the auto-switch streak so a still-hot
-      // meter doesn't immediately clobber the user's explicit choice
-      if (k === "v") { lowStreak = 0; useHolo.getState().setView("holo"); setToast(""); }
+      // manual override wins: reset the auto streak
+      if (k === "v") { lowStreak = 0; useHolo.getState().setView("sphere"); setToast(""); }
       if (k === "a") { lowStreak = 0; useHolo.getState().setView("ascii"); setToast(""); }
+      if (k === "b") { lowStreak = 0; useHolo.getState().setView("both"); setToast(""); }
+      if (k === "e") setDebugOpen((d) => !d);
     };
     window.addEventListener("keydown", onKey);
 
@@ -54,22 +62,12 @@ export default function App() {
       useHolo.getState().setFps(Math.round(fps));
 
       const st = useHolo.getState();
-      // auto-switch conditions (spec: FPS<24 or GPU>85%) — SUSTAINED: both
-      // need a 3s streak so a momentary spike (or a single racing poller
-      // overwrite) never flips the renderer.
-      if (st.view === "holo") {
+      if (st.view === "sphere" || st.view === "both") {
         const gpuHot = (st.vitals.gpuUtil ?? 0) > 85;
         if (fps < 24 || gpuHot) lowStreak++; else lowStreak = 0;
         if (lowStreak >= 3) {
           st.setView("ascii", true);
           setToast("AUTO → ASCII (performance)");
-        }
-      } else if (st.view === "ascii" && st.autoAscii) {
-        // recover: leave auto-ascii when healthy (fps>40, gpu<70)
-        if (fps > 40 && (st.vitals.gpuUtil ?? 0) < 70) {
-          lowStreak = 0;
-          st.setView("holo", false);
-          setToast("AUTO → HOLO (recovered)");
         }
       }
     }, 1000);
@@ -91,13 +89,29 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const showSphere = view === "sphere" || view === "both";
+  const showAscii = view === "ascii" || view === "both";
+
   return (
     <div style={{ position: "relative", width: "100%", height: "100%" }}>
-      {/* 3D scene (P2/P3) — hidden (unmounted) in ascii mode to save GPU */}
-      {view === "holo" && <HoloScene />}
-      {/* ASCII avatar (P4) */}
-      {view === "ascii" && <AsciiAvatar />}
-      <div style={{ position: "absolute", inset: 0, background: "radial-gradient(ellipse at 50% 42%, #0a1018 0%, var(--bg) 70%)", zIndex: -1 }} />
+      {/* center stage */}
+      <div style={{ position: "absolute", inset: 0 }}>
+        {showSphere && (
+          <div style={{ position: "absolute", inset: 0, left: view === "both" ? "0%" : 0, width: view === "both" ? "50%" : "100%" }}>
+            <HoloScene />
+          </div>
+        )}
+        {showAscii && (
+          <div style={{ position: "absolute", inset: 0, left: view === "both" ? "50%" : 0, width: view === "both" ? "50%" : "100%" }}>
+            <AsciiAvatar />
+          </div>
+        )}
+      </div>
+      {/* MindGraph layer (GLOBAL view; hidden in PERSONA via uniforms) */}
+      <MindGraph />
+
+      {/* state caption under the sphere */}
+      {(showSphere || showAscii) && <StateCaption />}
 
       {/* mode toast */}
       {toast && (
@@ -111,29 +125,27 @@ export default function App() {
         </div>
       )}
 
-      {/* boot sequence (P5) */}
-      {!booted && <Boot onDone={() => setBooted(true)} />}
+      {/* boot sequence */}
+      {!booted && <Boot onDone={() => { setBooted(true); useHolo.getState().setBooted(true); }} />}
 
-      {/* HUD */}
+      {/* HUD vision layout */}
       <div className="hud">
-        <div className="hud-row">
-          <Vitals />
-          <PersonaNameplate />
-          <WakeMeter />
+        <TopBar />
+        <div className="hud-row" style={{ flex: 1, alignItems: "flex-start" }}>
+          <VoicePanel />
+          <div style={{ flex: 1 }} />
+          <PerfPanel />
         </div>
-        <div className="hud-row" style={{ flex: 1, alignItems: "stretch" }}>
-          <EventTicker />
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, alignItems: "flex-end" }}>
-            <Latency />
-            <Transcript />
-          </div>
-        </div>
+        <BottomPanel />
         <div className="hud-row" style={{ justifyContent: "center" }}>
-          <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.25em" }}>
-            READ-ONLY ENGINE CLIENT · SSE :8771 {online ? "· LIVE" : "· DISCONNECTED"} · V HOLO / A ASCII · {fps} FPS
+          <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.22em" }}>
+            V SPHERE · A ASCII · B BOTH · G GLOBAL MIND · E DEBUG
           </div>
         </div>
       </div>
+
+      {/* debug overlay */}
+      <DebugTicker open={debugOpen} />
 
       {/* scanlines + vignette */}
       <div className="fx-overlay" />

@@ -3,31 +3,34 @@
  *
  * SOURCES (GET + SSE only — never a write):
  *   EventSource /engine/events          primary live stream
- *   GET /engine/health                  5s
+ *   GET /engine/health                  5s      (engine 8771)
  *   GET /engine/resources               1s
  *   GET /engine/debug/wake              200ms
  *   GET /engine/timeline                2s
- *   GET /engine/voice                   on boot
- *   GET /engine/capabilities            on boot
+ *   GET /engine/voice, /capabilities    boot
+ *   service probes: /asr/health /tts/admin/state /fast/health /router/healthz  5s
  *
- * DERIVED when the engine omits a signal (client-side truth):
- *   speaking  = window(TTSStarted → TTSFinished)
- *   mouth     = synthetic envelope from sentence length while speaking
- *   listening = window(SpeechDetected → ASRCompleted)
+ * P7b — LIFE STATE MACHINE (ported from moonlight-os P2):
+ *   OFFLINE BOOTING IDLE LISTENING THINKING SPEAKING INTERRUPTED ERROR
+ *   derived purely from engine events (tolerant parser; mock simulates).
  *
- * SSE→render is throttled: high-frequency fields (mouth, wake rms) update at
- * 30Hz max; low-frequency (events, panels) update per-event. This keeps the
- * render loop cheap without losing live feel.
+ * P7e — ALIVE OBSERVER MODE: engine down ≠ dead UI. The store keeps a demo
+ * heartbeat, reconnect countdown, and never collapses to empty dashes.
  */
 import { create } from "zustand";
 
 export type Persona = "moonlight" | "zero_two";
+export type LifeState =
+  | "OFFLINE" | "BOOTING" | "IDLE" | "LISTENING"
+  | "THINKING" | "SPEAKING" | "INTERRUPTED" | "ERROR";
+export type ViewMode = "sphere" | "ascii" | "both";
 
 export interface EngineEvent {
   id: number;
   name: string;
-  ts: number; // epoch seconds
+  ts: number;
   data: Record<string, unknown>;
+  demo?: boolean; // P7e: simulated heartbeat events are labeled
 }
 
 export interface Vitals {
@@ -41,83 +44,182 @@ export interface Vitals {
 export interface WakeInfo {
   rms: number;
   captureGain: number | null;
+  scores: { moonlight: number | null; zero_two: number | null };
+  thresholds: { moonlight: number | null; zero_two: number | null };
+  spike: number; // ts of last spike flash
   ts: number;
 }
 
-export interface TurnRecord {
-  ts: number;
-  transcript: string;
-  response: string;
-  totalMs: number | null;
-  ackMs: number | null;
+export interface Services {
+  engine: boolean; asr: boolean; ttsQ: boolean; ttsFast: boolean; router: boolean;
 }
+
+export interface TurnRecord {
+  ts: number; transcript: string; response: string;
+  totalMs: number | null; ackMs: number | null;
+}
+
+export interface Emotion {
+  energy: number; warmth: number; humor: number;
+  confidence: number; curiosity: number; seriousness: number;
+}
+
+export interface ActivityLine {
+  id: number;
+  kind: "you" | "moonlight" | "recall" | "system" | "memory";
+  text: string;
+  ts: number;
+  demo?: boolean;
+}
+
+const DEFAULT_EMOTION: Emotion = {
+  energy: 0.3, warmth: 0.6, humor: 0.2, confidence: 0.5, curiosity: 0.4, seriousness: 0.3,
+};
+
+// state-driven motion table (P7b: breath/flow/turbulence/dissolve per state)
+export interface SphereUniforms {
+  breathRate: number;  // breathing speed multiplier
+  flowIn: number;     // inward pull
+  flowOut: number;    // outward push
+  turbulence: number; // chaotic scatter
+  dissolve: number;   // graph-ness (G warp adds more)
+  contract: number;    // sharp contraction (INTERRUPTED)
+  dim: number;         // 0..1 dimming (OFFLINE sleeps)
+}
+export const STATE_UNIFORMS: Record<LifeState, SphereUniforms> = {
+  OFFLINE:    { breathRate: 0.35, flowIn: 0, flowOut: 0, turbulence: 0, dissolve: 0, contract: 0, dim: 0.55 },
+  BOOTING:    { breathRate: 1.6, flowIn: 0.2, flowOut: 0, turbulence: 0.05, dissolve: 0.1, contract: 0, dim: 0.15 },
+  IDLE:       { breathRate: 1.0, flowIn: 0, flowOut: 0, turbulence: 0, dissolve: 0, contract: 0, dim: 0 },
+  LISTENING:  { breathRate: 1.3, flowIn: 0.85, flowOut: 0, turbulence: 0.04, dissolve: 0.06, contract: 0, dim: 0 },
+  THINKING:   { breathRate: 0.8, flowIn: 0.1, flowOut: 0, turbulence: 0.16, dissolve: 0.25, contract: 0, dim: 0 },
+  SPEAKING:   { breathRate: 1.5, flowIn: 0, flowOut: 0.9, turbulence: 0.06, dissolve: 0.04, contract: 0, dim: 0 },
+  INTERRUPTED:{ breathRate: 2.6, flowIn: 0.6, flowOut: 0, turbulence: 0.25, dissolve: 0, contract: 1, dim: 0.1 },
+  ERROR:      { breathRate: 0.5, flowIn: 0, flowOut: 0, turbulence: 0.3, dissolve: 0.2, contract: 0.35, dim: 0.45 },
+};
+
+// captions under the sphere (the iconic build's voice)
+export const STATE_CAPTION: Record<LifeState, string> = {
+  OFFLINE: "OFFLINE · DEMO — observer mode",
+  BOOTING: "WAKING / SYSTEMS ONLINE",
+  IDLE: "STANDBY / CORE STABLE · AWAITING VOICE",
+  LISTENING: "LISTENING / VOICE INPUT LIVE · CAPTURING",
+  THINKING: "THINKING / COGNITION ACTIVE · ROUTING",
+  SPEAKING: "RESPONDING / VOICE SYNTHESIS LIVE",
+  INTERRUPTED: "INTERRUPTED / YIELDING TO VOICE",
+  ERROR: "FAULT / SEE DEBUG (E)",
+};
 
 interface HoloState {
   // connection
   sseOpen: boolean;
   online: boolean;
-  mock: boolean; // ?mock=1 — hermetic client-side event generator
+  mock: boolean;
+  booted: boolean;
+  reconnectIn: number;   // P7e: seconds to next reconnect attempt
+  demoMode: boolean;     // P7e: observer heartbeat active
 
   // identity
   persona: Persona;
-  personaColor: string; // css color, crossfaded on persona switch
+  personaColor: string;
+  wakePhrase: string;
 
-  // derived pipeline state
+  // life state machine (P7b)
+  lifeState: LifeState;
+  thinking: boolean;
+  interruptedUntil: number;
+  fault: boolean;
+  speakStartTs: number; // for "RESPONDING ~Ns"
+
+  // derived pipeline signals
   speaking: boolean;
   listening: boolean;
-  mouth: number; // 0..1 envelope (drives waveform + ascii mouth)
-  micRms: number; // 0..1 from /debug/wake (drives ripples)
+  mouth: number;
+  micRms: number;
+  vadState: "silence" | "voice" | "speech";
 
-  // wake flash / interrupt shockwave (monotonic counters — views watch them)
+  // emotion (P7b)
+  emotion: Emotion;
+
+  // fx counters
   wakeFlash: number;
   shockwave: number;
+  verifyPulse: number;   // SpeakerVerified → green pulse
+  rejectLock: number;    // SpeakerRejected → red lock
+  clickRipple: number;   // sphere click (interaction)
 
   // data
-  events: EngineEvent[]; // cap 60
+  events: EngineEvent[];
   vitals: Vitals;
+  gpuHist: number[];
   wake: WakeInfo;
-  turns: TurnRecord[]; // cap 20
-  latency: { last: number | null; p95: number | null };
+  services: Services;
+  turns: TurnRecord[];
+  latency: { last: number | null; p95: number | null; avg: number | null };
+  spectrum: number[];   // 16 bands, derived from rms/mouth
 
-  // transcript
+  // transcript + activity (P7d)
   partial: string;
   transcript: string;
-  response: string; // streamed LLM tokens
+  response: string;
   lastResponse: string;
+  activity: ActivityLine[];
 
-  // render mode (P4): holo | ascii; auto-switch can flip to ascii under load
-  view: "holo" | "ascii";
-  autoAscii: boolean; // true when the LAST switch was automatic (shows a toast)
+  // view (P7a: sphere default; B = both side by side; ascii = fallback/A)
+  view: ViewMode;
+  autoAscii: boolean;
   fps: number;
 
   // actions
-  ingestEvent: (name: string, data: Record<string, unknown>, ts?: number) => void;
+  ingestEvent: (name: string, data: Record<string, unknown>, ts?: number, demo?: boolean) => void;
   setVitals: (v: Partial<Vitals>) => void;
   setWake: (w: Partial<WakeInfo>) => void;
+  setServices: (s: Partial<Services>) => void;
   setSseOpen: (o: boolean) => void;
   setOnline: (o: boolean) => void;
-  setView: (v: "holo" | "ascii", automatic?: boolean) => void;
+  setBooted: (b: boolean) => void;
+  setView: (v: ViewMode, automatic?: boolean) => void;
   setFps: (f: number) => void;
+  setReconnect: (s: number) => void;
+  pushActivity: (kind: ActivityLine["kind"], text: string, demo?: boolean) => void;
+  togglePersona: () => void;
 }
 
 let evId = 0;
-const EVENT_CAP = 60;
+let actId = 0;
+const EVENT_CAP = 80;
+const ACTIVITY_CAP = 24;
 
 const PERSONA_COLORS: Record<Persona, string> = {
   moonlight: "#C4B5FD",
   zero_two: "#F472B6",
 };
+const PERSONA_WAKE: Record<Persona, string> = {
+  moonlight: "hey moonlight",
+  zero_two: "hey zero two",
+};
 
-// ── synthetic mouth envelope ────────────────────────────────────────────────
-// While TTS plays we may not have real audio_level — derive a believable
-// envelope from the sentence length: overlapping sine bursts whose rate
-// scales with word count. Evaluated at 30Hz by the store tick (see below).
+// ── P7b: pure life-state derivation ────────────────────────────────────────
+function deriveLife(s: {
+  booted: boolean; online: boolean; sseOpen: boolean; fault: boolean;
+  interruptedUntil: number; thinking: boolean; speaking: boolean; listening: boolean;
+}): LifeState {
+  if (s.fault) return "ERROR";
+  if (!s.booted) return "BOOTING";
+  if (!s.online && !s.sseOpen) return "OFFLINE";
+  if (Date.now() / 1000 < s.interruptedUntil) return "INTERRUPTED";
+  if (s.speaking) return "SPEAKING";
+  if (s.thinking) return "THINKING";
+  if (s.listening) return "LISTENING";
+  return "IDLE";
+}
+
+// ── synthetic mouth envelope (derived speaking signal) ─────────────────────
 let envT = 0;
 let envWords = 8;
 function mouthEnvelope(speaking: boolean): number {
   if (!speaking) { envT = 0; return 0; }
   envT += 1 / 30;
-  const rate = 0.8 + Math.min(1.6, envWords / 12); // Hz-ish
+  const rate = 0.8 + Math.min(1.6, envWords / 12);
   const a = Math.sin(envT * rate * Math.PI * 2 * 2.1);
   const b = Math.sin(envT * rate * Math.PI * 2 * 3.7 + 1.3);
   const v = 0.5 + 0.28 * a + 0.22 * b;
@@ -128,40 +230,59 @@ export const useHolo = create<HoloState>((set, get) => ({
   sseOpen: false,
   online: false,
   mock: false,
+  booted: false,
+  reconnectIn: 0,
+  demoMode: false,
 
   persona: "moonlight",
   personaColor: PERSONA_COLORS.moonlight,
+  wakePhrase: PERSONA_WAKE.moonlight,
+
+  lifeState: "BOOTING",
+  thinking: false,
+  interruptedUntil: 0,
+  fault: false,
+  speakStartTs: 0,
 
   speaking: false,
   listening: false,
   mouth: 0,
   micRms: 0,
+  vadState: "silence",
+
+  emotion: { ...DEFAULT_EMOTION },
 
   wakeFlash: 0,
   shockwave: 0,
+  verifyPulse: 0,
+  rejectLock: 0,
+  clickRipple: 0,
 
   events: [],
   vitals: { gpuUtil: null, gpuTemp: null, vramUsedMb: null, vramTotalMb: null, ts: 0 },
-  wake: { rms: 0, captureGain: null, ts: 0 },
+  gpuHist: [],
+  wake: { rms: 0, captureGain: null, scores: { moonlight: null, zero_two: null }, thresholds: { moonlight: 0.3, zero_two: 0.3 }, spike: 0, ts: 0 },
+  services: { engine: false, asr: false, ttsQ: false, ttsFast: false, router: false },
   turns: [],
-  latency: { last: null, p95: null },
+  latency: { last: null, p95: null, avg: null },
+  spectrum: new Array(16).fill(0),
 
   partial: "",
   transcript: "",
   response: "",
   lastResponse: "",
+  activity: [],
 
-  view: "holo",
+  view: "sphere", // P7a: the dotted sphere IS the deck. ASCII never default.
   autoAscii: false,
   fps: 60,
 
-  ingestEvent: (name, data, ts) => {
+  ingestEvent: (name, data, ts, demo) => {
     const now = ts ?? Date.now() / 1000;
     const n = name.toLowerCase();
     const s = get();
 
-    const events = [{ id: ++evId, name, ts: now, data }, ...s.events].slice(0, EVENT_CAP);
-
+    const events = [{ id: ++evId, name, ts: now, data, demo }, ...s.events].slice(0, EVENT_CAP);
     let patch: Partial<HoloState> = { events };
 
     switch (n) {
@@ -169,8 +290,10 @@ export const useHolo = create<HoloState>((set, get) => ({
         const persona = data?.persona === "zero_two" ? "zero_two" : "moonlight";
         patch.persona = persona;
         patch.personaColor = PERSONA_COLORS[persona];
+        patch.wakePhrase = PERSONA_WAKE[persona];
         patch.wakeFlash = s.wakeFlash + 1;
         patch.listening = true;
+        if (!demo) patch.fault = false; // healthy wake clears a latch
         break;
       }
       case "speechdetected":
@@ -184,19 +307,27 @@ export const useHolo = create<HoloState>((set, get) => ({
         patch.partial = "";
         patch.transcript = String(data?.transcript ?? data?.text ?? "");
         patch.listening = false;
+        if (!demo) get().pushActivity("you", get().transcript || String(data?.text ?? ""), demo);
         break;
       case "llmstarted":
+        patch.thinking = true;
         patch.response = "";
         break;
       case "llmtoken":
         patch.response = s.response + String(data?.token ?? data?.text ?? "");
         break;
       case "llmfinished":
-        patch.lastResponse = patch.response ?? s.response;
+        patch.lastResponse = s.response;
+        patch.thinking = false;
         break;
       case "ttsstarted":
         patch.speaking = true;
+        patch.thinking = false;
+        patch.speakStartTs = now;
         envWords = (s.lastResponse || s.response || "hello").split(/\s+/).length;
+        if (s.lastResponse || s.response) {
+          get().pushActivity("moonlight", (s.lastResponse || s.response).slice(0, 72), demo);
+        }
         break;
       case "ttssentenceplayed":
         patch.speaking = true;
@@ -209,13 +340,46 @@ export const useHolo = create<HoloState>((set, get) => ({
         patch.speaking = false;
         patch.shockwave = s.shockwave + 1;
         patch.mouth = 0;
+        patch.interruptedUntil = Date.now() / 1000 + 0.6;
         break;
+      case "speakerverified":
+        patch.verifyPulse = s.verifyPulse + 1;
+        break;
+      case "speakerrejected":
+        patch.rejectLock = s.rejectLock + 1;
+        break;
+      case "systemfault":
+      case "systemerror":
+        patch.fault = true;
+        if (!demo) get().pushActivity("system", String(data?.error ?? "engine fault"), demo);
+        break;
+      case "audiolevel": {
+        // REAL playback RMS @20Hz — overrides the synthetic envelope
+        const level = typeof data?.level === "number" ? data.level : 0;
+        set({ mouth: level, speaking: level > 0.02 });
+        return;
+      }
       default:
         break;
     }
-    set(patch);
 
-    // VoiceLoopComplete — full turn record + latency
+    // emotion (P7b) — engine avatar_state carries a 6-axis vector; tolerant
+    if (n === "avatarstate" && data?.emotion && typeof data.emotion === "object") {
+      const e = data.emotion as Record<string, unknown>;
+      patch.emotion = {
+        energy: num(e.energy, get().emotion.energy),
+        warmth: num(e.warmth, get().emotion.warmth),
+        humor: num(e.humor, get().emotion.humor),
+        confidence: num(e.confidence, get().emotion.confidence),
+        curiosity: num(e.curiosity, get().emotion.curiosity),
+        seriousness: num(e.seriousness, get().emotion.seriousness),
+      };
+    }
+
+    set(patch);
+    useHolo.setState((st) => ({ lifeState: deriveLife(st) }));
+
+    // VoiceLoopComplete — turn record + latency + activity
     if (n === "voiceloopcomplete") {
       const totalMs = typeof data?.latency === "number" ? data.latency : null;
       const stageMs = (data?.stage_ms ?? {}) as Record<string, number>;
@@ -234,38 +398,92 @@ export const useHolo = create<HoloState>((set, get) => ({
         latency: {
           last: totalMs,
           p95: sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(0.95 * sorted.length))] : null,
+          avg: totals.length ? Math.round(totals.reduce((a, b) => a + b, 0) / totals.length) : null,
         },
       });
     }
   },
 
-  setVitals: (v) => set({ vitals: { ...get().vitals, ...v, ts: Date.now() / 1000 } }),
-  setWake: (w) => set({ wake: { ...get().wake, ...w, ts: Date.now() / 1000 } }),
-  setSseOpen: (o) => { set({ sseOpen: o }); if (o) set({ online: true }); },
-  setOnline: (o) => set({ online: o }),
+  setVitals: (v) => {
+    const vit = { ...get().vitals, ...v, ts: Date.now() / 1000 };
+    const gpuHist = v.gpuUtil !== undefined && v.gpuUtil !== null
+      ? [...get().gpuHist, v.gpuUtil].slice(-60)
+      : get().gpuHist;
+    set({ vitals: vit, gpuHist });
+  },
+  setWake: (w) => {
+    const prev = get().wake;
+    const rms = w.rms !== undefined ? w.rms : prev.rms;
+    const spike = rms > 0.14 && prev.rms <= 0.14 ? Date.now() : prev.spike;
+    const vad = rms > 0.08 ? (rms > 0.16 ? "speech" : "voice") : "silence";
+    set({ wake: { ...prev, ...w, rms, spike, ts: Date.now() / 1000 }, micRms: rms, vadState: vad });
+  },
+  setServices: (sv) => set({ services: { ...get().services, ...sv } }),
+  setSseOpen: (o) => { set({ sseOpen: o }); if (o) { set({ online: true, demoMode: false, reconnectIn: 0 }); } useHolo.setState((st) => ({ lifeState: deriveLife(st) })); },
+  setOnline: (o) => { set({ online: o }); useHolo.setState((st) => ({ lifeState: deriveLife(st) })); },
+  setBooted: (b) => { set({ booted: b }); useHolo.setState((st) => ({ lifeState: deriveLife(st) })); },
   setView: (v, automatic = false) => set({ view: v, autoAscii: automatic && v === "ascii" }),
   setFps: (f) => set({ fps: f }),
+  setReconnect: (sec) => set({ reconnectIn: sec, demoMode: sec > 0 && !get().mock }),
+  pushActivity: (kind, text, demo) => {
+    const line: ActivityLine = { id: ++actId, kind, text: text.slice(0, 90), ts: Date.now() / 1000, demo };
+    set({ activity: [line, ...get().activity].slice(0, ACTIVITY_CAP) });
+  },
+  togglePersona: () => {
+    const p = get().persona === "moonlight" ? "zero_two" : "moonlight";
+    set({ persona: p, personaColor: PERSONA_COLORS[p], wakePhrase: PERSONA_WAKE[p] });
+  },
 }));
 
-// ── 30Hz mouth tick (drives the speaking envelope; cheap; skipped when idle) ─
+function num(v: unknown, fallback: number): number {
+  return typeof v === "number" && isFinite(v) ? v : fallback;
+}
+
+// ── 30Hz derived tick: mouth envelope + spectrum (cheap; idle-skipped) ──────
 let mouthTimer: number | null = null;
 export function startMouthTicker() {
   if (mouthTimer !== null) return;
   mouthTimer = window.setInterval(() => {
     const s = useHolo.getState();
-    if (s.speaking) useHolo.setState({ mouth: mouthEnvelope(true) });
-    else if (s.mouth !== 0) useHolo.setState({ mouth: 0 });
+    const speaking = s.speaking;
+    const mouth = speaking ? mouthEnvelope(true) : 0;
+    // spectrum: 16 bands derived from rms + mouth (engine has no spectrum feed)
+    const spec = speaking || s.micRms > 0.02
+      ? s.spectrum.map((_, i) => {
+          const base = speaking ? mouth : Math.min(1, s.micRms * 5);
+          const w = Math.sin((i / 16) * Math.PI * (2 + base * 3) + Date.now() / 240 + i * 0.7);
+          return Math.max(0.02, Math.min(1, base * (0.35 + 0.65 * Math.abs(w))));
+        })
+      : s.spectrum.map((v) => v * 0.82);
+    useHolo.setState({ mouth, spectrum: spec });
   }, 33);
 }
 export function stopMouthTicker() {
   if (mouthTimer !== null) { window.clearInterval(mouthTimer); mouthTimer = null; }
 }
 
-// ── mock generator (?mock=1) — hermetic frontend testing without the engine ─
-// Extra knobs (deterministic testing / demo):
-//   ?gpu=NN   pins GPU util at NN (e.g. ?gpu=92 → auto-switch trips)
-//   ?fpsHot=1 makes the mock report a collapsing fps (not needed — CPU
-//             throttling covers that path)
+// ── P7e: observer heartbeat — engine down ≠ dead UI ─────────────────────────
+let observerTimer: number | null = null;
+export function startObserverHeartbeat() {
+  if (observerTimer !== null) return;
+  let beat = 0;
+  observerTimer = window.setInterval(() => {
+    const s = useHolo.getState();
+    if (s.sseOpen || s.mock) return; // live or hermetic — heartbeat stays off
+    beat++;
+    // gentle demo life: alternating activity + rms flutter, all labeled DEMO
+    const st = useHolo.getState();
+    st.setWake({ rms: 0.03 + Math.abs(Math.sin(beat / 3)) * 0.06 });
+    if (beat % 4 === 0) {
+      st.pushActivity("system", "observer heartbeat · demo pulse", true);
+    }
+  }, 2500);
+}
+export function stopObserverHeartbeat() {
+  if (observerTimer !== null) { window.clearInterval(observerTimer); observerTimer = null; }
+}
+
+// ── mock generator (?mock=1) — hermetic, contract-identical engine sim ─────
 let mockStarted = false;
 export function startMock() {
   if (mockStarted) return;
@@ -276,7 +494,7 @@ export function startMock() {
   const push = (name: string, data: Record<string, unknown> = {}) =>
     useHolo.getState().ingestEvent(name, data);
 
-  // rolling fake vitals (pinned when ?gpu=NN)
+  // vitals + wake + services
   window.setInterval(() => {
     useHolo.getState().setVitals({
       gpuUtil: pinGpu !== null ? Number(pinGpu) : 35 + Math.random() * 30,
@@ -286,33 +504,56 @@ export function startMock() {
     });
   }, 1000);
   window.setInterval(() => {
-    useHolo.getState().setWake({ rms: Math.random() * 0.2, captureGain: 1.0 });
+    const base = Math.random();
+    useHolo.getState().setWake({
+      rms: Math.random() * 0.2,
+      captureGain: 1.0,
+      scores: { moonlight: +(base * 0.5).toFixed(2), zero_two: +(base * 0.32).toFixed(2) },
+      thresholds: { moonlight: 0.3, zero_two: 0.32 },
+    });
   }, 200);
+  window.setInterval(() => {
+    useHolo.getState().setServices({ engine: true, asr: true, ttsQ: true, ttsFast: Math.random() < 0.85, router: true });
+  }, 2000);
 
-  // scripted conversation loop
+  // scripted conversation loop with full state coverage
+  let demoTurn = 0;
+  const lines = [
+    "moonlight, what time is it",
+    "hey moonlight, tell me about the mic fix",
+    "zero two, status report",
+  ];
   const cycle = () => {
-    push("WakeDetected", { persona: Math.random() < 0.75 ? "moonlight" : "zero_two" });
+    demoTurn++;
+    const persona = demoTurn % 3 === 0 ? "zero_two" : "moonlight";
+    const text = lines[demoTurn % lines.length];
+    push("WakeDetected", { persona, confidence: 0.9 });
+    setTimeout(() => push("SpeakerVerified", { score: 0.87 }), 250);
     setTimeout(() => push("SpeechDetected", {}), 400);
-    setTimeout(() => push("ASRPartial", { text: "moonlight, what" }), 900);
-    setTimeout(() => push("ASRPartial", { text: "moonlight, what time is it" }), 1400);
-    setTimeout(() => push("ASRCompleted", { transcript: "moonlight, what time is it" }), 1900);
+    setTimeout(() => push("ASRPartial", { text: text.slice(0, 8) }), 900);
+    setTimeout(() => push("ASRPartial", { text }), 1400);
+    setTimeout(() => push("ASRCompleted", { transcript: text }), 1900);
     setTimeout(() => push("LLMStarted", {}), 2200);
-    const reply = "It is late, Starlight. Time to rest.";
+    const reply = demoTurn % 3 === 0
+      ? "All systems nominal, Starlight. The field is calm."
+      : "It is late, Starlight. Time to rest.";
     reply.split(" ").forEach((w, i) => {
       setTimeout(() => push("LLMToken", { token: (i ? " " : "") + w }), 2500 + i * 130);
     });
     setTimeout(() => {
       push("LLMFinished", {});
-      push("TTSStarted", { voice: "qiqi" });
+      push("TTSStarted", { voice: persona === "zero_two" ? "mi" : "qiqi" });
     }, 2500 + reply.split(" ").length * 130 + 200);
-    setTimeout(() => push("TTSFinished", {}), 6200);
+    setTimeout(() => push("TTSFinished", {}), 6300);
     setTimeout(() => push("VoiceLoopComplete", {
-      transcript: "moonlight, what time is it",
+      transcript: text,
       response: reply,
-      latency: 3800 + Math.random() * 900,
-    }), 6400);
-    if (Math.random() < 0.2) setTimeout(() => push("UserInterrupted", {}), 7500);
+      latency: 3600 + Math.random() * 900,
+      stage_ms: { ack_ms: 520 },
+    }), 6500);
+    if (demoTurn % 5 === 4) setTimeout(() => push("UserInterrupted", {}), 7400);
+    if (demoTurn % 7 === 6) setTimeout(() => push("SpeakerRejected", { score: 0.21 }), 800);
   };
-  setTimeout(cycle, 800);
+  setTimeout(cycle, 900);
   window.setInterval(cycle, 16000);
 }

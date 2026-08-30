@@ -1,13 +1,9 @@
 /**
- * CONNECTIONS — SSE + GET polls. READ-ONLY by construction: this module
- * contains no POST/PUT/DELETE anywhere.
+ * CONNECTIONS — SSE + GET polls + service probes. READ-ONLY by
+ * construction: no POST/PUT/DELETE anywhere in this module.
  *
- *   EventSource /engine/events          live stream
- *   GET /engine/health        every 5s
- *   GET /engine/resources     every 1s
- *   GET /engine/debug/wake    every 200ms
- *   GET /engine/timeline      every 2s
- *   GET /engine/voice, /engine/capabilities   once on boot
+ * P7e — reconnect countdown: when SSE drops, a 1s ticker counts down to the
+ * next attempt; the store exposes reconnectIn for the UI badge.
  */
 import { useHolo } from "./store";
 
@@ -15,6 +11,21 @@ let started = false;
 let sse: EventSource | null = null;
 let backoff = 1000;
 let reconnectTimer: number | null = null;
+let countdownTimer: number | null = null;
+
+function startCountdown(seconds: number) {
+  if (countdownTimer !== null) window.clearInterval(countdownTimer);
+  let left = seconds;
+  useHolo.getState().setReconnect(left);
+  countdownTimer = window.setInterval(() => {
+    left -= 1;
+    useHolo.getState().setReconnect(Math.max(0, left));
+    if (left <= 0 && countdownTimer !== null) {
+      window.clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  }, 1000);
+}
 
 function connectSSE() {
   if (sse) { sse.close(); sse = null; }
@@ -39,6 +50,8 @@ function connectSSE() {
     useHolo.getState().setOnline(false);
     sse?.close();
     sse = null;
+    // P7e: show the countdown, then retry with backoff
+    startCountdown(Math.round(backoff / 1000));
     scheduleReconnect();
   };
 }
@@ -58,6 +71,8 @@ async function getJSON(url: string, timeoutMs = 4000): Promise<unknown | null> {
   try {
     const r = await fetch(url, { signal: ctrl.signal });
     if (!r.ok) return null;
+    const ct = r.headers.get("content-type") ?? "";
+    if (!ct.includes("json")) return null;
     return await r.json();
   } catch {
     return null;
@@ -66,7 +81,20 @@ async function getJSON(url: string, timeoutMs = 4000): Promise<unknown | null> {
   }
 }
 
-// latency from /timeline VoiceLoopComplete records (dedup by ts)
+// reachability probe — some services answer HTML; any HTTP = up
+async function getReachable(url: string, timeoutMs = 3000): Promise<boolean> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    await fetch(url, { signal: ctrl.signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 const seenTurns = new Set<number>();
 
 export function startConnections() {
@@ -74,7 +102,7 @@ export function startConnections() {
   started = true;
   connectSSE();
 
-  // /resources 1s → vitals
+  // /resources 1s → vitals + gpu trend
   window.setInterval(async () => {
     const d = (await getJSON("/engine/resources")) as
       | { gpu?: { util?: number | null; temp?: number | null; vram_used_mb?: number | null; vram_total_mb?: number | null } }
@@ -88,17 +116,33 @@ export function startConnections() {
     });
   }, 1000);
 
-  // /debug/wake 200ms → mic rms
+  // /debug/wake 200ms → mic rms + wake scores
   window.setInterval(async () => {
     const d = (await getJSON("/engine/debug/wake", 1500)) as
-      | { last_chunk_rms?: number; rms?: number; capture_gain?: number }
+      | { last_chunk_rms?: number; rms?: number; capture_gain?: number;
+          scores?: Record<string, number>; thresholds?: Record<string, number> }
       | null;
     if (!d) return;
     const rms = typeof d.last_chunk_rms === "number" ? d.last_chunk_rms : typeof d.rms === "number" ? d.rms : null;
-    if (rms !== null) useHolo.getState().setWake({ rms, captureGain: typeof d.capture_gain === "number" ? d.capture_gain : undefined });
+    if (rms !== null) {
+      const sc = d.scores ?? {};
+      const th = d.thresholds ?? {};
+      useHolo.getState().setWake({
+        rms,
+        captureGain: typeof d.capture_gain === "number" ? d.capture_gain : undefined,
+        scores: {
+          moonlight: typeof sc.moonlight === "number" ? sc.moonlight : null,
+          zero_two: typeof sc.zero_two === "number" ? sc.zero_two : null,
+        },
+        thresholds: {
+          moonlight: typeof th.moonlight === "number" ? th.moonlight : null,
+          zero_two: typeof th.zero_two === "number" ? th.zero_two : null,
+        },
+      });
+    }
   }, 200);
 
-  // /timeline 2s → turns + latency (seed history)
+  // /timeline 2s → turns + latency (deduped)
   window.setInterval(async () => {
     const d = (await getJSON("/engine/timeline")) as
       | { timeline?: Array<{ event: string; timestamp: number; data: Record<string, unknown> }> }
@@ -113,13 +157,25 @@ export function startConnections() {
     }
   }, 2000);
 
-  // /health 5s → online truth
+  // /health 5s → engine truth
   window.setInterval(async () => {
     const d = await getJSON("/engine/health");
     useHolo.getState().setOnline(d !== null);
+    useHolo.getState().setServices({ engine: d !== null });
   }, 5000);
 
-  // boot one-shots (informational)
+  // P7d: service probes 5s (all GET/reachability only)
+  window.setInterval(async () => {
+    const [asr, ttsQ, ttsFast, router] = await Promise.all([
+      getReachable("/asr/health", 2500),
+      getJSON("/tts/admin/state", 2500) !== null ? Promise.resolve(true) : Promise.resolve(false),
+      getJSON("/fast/health", 2500) !== null ? Promise.resolve(true) : Promise.resolve(false),
+      getReachable("/router/healthz", 2500),
+    ]);
+    useHolo.getState().setServices({ asr, ttsQ, ttsFast, router });
+  }, 5000);
+
+  // boot one-shots
   getJSON("/engine/voice").then(() => {});
   getJSON("/engine/capabilities").then(() => {});
 }
