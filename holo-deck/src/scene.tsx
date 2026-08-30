@@ -374,12 +374,20 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       return base;
     };
 
+    // P8e: pause — time freezes (all motion driven by this clock); still renders
+    let pausedClock = 0;
     const tick = (nowMs: number) => {
       raf = requestAnimationFrame(tick);
       if (hidden) return;
-      const t = nowMs / 1000;
-      const dt = Math.min(0.05, 1 / 60);
       const st = useHolo.getState();
+      const dt = Math.min(0.05, 1 / 60);
+      if (st.paused) {
+        pausedClock += dt * 0; // frozen
+        // still render (labels/interactions live), but time doesn't advance
+        renderer.render(scene, camera);
+        return;
+      }
+      const t = nowMs / 1000;
 
       // state uniforms easing
       const tu = STATE_UNIFORMS[st.lifeState];

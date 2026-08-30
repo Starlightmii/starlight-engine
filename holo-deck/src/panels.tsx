@@ -338,7 +338,86 @@ export function DebugTicker({ open }: { open: boolean }) {
   );
 }
 
-// ─── P8: OPTIONS panel (key O) — engine/scene controls ─────────────────────
+// ─── P8e §2.10: SIDE TELEMETRY (video-style, live values, sparse) ───────────
+export function SideTelemetry() {
+  const lifeState = useHolo((s) => s.lifeState);
+  const wake = useHolo((s) => s.wake);
+  const vad = useHolo((s) => s.vadState);
+  const persona = useHolo((s) => s.persona);
+  const vitals = useHolo((s) => s.vitals);
+  const latency = useHolo((s) => s.latency);
+  const graphView = useHolo((s) => s.graphView);
+  const [clock, setClock] = useState("");
+  useEffect(() => {
+    const t = setInterval(() => setClock(new Date().toLocaleTimeString("en-GB", { hour12: false })), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // render only in GLOBAL (video-style side text) per §2.10
+  if (graphView !== "GLOBAL") return null;
+  const mix = persona === "moonlight" ? "MOONLIGHT" : "ZERO TWO";
+
+  return (
+    <div className="mono" style={{ position: "absolute", left: 16, top: 110, pointerEvents: "none", display: "flex", flexDirection: "column", gap: 22, fontSize: 9, letterSpacing: "0.16em", lineHeight: 1.9, textShadow: "0 0 8px rgba(0,0,0,0.9)" }}>
+      <div style={{ color: "var(--moonlight)" }}>
+        MOONLIGHT // COGNITIVE<br />
+        <span style={{ color: "var(--text-dim)" }}>ttft:{latency.last !== null ? `${(latency.last / 1000).toFixed(1)}s` : "—"} synth:{lifeState === "SPEAKING" ? "live" : "idle"}<br />
+        awareness:{wake.rms > 0.1 ? "wake" : "ambient"}</span>
+      </div>
+      <div style={{ color: "var(--text)" }}>
+        HARDWARE ALLOCATION<br />
+        <span style={{ color: "var(--text-dim)" }}>vram:{vitals.vramUsedMb !== null ? `${(vitals.vramUsedMb / 1024).toFixed(1)}G/6G` : "—"}/{vitals.vramTotalMb !== null ? `${(vitals.vramTotalMb / 1024).toFixed(1)}G` : "6G"}<br />
+        gpu:{vitals.gpuUtil !== null ? `${Math.round(vitals.gpuUtil)}%` : "—"} temp:{vitals.gpuTemp !== null ? `${Math.round(vitals.gpuTemp)}c` : "—"}</span>
+      </div>
+    </div>
+  );
+}
+
+// ─── P8e §2.11: WARP CAPTIONS (video-style) ────────────────────────────────
+export function WarpCaption() {
+  const graphView = useHolo((s) => s.graphView);
+  const persona = useHolo((s) => s.persona);
+  if (graphView !== "WARP") return null;
+  const caption = persona === "zero_two" ? "ENTERING ZERO TWO" : "ENTERING GLOBAL";
+  return (
+    <div className="head-font" style={{
+      position: "absolute", top: "42%", left: 0, right: 0, textAlign: "center",
+      fontSize: 22, letterSpacing: "0.5em", color: "var(--moonlight)",
+      textShadow: "0 0 24px rgba(196,181,253,0.6)", pointerEvents: "none",
+      zIndex: 28,
+    }}>
+      {caption}
+    </div>
+  );
+}
+
+// ─── P8e: HELP overlay (? key) ─────────────────────────────────────────────
+export function HelpOverlay() {
+  const setHelpOpen = useHolo((s) => s.setHelpOpen);
+  const rows: Array<[string, string]> = [
+    ["V", "sphere view (default)"], ["A", "ascii view"], ["B", "both side by side"],
+    ["G / ESC", "enter / leave the GLOBAL mind"], ["1-4", "morph shape: sphere · spiral · constellation · wave"],
+    ["C", "air-gesture conductor (webcam)"], ["O", "deck options"], ["H", "hide UI"],
+    ["E", "raw event debug overlay"], ["F", "cycle quality tier"], ["SPACE", "pause motion"],
+    ["drag / wheel", "spin with inertia / zoom"], ["dblclick", "swap persona"],
+  ];
+  return (
+    <div className="panel mono" role="dialog" aria-label="help"
+      style={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%, -50%)", padding: "14px 20px", zIndex: 45, pointerEvents: "auto", background: "rgba(8,11,18,0.94)" }}>
+      <div className="head-font" style={{ fontSize: 14, letterSpacing: "0.3em", color: "var(--moonlight)", marginBottom: 8 }}>HOLO-DECK KEYS</div>
+      {rows.map(([k, d]) => (
+        <div key={k} style={{ display: "flex", gap: 14, fontSize: 10, lineHeight: 1.8 }}>
+          <span style={{ width: 64, color: "var(--text)" }}>{k}</span>
+          <span style={{ color: "var(--text-dim)" }}>{d}</span>
+        </div>
+      ))}
+      <div style={{ marginTop: 8, fontSize: 9, color: "var(--text-dim)" }}>any key closes · read-only engine client · zero writes</div>
+      <button className="mono" onClick={() => setHelpOpen(false)} style={{ marginTop: 8, cursor: "pointer", fontSize: 9, padding: "3px 10px", background: "none", border: "1px solid var(--glass-border)", color: "var(--text-dim)", borderRadius: 3 }}>CLOSE</button>
+    </div>
+  );
+}
+
+
 export function OptionsPanel() {
   const s = useHolo();
   const open = s.optionsOpen;

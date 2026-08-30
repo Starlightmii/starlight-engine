@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useHolo, startMouthTicker, stopMouthTicker, startMock, startObserverHeartbeat } from "./store";
 import { startConnections } from "./connections";
-import { TopBar, StateCaption, VoicePanel, PerfPanel, BottomPanel, DebugTicker, OptionsPanel } from "./panels";
+import { TopBar, StateCaption, VoicePanel, PerfPanel, BottomPanel, DebugTicker, OptionsPanel, SideTelemetry, WarpCaption, HelpOverlay } from "./panels";
 import { HoloScene } from "./scene";
 import AsciiAvatar from "./ascii";
 import MindGraph from "./mindgraph";
@@ -24,6 +24,7 @@ export default function App() {
   const view = useHolo((s) => s.view);
   const uiVisible = useHolo((s) => s.uiVisible);
   const showCaption = useHolo((s) => s.showCaption);
+  const helpOpen = useHolo((s) => s.helpOpen);
   const [booted, setBooted] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
   const [toast, setToast] = useState("");
@@ -72,6 +73,18 @@ export default function App() {
           if (video) startConductor(video as HTMLVideoElement);
           else gs.set({ on: true, camStatus: "no-cam" });
         }
+      }
+      // P8e/P8f: F cycle tier · SPACE pause · ? help
+      if (k === "f") {
+        const tiers = ["FULL", "MED", "LOW", "TEXT"] as const;
+        const cur = useHolo.getState().tier;
+        useHolo.getState().setTier(tiers[(tiers.indexOf(cur) + 1) % tiers.length]);
+      }
+      if (e.key === " ") { e.preventDefault(); useHolo.getState().setPaused(!useHolo.getState().paused); }
+      if (e.key === "?") useHolo.getState().setHelpOpen(!useHolo.getState().helpOpen);
+      // any non-modifier key closes help
+      if (useHolo.getState().helpOpen && e.key !== "?" && e.key.length === 1) {
+        useHolo.getState().setHelpOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -162,7 +175,7 @@ export default function App() {
           <BottomPanel />
           <div className="hud-row" style={{ justifyContent: "center" }}>
             <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.22em" }}>
-              V SPHERE · A ASCII · B BOTH · G MIND · E EVENTS · O OPTIONS · H HIDE UI
+              V SPHERE · A ASCII · B BOTH · G MIND · C GESTURE · 1-4 SHAPE · F {useHolo.getState().tier} · O OPTIONS · ? HELP · H HIDE
             </div>
           </div>
         </div>
@@ -180,8 +193,15 @@ export default function App() {
       {/* P8: options panel (key O) */}
       <OptionsPanel />
 
+      {/* P8e: video-style side telemetry (GLOBAL) + warp captions (WARP) */}
+      <SideTelemetry />
+      <WarpCaption />
+
       {/* P8d: gesture conductor + webcam pip (camera off by default) */}
       <WebcamPip />
+
+      {/* P8e: help overlay (?) */}
+      {helpOpen && <HelpOverlay />}
 
       {/* debug overlay */}
       <DebugTicker open={debugOpen} />

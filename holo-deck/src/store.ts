@@ -196,6 +196,15 @@ interface HoloState {
   /** P8a: mind-graph view (shared — the sphere scene fades when GLOBAL) */
   graphView: "PERSONA" | "WARP" | "GLOBAL";
   setGraphView: (v: "PERSONA" | "WARP" | "GLOBAL") => void;
+  /** P8f: quality tier (F cycles; auto-degrades on low fps) */
+  tier: "FULL" | "MED" | "LOW" | "TEXT";
+  setTier: (t: "FULL" | "MED" | "LOW" | "TEXT") => void;
+  /** P8e: SPACE pause */
+  paused: boolean;
+  setPaused: (v: boolean) => void;
+  /** P8e: ? help overlay */
+  helpOpen: boolean;
+  setHelpOpen: (v: boolean) => void;
 
   // actions
   ingestEvent: (name: string, data: Record<string, unknown>, ts?: number, demo?: boolean) => void;
@@ -493,6 +502,12 @@ export const useHolo = create<HoloState>((set, get) => ({
   setShowWave: (v) => set({ showWave: v }),
   setShowCaption: (v) => set({ showCaption: v }),
   setGraphView: (v) => set({ graphView: v }),
+  tier: "FULL",
+  setTier: (t) => set({ tier: t }),
+  paused: false,
+  setPaused: (v) => set({ paused: v }),
+  helpOpen: false,
+  setHelpOpen: (v) => set({ helpOpen: v }),
 }));
 
 function num(v: unknown, fallback: number): number {
