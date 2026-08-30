@@ -31,7 +31,12 @@ const ZERO_TWO = UNIVERSE_COLORS.zero_two;
 // layout: binary star — moonlight orbits -3.2 on x, zero two +3.2
 const UNIVERSE_OFFSET = { moonlight: -3.2, zero_two: 3.2 } as const;
 const UNIVERSE_SCALE = 0.62;
-const N_PER = 2600; // per universe (budget tier scales this)
+const N_PER = 2600; // per universe (tier draw-range scales the visible count)
+
+// P8f tier budgets — visible dots per universe (drawRange; buffers stay
+// allocated, we just render fewer). Edges/rings scale similarly.
+const TIER_DOTS: Record<string, number> = { FULL: N_PER, MED: 1500, LOW: 600, TEXT: 0 };
+const TIER_RING_DOTS: Record<string, number> = { FULL: 1, MED: 0.66, LOW: 0.4, TEXT: 0 };
 
 // cluster hues (§2.1) — dots carry their cluster color attribute
 const CLUSTER_HUES: Record<string, THREE.Color> = {
@@ -404,6 +409,23 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       const gv = st.graphView;
       const globalK = gv === "GLOBAL" ? 1 : gv === "WARP" ? 0.55 : 0;
       globalFade += (globalK - globalFade) * Math.min(1, dt * 3.2);
+
+      // ── P8f: TIER — drawRange trims visible dots; TEXT hides the universes
+      // entirely (the ascii hub-list view owns the stage then).
+      const tier = st.tier;
+      const dotsVisible = TIER_DOTS[tier] ?? N_PER;
+      for (const u of universes) {
+        u.points.geometry.setDrawRange(0, dotsVisible);
+        u.points.visible = tier !== "TEXT";
+      }
+      for (const tr of tickRings) {
+        tr.group.visible = tier !== "TEXT" && st.showRings;
+        // shrink ring dot count via size trick: drawRange on the ring geometry
+        const geo = tr.pts.geometry;
+        const cnt = Math.floor((geo.getAttribute("position") as THREE.BufferAttribute).count * (TIER_RING_DOTS[tier] ?? 1));
+        geo.setDrawRange(0, cnt);
+      }
+      bridge.visible = tier !== "TEXT" && tier !== "LOW" && st.showRings;
 
       // LifeState → shape auto-bias (only when the user hasn't pinned)
       const pinned = st.shapeLock !== null && st.shapeLock <= 3;

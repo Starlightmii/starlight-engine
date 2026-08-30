@@ -46,6 +46,8 @@ export default function App() {
     let frames = 0;
     let winStart = performance.now();
     let lowStreak = 0;
+    let lowTierStreak = 0; // P8f: auto-degrade window
+    let tierManual = false; // P8f: F pins tier for the session
 
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -76,6 +78,7 @@ export default function App() {
       }
       // P8e/P8f: F cycle tier · SPACE pause · ? help
       if (k === "f") {
+        tierManual = true; // manual pin — auto-tier yields for the session
         const tiers = ["FULL", "MED", "LOW", "TEXT"] as const;
         const cur = useHolo.getState().tier;
         useHolo.getState().setTier(tiers[(tiers.indexOf(cur) + 1) % tiers.length]);
@@ -104,6 +107,32 @@ export default function App() {
           st.setView("ascii", true);
           setToast("AUTO → ASCII (performance)");
         }
+      }
+
+      // P8f: auto-tier — degrade <45 sustained (3 windows), recover >55.
+      // Manual F pins for the session. TEXT tier = ascii hub-list stage.
+      if (!tierManual && st.tier !== "TEXT") {
+        const order = ["FULL", "MED", "LOW"] as const;
+        const idx = order.indexOf(st.tier as "FULL" | "MED" | "LOW");
+        if (fps < 45) {
+          lowTierStreak++;
+          if (lowTierStreak >= 3 && idx < order.length - 1) {
+            st.setTier(order[idx + 1]);
+            setToast(`AUTO TIER → ${order[idx + 1]}`);
+            lowTierStreak = 0;
+          }
+        } else {
+          lowTierStreak = 0;
+          if (fps > 55 && idx > 0) {
+            st.setTier(order[idx - 1]);
+            setToast(`AUTO TIER → ${order[idx - 1]} (recovered)`);
+          }
+        }
+      }
+      // TEXT tier renders the ascii hub-list (the existing ascii view)
+      if (st.tier === "TEXT" && st.view !== "ascii" && !st.autoAscii) {
+        st.setView("ascii", true);
+        setToast("AUTO → TEXT TIER (ascii)");
       }
     }, 1000);
 
