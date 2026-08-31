@@ -159,7 +159,7 @@ def make_header(mode):
     if who and who.get("is_starlight"):
         title.append("  │  ", style=C_DIM)
         title.append("🔒 Starlight", style=f"bold {C_HEALTHY}")
-    # Dynamic page indicator — bright = active page
+    # Dynamic page indicator — bright = active page (F1/F2/F3 switch)
     title.append("  │  ", style=C_DIM)
     for i, pg in enumerate(PAGES):
         if i:
@@ -528,16 +528,42 @@ def _input_thread():
                 _palette_key(ch, fd)
                 RENDER_NOW.set()
                 continue
-            # Alt+N → page switch (ESC followed by 1..3 within 30ms)
+            # F1/F2/F3 → page switch (Alt+1..3 collided with Hyprland workspace
+            # binds — F-keys are free at WM, foot (F5-F8 = pi), and kitty level,
+            # and arrive as clean 3-4 byte ESC sequences the app can consume)
             if ch == "\x1b":
                 import select as _sel
                 r, _, _ = _sel.select([fd], [], [], 0.03)
                 if r:
-                    n = os.read(fd, 1).decode("utf-8", "ignore")
-                    if n in ("1", "2", "3"):
-                        UI_STATE["page"] = int(n) - 1
-                        RENDER_NOW.set()
-                        continue
+                    b2 = os.read(fd, 1).decode("utf-8", "ignore")
+                    if b2 == "O":            # ESC O P/Q/R = F1/F2/F3 (foot/kitty SS3)
+                        f = os.read(fd, 1).decode("utf-8", "ignore")
+                        m = {"P": 0, "Q": 1, "R": 2}.get(f)
+                        if m is not None:
+                            UI_STATE["page"] = m
+                            RENDER_NOW.set()
+                            continue
+                    elif b2 == "[":          # ESC [ 11/12/13 ~ = F1/F2/F3 (some terms)
+                        b3 = os.read(fd, 1).decode("utf-8", "ignore")
+                        if b3 in ("1",):
+                            b4 = os.read(fd, 1).decode("utf-8", "ignore")
+                            m = {"1": 0, "2": 1, "3": 2}.get(b4)
+                            if m is not None:
+                                UI_STATE["page"] = m
+                                RENDER_NOW.set()
+                                continue
+                    # unknown sequence — drain quietly
+                    while True:
+                        r, _, _ = _sel.select([fd], [], [], 0.02)
+                        if not r:
+                            break
+                        os.read(fd, 1)
+                    continue
+                # bare ESC (no continuation) — treat as palette close if open
+                if UI_STATE["mode"] == "palette":
+                    UI_STATE["mode"] = "dash"
+                    RENDER_NOW.set()
+                    continue
                 _drain_escape(fd)
                 continue
             # dash mode: type-to-talk
@@ -1138,7 +1164,7 @@ def make_footer():
     footer.append(" persona  │  ", style=C_DIM)
     footer.append("Ctrl+P", style="bold white")
     footer.append(" palette  │  ", style=C_DIM)
-    footer.append("Alt+1·2·3", style="bold white")
+    footer.append("F1·2·3", style="bold white")
     footer.append(" pages  │  ", style=C_DIM)
     footer.append("Ctrl+C", style="bold white")
     footer.append(" exit", style=C_DIM)
@@ -1146,7 +1172,7 @@ def make_footer():
 
 
 def build_dashboard():
-    """Build the page layout for the active page (Alt+1 main / Alt+2 system / Alt+3 workers)."""
+    """Build the page layout for the active page (F1 main / F2 system / F3 workers)."""
     page = PAGES[UI_STATE["page"]] if UI_STATE["page"] < len(PAGES) else "main"
     mode = get_mode()
 
