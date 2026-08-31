@@ -706,16 +706,23 @@ def palette_items():
         pass
     return [
         ("VOICE", "Wake words", "on" if wm <= 0.5 else "off", "toggle", "wake"),
+        ("VOICE", "Wake sensitivity", "high" if wm <= 0.22 else ("normal" if wm <= 0.3 else "off"), "cycle", "wake_sens"),
         ("VOICE", "Wake thr · moonlight", f"{wm:.2f}", "cycle", "wake_moon"),
         ("VOICE", "Wake thr · zero_two", f"{wz:.2f}", "cycle", "wake_zt"),
+        ("VOICE", "Semantic VAD", "on" if vad.get("semantic_enabled", True) else "off", "toggle", "semantic"),
         ("VOICE", "VAD silence", f"{float(vad.get('silence_threshold', 0.9)):.1f}s", "cycle", "vad_sil"),
         ("VOICE", "Barge-in RMS", f"{float(bi.get('rms_threshold', 0.06)):.2f}", "cycle", "bi_rms"),
+        ("VOICE", "Backchannels", "on" if (cfg.get("backchannel") or {}).get("enabled", True) else "off", "toggle", "backchannel"),
+        ("VOICE", "AEC", "on" if (cfg.get("aec") or {}).get("enabled", True) else "off", "toggle", "aec"),
         ("PIPELINE", "LLM mode", cur_mode, "cycle", "llm_mode"),
         ("PIPELINE", "GPU models", "loaded" if is_active("parakeet-asr") else "off", "toggle", "gpu"),
         ("PIPELINE", "Pocket TTS fallback", "on" if is_active("pocket-tts") else "off", "toggle", "pocket"),
+        ("PIPELINE", "TTS engine", "GPT-SoVITS" if is_active("moonlight-tts") else "down", "toggle", "tts_restart"),
         ("PIPELINE", "Mic input", mic_lbl, "cycle", "mic"),
         ("TEST", "Fire wake · moonlight", "→", "action", "test_moon"),
         ("TEST", "Fire wake · zero_two", "→", "action", "test_zt"),
+        ("TEST", "Speak test (qiqi)", "→", "action", "speak_test"),
+        ("TEST", "Worker · eponine joke", "→", "action", "worker_eponine"),
         ("UI", "Refresh interval", f"{int(REFRESH_INTERVAL*1000)}ms", "cycle", "refresh"),
     ]
 
@@ -753,6 +760,34 @@ def do_palette_action(kind):
             _post("http://127.0.0.1:8760/config",
                   {"wake": {"threshold": {who: v}}})
             _ack(f"{who} thr {v:.2f} ✓")
+        elif key == "wake_sens":
+            # Sensitivity presets: high (0.22/0.10) → normal (0.30/0.15) → strict (0.40/0.20)
+            presets = {"high": ("normal", 0.30, 0.15),
+                       "normal": ("strict", 0.40, 0.20),
+                       "strict": ("high", 0.22, 0.10)}
+            nxt, m, z = presets.get(val, ("high", 0.22, 0.10))
+            _post("http://127.0.0.1:8760/config",
+                  {"wake": {"threshold": {"moonlight": m, "zero_two": z}}})
+            _ack(f"wake sensitivity → {nxt} (m {m}/zt {z}) ✓")
+        elif key == "semantic":
+            on = val != "on"
+            _post("http://127.0.0.1:8760/config",
+                  {"vad": {"semantic_enabled": on}})
+            _ack(f"semantic vad {'on' if on else 'off'} ✓")
+        elif key == "backchannel":
+            on = val != "on"
+            _post("http://127.0.0.1:8760/config",
+                  {"backchannel": {"enabled": on}})
+            _ack(f"backchannels {'on' if on else 'off'} ✓")
+        elif key == "aec":
+            on = val != "on"
+            _post("http://127.0.0.1:8760/config",
+                  {"aec": {"enabled": on}})
+            _ack(f"aec {'on' if on else 'off'} ✓")
+        elif key == "tts_restart":
+            subprocess.run(["systemctl", "--user", "restart", "moonlight-tts"],
+                           capture_output=True)
+            _ack("tts engine restarting (voice back in ~60s) ✓")
         elif key == "vad_sil":
             v = _cycle_f(val.rstrip("s"), 0.3, 3.0, 0.1)
             _post("http://127.0.0.1:8760/config",
@@ -789,6 +824,18 @@ def do_palette_action(kind):
         elif key == "test_zt":
             _post("http://127.0.0.1:8760/wake/test", {"persona": "zero_two"})
             _ack("zero_two wake fired — speak now")
+        elif key == "speak_test":
+            threading.Thread(target=lambda: _post(
+                "http://127.0.0.1:8760/chat",
+                {"text": "say hello", "persona": "moonlight", "speak": True, "wait": False}),
+                daemon=True).start()
+            _ack("qiqi speaking — listen")
+        elif key == "worker_eponine":
+            threading.Thread(target=lambda: _post(
+                "http://127.0.0.1:8760/chat",
+                {"text": "have eponine tell me a joke", "persona": "moonlight", "speak": True, "wait": False}),
+                daemon=True).start()
+            _ack("eponine on the line — listen")
         elif key == "refresh":
             global REFRESH_INTERVAL
             i = REFRESH_CYCLES.index(int(REFRESH_INTERVAL * 1000)) if int(REFRESH_INTERVAL * 1000) in REFRESH_CYCLES else 0

@@ -75,7 +75,7 @@ CONFIG = {
         # zero_two scores dropped below 0.3 and it stopped triggering. Measured
         # false-positive ceiling on ALL negatives (moonlight speech, general
         # speech, zero_two negs) = 0.023 → 0.15 keeps a 6x safety margin.
-        "threshold": {"moonlight": 0.3, "zero_two": 0.15},
+        "threshold": {"moonlight": 0.22, "zero_two": 0.10},
         "consecutive_frames": 1,  # single hit enough (ONNX discrimination is strong)
         "cooldown": 3.0,  # 3s cooldown between triggers
         "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),
@@ -1116,6 +1116,8 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "semantic_max_hold": CONFIG["vad"]["semantic_max_hold"],
                 },
                 "wake": {"threshold": CONFIG["wake"]["threshold"]},
+                "backchannel": {"enabled": CONFIG.get("backchannel", {}).get("enabled", True)},
+                "aec": {"enabled": CONFIG.get("aec", {}).get("enabled", True)},
                 "barge_in": {
                     "rms_threshold": CONFIG["barge_in"]["rms_threshold"],
                     "rms_duration": CONFIG["barge_in"]["rms_duration"],
@@ -1309,6 +1311,42 @@ class DebugHandler(BaseHTTPRequestHandler):
                             CONFIG["wake"]["threshold"][k] = v
                             changed[f"wake.threshold.{k}"] = v
                 PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+
+            # PALETTE v2 (2026-08-31): semantic VAD + backchannel + AEC toggles
+            vad2 = body.get("vad") or {}
+            if "semantic_enabled" in vad2:
+                on = bool(vad2["semantic_enabled"])
+                CONFIG["vad"]["semantic_enabled"] = on
+                if PIPELINE.semantic_vad is not None:
+                    try:
+                        setattr(PIPELINE.semantic_vad, "enabled", on)
+                    except Exception:
+                        pass
+                changed["vad.semantic_enabled"] = on
+            if "silence_threshold" in vad2:
+                v = float(vad2["silence_threshold"])
+                if 0.1 <= v <= 5.0:
+                    CONFIG["vad"]["silence_threshold"] = v
+                    PIPELINE.vad.silence_threshold = v
+                    changed["vad.silence_threshold"] = v
+
+            bc = body.get("backchannel") or {}
+            if "enabled" in bc:
+                CONFIG.setdefault("backchannel", {})["enabled"] = bool(bc["enabled"])
+                changed["backchannel.enabled"] = bool(bc["enabled"])
+                try:
+                    PIPELINE.backchannel.enabled = bool(bc["enabled"])
+                except Exception:
+                    pass
+
+            aec = body.get("aec") or {}
+            if "enabled" in aec:
+                CONFIG.setdefault("aec", {})["enabled"] = bool(aec["enabled"])
+                changed["aec.enabled"] = bool(aec["enabled"])
+                try:
+                    PIPELINE.aec.enabled = bool(aec["enabled"])
+                except Exception:
+                    pass
 
             bi = body.get("barge_in") or {}
             if "rms_threshold" in bi:
