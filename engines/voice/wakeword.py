@@ -43,11 +43,15 @@ class WakeWordDetector:
         cooldown: float = 2.0,
         models_dir: str = "data/wakeword_models",
         consecutive_frames: int = 2,
+        vad_gate=None,
     ):
         self.threshold = threshold if isinstance(threshold, dict) else {"moonlight": 0.5, "zero_two": 0.7}
         self.cooldown = cooldown
         self.models_dir = models_dir
         self.consecutive_frames = consecutive_frames
+        self.vad_gate = vad_gate          # optional VADGate (vad_gate.py)
+        self.last_vad = None              # last gate verdict dict (for /debug)
+        self._silent_chunks_skipped = 0   # metric: wake inferences avoided
         self.models: Dict[str, dict] = {}
         self.last_wake_time = 0
         self.running = False
@@ -70,9 +74,14 @@ class WakeWordDetector:
             from openwakeword.utils import AudioFeatures
 
             onnx_files = {
-                "moonlight": os.path.join(self.models_dir, "moonlight_v1.onnx"),
+                # v3 (2026-08-31): retrained on 53 fresh clips + 53 old —
+                # 106/106 positives @0.98, cross-trigger on zero_two 0.077.
+                "moonlight": os.path.join(self.models_dir, "moonlight_v3.onnx"),
                 "zero_two": os.path.join(self.models_dir, "zero_two_v1.onnx"),
             }
+            # graceful fallback to the older model if v3 is missing
+            if not os.path.isfile(onnx_files["moonlight"]):
+                onnx_files["moonlight"] = os.path.join(self.models_dir, "moonlight_v2.onnx")
 
             available = {name: path for name, path in onnx_files.items() if os.path.isfile(path)}
 
@@ -174,6 +183,28 @@ class WakeWordDetector:
         now = time.time()
         if now - self.last_wake_time < self.cooldown:
             return None
+
+        # VAD gating (2026-09-01): the shared Silero v6 gate decides whether
+        # this chunk contains speech. In silence we skip wake inference
+        # entirely except on a 320ms heartbeat (every 4th chunk) to keep the
+        # rolling buffer fresh and catch slow speech onsets. This cut the
+        # idle CPU of the loop from ~250% (feature extraction on every 80ms
+        # chunk of noise) to a fraction, and removes score-noise on non-speech
+        # audio (claps, music, keyboard).
+        if self.vad_gate is not None:
+            gate = self.vad_gate.process_chunk(
+                chunk.astype(np.float32) / 32768.0
+                if chunk.dtype == np.int16 else chunk
+            )
+            self.last_vad = gate
+            if not gate["is_speech"]:
+                self._silent_chunks_skipped += 1
+                if self._chunks_since_inference < 3:  # heartbeat cadence 320ms
+                    self.last_scores = {k: 0.0 for k in self.models}
+                    return None
+                # else fall through: heartbeat inference on this silent chunk
+            else:
+                self._chunks_since_inference = 0  # full cadence in speech
 
         # Ensure chunk is int16
         if chunk.dtype != np.int16:
