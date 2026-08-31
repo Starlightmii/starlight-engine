@@ -76,12 +76,22 @@ class WakeWordDetector:
             onnx_files = {
                 # v3 (2026-08-31): retrained on 53 fresh clips + 53 old —
                 # 106/106 positives @0.98, cross-trigger on zero_two 0.077.
+                # 2026-09-01 live-path verified on the new m4a samples: 155
+                # fires / 0 cross. Kept (v4 retrain attempts free-fired on
+                # owner voice — single-session positives teach a voice
+                # shortcut; see retrain_both_v2.py history).
                 "moonlight": os.path.join(self.models_dir, "moonlight_v3.onnx"),
-                "zero_two": os.path.join(self.models_dir, "zero_two_v1.onnx"),
+                # v2 (2026-09-01): retrained with random-window alignment
+                # augmentation + cleaned negatives. Live path: 616/616 word
+                # detections, 0 cross, 1 fire/63s owner speech (v1: 57
+                # detections). Word-keyed, not voice-keyed.
+                "zero_two": os.path.join(self.models_dir, "zero_two_v2.onnx"),
             }
-            # graceful fallback to the older model if v3 is missing
+            # graceful fallbacks to older models if newer are missing
             if not os.path.isfile(onnx_files["moonlight"]):
                 onnx_files["moonlight"] = os.path.join(self.models_dir, "moonlight_v2.onnx")
+            if not os.path.isfile(onnx_files["zero_two"]):
+                onnx_files["zero_two"] = os.path.join(self.models_dir, "zero_two_v1.onnx")
 
             available = {name: path for name, path in onnx_files.items() if os.path.isfile(path)}
 
@@ -180,9 +190,6 @@ class WakeWordDetector:
         """
         if self._mode != "onnx" or not self._onnx_sessions:
             return None
-        now = time.time()
-        if now - self.last_wake_time < self.cooldown:
-            return None
 
         # VAD gating (2026-09-01): the shared Silero v6 gate decides whether
         # this chunk contains speech. In silence we skip wake inference
@@ -191,6 +198,9 @@ class WakeWordDetector:
         # idle CPU of the loop from ~250% (feature extraction on every 80ms
         # chunk of noise) to a fraction, and removes score-noise on non-speech
         # audio (claps, music, keyboard).
+        # NOTE: the gate runs BEFORE the cooldown check so the LSTM state and
+        # last_vad (read by the clap path in main.py) stay current even during
+        # the post-wake cooldown window.
         if self.vad_gate is not None:
             gate = self.vad_gate.process_chunk(
                 chunk.astype(np.float32) / 32768.0
@@ -205,6 +215,10 @@ class WakeWordDetector:
                 # else fall through: heartbeat inference on this silent chunk
             else:
                 self._chunks_since_inference = 0  # full cadence in speech
+
+        now = time.time()
+        if now - self.last_wake_time < self.cooldown:
+            return None
 
         # Ensure chunk is int16
         if chunk.dtype != np.int16:
