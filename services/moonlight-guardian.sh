@@ -26,6 +26,37 @@ fi
 
 # Healthy = active unit + port open (process alive, possibly busy synthesizing)
 if systemctl --user is-active --quiet "$UNIT" && ss -ltn | grep -qE ":${PORT} " ; then
+  # ZOMBIE-VOICE CHECK (2026-08-31): /health answers 200 even when the
+  # voices are broken (meta-tensor state) — every /say then 500s and the
+  # voice loop silently falls back to Pocket forever. If the port is up but
+  # voices_loaded is empty on the gptsovits engine, restart it.
+  if [ "$ENGINE" != "omnivoice" ]; then
+    # 2026-08-31 (evening): parse JSON properly instead of grep-with-regex.
+    # The old pattern '"voices_loaded":\[[^]]*' assumed NO space after the colon,
+    # but json.dumps emits ': ' — so it matched zero bytes on every healthy probe
+    # and restarted a healthy engine every ~6 min for 3 hours (26 restarts).
+    # Any non-empty voices_loaded list = healthy (names may change; count instead).
+    VL=$(curl -s --max-time 4 "http://127.0.0.1:${PORT}/health" 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d.get("voices_loaded",[])) or "")' 2>/dev/null || true)
+    # If curl failed (engine busy synthesizing), VL=0 too — only treat as
+    # zombie when the unit has been up >90s (past model-load) AND three
+    # consecutive guardian ticks see zero voices. Track via a stamp file.
+    STAMP="$HOME/.hermes/moonlight-tts/.guardian_zombie_streak"
+    if [ "${VL:-0}" = "0" ]; then
+      UP=$(systemctl --user show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null)
+      AGE=$(($(date +%s) - $(date -d "$UP" +%s 2>/dev/null || date +%s)))
+      if [ "$AGE" -gt 90 ]; then
+        N=$(cat "$STAMP" 2>/dev/null || echo 0); N=$((N+1)); echo "$N" > "$STAMP"
+        if [ "$N" -ge 3 ]; then
+          echo "0" > "$STAMP"
+          echo "$(date '+%F %T') zombie voices (health 200, 0 loaded, 3 ticks) — restarting $UNIT" >> "$LOG"
+          systemctl --user restart "$UNIT"
+          exit 0
+        fi
+      fi
+    else
+      echo "0" > "$STAMP" 2>/dev/null
+    fi
+  fi
   exit 0
 fi
 
