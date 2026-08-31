@@ -127,6 +127,9 @@ Three personas, one registry (`~/.hermes/moonlight-tts/voices.yaml` + `engines/v
 Each persona carries its own LLM system prompt, emotion vocabulary, and fast-reply banks.
 Wake models exist for Moonlight + Zero Two (`moonlight_v2`, `zero_two_v1`); a Mi wakeword model is future work.
 If the GPU engine dies, the voice loop transparently falls back to Pocket TTS on CPU — same personas, zero code changes.
+**Worker delegation:** personas can hand individual lines to their staff — a reply line
+starting with `[voice: javert]` is spoken in that worker's Pocket voice (max 2/reply).
+Direct voice command: *"have cosette say good night"*. All 26 workers + roles: see `/voices` on :9880 or `voices.yaml`.
 
 ---
 

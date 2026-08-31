@@ -22,7 +22,8 @@ class VisualState:
 
     __slots__ = ("mode", "stage", "energy", "speaking", "listening",
                  "thinking", "rms", "wake_score", "vram_pct", "gpu_util",
-                 "ram_pct", "swap_pct", "health", "persona", "active", "tool", "mood", "ts")
+                 "ram_pct", "swap_pct", "health", "persona", "active", "tool", "mood",
+                 "worker", "ts")
 
     def __init__(self):
         self.mode = "both"
@@ -39,6 +40,8 @@ class VisualState:
         self.swap_pct = 0.0
         self.health = "NOMINAL"
         self.persona = "moonlight"
+        # worker voice currently delegated a line (Pocket TTS staff), None if persona speaking
+        self.worker = None
         # subsystem activity flags for the WORLD scene / HUD
         self.active = {"MIC": False, "ASR": False, "LLM": False,
                        "TTS": False, "GPU": False, "NET": False}
@@ -72,6 +75,9 @@ class BusAdapter:
             scores = stats.get("wake", {}).get("last_scores", {})
             s.wake_score = max(scores.values()) if scores else 0.0
             s.persona = stats.get("last_wake_persona") or "moonlight"
+            # worker delegation: if a Pocket worker voice is currently speaking
+            # (voice loop publishes it in stats), surface it for the HUD
+            s.worker = stats.get("worker_speaking") or None
             # stage reduction
             if s.speaking:
                 s.stage = "SPEAKING"

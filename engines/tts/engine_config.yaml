@@ -36,3 +36,9 @@ fallback:
 # moonlight staff: cosette fantine jean javert juergen mary jane george vera anna estelle bill_boerst stuart_bell paul
 # zero_two staff: marius giovanni alba eponine azelma caro_davy rafael eve peter_yearsley michael charles
 # mi: lola (her fallback voice)
+
+# Worker delegation (2026-08-31):
+#   LLM protocol: a reply line starting with "[voice: <worker>]" is delegated to that
+#   worker's Pocket voice via the :9881 adapter (CPU, no VRAM). Max 2 per reply (cap).
+#   Direct command: "have <worker> say <text>" → intent router → :9881, no LLM round-trip.
+#   /voices on :9880 lists all 26 workers with supervisors + roles.

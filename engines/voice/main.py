@@ -653,8 +653,8 @@ class VoicePipeline:
                             result["response"] = ack
                             result["fallback_ack"] = True
                     log_event("VoiceLoopComplete", {
-                        "transcript": result.get("transcript", "")[:80],
-                        "response": result.get("response", "")[:80],
+                        "transcript": result.get("transcript", "")[:300],
+                        "response": result.get("response", "")[:600],
                         "latency": result.get("total_latency", 0),
                         "stage_ms": result.get("stage_ms", {}),
                     })
@@ -851,6 +851,12 @@ class VoicePipeline:
         logger.info("=== Pipeline stopped ===")
 
     def stats(self) -> dict:
+        # Worker delegation: which Pocket worker voice is speaking right now
+        # (set by voice_loop when a [voice: worker] line is being synthesized).
+        try:
+            from voice_loop import WORKER_SPEAKING
+        except ImportError:
+            WORKER_SPEAKING = None
         return {
             "capture": self.capture.stats(),
             "aec": self.aec.stats(),
@@ -863,6 +869,7 @@ class VoicePipeline:
             "barge_in": self.barge_in.stats(),
             "post_wake": self.post_wake,
             "last_wake_persona": self.last_wake_persona,
+            "worker_speaking": WORKER_SPEAKING,
         }
 
 

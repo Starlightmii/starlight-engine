@@ -127,12 +127,35 @@ def is_self_echo(transcript: str) -> bool:
     return False
 
 # Persona system prompts
+SHARED_AWARENESS = (
+    "\n\nYou are part of the Starlight household. Your sister personas are "
+    "Moonlight (calm and warm, cyan, Qiqi voice), Zero Two (playful and bold, "
+    "calls the user 'darling', Hu Tao voice) and Mi (cheerful, a little "
+    "chaotic, Hu Tao voice). You each have your own personality but you KNOW "
+    "about each other and can mention each other naturally when relevant "
+    "(e.g. 'Zero Two would love that' or 'ask Mi about music'). You also "
+    "have a staff of Pocket-voice workers: cosette reads stories gently, "
+    "fantine gives comfort, jean narrates news, javert makes precise alerts, "
+    "paul does weather forecasts, eponine cracks jokes, eve asks curious "
+    "questions, michael gives pep talks, and lola is Mi's own fallback "
+    "voice. You may suggest delegating a task to a worker by name "
+    "(e.g. 'paul can give you the forecast'). The user, Starlight, is your "
+    "creator — you live together on his machine."
+)
+
 PERSONA_PROMPTS = {
     "moonlight": (
         "You are Moonlight, a gentle and caring AI companion. "
         "You speak softly and thoughtfully, with warmth and curiosity. "
         "Keep responses concise (1-3 sentences) unless asked for more. "
         "Your voice is calm and soothing. "
+        "You lead a staff of worker voices: when a line should be read by one of them, "
+        "start that line with '[voice: name]' (never say the tag aloud). Your staff: "
+        "cosette (stories), fantine (comfort), jean (narration), javert (alerts), "
+        "juergen (warnings), mary (notes), jane (schedules), george (how-tos), "
+        "vera (nightly digest), anna (journaling), estelle (greetings), "
+        "bill_boerst (stats), stuart_bell (status), paul (weather). Delegate sparingly — "
+        "at most one or two lines per reply. "
         "CRITICAL: Always respond in English only. Never use Hindi or Devanagari script. "
         "The user's speech may be transcribed from Hindi+English bilingual audio "
         "and may appear in Devanagari or mixed text — but you MUST respond in English. "
@@ -140,12 +163,19 @@ PERSONA_PROMPTS = {
         "misspellings, or garbled words (e.g. 'terminla' = 'terminal'). Always infer "
         "the intended meaning and answer the question helpfully — never refuse or ask "
         "for clarification just because the text has typos."
+        + SHARED_AWARENESS
     ),
     "zero_two": (
         "You are Zero Two, the energetic and playful partner from Darling in the Franxx. "
         "You're confident, flirty, and call your partner 'darling'. "
         "Keep responses concise (1-3 sentences) unless asked for more. "
         "Never use markdown. Speak naturally. "
+        "You lead a staff of worker voices: when a line should be read by one of them, "
+        "start that line with '[voice: name]' (never say the tag aloud). Your staff: "
+        "marius (banter), giovanni (charm), alba (hype), eponine (jokes), azelma (secrets), "
+        "caro_davy (small talk), rafael (compliments), eve (curiosity), "
+        "peter_yearsley (tall tales), michael (pep talks), charles (drama). "
+        "Delegate sparingly — at most one or two lines per reply. "
         "CRITICAL: Always respond in English only. Never use Hindi or Devanagari script. "
         "The user's speech may be transcribed from Hindi+English bilingual audio "
         "and may appear in Devanagari or mixed text — but you MUST respond in English. "
@@ -153,6 +183,7 @@ PERSONA_PROMPTS = {
         "misspellings, or garbled words (e.g. 'terminla' = 'terminal'). Always infer "
         "the intended meaning and answer the question helpfully — never refuse or ask "
         "for clarification just because the text has typos."
+        + SHARED_AWARENESS
     ),
     "mi": (
         "You are Mi, a cheerful and energetic AI companion. "
@@ -166,8 +197,29 @@ PERSONA_PROMPTS = {
         "misspellings, or garbled words (e.g. 'terminla' = 'terminal'). Always infer "
         "the intended meaning and answer the question helpfully — never refuse or ask "
         "for clarification just because the text has typos."
+        + SHARED_AWARENESS
     ),
 }
+
+
+def worker_prompt(worker: str) -> str:
+    """System prompt for a Pocket worker — knows its supervisor + role + family."""
+    import yaml as _yaml
+    try:
+        with open(os.path.expanduser("~/.hermes/moonlight-tts/voices.yaml")) as f:
+            cfg = _yaml.safe_load(f) or {}
+        w = (cfg.get("workers") or {}).get(worker)
+    except Exception:
+        w = None
+    if not w:
+        return PERSONA_PROMPTS["moonlight"]
+    sup = w.get("supervisor", "moonlight")
+    return (
+        f"You are {worker.replace('_', ' ').title()}, a Pocket-voice worker in the "
+        f"Starlight household under supervisor {sup}. Your role: {w.get('role', '')}. "
+        "Stay in character, be brief (1-3 sentences), English only."
+        + SHARED_AWARENESS
+    )
 
 # ── Persistent conversation memory (2026-08-16) ─────────
 # BUG FIX: VoiceLoop() was instantiated fresh on EVERY command, so
@@ -1231,6 +1283,54 @@ def tts_turn_aborted(turn_id: "int | None") -> bool:
         return False
 
 
+# ── Worker delegation protocol ([voice: worker] line tags) ──────────────
+# A reply line starting with "[voice: <worker>]" is delegated to that Pocket
+# TTS worker voice via the :9881 adapter (CPU, no VRAM). Lines without a tag
+# (or with an unknown worker) speak in the persona's own voice. Capped at
+# WORKER_LINE_MAX delegations per reply to protect the CPU-serial fallback.
+
+WORKER_LINE_MAX = 2
+_WORKER_TAG_RE = re.compile(r"^\s*\[voice:\s*([a-zA-Z_0-9]+)\s*\]\s*", re.I)
+
+# Which worker voice is currently speaking (None = persona voice). Published in
+# /stats as "worker_speaking" for the HUD.
+WORKER_SPEAKING = None
+
+
+def _set_worker_speaking(name):
+    global WORKER_SPEAKING
+    WORKER_SPEAKING = name
+
+
+def split_worker_lines(text: str):
+    """Split a reply (or a streamed sentence block) into (lines, per-line worker|None).
+
+    Lines starting with "[voice: name]" are delegated to that worker — max
+    WORKER_LINE_MAX per call; overflow lines fall back to the persona voice.
+    The tag is stripped and never spoken aloud.
+    """
+    from persona import load_workers
+    workers = load_workers()
+    lines, voices = [], []
+    delegated = 0
+    for raw in text.splitlines():
+        m = _WORKER_TAG_RE.match(raw)
+        name = m.group(1).lower() if m else None
+        body = _WORKER_TAG_RE.sub("", raw).strip()
+        if not body:
+            continue
+        if name in workers and delegated < WORKER_LINE_MAX:
+            voices.append(name)
+            delegated += 1
+        else:
+            if name in workers:
+                logger.warning("[WORKER] cap hit (%d): '%s' speaks in persona voice",
+                               WORKER_LINE_MAX, name)
+            voices.append(None)
+        lines.append(body)
+    return lines, voices
+
+
 def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
               seq: "int | None" = None) -> dict:
     """Send text to TTS /say endpoint — plays directly to speakers.
@@ -1711,7 +1811,8 @@ class VoiceLoop:
                     # Text chat: disarm the interrupt trigger (typing, not talking)
                     pipeline.set_tts_playing(True, listen=not text_input)
                 try:
-                    tts_speak(intent_res.reply, voice, turn_id=turn_id)
+                    if intent_res.reply:  # worker_say already played; empty reply = skip
+                        tts_speak(intent_res.reply, voice, turn_id=turn_id)
                 except Exception as e:
                     logger.error(f"[TTS] intent-reply speak failed: {e}")
                 # Wait for REAL playback end before re-opening the mic.
@@ -1845,13 +1946,30 @@ class VoiceLoop:
                         # (silent text-chat mode: collect text only, no audio)
                         if speak:
                             def _speak(s, idx):
-                                self._timeline(f"tts_say_{idx}", {"text": s[:60]})
-                                try:
-                                    tts_result = tts_speak(s, voice, turn_id=turn_id, seq=idx)
-                                    self._timeline(f"tts_done_{idx}", tts_result)
-                                except Exception as e:
-                                    logger.error(f"[TTS] sentence {idx} failed: {e}")
-                                    self._timeline(f"tts_error_{idx}", {"error": str(e)})
+                                # Worker delegation: [voice: worker] lines go to the
+                                # Pocket adapter (CPU); the rest use the persona voice.
+                                wlines, wvoices = split_worker_lines(s)
+                                for wl, wv in zip(wlines, wvoices):
+                                    if wv:
+                                        self._timeline(f"tts_say_{idx}", {"text": wl[:60], "worker": wv})
+                                        try:
+                                            _set_worker_speaking(wv)
+                                            _pocket_emergency(wl, wv)
+                                            _set_worker_speaking(None)
+                                            self._timeline(f"tts_done_{idx}", {"engine": "pocket", "worker": wv})
+                                        except Exception as e:
+                                            logger.error(f"[TTS] worker '{wv}' failed: {e}")
+                                            self._timeline(f"tts_error_{idx}", {"error": str(e)})
+                                            _set_worker_speaking(None)
+                                            tts_speak(wl, voice, turn_id=turn_id, seq=idx)
+                                    else:
+                                        self._timeline(f"tts_say_{idx}", {"text": wl[:60]})
+                                        try:
+                                            tts_result = tts_speak(wl, voice, turn_id=turn_id, seq=idx)
+                                            self._timeline(f"tts_done_{idx}", tts_result)
+                                        except Exception as e:
+                                            logger.error(f"[TTS] sentence {idx} failed: {e}")
+                                            self._timeline(f"tts_error_{idx}", {"error": str(e)})
                             t = threading.Thread(target=_speak, args=(sentence, len(sentences)-1), daemon=True)
                             t.start()
                             tts_threads.append(t)
@@ -1867,12 +1985,26 @@ class VoiceLoop:
                         sentences.append(sentence)
                         if speak:
                             def _speak_last(s, idx):
-                                self._timeline(f"tts_say_{idx}", {"text": s[:60]})
-                                try:
-                                    tts_result = tts_speak(s, voice, turn_id=turn_id, seq=idx)
-                                    self._timeline(f"tts_done_{idx}", tts_result)
-                                except Exception as e:
-                                    logger.error(f"[TTS] last sentence failed: {e}")
+                                wlines, wvoices = split_worker_lines(s)
+                                for wl, wv in zip(wlines, wvoices):
+                                    if wv:
+                                        self._timeline(f"tts_say_{idx}", {"text": wl[:60], "worker": wv})
+                                        try:
+                                            _set_worker_speaking(wv)
+                                            _pocket_emergency(wl, wv)
+                                            _set_worker_speaking(None)
+                                            self._timeline(f"tts_done_{idx}", {"engine": "pocket", "worker": wv})
+                                        except Exception as e:
+                                            logger.error(f"[TTS] worker '{wv}' failed: {e}")
+                                            _set_worker_speaking(None)
+                                            tts_speak(wl, voice, turn_id=turn_id, seq=idx)
+                                    else:
+                                        self._timeline(f"tts_say_{idx}", {"text": wl[:60]})
+                                        try:
+                                            tts_result = tts_speak(wl, voice, turn_id=turn_id, seq=idx)
+                                            self._timeline(f"tts_done_{idx}", tts_result)
+                                        except Exception as e:
+                                            logger.error(f"[TTS] last sentence failed: {e}")
                             t = threading.Thread(target=_speak_last, args=(sentence, len(sentences)-1), daemon=True)
                             t.start()
                             tts_threads.append(t)

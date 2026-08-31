@@ -309,6 +309,39 @@ def _intent_mood(text: str, persona: str) -> "IntentResult | None":
     return IntentResult("local", mood_ack(persona, mood), intent="mood")
 
 
+def _intent_worker_say(text: str, persona: str) -> "IntentResult | None":
+    """Direct worker dispatch: 'have/tell/let/make <worker> say/read/announce <text>'.
+
+    Synthesizes the text in the worker's Pocket voice via the :9881 persona
+    adapter (CPU), plays it locally, and returns a short persona-voice ack.
+    Falls through (None) for unknown worker names.
+    """
+    m = re.match(r"^\s*(?:have|tell|let|make)\s+([a-zA-Z_0-9]+)\s+(?:say|read|announce|speak)\s+(.+)$",
+                 text, re.I)
+    if not m:
+        return None
+    name = m.group(1).lower()
+    from persona import load_workers
+    if name not in load_workers():
+        return None
+    spoken = m.group(2).strip().strip('"')
+    try:
+        import json as _json
+        import urllib.request as _url
+        req = _url.Request("http://127.0.0.1:9881/synthesize",
+                           data=_json.dumps({"voice": name, "text": spoken}).encode(),
+                           headers={"Content-Type": "application/json"})
+        d = _json.loads(_url.urlopen(req, timeout=120).read())
+        wav = bytes.fromhex(d["wav_hex"])
+        import subprocess as _sp
+        p = _sp.Popen(["aplay", "-q", "-"], stdin=_sp.PIPE)
+        p.communicate(input=wav, timeout=120)
+    except Exception as e:
+        logger.warning(f"[INTENT] worker_say '{name}' failed: {e}")
+        return IntentResult("local", reply=f"That voice is unavailable right now.", intent="worker_say")
+    return IntentResult("local", reply="", intent="worker_say", detail=name)
+
+
 def route_intent(transcript: str, persona: str) -> "IntentResult | None":
     """Route a transcript to a local action, an agent, or None (→ LLM).
 
@@ -326,7 +359,7 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
     if not text:
         return None
 
-    for handler in (_intent_mood, _intent_playback, _intent_open, _intent_volume, _intent_time,
+    for handler in (_intent_worker_say, _intent_mood, _intent_playback, _intent_open, _intent_volume, _intent_time,
                     _intent_agents_status, _intent_tools):
         try:
             res = handler(text, persona)
