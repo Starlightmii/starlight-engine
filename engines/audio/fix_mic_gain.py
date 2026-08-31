@@ -164,32 +164,41 @@ def enable_alsa_capture_switch():
 def main():
     log.info(f"Setting mic capture gain to {TARGET_PCT}%...")
 
-    # Step 0: ALWAYS enable the ALSA hardware capture switch first
+    # Step 1: enable the ALSA hardware capture switch (must be ON regardless;
+    # without it the ALC257 stream is all-zeros — 2026-08-16 root cause).
     try:
         ok, msg = enable_alsa_capture_switch()
         log.info(f"ALSA capture switch: {msg}")
     except Exception as e:
         log.warning(f"ALSA capture switch step raised: {e}")
 
-    # Try each backend in order of preference
+    # Step 2: PipeWire/Pulse bookkeeping (default source, PW volume levels).
+    # NOTE (2026-09-01): wpctl/pactl percentages map onto the SAME ALSA control
+    # and can push it to 63/63 (full-scale clipping) — they must run BEFORE the
+    # authoritative ALSA step, never after.
     for fn, name in [(set_via_wpctl, "wpctl (PipeWire)"),
-                     (set_via_pactl, "pactl (PulseAudio)"),
-                     (set_via_amixer, "amixer (ALSA)")]:
+                     (set_via_pactl, "pactl (PulseAudio)")]:
         try:
             ok, msg = fn()
             if ok:
                 log.info(f"{name}: {msg}")
-                print(f"✓ mic gain set via {name}: {msg}")
-                sys.exit(0)
             else:
                 log.debug(f"{name}: {msg}")
         except Exception as e:
             log.debug(f"{name} raised: {e}")
 
-    # All backends failed — log a warning but don't fail (mic might be USB/Headset with no Linux controls)
-    log.warning("No audio backend could set capture gain — likely a non-Linux mic (USB/headset)")
-    print(f"⚠ no audio backend available; skipping gain set (target was {TARGET_PCT}%)")
-    # Exit 0 — this is best-effort
+    # Step 3: ALSA is the FINAL writer — authoritative gain the loop sees.
+    # 56% of 63 = 35: clean dynamic range (rms ~0.013 ambient, 0% clipping).
+    run("amixer -c 0 sset 'Capture' cap", timeout=5)
+    run(f"amixer -c 0 sset 'Capture' {TARGET_PCT}%", timeout=5)
+    run("amixer -c 0 sset 'Internal Mic Boost' 0", timeout=5)
+    rc_v, out_v, _ = run("amixer -c 0 sget 'Capture'", timeout=5)
+    if "[on]" in out_v and "56%" in out_v:
+        print(f"✓ mic gain set (ALSA final): Capture on @ {TARGET_PCT}%")
+        sys.exit(0)
+
+    log.warning(f"ALSA final verification failed: {out_v[:120]}")
+    print(f"⚠ mic gain verification failed (target {TARGET_PCT}%)")
     sys.exit(0)
 
 
