@@ -75,7 +75,7 @@ CONFIG = {
         # zero_two scores dropped below 0.3 and it stopped triggering. Measured
         # false-positive ceiling on ALL negatives (moonlight speech, general
         # speech, zero_two negs) = 0.023 → 0.15 keeps a 6x safety margin.
-        "threshold": {"moonlight": 0.22, "zero_two": 0.10},
+        "threshold": {"moonlight": 0.22, "zero_two": 0.08},
         "consecutive_frames": 1,  # single hit enough (ONNX discrimination is strong)
         "cooldown": 3.0,  # 3s cooldown between triggers
         "models_dir": os.path.expanduser("~/.hermes/moonlight-voice/data/wakeword_models"),

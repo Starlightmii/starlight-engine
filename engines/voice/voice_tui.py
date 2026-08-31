@@ -715,9 +715,10 @@ def palette_items():
         ("VOICE", "Backchannels", "on" if (cfg.get("backchannel") or {}).get("enabled", True) else "off", "toggle", "backchannel"),
         ("VOICE", "AEC", "on" if (cfg.get("aec") or {}).get("enabled", True) else "off", "toggle", "aec"),
         ("PIPELINE", "LLM mode", cur_mode, "cycle", "llm_mode"),
-        ("PIPELINE", "GPU models", "loaded" if is_active("parakeet-asr") else "off", "toggle", "gpu"),
-        ("PIPELINE", "Pocket TTS fallback", "on" if is_active("pocket-tts") else "off", "toggle", "pocket"),
-        ("PIPELINE", "TTS engine", "GPT-SoVITS" if is_active("moonlight-tts") else "down", "toggle", "tts_restart"),
+        ("PIPELINE", "ASR model (Parakeet)", "on" if is_active("parakeet-asr") else "off", "toggle", "asr_model"),
+        ("PIPELINE", "TTS voices (GPU)", "on" if is_active("moonlight-tts") else "off", "toggle", "tts_restart"),
+        ("PIPELINE", "Local LLM (Qwen)", "on" if is_active("starlight-llm") else "off", "toggle", "llm_model"),
+        ("PIPELINE", "Pocket workers (CPU)", "on" if is_active("pocket-tts") else "off", "toggle", "pocket"),
         ("PIPELINE", "Mic input", mic_lbl, "cycle", "mic"),
         ("TEST", "Fire wake · moonlight", "→", "action", "test_moon"),
         ("TEST", "Fire wake · zero_two", "→", "action", "test_zt"),
@@ -803,6 +804,16 @@ def do_palette_action(kind):
             with open("/tmp/starlight_voice_mode", "w") as f:
                 f.write(nxt)
             _ack(f"llm mode → {nxt} ✓")
+        elif key == "asr_model":
+            on = val != "on"
+            subprocess.run(["systemctl", "--user", "start" if on else "stop", "parakeet-asr"],
+                           capture_output=True)
+            _ack(f"asr model {'loading (~2min)' if on else 'off — VRAM freed'} ✓")
+        elif key == "llm_model":
+            on = val != "on"
+            subprocess.run(["systemctl", "--user", "start" if on else "stop", "starlight-llm"],
+                           capture_output=True)
+            _ack(f"local llm {'on (~780MB)' if on else 'off'} ✓")
         elif key == "gpu":
             on = val != "loaded"
             for svc in ("parakeet-asr", "moonlight-tts"):
@@ -813,7 +824,17 @@ def do_palette_action(kind):
             on = val != "on"
             subprocess.run(["systemctl", "--user", "start" if on else "stop",
                             "pocket-tts", "pocket-persona-adapter"], capture_output=True)
-            _ack(f"pocket fallback {'on' if on else 'off'} ✓")
+            _ack(f"pocket workers {'on' if on else 'off'} ✓")
+        elif key == "tts_restart":
+            on = val != "on"
+            if on:
+                subprocess.run(["systemctl", "--user", "restart", "moonlight-tts"],
+                               capture_output=True)
+                _ack("tts voices restarting (~60s) ✓")
+            else:
+                subprocess.run(["systemctl", "--user", "stop", "moonlight-tts"],
+                               capture_output=True)
+                _ack("tts voices off — ~3GB VRAM freed ✓")
         elif key == "mic":
             dev = "analog" if val == "default" else "default"
             _post("http://127.0.0.1:8760/mic", {"device": dev})
@@ -1217,49 +1238,146 @@ def make_workers():
 
 
 # ── Login + intro renderers ───────────────────────────────────
+# ── Starfield + comet state (login + intro backdrop) ─────────────────────
+import random as _random
+
+STARS = []          # (x, y, brightness) — x advances right, wraps
+for _ in range(60):
+    STARS.append([_random.uniform(0, 1), _random.uniform(0, 1), _random.uniform(0.3, 1.0)])
+COMET = {"x": -0.15, "y": 0.12, "active": False, "next": 3.0}
+
+
+def _starfield_lines(width, height, t):
+    """Animated backdrop: twinkling stars + occasional shooting star with tail.
+    Returns a list of pre-rendered Text rows."""
+    rows = []
+    for ry in range(height):
+        line = [" "] * width
+        for sx, sy, sb in STARS:
+            if abs(sy * height - ry) > 0.6:
+                continue
+            col = int(sx * width) % width
+            tw = 0.55 + 0.45 * abs(_random.random())
+            if (t * (0.4 + sb * 0.6)) % 2 < 1.4:
+                line[col] = "·" if sb < 0.55 else ("✦" if sb > 0.85 else "•")
+        rows.append(line)
+    # shooting star: sweeps left→right every ~8s with a bright tail
+    phase = (t % 8.0)
+    if phase < 1.8:
+        prog = phase / 1.8
+        cx = int(prog * (width + 14)) - 12
+        cy = int(0.12 * height + prog * height * 0.35)
+        for tail in range(7):
+            tx = cx - tail * 3
+            if 0 <= tx < width and 0 <= cy < height:
+                ch = "✹" if tail == 0 else ("★" if tail < 3 else ("·" if tail < 5 else " "))
+                if ch != " ":
+                    rows[cy][tx] = ch
+    # moon: a bright disc drifting slowly near the top-right
+    mx = int(width * 0.78)
+    my = int(height * 0.28)
+    if my < height and mx + 2 < width:
+        rows[my][mx] = "☾"
+    return rows
+
+
+def _row_to_text(line, width, t):
+    out = Text()
+    for ch in line:
+        if ch in "·":
+            out.append(ch, style=f"dim {C_MOONLIGHT}")
+        elif ch == "•":
+            out.append(ch, style=C_MOONLIGHT)
+        elif ch == "✦":
+            out.append(ch, style=f"bold {C_ACCENT}")
+        elif ch == "✹":
+            out.append(ch, style=f"bold {C_ACCENT}")
+        elif ch == "★":
+            out.append(ch, style=C_MOONLIGHT)
+        elif ch == "☾":
+            out.append(ch, style=f"bold {C_MOONLIGHT}")
+        else:
+            out.append(" ", style="")
+    return out
+
+
 def make_login():
-    """The access gate — pulsing emblem, masked password."""
+    """The access gate — starfield backdrop, shooting-star comet, moon, pulsing emblem."""
+    try:
+        w = console.size.width
+        h = max(console.size.height - 6, 20)
+    except Exception:
+        w, h = 100, 24
+    t = time.time()
     content = Text()
-    # Idle pulse: moon alternates phase every 0.8s
-    phase = "🌙" if int(time.time() * 1.25) % 2 == 0 else "🌒"
-    content.append("\n\n\n\n", style="")
-    content.append(f"  {phase}  ", style=f"bold {C_MOONLIGHT}")
-    content.append("STARLIGHT ENGINE\n\n", style=f"bold {C_MOONLIGHT}")
-    content.append("     password ", style=C_DIM)
-    content.append("●" * len(LOGIN["buf"]), style=C_ACCENT)
-    content.append("▌\n\n", style=C_DIM)
-    if LOGIN["tries"]:
-        content.append(f"      ⚠ access denied ×{LOGIN['tries']}\n\n", style=C_FAILED)
-    content.append("      [ password + Enter ]\n", style=C_DIM)
-    return Panel(Align.center(content, vertical="middle"),
-                 title="[bold]ACCESS[/]", border_style=C_MOONLIGHT, box=box.DOUBLE)
+    rows = _starfield_lines(max(w - 4, 40), h, t)
+    # overlay the login text into the middle rows (replace rows)
+    mid = h // 2
+    phase = "🌙" if int(t * 1.25) % 2 == 0 else "🌒"
+    title_row = Text(f"  {phase}  STARLIGHT ENGINE", style=f"bold {C_MOONLIGHT}")
+    pass_row = Text()
+    pass_row.append("     password ", style=C_DIM)
+    pass_row.append("●" * len(LOGIN["buf"]), style=C_ACCENT)
+    pass_row.append("▌", style=C_DIM)
+    # render rows list, then patch middle
+    out_rows = [_row_to_text(l, max(w - 4, 40), t) for l in rows[:h]]
+    if mid - 2 < h:
+        out_rows[mid - 2] = title_row
+    if mid - 1 < h:
+        out_rows[mid - 1] = Text("")
+    if mid < h:
+        out_rows[mid] = pass_row
+    if mid + 1 < h:
+        warn = Text("")
+        if LOGIN["tries"]:
+            warn.append(f"      ⚠ access denied ×{LOGIN['tries']}", style=C_FAILED)
+        out_rows[mid + 1] = warn
+    if mid + 2 < h:
+        out_rows[mid + 2] = Text("      [ password + Enter ]", style=C_DIM)
+    for r in out_rows:
+        content.append_text(r)
+        content.append("\n")
+    return Panel(content, title="[bold]ACCESS[/]", border_style=C_MOONLIGHT, box=box.DOUBLE)
 
 
 def make_intro():
-    """Staggered boot sequence — one line every 0.35s, then flips to dash."""
+    """Ultron-style boot: starfield + moon + universe lines staggering in."""
+    try:
+        w = console.size.width
+        h = max(console.size.height - 6, 20)
+    except Exception:
+        w, h = 100, 24
     t = time.time() - LOGIN.get("intro_t0", time.time())
     shown = int(t / 0.35)
-    content = Text()
+    rows = _starfield_lines(max(w - 4, 40), h, time.time())
+    out_rows = [_row_to_text(l, max(w - 4, 40), time.time()) for l in rows[:h]]
+    # center the boot lines over the starfield
+    start = max(h // 2 - len(INTRO_LINES) // 2, 1)
     for i, (line, kind) in enumerate(INTRO_LINES):
         if i > shown:
             break
+        r = start + i
+        if r >= h:
+            break
         if not line:
-            content.append("\n")
             continue
         if kind == "frame":
-            content.append(f"{line}\n", style=C_DIM)
+            out_rows[r] = Text(line, style=C_DIM)
         elif kind == "title":
-            content.append(f"{line}\n", style=f"bold {C_MOONLIGHT}")
+            out_rows[r] = Text(line, style=f"bold {C_MOONLIGHT}")
         elif kind == "ok":
-            content.append(f"{line}\n", style=f"bold {C_HEALTHY}")
+            out_rows[r] = Text(line, style=f"bold {C_HEALTHY}")
         elif kind == "accent":
-            content.append(f"{line}\n", style=f"bold {C_ACCENT}")
+            out_rows[r] = Text(line, style=f"bold {C_ACCENT}")
         else:
-            content.append(f"{line}\n", style=C_DIM)
-    if shown >= len(INTRO_LINES) and t > len(INTRO_LINES) * 0.35 + 1.0:
+            out_rows[r] = Text(line, style=C_DIM)
+    if shown >= len(INTRO_LINES) and t > len(INTRO_LINES) * 0.35 + 1.2:
         LOGIN["phase"] = "dash"
-    return Panel(Align.center(content, vertical="middle"),
-                 title="[bold]BOOT[/]", border_style=C_MOONLIGHT, box=box.ROUNDED)
+    content = Text()
+    for r in out_rows:
+        content.append_text(r)
+        content.append("\n")
+    return Panel(content, title="[bold]BOOT[/]", border_style=C_MOONLIGHT, box=box.ROUNDED)
 
 
 def make_footer():

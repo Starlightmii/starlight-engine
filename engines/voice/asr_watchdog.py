@@ -28,7 +28,7 @@ ASR_HEALTH_URL = "http://127.0.0.1:8766/health"
 ASR_SERVICE = "parakeet-asr.service"
 
 
-def asr_is_healthy(timeout: float = 2.0) -> bool:
+def asr_is_healthy(timeout: float = 5.0) -> bool:
     """True if the ASR admin health endpoint answers with status ok."""
     try:
         r = requests.get(ASR_HEALTH_URL, timeout=timeout)
@@ -136,7 +136,7 @@ class ASRServiceWatchdog:
     """
 
     def __init__(self, interval: float = 10.0, max_misses: int = 3,
-                 on_event=None, grace_after_restart: float = 150.0):
+                 on_event=None, grace_after_restart: float = 240.0):
         self.interval = interval
         self.max_misses = max_misses
         self.grace_after_restart = grace_after_restart

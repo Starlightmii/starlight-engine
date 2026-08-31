@@ -131,6 +131,12 @@ def try_heal_service(name: str) -> bool:
     state = service_state(name)
     if state == "active":
         return False
+    # Never restart a unit mid-LOAD ('activating'): parakeet's model load
+    # takes 2-3 minutes and an eager restart here kills it before it ever
+    # gets green (the 2026-08-31 crash-loop root cause #2).
+    if state in ("activating", "reloading"):
+        logger.info(f"[SYSMON] service {name} is '{state}' (mid-load) — leaving it alone")
+        return False
     logger.warning(f"[SYSMON] service {name} is '{state}' — auto-restarting")
     _run(f"systemctl --user restart {name}", timeout=15)
     time.sleep(2)
