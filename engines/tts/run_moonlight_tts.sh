@@ -11,6 +11,7 @@
 # A trap guarantees the LLM is resumed even if the server crashes on startup.
 
 LLM_UNIT="starlight-llm"
+ASR_UNIT="parakeet-asr"
 SERVER="/home/starlight/.hermes/moonlight-tts/moonlight_server.py"
 PY="/opt/starlight-venvs/moonlight-v2/bin/python"
 HEALTH_URL="http://127.0.0.1:9880/health"
@@ -38,6 +39,24 @@ resume_llm() {
 }
 # Always resume the LLM on exit (normal stop or crash).
 trap resume_llm EXIT
+
+# ASR pause (2026-08-31): parakeet holds ~1.3GB VRAM. Boot preloading BOTH GPU
+# voices (qiqi + zero_two) needs that headroom; zero_two's load OOMs otherwise.
+# Pause parakeet for the preload window, resume once /health reports a voice
+# loaded (or after 120s), and always resume on exit.
+asr_was_active=0
+if systemctl --user is-active --quiet "$ASR_UNIT" 2>/dev/null; then
+    asr_was_active=1
+    systemctl --user stop "$ASR_UNIT" 2>/dev/null || true
+    echo "[run_moonlight_tts] Paused $ASR_UNIT for voice-load window"
+fi
+resume_asr() {
+    if [ "$asr_was_active" = "1" ]; then
+        systemctl --user start "$ASR_UNIT" 2>/dev/null || true
+        echo "[run_moonlight_tts] Resumed $ASR_UNIT after voice-load window"
+    fi
+}
+trap 'resume_llm; resume_asr' EXIT
 
 # 1. Free VRAM for the voice-load peak.
 if [ "$llm_was_active" = "1" ]; then
@@ -72,8 +91,9 @@ for i in $(seq 1 60); do
     fi
 done
 
-# Resume the LLM now that the load peak has passed (trap also covers crashes).
+# Resume the LLM and ASR now that the load peak has passed (trap also covers crashes).
 resume_llm
+resume_asr
 trap - EXIT
 
 # 4. Keep the script alive with the server (systemd tracks this PID).
