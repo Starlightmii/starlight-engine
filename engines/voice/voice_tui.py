@@ -18,6 +18,7 @@ import os
 import sys
 import time
 import json
+import textwrap
 import subprocess
 import urllib.request
 import shutil
@@ -44,7 +45,7 @@ except ImportError:
     sys.exit(1)
 
 # ── Constants ────────────────────────────────────────────
-REFRESH_INTERVAL = 0.3  # 300ms refresh
+REFRESH_INTERVAL = 0.15  # 150ms base — keystrokes paint instantly via RENDER_NOW nudge
 MODE_FILE = "/tmp/starlight_voice_mode"
 WAKE_MODELS = ["moonlight", "zero_two"]
 
@@ -158,6 +159,22 @@ def make_header(mode):
     if who and who.get("is_starlight"):
         title.append("  │  ", style=C_DIM)
         title.append("🔒 Starlight", style=f"bold {C_HEALTHY}")
+    # Dynamic page indicator — bright = active page
+    title.append("  │  ", style=C_DIM)
+    for i, pg in enumerate(PAGES):
+        if i:
+            title.append(" ", style=C_DIM)
+        if i == UI_STATE["page"]:
+            title.append(f"[{pg}]", style=f"bold {C_ACCENT}")
+        else:
+            title.append(pg, style=C_DIM)
+    # Live stat: engine uptime
+    try:
+        m = curl_json("http://127.0.0.1:8771/health") or {}
+        up = m.get("uptime_s", 0)
+        title.append(f"  │  up {int(up//60)}m", style=C_DIM)
+    except Exception:
+        pass
     return Panel(Align.center(title), border_style=C_MOONLIGHT, box=box.DOUBLE)
 
 
@@ -367,11 +384,42 @@ CHAT = {
 # ── Ctrl+P palette state ──────────────────────────────────────
 UI_STATE = {
     "mode": "dash",        # 'dash' | 'palette'
+    "page": 0,             # Alt+1..3 panel page index
     "sel": 0,              # selected palette row
     "ack": "",             # last action feedback
     "ack_ts": 0.0,         # when the ack landed (auto-fade 3s)
 }
+PAGES = ["main", "system", "workers"]
 REFRESH_CYCLES = [100, 200, 300, 500, 800, 1000]
+
+# ── Login gate ────────────────────────────────────────────────
+LOGIN = {"ok": False, "buf": "", "tries": 0, "phase": "pass", "intro_t0": 0.0}
+LOGIN_PASSWORD = "starlight"
+INTRO_LINES = [
+    ("🌙 STARLIGHT ENGINE", "bold {c}"),
+    ("voice core online · parakeet listening", "dim"),
+    ("3 personas · 26 pocket workers · 2 TTS engines", "dim"),
+    ("GPT-SoVITS + Pocket fallback · Qwen3.5-0.8B local", "dim"),
+    ("", ""),
+    ("welcome back, Starlight.", "accent"),
+]
+
+# ── Render nudge — instant keystroke feedback ──────────────────
+RENDER_NOW = threading.Event()
+
+
+def wrap_text(text, width, max_lines, style):
+    """Word-wrap to panel width, cap lines, ellipsis if longer."""
+    lines = textwrap.wrap(str(text), width=width) or [""]
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = lines[-1][:width - 1] + "…"
+    out = Text()
+    for i, ln in enumerate(lines):
+        out.append(ln, style=style)
+        if i < len(lines) - 1:
+            out.append("\n")
+    return out
 
 
 def send_chat(text: str):
@@ -447,21 +495,52 @@ def _input_thread():
                 continue
             if not ch:
                 continue
+            # ── LOGIN GATE — everything below needs the password ──
+            if not LOGIN["ok"]:
+                if ch in ("\r", "\n"):
+                    if LOGIN["buf"].strip() == LOGIN_PASSWORD:
+                        LOGIN["ok"] = True
+                        LOGIN["phase"] = "intro"
+                        LOGIN["intro_t0"] = time.time()
+                    else:
+                        LOGIN["tries"] += 1
+                        LOGIN["buf"] = ""
+                    RENDER_NOW.set()
+                elif ch in ("\x7f", "\x08"):
+                    LOGIN["buf"] = LOGIN["buf"][:-1]
+                    RENDER_NOW.set()
+                elif ch == "\x03":
+                    raise KeyboardInterrupt
+                elif ch >= " " or ord(ch) > 127:
+                    LOGIN["buf"] += ch
+                    RENDER_NOW.set()
+                continue
             # Ctrl+P → toggle palette
             if ch == "\x10":
                 UI_STATE["mode"] = "palette" if UI_STATE["mode"] == "dash" else "dash"
                 UI_STATE["sel"] = 0
                 UI_STATE["ack"] = ""
                 CHAT["buffer"] = ""   # no half-typed text leaks into palette nav
+                RENDER_NOW.set()
                 continue
             # palette mode: keys go to the palette
             if UI_STATE["mode"] == "palette":
                 _palette_key(ch, fd)
+                RENDER_NOW.set()
                 continue
-            # dash mode: type-to-talk
+            # Alt+N → page switch (ESC followed by 1..3 within 30ms)
             if ch == "\x1b":
+                import select as _sel
+                r, _, _ = _sel.select([fd], [], [], 0.03)
+                if r:
+                    n = os.read(fd, 1).decode("utf-8", "ignore")
+                    if n in ("1", "2", "3"):
+                        UI_STATE["page"] = int(n) - 1
+                        RENDER_NOW.set()
+                        continue
                 _drain_escape(fd)
                 continue
+            # dash mode: type-to-talk
             if ch in ("\r", "\n"):
                 text = CHAT["buffer"].strip()
                 CHAT["buffer"] = ""
@@ -480,15 +559,19 @@ def _input_thread():
                         CHAT["buffer"] = text
                     else:
                         send_chat(text)
+                RENDER_NOW.set()
             elif ch == "\t":
                 CHAT["persona"] = "zero_two" if CHAT["persona"] == "moonlight" else "moonlight"
                 CHAT["status"] = f"persona → {CHAT['persona']}"
+                RENDER_NOW.set()
             elif ch in ("\x7f", "\x08"):
                 CHAT["buffer"] = CHAT["buffer"][:-1]
+                RENDER_NOW.set()
             elif ch == "\x03":
                 raise KeyboardInterrupt
             elif ch >= " " or ord(ch) > 127:
                 CHAT["buffer"] += ch
+                RENDER_NOW.set()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -754,21 +837,25 @@ def make_tts_panel():
     return Panel(content, title="[bold]TTS VOICES[/]", border_style=C_ZERO_TWO, box=box.ROUNDED)
 
 
-def make_her_mind():
-    """Live reasoning buffer — what she's thinking right now."""
+def make_her_mind(max_lines=2):
+    """Live reasoning buffer — what she's thinking right now (word-wrapped)."""
     d = curl_json("http://127.0.0.1:8760/thinking")
     content = Text()
+    txt = ""
+    style = C_DIM
     if d and d.get("active") and d.get("text"):
-        content.append(f"  {d['text'][:44]}", style=f"italic {C_ACCENT}")
+        txt, style = str(d["text"]), f"italic {C_ACCENT}"
     elif d and d.get("last_text"):
-        content.append(f"  {d['last_text'][:44]}", style=C_DIM)
+        txt = str(d["last_text"])
+    if txt:
+        content.append_text(wrap_text(txt, 44, max_lines, style))
     else:
         content.append("  (quiet)", style=C_DIM)
     return Panel(content, title="[bold]HER MIND[/]", border_style=C_ACCENT, box=box.ROUNDED)
 
 
 def make_last_turn():
-    """Last transcript + response from the voice loop."""
+    """Last transcript + response — FULL reply, word-wrapped to the panel."""
     data = curl_json("http://127.0.0.1:8760/last_result")
 
     content = Text()
@@ -777,8 +864,9 @@ def make_last_turn():
         response = str(data.get("response", ""))
         persona = data.get("persona", "")
         her_color = C_MOONLIGHT if persona == "moonlight" else C_ZERO_TWO
-        content.append(f"  you:  {transcript[:44]}\n", style=C_DIM)
-        content.append(f"  her:  {response[:44]}\n", style=her_color)
+        content.append_text(wrap_text("you: " + transcript, 44, 1, C_DIM))
+        content.append("\n")
+        content.append_text(wrap_text("her: " + response, 44, 4, her_color))
     else:
         content.append("(no turns yet — say 'moonlight')\n", style=C_DIM)
 
@@ -909,6 +997,137 @@ def make_llm_mode():
     return Panel(content, title="[bold]HER STATE[/]", border_style=color, box=box.ROUNDED)
 
 
+# ── SYSTEM page panels ─────────────────────────────────────────
+def make_sys_alerts():
+    """Live system alerts from /sysmon — what SystemMonitor is watching."""
+    d = curl_json("http://127.0.0.1:8760/sysmon") or {}
+    alerts = d.get("alerts") or []
+    snap = d.get("snapshot") or {}
+    content = Text()
+    dp = float(snap.get("disk_pct", 0))
+    rp = float(snap.get("ram_pct", 0))
+    sp = float(snap.get("swap_pct", 0))
+    content.append("  disk ", style=C_DIM)
+    content.append(f"{dp:.0f}%", style=C_HEALTHY if dp < 85 else C_FAILED)
+    content.append(" · RAM ", style=C_DIM)
+    content.append(f"{rp:.0f}%", style=C_HEALTHY if rp < 85 else C_WAITING)
+    content.append(" · swap ", style=C_DIM)
+    content.append(f"{sp:.0f}%\n", style=C_WAITING if sp > 40 else C_DIM)
+    content.append("  load ", style=C_DIM)
+    content.append(f"{snap.get('load', 0):.1f}", style=C_DIM)
+    content.append(f" · VRAM {snap.get('vram_used', 0)}/6144MB · disk free {snap.get('disk_free_gb', 0):.0f}G\n", style=C_DIM)
+    if alerts:
+        content.append("\n", style="")
+        for a in alerts[:5]:
+            lvl = a.get("level", "")
+            col = C_FAILED if lvl == "crit" else C_WAITING
+            content.append(f"  ▲ {a.get('key', '?')}: {str(a.get('msg', a.get('detail', '')))[:46]}\n", style=col)
+    else:
+        content.append("\n  ✓ no alerts", style=C_HEALTHY)
+    return Panel(content, title="[bold]SYSTEM ALERTS[/]", border_style=C_HEALTHY, box=box.ROUNDED)
+
+
+def make_organism():
+    """The living self-model — vitality, heart, engine, mic."""
+    body = curl_json("http://127.0.0.1:8760/body") or {}
+    hb = curl_json("http://127.0.0.1:8760/heartbeat") or {}
+    content = Text()
+    vit = body.get("vitality", 0)
+    alive = len((body.get("cells") or {}).get("alive", []))
+    content.append("  ❤ vitality ", style=C_DIM)
+    content.append(f"{vit}", style=f"bold {C_HEALTHY}")
+    content.append(f" · {alive} cells alive\n", style=C_DIM)
+    beats = len(hb.get("beats", []))
+    content.append("  ♥ heart ", style=C_DIM)
+    content.append(f"{beats} beats", style=C_HEALTHY if beats else C_DIM)
+    content.append("\n\n  engine ", style=C_DIM)
+    try:
+        m = curl_json("http://127.0.0.1:8771/health") or {}
+        up = m.get("uptime_s", 0)
+        content.append(f"up {int(up//60)}m", style=C_HEALTHY)
+    except Exception:
+        content.append("offline", style=C_FAILED)
+    try:
+        st = get_voice_loop_stats() or {}
+        dev = (st.get("capture") or {}).get("device_label", "?")
+        content.append(f" · mic {dev}\n", style=C_DIM)
+    except Exception:
+        content.append("\n", style=C_DIM)
+    return Panel(content, title="[bold]ORGANISM[/]", border_style=C_MOONLIGHT, box=box.ROUNDED)
+
+
+def _load_workers():
+    """Read the workers registry directly from voices.yaml."""
+    try:
+        import yaml
+        with open(os.path.expanduser("~/.hermes/moonlight-tts/voices.yaml")) as f:
+            return (yaml.safe_load(f) or {}).get("workers", {}) or {}
+    except Exception:
+        return {}
+
+
+def make_workers():
+    """The 26 Pocket voice workers — grouped by supervisor, roles, online state."""
+    workers = _load_workers()
+    try:
+        avail = curl_json("http://127.0.0.1:9881/health") or {}
+        avail_voices = set(avail.get("voices", []))
+    except Exception:
+        avail_voices = set()
+    content = Text()
+    sup_col = {"moonlight": C_MOONLIGHT, "zero_two": C_ZERO_TWO, "mi": C_WAITING}
+    for sup in ("moonlight", "zero_two", "mi"):
+        staff = {k: v for k, v in workers.items() if v.get("supervisor") == sup}
+        if not staff:
+            continue
+        content.append(f"\n  {sup.upper()}'S STAFF ({len(staff)})\n", style=f"bold {sup_col.get(sup, C_DIM)}")
+        for name, w in list(staff.items())[:14]:
+            online = w.get("pocket_voice", "") in avail_voices
+            content.append("  ● " if online else "  ○ ", style=C_HEALTHY if online else C_DIM)
+            content.append(f"{name:<16}", style="white")
+            content.append(f"{w.get('role', '')[:40]}\n", style=C_DIM)
+    return Panel(content, title=f"[bold]WORKERS — {len(workers)} pocket voices[/]",
+                 border_style=C_ACCENT, box=box.ROUNDED)
+
+
+# ── Login + intro renderers ───────────────────────────────────
+def make_login():
+    """The access gate."""
+    content = Text()
+    content.append("\n\n\n  🔒  STARLIGHT ENGINE\n\n", style=f"bold {C_MOONLIGHT}")
+    content.append("  password ", style=C_DIM)
+    content.append("●" * len(LOGIN["buf"]), style=C_ACCENT)
+    content.append("▌\n\n", style=C_DIM)
+    if LOGIN["tries"]:
+        content.append(f"     access denied ×{LOGIN['tries']}\n", style=C_FAILED)
+    content.append("\n  (type the password + Enter)\n", style=C_DIM)
+    return Panel(Align.center(content, vertical="middle"),
+                 title="[bold]ACCESS[/]", border_style=C_MOONLIGHT, box=box.DOUBLE)
+
+
+def make_intro():
+    """Staggered intro lines — one appears every 0.5s, then flips to dash."""
+    t = time.time() - LOGIN.get("intro_t0", time.time())
+    shown = int(t / 0.5)
+    content = Text()
+    for i, (line, kind) in enumerate(INTRO_LINES):
+        if i > shown:
+            break
+        if not line:
+            content.append("\n")
+            continue
+        if "bold" in kind:
+            content.append(f"  {line}\n", style=f"bold {C_MOONLIGHT}")
+        elif kind == "accent":
+            content.append(f"  {line}\n", style=f"bold {C_ACCENT}")
+        else:
+            content.append(f"  {line}\n", style=C_DIM)
+    if shown >= len(INTRO_LINES) and t > len(INTRO_LINES) * 0.5 + 1.0:
+        LOGIN["phase"] = "dash"
+    return Panel(Align.center(content, vertical="middle"),
+                 title="[bold]BOOT[/]", border_style=C_MOONLIGHT, box=box.ROUNDED)
+
+
 def make_footer():
     """Footer with controls."""
     footer = Text()
@@ -919,14 +1138,16 @@ def make_footer():
     footer.append(" persona  │  ", style=C_DIM)
     footer.append("Ctrl+P", style="bold white")
     footer.append(" palette  │  ", style=C_DIM)
+    footer.append("Alt+1·2·3", style="bold white")
+    footer.append(" pages  │  ", style=C_DIM)
     footer.append("Ctrl+C", style="bold white")
-    footer.append(" exit  │  ", style=C_DIM)
-    footer.append("starlight voice mode <local|omni|both>", style=C_ACCENT)
+    footer.append(" exit", style=C_DIM)
     return Align.center(footer)
 
 
 def build_dashboard():
-    """Build the full dashboard layout."""
+    """Build the page layout for the active page (Alt+1 main / Alt+2 system / Alt+3 workers)."""
+    page = PAGES[UI_STATE["page"]] if UI_STATE["page"] < len(PAGES) else "main"
     mode = get_mode()
 
     layout = Layout()
@@ -936,7 +1157,33 @@ def build_dashboard():
         Layout(name="footer", size=1),
     )
 
-    # Body: 3 columns
+    if page == "workers":
+        # Single full-width workers registry
+        layout["body"].update(make_workers())
+        layout["header"].update(make_header(mode))
+        layout["footer"].update(make_footer())
+        return layout
+
+    if page == "system":
+        # Left: VRAM + services; Right: alerts + organism + her mind (full width)
+        layout["body"].split_row(
+            Layout(name="left"),
+            Layout(name="right"),
+        )
+        layout["left"].split_column(
+            Layout(make_vram_bar(), name="vram"),
+            Layout(make_services(), name="services"),
+        )
+        layout["right"].split_column(
+            Layout(make_sys_alerts(), name="alerts"),
+            Layout(make_organism(), name="organism"),
+            Layout(make_her_mind(max_lines=4), name="her_mind"),
+        )
+        layout["header"].update(make_header(mode))
+        layout["footer"].update(make_footer())
+        return layout
+
+    # ── MAIN page (the classic v1 dashboard) ──
     layout["body"].split_row(
         Layout(name="left"),
         Layout(name="center"),
@@ -973,29 +1220,32 @@ def build_dashboard():
 
 
 def main():
-    """Run the live dashboard (type-to-talk + Ctrl+P palette)."""
+    """Run the login gate → intro → live dashboard (pages + palette + chat)."""
     console.clear()
 
-    # Check voice loop is running
+    # Check voice loop is running (info only — UI works either way)
     if not is_active("starlight-voice-loop"):
         console.print(f"\n  [bold {C_FAILED}]⚠ Voice loop is not running![/]")
         console.print(f"  [{C_DIM}]Start it with: [white]starlight voice start[/]")
-        console.print(f"  [{C_DIM}]Or run UI anyway? Press Ctrl+C to exit.[/]\n")
-        time.sleep(2)
+        time.sleep(1.5)
 
-    console.print(f"  [{C_MOONLIGHT}]🌙 Launching Starlight Voice Live Dashboard...[/{C_MOONLIGHT}]")
-    console.print(f"  [{C_DIM}]Type to talk · Tab persona · Ctrl+P palette · Ctrl+C exit[/]")
-    time.sleep(1)
+    console.clear()
 
     # Raw-mode input thread only on a real TTY
     if sys.stdin.isatty():
         threading.Thread(target=_input_thread, daemon=True).start()
 
     try:
-        with Live(build_dashboard(), console=console, refresh_per_second=4, screen=True) as live:
+        with Live(make_login(), console=console, refresh_per_second=12, screen=True) as live:
             while True:
-                time.sleep(REFRESH_INTERVAL)
-                if UI_STATE["mode"] == "palette":
+                # Instant paint on keystrokes; else poll at refresh rate
+                RENDER_NOW.wait(timeout=REFRESH_INTERVAL)
+                RENDER_NOW.clear()
+                if not LOGIN["ok"]:
+                    live.update(make_login())
+                elif LOGIN["phase"] == "intro":
+                    live.update(make_intro())
+                elif UI_STATE["mode"] == "palette":
                     live.update(build_palette())
                 else:
                     live.update(build_dashboard())
