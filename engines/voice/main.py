@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mic_capture import AudioCapture
 from aec_filter import EchoCanceller
 from vad_engine import VADEngine
+from vad_gate import VADGate
 from wakeword import WakeWordDetector
 from command_buffer import CommandBuffer
 from semantic_vad import SemanticVAD
@@ -137,11 +138,18 @@ class VoicePipeline:
             semantic_min_silence=CONFIG["vad"].get("semantic_min_silence", 0.3),
             semantic_max_hold=CONFIG["vad"].get("semantic_max_hold", 1.2),
         )
+        # Wake-path VAD gate (2026-09-01): Silero v6.2.1 vendored ONNX.
+        # Replaces the torch.hub VADEngine as the ALWAYS-ON speech gate for
+        # wake + clap: boot-network-independent, 0.1ms/frame, hysteresis
+        # thresholds measured on the owner's real recordings (ambient p99/p95).
+        # VADEngine below stays for the POST-WAKE command VAD (main loop :1564).
+        self.vad_gate = VADGate()
         self.wake = WakeWordDetector(
             threshold=CONFIG["wake"]["threshold"],
             cooldown=CONFIG["wake"]["cooldown"],
             consecutive_frames=CONFIG["wake"].get("consecutive_frames", 1),
             models_dir=CONFIG["wake"]["models_dir"],
+            vad_gate=self.vad_gate,
         )
         # Clap activation (GOAL.md Workstream M): double-clap wakes Moonlight.
         from clap_detector import ClapDetector
@@ -203,7 +211,7 @@ class VoicePipeline:
         # 2s sliding window, so by the time it fires the user may have already
         # started (or finished) their command. Keep ~3s of pre-roll.
         from collections import deque
-        self._pre_roll = deque(maxlen=int(3.0 * 16000 / 1280))  # ~3s at 80ms chunks
+        self._pre_roll = deque(maxlen=int(3.0 * 16000 / (16000 * 16 / 1000)))  # ~3s at 16ms chunks (187)
 
         # Wire callbacks
         self.vad.semantic_vad = self.semantic_vad
@@ -303,7 +311,7 @@ class VoicePipeline:
                     self._conv_speech_streak = 0
                 if in_conversation and not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
                     # Auto-detect speech in conversation mode — VAD triggers command buffer
-                    if self._conv_speech_streak >= 3 and not self.cmd_buf.is_recording:
+                    if self._conv_speech_streak >= 8 and not self.cmd_buf.is_recording:
                         logger.info(f"[PIPELINE] Conversation mode: sustained speech ({self._conv_speech_streak} chunks), starting recording")
                         self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
                 
@@ -316,8 +324,16 @@ class VoicePipeline:
 
                 # Clap activation (GOAL.md M): double-clap wakes Moonlight.
                 # Runs on AEC-cleaned audio so TTS echo can't trigger it.
+                # VAD acceptance (2026-09-01): claps are non-speech transients —
+                # Silero prob stays low on them. If the gate says speech (vocal
+                # music, TV talk), the candidate is rejected. This kills the
+                # music/speech false-trigger class the DSP tests alone missed.
                 if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
-                    if self.clap.process(clean_chunk):
+                    clap_gate = self.vad_gate.last_prob if hasattr(self.vad_gate, "last_prob") else 0.0
+                    if (self.wake.last_vad is not None and self.wake.last_vad.get("prob") is not None
+                            and self.wake.last_vad.get("is_speech")):
+                        pass  # gate says speech → clap suppressed
+                    elif self.clap.process(clean_chunk):
                         log_event("ClapWake", {"claps": self.clap.claps_required})
                         self._on_wake({"persona": "moonlight", "confidence": 0.6, "clap": True})
 
@@ -1097,10 +1113,21 @@ class DebugHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"timeline": events, "count": len(events)})
 
         elif path == "/debug/wake":
+            g = PIPELINE.vad_gate
             self._send_json(200, {
                 "wake": PIPELINE.wake.stats(),
                 "capture": PIPELINE.capture.stats(),
                 "vad": PIPELINE.vad.stats(),
+                "vad_gate": {
+                    "is_speech": g.in_speech,
+                    "prob": round(g.last_prob, 4),
+                    "speech_on": g.speech_on,
+                    "speech_off": g.speech_off,
+                    "mean_frame_ms": round(g.mean_frame_ms, 3),
+                    "speech_frames": g.speech_frames,
+                    "chunks_seen": g.chunks_seen,
+                    "silent_chunks_skipped": PIPELINE.wake._silent_chunks_skipped,
+                },
                 "post_wake": PIPELINE.post_wake,
             })
 
