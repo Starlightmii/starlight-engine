@@ -39,7 +39,7 @@ def test_worker_lookups():
     assert worker_pocket_voice("cosette") == "cosette"
     assert worker_supervisor("alba") == "zero_two"
     assert worker_supervisor("javert") == "moonlight"
-    assert worker_supervisor("lola") == "mi"
+    assert worker_supervisor("lola") == "moonlight"  # re-pooled after Mi chose anna
     assert worker_pocket_voice("nonexistent") is None
 
 
@@ -48,7 +48,7 @@ def test_workers_by_supervisor():
     zt = workers_by_supervisor("zero_two")
     assert "cosette" in ml and "javert" in ml
     assert "marius" in zt and "giovanni" in zt
-    assert len(ml) + len(zt) == 25  # + lola (under mi) = 26
+    assert len(ml) + len(zt) == 26  # lola re-pooled under moonlight after Mi chose anna
 
 
 def test_every_worker_is_real_pocket_voice():

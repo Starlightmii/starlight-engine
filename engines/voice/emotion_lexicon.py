@@ -56,12 +56,12 @@ EMOTION_VOCAB = {
         "neutral": "mm, hmm",
     },
     "mi": {
-        "happy": "haha, hehe, yay",
-        "sad": "aww, hmm, mmm",
-        "angry": "hmmph, hey!",
-        "surprised": "ehh?! what, wow",
-        "affectionate": "hehe, aww, mmm",
-        "neutral": "mm, hehe",
+        "happy": "mm, hm hm, ah",
+        "sad": "mm... hmm",
+        "angry": "hm. mm.",
+        "surprised": "oh? ah, hm",
+        "affectionate": "mm, ah",
+        "neutral": "mm, hm",
     },
     "zero_two": {
         "happy": "hahaha, hehehe, hihihi",
