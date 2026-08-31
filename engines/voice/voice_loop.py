@@ -248,8 +248,9 @@ def _detect_worker_request(text: str):
         for lead in (f"have {pretty} ", f"let {pretty} ", f"ask {pretty} ",
                      f"have {w} ", f"let {w} ", f"ask {w} "):
             if lead in low:
-                cleaned = low.replace(lead, " ").replace(lead.strip(), "")
-                cleaned = cleaned.strip(" ,.!:;?to say tell please")
+                # Remove the lead-in + worker name; keep the rest intact.
+                cleaned = low.replace(lead.strip(), " ", 1)
+                cleaned = cleaned.strip(" ,.!:;?\"'")
                 if len(cleaned) < 3:
                     cleaned = "share something in your style"
                 return w, cleaned
@@ -697,6 +698,10 @@ def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000) -> str:
 def llm_complete(user_text: str, persona: str, conversation_history: list = None) -> str:
     """Send transcript to LLM, get response text."""
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
+    # Worker personas: if `persona` is actually a registered worker name, use
+    # the worker's own prompt (role + supervisor) instead of the persona default.
+    if persona not in PERSONA_PROMPTS:
+        system_prompt = worker_prompt(persona)
     # Starlight profile (GOAL.md E): she knows her creator deeply.
     try:
         from starlight_profile import profile_prompt
@@ -1881,6 +1886,60 @@ class VoiceLoop:
             return result
 
         # ── Phase 2: LLM ─────────────────────────────────
+        # WORKER DELEGATION (deterministic): user explicitly asked for a worker
+        # ("have eponine tell me a joke") → generate the reply with the worker's
+        # prompt and FORCE the [voice: worker] tag so it speaks through Pocket —
+        # no dependence on the tiny local model emitting the tag itself.
+        _req_worker, _worker_text = _detect_worker_request(transcript)
+        if _req_worker:
+            logger.info(f"[WORKER] deterministic delegation → {_req_worker}: '{_worker_text[:50]}'")
+            self._timeline("worker_route", {"worker": _req_worker})
+            try:
+                from realtime_voice import llm_complete as _llm_complete
+                _wreply = _llm_complete(_worker_text, _req_worker, max_tokens=120)
+            except Exception:
+                _wreply = ""
+            if not _wreply.strip():
+                _wreply = "hm, I'm here — ask me anything."
+            _wreply = f"[voice: {_req_worker}] {_wreply.strip()}"
+            result["response"] = _wreply
+            result["worker"] = _req_worker
+            if speak:
+                turn_id = tts_begin_turn()
+                if pipeline:
+                    pipeline.set_tts_playing(True, listen=not text_input)
+                try:
+                    wlines, wvoices = split_worker_lines(_wreply)
+                    for wl, wv in zip(wlines, wvoices):
+                        _set_worker_speaking(wv or voice)
+                        if wv:
+                            _pocket_emergency(wl, wv)
+                        else:
+                            tts_speak(wl, voice, turn_id=turn_id)
+                except Exception as e:
+                    logger.error(f"[WORKER] speak failed: {e}")
+                finally:
+                    _set_worker_speaking(None)
+                if wait_for_playback:
+                    tts_wait_done(timeout=30)
+                    if pipeline:
+                        pipeline.set_tts_playing(False)
+                elif pipeline:
+                    def _clear_w():
+                        tts_wait_done(timeout=30)
+                        pipeline.set_tts_playing(False)
+                    threading.Thread(target=_clear_w, daemon=True).start()
+            history = self.conversation_history.get(persona, [])
+            history.append({"role": "user", "content": transcript})
+            history.append({"role": "assistant", "content": _wreply})
+            self.conversation_history[persona] = history
+            _log_turn(persona, transcript, _wreply, {"path": "worker", "worker": _req_worker})
+            self._timeline("loop_complete")
+            result["timeline"] = self.timeline
+            result["total_latency"] = round(time.time() - self._loop_t0, 3)
+            result["stage_ms"] = self._compute_stage_ms()
+            return result
+
         self._timeline("llm_start")
         # TTS is always resident — no juggler wake needed
         

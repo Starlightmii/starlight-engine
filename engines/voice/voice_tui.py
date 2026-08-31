@@ -117,12 +117,35 @@ def get_gpu_procs():
     return procs
 
 
+def get_voice_stats():
+    """One /stats fetch reused by MIC/HER-STATE/SYSTEM panels (0.5s cache)."""
+    d = curl_json("http://127.0.0.1:8760/stats") or {}
+    get_voice_stats.cache = (time.time(), d)  # type: ignore[attr-defined]
+    return d
+
+
+def get_cached_stats(max_age=0.5):
+    t, d = getattr(get_voice_stats, "cache", (0, {}))
+    if time.time() - t > max_age:
+        return get_voice_stats()
+    return d
+
+
 def get_mic_rms():
-    """Get current mic RMS from voice loop debug endpoint."""
-    data = curl_json("http://127.0.0.1:8760/debug/wake")
-    if data:
-        return data.get("last_chunk_rms", 0), data.get("wake_scores", {})
-    return 0, {}
+    """Mic RMS + VAD + live ASR from /stats; wake scores/thresholds from /debug/wake."""
+    s = get_cached_stats()
+    cap = s.get("capture") or {}
+    rms = float(cap.get("rms", 0) or 0)
+    vad = s.get("vad") or {}
+    lasr = s.get("live_asr") or {}
+    w = curl_json("http://127.0.0.1:8760/debug/wake") or {}
+    wk = w.get("wake") or {}
+    wake = {
+        "scores": wk.get("last_scores") or {},
+        "threshold": wk.get("threshold") or {"moonlight": 0.3, "zero_two": 0.15},
+        "models_loaded": wk.get("models_loaded") or [],
+    }
+    return rms, vad, lasr, wake
 
 
 def get_voice_loop_stats():
@@ -226,7 +249,7 @@ def make_vram_bar():
             if ".hermes/moonlight-tts" in name_lower or "moonlight-tts" in name_lower:
                 label = "TTS (Qiqi+Mi FP16)"
             elif "llama-server" in name_lower or "llama_server" in name_lower:
-                label = "LLM (MiniCPM5 GPU)"
+                label = "LLM (Qwen3.5-0.8B GPU)"
             elif "parakeet_asr" in name_lower or "parakeet" in name_lower:
                 label = "ASR (Parakeet-Unified FP16)"
             elif "moonlight v2" in name_lower or "starlight-venvs/moonlight" in name_lower:
@@ -289,86 +312,110 @@ def make_services():
 
 
 def make_mic_meter():
-    """Live mic RMS meter + wake scores."""
-    rms, wake_scores = get_mic_rms()
+    """Gemini-Live style listening panel: state ring, RMS, wake scores, live partial."""
+    rms, vad, lasr, wake = get_mic_rms()
+    s = get_cached_stats()
+    cb = s.get("command_buffer") or {}
+    bi = s.get("barge_in") or {}
+
+    # Listening state machine (what the loop is doing RIGHT NOW)
+    if s.get("worker_speaking"):
+        state, state_col = f"WORKER {s['worker_speaking']}", C_ACCENT
+    elif bi.get("is_playing"):
+        state, state_col = "SPEAKING", C_HEALTHY
+    elif cb.get("recording") and (cb.get("buffer_samples", 0) > 8000):
+        state, state_col = "RECORDING", C_WAITING
+    elif lasr.get("active") and (lasr.get("last_partial") or ""):
+        state, state_col = "HEARING", C_ACCENT
+    elif vad.get("is_speaking"):
+        state, state_col = "LISTENING", C_WAITING
+    else:
+        state, state_col = "AWAKE · say 'moonlight'", C_DIM
 
     content = Text()
-    content.append("  Mic RMS: ", style=C_DIM)
+    # State ring — quarter-moon arcs brighten with state intensity
+    ring_lvl = 1
+    for k, v in (("AWAKE", 1), ("LISTENING", 2), ("HEARING", 3), ("RECORDING", 3), ("SPEAKING", 4), ("WORKER", 4)):
+        if k in state:
+            ring_lvl = v
+    arcs = ["◔", "◑", "◒", "◓"]
+    content.append("  ", style="")
+    content.append(arcs[ring_lvl - 1], style=f"bold {state_col}")
+    content.append("  LISTENING\n", style="dim")
+    content.append(f"  {state}\n", style=f"bold {state_col}")
 
-    # RMS bar (0 to ~1.0)
-    rms_norm = min(float(rms) / 1.0, 1.0) if rms else 0
-    bar_width = 30
-    filled = int(bar_width * rms_norm)
-    if rms_norm > 0.7:
-        mic_color = C_FAILED
-    elif rms_norm > 0.3:
-        mic_color = C_HEALTHY
-    else:
-        mic_color = C_WAITING
+    # RMS bar (real capture.rms — 0..~0.3 range in this room)
+    rms_norm = min(float(rms) / 0.3, 1.0)
+    bw = 26
+    filled = max(int(bw * rms_norm), 1)
+    mic_color = C_FAILED if rms_norm > 0.85 else (C_HEALTHY if rms_norm > 0.25 else C_WAITING)
+    content.append("  ", style="")
     content.append("█" * filled, style=mic_color)
-    content.append("░" * (bar_width - filled), style=C_DIM)
-    content.append(f"  {rms:.4f}\n", style="white" if rms > 0.01 else C_DIM)
+    content.append("░" * (bw - filled), style=C_DIM)
+    content.append(f"  {rms:.3f}  vad {float(vad.get('confidence', 0) or 0):.2f}\n",
+                   style="white" if rms > 0.02 else C_DIM)
 
-    # Wake word scores
-    content.append("  Wake Words:\n", style=C_DIM)
+    # Wake scores with REAL thresholds from the live config
     for name in WAKE_MODELS:
-        score = wake_scores.get(name, 0)
-        threshold = 0.4 if name == "moonlight" else 0.5
-        # Score bar (0 to 1.0)
-        score_norm = min(float(score), 1.0) if score else 0
-        sw = 20
-        sf = int(sw * score_norm)
-        if score >= threshold:
-            sc_color = C_HEALTHY
-            trigger = " ← TRIGGERED!"
-        elif score > threshold * 0.5:
-            sc_color = C_WAITING
-            trigger = ""
-        else:
-            sc_color = C_DIM
-            trigger = ""
+        score = float((wake["scores"] or {}).get(name, 0) or 0)
+        thr = float((wake["threshold"] or {}).get(name, 0.3))
+        sw = 18
+        sf = int(sw * min(score, 1.0))
+        sc_color = C_HEALTHY if score >= thr else (C_WAITING if score > thr * 0.5 else C_DIM)
+        content.append(f"  {name:<11}", style=C_MOONLIGHT if name == "moonlight" else C_ZERO_TWO)
+        content.append("█" * sf, style=sc_color)
+        content.append("░" * (sw - sf), style=C_DIM)
+        content.append(f" {score:.2f} / {thr:.2f}\n", style=sc_color)
 
-        persona_color = C_MOONLIGHT if name == "moonlight" else C_ZERO_TWO
-        content.append(f"    {name:<12}", style=persona_color)
-        content.append(f" score=", style=C_DIM)
-        content.append(f"{score:.3f}", style=sc_color)
-        content.append(f" thr={threshold:.1f}", style=C_DIM)
-        content.append(" █" * sf, style=sc_color)
-        content.append(" ░" * (sw - sf), style=C_DIM)
-        content.append(f"{trigger}\n", style=f"bold {C_HEALTHY}" if trigger else "")
+    # Live ASR partial — words appear as you speak (the Gemini-Live feel)
+    partial = (lasr.get("last_partial") or "").strip()
+    if partial:
+        content.append("\n  🎙 ", style=C_ACCENT)
+        content.append_text(wrap_text(partial, 40, 2, f"italic {C_ACCENT}"))
 
-    return Panel(content, title="[bold]MIC & WAKE[/]", border_style=C_ZERO_TWO, box=box.ROUNDED)
+    return Panel(content, title="[bold]MIC & WAKE[/]", border_style=state_col, box=box.ROUNDED)
 
 
 def make_events():
-    """Recent EventBus events from engine."""
-    metrics = get_engine_metrics()
-    counters = metrics.get("event_counters", {})
-    history_len = metrics.get("history_len", 0)
-    subscribers = metrics.get("subscribers", 0)
+    """Live event stream from the voice loop (:8760/events) — the real bus."""
+    d = curl_json("http://127.0.0.1:8760/events") or {}
+    evs = list(d.get("events") or [])
 
+    counts = {}
+    for e in evs:
+        counts[e.get("event", "?")] = counts.get(e.get("event", "?"), 0) + 1
+
+    ICON = {"WakeDetected": "🔔", "SpeakerVerified": "🔐", "ASRCompleted": "🎧",
+            "ASRPartial": "🎙", "LLMStarted": "🧠", "TTSStarted": "🔊",
+            "TTSFinished": "✅", "VoiceLoopComplete": "🔄", "ConfigChanged": "⚙",
+            "ChatText": "💬", "ASRHealthMiss": "⚠", "VoiceLoopError": "✗",
+            "MicDeviceChanged": "🎚", "WakeTimeout": "💤", "BargeIn": "✋",
+            "TTSSentencePlayed": "🎵"}
     content = Text()
-    content.append(f"  EventBus: ", style=C_DIM)
-    content.append(f"{history_len}", style="white")
-    content.append(f" events / ", style=C_DIM)
-    content.append(f"{subscribers}", style="white")
-    content.append(f" subs\n\n", style=C_DIM)
-
-    # Event counters
-    if counters:
-        for event_name in ["WakeDetected", "SpeakerVerified", "ASRCompleted",
-                           "LLMStarted", "TTSStarted", "TTSFinished", "TurnComplete"]:
-            count = counters.get(event_name, 0)
-            icon = {"WakeDetected": "🔔", "SpeakerVerified": "🔐", "ASRCompleted": "🎧",
-                    "LLMStarted": "🧠", "TTSStarted": "🔊", "TTSFinished": "✅",
-                    "TurnComplete": "🔄"}.get(event_name, "•")
-            color = {"WakeDetected": C_MOONLIGHT, "SpeakerVerified": C_HEALTHY,
-                     "ASRCompleted": C_ACCENT, "LLMStarted": C_WAITING,
-                     "TTSStarted": C_ZERO_TWO, "TTSFinished": C_HEALTHY,
-                     "TurnComplete": C_DIM}.get(event_name, "white")
-            content.append(f"  {icon} {event_name:<20}", style=C_DIM)
-            content.append(f"{count}\n", style=f"bold {color}" if count > 0 else C_DIM)
-
+    content.append("  BUS ", style=C_DIM)
+    content.append(f"{sum(counts.values())}", style="bold white")
+    content.append(f" recent · {len(counts)} kinds\n", style=C_DIM)
+    content.append("  ─────────────────────────────\n", style=C_DIM)
+    if not evs:
+        content.append("  (waiting for events…)", style=C_DIM)
+    for e in reversed(evs[-9:]):          # newest first, 9 rows
+        name = e.get("event", "?")
+        data = e.get("data") or {}
+        summary = ""
+        for k in ("persona", "text", "error", "misses", "confidence", "device"):
+            if k in data:
+                summary = f"{k}={str(data[k])[:18]}"
+                break
+        col = C_FAILED if name in ("VoiceLoopError", "ASRHealthMiss") else (
+              C_HEALTHY if name in ("WakeDetected", "VoiceLoopComplete", "TTSFinished") else C_DIM)
+        age = time.time() - float(e.get("timestamp", 0) or time.time())
+        content.append(f"  {ICON.get(name, '·')} {name[:18]:<18}", style=col)
+        if summary:
+            content.append(f" {summary[:20]}", style=C_DIM)
+        if age < 95:
+            content.append(f"  {int(age)}s\n", style=C_DIM)
+        else:
+            content.append(f"  {int(age // 60)}m\n", style=C_DIM)
     return Panel(content, title="[bold]EVENT BUS[/]", border_style=C_HEALTHY, box=box.ROUNDED)
 
 
@@ -396,12 +443,18 @@ REFRESH_CYCLES = [100, 200, 300, 500, 800, 1000]
 LOGIN = {"ok": False, "buf": "", "tries": 0, "phase": "pass", "intro_t0": 0.0}
 LOGIN_PASSWORD = "starlight"
 INTRO_LINES = [
-    ("🌙 STARLIGHT ENGINE", "bold {c}"),
-    ("voice core online · parakeet listening", "dim"),
-    ("3 personas · 26 pocket workers · 2 TTS engines", "dim"),
-    ("GPT-SoVITS + Pocket fallback · Qwen3.5-0.8B local", "dim"),
+    ("╭──────────────────────────╮", "frame"),
+    ("      🌙  STARLIGHT        ", "title"),
+    ("        ENGINE  v2         ", "title"),
+    ("╰──────────────────────────╯", "frame"),
+    ("  initializing voice core", "dim"),
+    ("  parakeet ASR · online", "dim"),
+    ("  GPT-SoVITS voices · online", "dim"),
+    ("  pocket workers · 26 strong", "dim"),
+    ("  Qwen3.5 local · standby", "dim"),
     ("", ""),
-    ("welcome back, Starlight.", "accent"),
+    ("  all systems nominal", "ok"),
+    ("  welcome home, Starlight.", "accent"),
 ]
 
 # ── Render nudge — instant keystroke feedback ──────────────────
@@ -1118,23 +1171,27 @@ def make_workers():
 
 # ── Login + intro renderers ───────────────────────────────────
 def make_login():
-    """The access gate."""
+    """The access gate — pulsing emblem, masked password."""
     content = Text()
-    content.append("\n\n\n  🔒  STARLIGHT ENGINE\n\n", style=f"bold {C_MOONLIGHT}")
-    content.append("  password ", style=C_DIM)
+    # Idle pulse: moon alternates phase every 0.8s
+    phase = "🌙" if int(time.time() * 1.25) % 2 == 0 else "🌒"
+    content.append("\n\n\n\n", style="")
+    content.append(f"  {phase}  ", style=f"bold {C_MOONLIGHT}")
+    content.append("STARLIGHT ENGINE\n\n", style=f"bold {C_MOONLIGHT}")
+    content.append("     password ", style=C_DIM)
     content.append("●" * len(LOGIN["buf"]), style=C_ACCENT)
     content.append("▌\n\n", style=C_DIM)
     if LOGIN["tries"]:
-        content.append(f"     access denied ×{LOGIN['tries']}\n", style=C_FAILED)
-    content.append("\n  (type the password + Enter)\n", style=C_DIM)
+        content.append(f"      ⚠ access denied ×{LOGIN['tries']}\n\n", style=C_FAILED)
+    content.append("      [ password + Enter ]\n", style=C_DIM)
     return Panel(Align.center(content, vertical="middle"),
                  title="[bold]ACCESS[/]", border_style=C_MOONLIGHT, box=box.DOUBLE)
 
 
 def make_intro():
-    """Staggered intro lines — one appears every 0.5s, then flips to dash."""
+    """Staggered boot sequence — one line every 0.35s, then flips to dash."""
     t = time.time() - LOGIN.get("intro_t0", time.time())
-    shown = int(t / 0.5)
+    shown = int(t / 0.35)
     content = Text()
     for i, (line, kind) in enumerate(INTRO_LINES):
         if i > shown:
@@ -1142,13 +1199,17 @@ def make_intro():
         if not line:
             content.append("\n")
             continue
-        if "bold" in kind:
-            content.append(f"  {line}\n", style=f"bold {C_MOONLIGHT}")
+        if kind == "frame":
+            content.append(f"{line}\n", style=C_DIM)
+        elif kind == "title":
+            content.append(f"{line}\n", style=f"bold {C_MOONLIGHT}")
+        elif kind == "ok":
+            content.append(f"{line}\n", style=f"bold {C_HEALTHY}")
         elif kind == "accent":
-            content.append(f"  {line}\n", style=f"bold {C_ACCENT}")
+            content.append(f"{line}\n", style=f"bold {C_ACCENT}")
         else:
-            content.append(f"  {line}\n", style=C_DIM)
-    if shown >= len(INTRO_LINES) and t > len(INTRO_LINES) * 0.5 + 1.0:
+            content.append(f"{line}\n", style=C_DIM)
+    if shown >= len(INTRO_LINES) and t > len(INTRO_LINES) * 0.35 + 1.0:
         LOGIN["phase"] = "dash"
     return Panel(Align.center(content, vertical="middle"),
                  title="[bold]BOOT[/]", border_style=C_MOONLIGHT, box=box.ROUNDED)
