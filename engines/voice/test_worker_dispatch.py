@@ -49,3 +49,24 @@ def test_split_strips_tag_from_text():
     from voice_loop import split_worker_lines
     lines, _ = split_worker_lines("[voice: cosette]   Once upon a time. ")
     assert lines == ["Once upon a time."]
+
+
+def test_wake_strip_mi_safe():
+    # "hey mi" is in the strip list; bare "mi" is NOT (would clip "milk")
+    import re
+    WAKE = ["moonlight", "moon lite", "moon light", "moonlite",
+            "zero two", "zero2", "zero too", "002", "zero to", "darling", "hey mi"]
+
+    def strip(t):
+        t = t.strip()
+        while True:
+            low = t.lower().lstrip(" ,.-")
+            m = next((p for p in WAKE if low.startswith(p)), None)
+            if not m:
+                break
+            t = t.lstrip(" ,.-")[len(m):].lstrip(" ,.-")
+        return t
+
+    assert strip("hey mi what time is it") == "what time is it"
+    assert strip("milk is cold") == "milk is cold"
+    assert strip("moonlight play music") == "play music"

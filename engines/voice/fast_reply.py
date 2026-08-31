@@ -26,7 +26,7 @@ REPLY_BANK = {
             # it") must NOT be swallowed by the canned greeting — it has to fall
             # through to the intent router. Only a bare greeting matches.
             r"^(hi|hey|hello|yo|hiya|hey there|hello there|good (morning|afternoon|evening))\b[.!]*$",
-            r"^(hi|hey|hello) (moonlight|zero two)\b[.!]*$",
+            r"^(hi|hey|hello) (moonlight|zero two|mi)\b[.!]*$",
         ],
         "replies": {
             "moonlight": [
@@ -208,10 +208,14 @@ def match_fast_reply(transcript: str, persona: str) -> "str | None":
             return None
     except Exception:
         pass
-    # Strip a leading wake word if present
-    for wake in ("moonlight", "zero two", "zero two"):
+    # Strip a leading wake word if present; a NAMED greeting switches the bank
+    named_persona = None
+    for wake, owner in (("moonlight", "moonlight"), ("zero two", "zero_two"),
+                         ("hey mi", "mi"), ("mi", None)):
         if text.startswith(wake):
             text = text[len(wake):].strip(" ,.!")
+            if owner:
+                named_persona = owner
             break
     if not text:
         # Wake word only → quick ack
@@ -221,7 +225,7 @@ def match_fast_reply(transcript: str, persona: str) -> "str | None":
         return None
     for rx, intent, replies in _COMPILED:
         if rx.search(text):
-            bank = replies.get(persona) or replies.get("moonlight")
+            bank = (replies.get(named_persona) if named_persona else None)                 or replies.get(persona) or replies.get("moonlight")
             if bank:
                 reply = random.choice(bank)
                 logger.info(f"[FAST_REPLY] intent={intent} persona={persona} -> {reply!r}")

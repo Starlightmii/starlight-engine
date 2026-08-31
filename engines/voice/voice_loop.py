@@ -1612,7 +1612,7 @@ class VoiceLoop:
             if persona != "zero_two":
                 logger.info(f"[PERSONA] Switching moonlight→zero_two (transcript: '{transcript[:40]}')")
                 persona = "zero_two"
-                voice = PERSONA_VOICES.get(persona, "mi")
+                voice = PERSONA_VOICES.get(persona) or PERSONA_VOICES["moonlight"]
                 result["persona"] = persona
                 result["voice"] = voice
                 switched = True
@@ -1634,6 +1634,7 @@ class VoiceLoop:
         WAKE_PHRASES = [
             "moonlight", "moon lite", "moon light", "moonlite",
             "zero two", "zero2", "zero too", "002", "zero to", "darling",
+            "hey mi",  # helper-persona address hygiene (no wake model — strip only)
         ]
         transcript_stripped = transcript.strip()
         stripped_any = False
@@ -1699,7 +1700,7 @@ class VoiceLoop:
                     logger.info(f"[PERSONA] auto-select {persona}→{new_p} "
                                 f"({rec['reason']}, conf {rec['confidence']})")
                     persona = new_p
-                    voice = PERSONA_VOICES.get(persona, "qiqi" if persona == "moonlight" else "mi")
+                    voice = PERSONA_VOICES.get(persona) or PERSONA_VOICES["moonlight"]
                     result["persona"] = persona
                     result["voice"] = voice
                     result["persona_auto"] = rec["reason"]

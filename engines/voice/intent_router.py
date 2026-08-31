@@ -352,7 +352,7 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
         return None
     text = transcript.strip().lower()
     # Strip leading wake word
-    for wake in ("moonlight", "zero two"):
+    for wake in ("moonlight", "zero two", "hey mi"):
         if text.startswith(wake):
             text = text[len(wake):].strip(" ,.!")
             break
