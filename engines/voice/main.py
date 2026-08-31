@@ -460,7 +460,7 @@ class VoicePipeline:
         # not speculative conversation-mode auto-triggers.
         self._presence_acked = False
         if not self._last_wake_was_conversation:
-            bc_voice = {"moonlight": "qiqi", "zero_two": "mi"}.get(persona, "qiqi")
+            bc_voice = {"moonlight": "qiqi", "zero_two": "zero_two", "mi": "mi"}.get(persona, "qiqi")
             try:
                 self._presence_acked = self.backchannel.play_presence_ack(bc_voice)
             except Exception as e:
@@ -970,6 +970,22 @@ class DebugHandler(BaseHTTPRequestHandler):
                         snap["text"] = snap["text"][-int(tail):]
                     except ValueError:
                         pass
+                # LOCAL-LLM FALLBACK: Qwen3.5-0.8B emits no reasoning_content —
+                # surface what she's HEARING instead so HER MIND stays alive.
+                if not snap.get("text") and PIPELINE is not None:
+                    hearing = ""
+                    try:
+                        hearing = getattr(PIPELINE.semantic_vad, "transcript", "") or ""
+                    except Exception:
+                        hearing = ""
+                    if not hearing and PIPELINE.live_asr is not None:
+                        try:
+                            hearing = getattr(PIPELINE.live_asr, "last_partial", "") or ""
+                        except Exception:
+                            hearing = ""
+                    if hearing:
+                        snap["text"] = f"(hearing) {hearing}"
+                        snap["active"] = True
                 self._send_json(200, snap)
             except Exception as e:
                 self._send_json(500, {"error": str(e)})

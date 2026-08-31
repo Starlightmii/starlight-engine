@@ -15,13 +15,15 @@ fixed = set()
 # fast_reply strings (both personas)
 for intent, spec in REPLY_BANK.items():
     for persona, replies in spec["replies"].items():
-        voice = "qiqi" if persona == "moonlight" else "mi"
+        if persona == "mi":
+            continue  # mi is Pocket-only (lola) — no GPT-SoVITS cache entries
+        voice = "qiqi" if persona == "moonlight" else "zero_two"
         for r in replies:
             fixed.add((r, voice))
 
 # intent_router fixed acks (the _ack strings) — hardcoded from the router
 INTENT_ACKS = {
-    "mi": [  # zero_two
+    "zero_two": [  # zero_two owns the Hu Tao ckpt now
         "Paused it, darling~.", "Nothing's playing, darling.",
         "Back on, darling~!", "Nothing to resume~.",
         "Skipping~!", "Couldn't skip, sorry~.",
@@ -47,7 +49,7 @@ for voice, acks in INTENT_ACKS.items():
 
 # Wake-only acks (from voice_loop _wake_only_ack)
 WAKE_ACKS = {
-    "mi": ["Darling~?", "Yes, darling?", "I'm here, darling~.", "Hmm? What is it, darling?"],
+    "zero_two": ["Darling~?", "Yes, darling?", "I'm here, darling~.", "Hmm? What is it, darling?"],
     "qiqi": ["Yes, Starlight?", "I'm listening.", "Haan? I'm here.", "Yes? Tell me."],
 }
 for voice, acks in WAKE_ACKS.items():

@@ -221,6 +221,40 @@ def worker_prompt(worker: str) -> str:
         + SHARED_AWARENESS
     )
 
+
+# ── Deterministic worker delegation router ─────────────────────────────────
+# The 0.8B local model often ignores the '[voice: name]' tag instruction —
+# this router catches explicit worker requests in the USER text so staff are
+# reliably callable regardless of which LLM answers.
+_WORKER_NAMES_CACHE = None
+
+
+def _detect_worker_request(text: str):
+    """'have eponine tell me a joke' → ('eponine', 'tell me a joke').
+    Requires a lead-in (have/let/ask/tell) or /worker command to avoid
+    false positives on incidental name mentions."""
+    global _WORKER_NAMES_CACHE
+    if _WORKER_NAMES_CACHE is None:
+        try:
+            from persona import load_workers
+            _WORKER_NAMES_CACHE = sorted(load_workers().keys(), key=len, reverse=True)
+        except Exception:
+            _WORKER_NAMES_CACHE = []
+    if not text or not _WORKER_NAMES_CACHE:
+        return None, text
+    low = " " + text.lower().strip() + " "
+    for w in _WORKER_NAMES_CACHE:
+        pretty = w.replace("_", " ")
+        for lead in (f"have {pretty} ", f"let {pretty} ", f"ask {pretty} ",
+                     f"have {w} ", f"let {w} ", f"ask {w} "):
+            if lead in low:
+                cleaned = low.replace(lead, " ").replace(lead.strip(), "")
+                cleaned = cleaned.strip(" ,.!:;?to say tell please")
+                if len(cleaned) < 3:
+                    cleaned = "share something in your style"
+                return w, cleaned
+    return None, text
+
 # ── Persistent conversation memory (2026-08-16) ─────────
 # BUG FIX: VoiceLoop() was instantiated fresh on EVERY command, so
 # conversation_history reset to {} each turn — she forgot everything between
@@ -1190,7 +1224,8 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
 # ── TTS via GPT-SoVITS ───────────────────────────────────
 
 def _pocket_emergency(text: str, voice: str) -> dict:
-    """T6: Pocket TTS emergency fallback — ONLY when GPT-SoVITS :9880 is unreachable.
+    """T6: Pocket TTS fallback — for mi (her ONLY engine, standard voice) and
+    as the emergency path when GPT-SoVITS :9880 is unreachable for others.
 
     Never primary. CPU-only, used solely so the voice loop can still speak if
     the GPU TTS server is down/crashed. :9881 is the persona adapter, which
@@ -1211,7 +1246,10 @@ def _pocket_emergency(text: str, voice: str) -> dict:
         import subprocess as _sp
         p = _sp.Popen(["aplay", "-q", "-"], stdin=_sp.PIPE)
         p.communicate(input=wav_bytes, timeout=60)
-        logger.warning(f"[TTS] EMERGENCY: spoke via Pocket TTS ({voice}) — GPT-SoVITS was down")
+        if voice == "mi":
+            logger.info(f"[TTS] Mi speaks via Pocket TTS ({voice}) — her standard engine")
+        else:
+            logger.warning(f"[TTS] EMERGENCY: spoke via Pocket TTS ({voice}) — GPT-SoVITS was down")
         return {"status": "ok", "voice": voice, "engine": "pocket_fallback"}
     except Exception as e:
         logger.error(f"[TTS] Pocket emergency also failed: {e}")
@@ -1361,6 +1399,11 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
 
     last_err = None
     tts_register_spoken(text)  # self-echo guard (2026-08-18)
+    # MI ROUTES TO POCKET TTS ONLY (2026-08-31): the Mi persona has no
+    # GPT-SoVITS voice — the Hu Tao ckpt belongs to zero_two. Mi speaks with
+    # her Pocket standard voice (lola) via the :9881 adapter, always.
+    if voice == "mi":
+        return _pocket_emergency(text, "mi")
     for attempt in range(3):
         try:
             return _post(_payload(voice))
