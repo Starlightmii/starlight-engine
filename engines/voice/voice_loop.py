@@ -1525,6 +1525,7 @@ class VoiceLoop:
         acks = {
             "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening.", "Yes? Tell me."],
             "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~", "Hmm? What is it, darling?"],
+            "mi": ["Mm? Yes, Starlight?", "I'm here.", "Listening.", "Mm-hm?"],
         }
         import random as _rnd
         ack = _rnd.choice(acks.get(persona, acks["moonlight"]))

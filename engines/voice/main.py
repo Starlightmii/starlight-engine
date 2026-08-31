@@ -407,6 +407,8 @@ class VoicePipeline:
         voice = PERSONA_VOICES.get(persona)
         if not voice:
             return
+        if voice == "mi":
+            return  # Mi is Pocket-only (anna, CPU) — nothing to preload on the GPU engine
 
         def _worker():
             try:
