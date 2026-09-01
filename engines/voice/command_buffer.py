@@ -58,7 +58,36 @@ class CommandBuffer:
             logger.warning(
                 f"[CMD_BUF] Max duration ({self.max_duration}s) reached, auto-stop"
             )
-            self.stop()
+            # 2026-09-01: this fires ON THE AUDIO THREAD (the pipeline's
+            # _loop calls add_chunk). stop() → on_command_ready → verify +
+            # VoiceLoop init held the GIL 10-13s → stream.read starved →
+            # capture-watchdog restarted the whole loop mid-command. Hand
+            # the callback to a worker thread; stop() only flips the flag
+            # + copies the buffer, which is fast.
+            self._stop_async()
+
+    def _stop_async(self):
+        """Non-blocking stop: capture the buffer, fire the callback in a
+        worker thread. Safe to call from the audio thread."""
+        import threading
+
+        if not self.is_recording:
+            return
+        self.is_recording = False
+        audio = (np.concatenate(self.buffer) if self.buffer
+                 else np.array([], dtype=np.int16))
+        duration = len(audio) / self.sample_rate
+        chunks = len(self.buffer)
+        self.buffer = []
+
+        cb = self.on_command_ready
+        if cb:
+            threading.Thread(
+                target=cb,
+                args=({"audio": audio, "duration": duration, "chunks": chunks},),
+                daemon=True,
+                name="cmd-ready",
+            ).start()
 
     def stop(self):
         """Stop recording, fire on_command_ready callback."""

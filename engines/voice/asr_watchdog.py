@@ -29,13 +29,63 @@ ASR_SERVICE = "parakeet-asr.service"
 
 
 def asr_is_healthy(timeout: float = 5.0) -> bool:
-    """True if the ASR admin health endpoint answers with status ok."""
+    """True if the ASR admin health endpoint answers with status ok.
+
+    BUSY-TOLERANT (2026-09-01): during a long streaming transcribe the
+    single-process admin server can stall past the timeout (GPU contention
+    + GIL) — that is BUSY, not DEAD, and must not count as a health miss
+    (the 12:23 restart loop fired exactly this way while transcribing a
+    3-min YouTube monologue). We now (1) try a quick probe first, (2) if it
+    times out, check whether the process is alive AND consuming CPU — an
+    alive+busy process is healthy for watchdog purposes.
+    """
     try:
         r = requests.get(ASR_HEALTH_URL, timeout=timeout)
         if r.status_code != 200:
+            logger.warning(f"[ASR-WATCHDOG] health HTTP {r.status_code}")
             return False
-        d = r.json()
+        try:
+            d = r.json()
+        except Exception as e:
+            # Busy server can emit a truncated/garbled body under load
+            logger.warning(f"[ASR-WATCHDOG] health JSON parse failed: {e}")
+            return _asr_process_busy_alive()
         return d.get("status") == "ok" and bool(d.get("model_loaded", d.get("modelLoaded")))
+    except requests.exceptions.Timeout:
+        # Probe timed out — is the process alive and working?
+        return _asr_process_busy_alive()
+    except requests.exceptions.ConnectionError as e:
+        # Refused/reset: if the process exists and is busy it may just be
+        # restarting its listener — treat like busy, not dead.
+        logger.warning(f"[ASR-WATCHDOG] health connection error: {e}")
+        return _asr_process_busy_alive()
+    except Exception:
+        return False
+
+
+def _asr_process_busy_alive() -> bool:
+    """True if the ASR main process exists and is consuming CPU (busy ≠ dead)."""
+    try:
+        pid = subprocess.run(
+            ["systemctl", "--user", "show", ASR_SERVICE, "-p", "MainPID", "--value"],
+            timeout=5, check=False, capture_output=True, text=True,
+        ).stdout.strip()
+        if not pid or pid == "0":
+            return False
+        # /proc/<pid>/stat: utime+stime (fields 14,15) in clock ticks
+        with open(f"/proc/{pid}/stat") as f:
+            parts = f.read().split()
+        utime, stime = int(parts[13]), int(parts[14])
+        # Need two samples to prove progress; cache the first
+        key = "_asr_cpu_sample"
+        prev = getattr(asr_is_healthy, key, None)
+        setattr(asr_is_healthy, key, (time.time(), utime + stime))
+        if prev is None:
+            return True  # first sample: assume busy-alive, don't kill yet
+        if (utime + stime) > prev[1]:
+            return True   # CPU advancing → alive and working
+        # No CPU progress in one interval — genuinely hung
+        return False
     except Exception:
         return False
 
@@ -187,13 +237,13 @@ class ASRServiceWatchdog:
                     self._last_restart_ts = time.time()
                     logger.info("[ASR-WATCHDOG] systemd relaunched ASR — granting grace period")
                     return True
-                # FIRST observation (watchdog boot). If the ASR unit started
-                # recently (within the grace window), it is mid model-load —
-                # grant grace from its actual start time so we never kill a
-                # load we didn't witness. This was the thrash amplifier
-                # (2026-09-01): a voice-loop restart left the fresh watchdog
-                # grace-less while ASR was loading → 3 misses in 6s → restart
-                # → 96s load killed → repeat forever (36 restarts today).
+                # FIRST observation (watchdog boot). Grant initial grace when
+                # EITHER (a) the unit started within the grace window, OR
+                # (b) the unit is not health-green yet — its model load takes
+                # ~96-125s and may have started before this watchdog booted
+                # (restart the watchdog can't witness). This was the thrash
+                # amplifier (2026-09-01): a fresh watchdog + mid-load ASR →
+                # 3 misses in 6s → restart → load killed → repeat (36 restarts).
                 self._last_exec_main_start = out
                 try:
                     from datetime import datetime
@@ -208,6 +258,13 @@ class ASRServiceWatchdog:
                         return True
                 except Exception:
                     pass
+                # (b) not green yet → treat as mid-load until first green
+                if not asr_is_healthy():
+                    self._last_restart_ts = time.time()
+                    logger.info(
+                        "[ASR-WATCHDOG] ASR not green at watchdog boot — "
+                        "granting initial grace (mid-load)")
+                    return True
         except Exception:
             pass
         return False
