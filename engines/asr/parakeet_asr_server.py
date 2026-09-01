@@ -42,6 +42,10 @@ BOOT_TIME = time.time()
 MODEL = None
 MODEL_LOCK = threading.Lock()
 ABORT_EVENT = threading.Event()
+# Listener socket fds — exported for watchdog liveness probes (a live ASR
+# holds these open; the 6c61cc0 commit referenced this set before defining it,
+# which would have NameError-crashed main() on the next restart).
+_LISTEN_FDS: set[int] = set()
 HTTP_PORT = 8766
 WS_PORT = 8765
 

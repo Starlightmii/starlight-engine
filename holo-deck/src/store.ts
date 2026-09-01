@@ -640,6 +640,7 @@ export const useHolo = create<HoloState>((set, get) => ({
     if (s.sleeping) {
       // WAKE — the constellation gathers itself back into a being
       set({ sleeping: false, wakeFlash: s.wakeFlash + 1, lastActivityTs: Date.now() });
+      useHolo.setState((st) => ({ lifeState: deriveLife(st) })); // P11a-fix: WAKE must re-derive
     } else {
       set({ lastActivityTs: Date.now() });
     }
@@ -651,6 +652,7 @@ export const useHolo = create<HoloState>((set, get) => ({
     const idleMs = Date.now() - s.lastActivityTs;
     if (idleMs > s.sleepAfterMin * 60_000) {
       set({ sleeping: true, listening: false, thinking: false, speaking: false, mouth: 0 });
+      useHolo.setState((st) => ({ lifeState: deriveLife(st) })); // P11a-fix: SLEEP must re-derive
     }
   },
   helpOpen: false,
