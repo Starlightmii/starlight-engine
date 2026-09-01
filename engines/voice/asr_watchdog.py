@@ -50,7 +50,11 @@ def asr_is_healthy(timeout: float = 5.0) -> bool:
             # Busy server can emit a truncated/garbled body under load
             logger.warning(f"[ASR-WATCHDOG] health JSON parse failed: {e}")
             return _asr_process_busy_alive()
-        return d.get("status") == "ok" and bool(d.get("model_loaded", d.get("modelLoaded")))
+        # The server's contract is {"status":"ok","state":"loaded"} — there is
+        # NO model_loaded key (2026-09-01: checking for one made every healthy
+        # probe a miss → the watchdog restarted a fine ASR every 4min, the
+        # grace period just delayed the kill to right after load).
+        return d.get("status") == "ok" and d.get("state", "loaded") == "loaded"
     except requests.exceptions.Timeout:
         # Probe timed out — is the process alive and working?
         return _asr_process_busy_alive()

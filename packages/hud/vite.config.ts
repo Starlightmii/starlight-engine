@@ -26,7 +26,7 @@ export default defineConfig({
         rewrite: (p) => p.replace(/^\/fast/, ""),
       },
       "/asr": {
-        target: "http://127.0.0.1:8765",
+        target: "http://127.0.0.1:8766",
         changeOrigin: true,
         ws: true,
         rewrite: (p) => p.replace(/^\/asr/, ""),

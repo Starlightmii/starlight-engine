@@ -14,7 +14,9 @@ transducer. GPU FP16 (Ampere 3050 6GB) with CPU fallback via HF_HUB_OFFLINE.
 Run: /run/media/starlight/Data Storage/MOONLIGHT V2/.venv/bin/python3 -u parakeet_asr_server.py
 """
 import asyncio, json, os, sys, tempfile, threading, time, warnings, logging
+import faulthandler, signal as _sig
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+faulthandler.register(_sig.SIGUSR1, all_threads=True)  # kill -USR1 <pid> → stack dump
 import numpy as np
 import soundfile as sf
 import websockets
@@ -170,9 +172,23 @@ class AdminHandler(BaseHTTPRequestHandler):
 
 
 def http_server_thread():
-    server = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), AdminHandler)
-    print(f"[HTTP] admin on http://127.0.0.1:{HTTP_PORT}/health", flush=True)
-    server.serve_forever()
+    # SUPERVISED (2026-09-01): the daemon thread died silently ~4min after
+    # boot (listener unbound, process alive, WS still serving) → watchdog
+    # saw health misses and restarted the whole service (96s reload each
+    # time). serve_forever() can raise (socket races, fd exhaustion); wrap
+    # it so the listener always comes back instead of dying forever.
+    import traceback
+    while True:
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), AdminHandler)
+            server.daemon_threads = True
+            server.request_queue_size = 32
+            print(f"[HTTP] admin on http://127.0.0.1:{HTTP_PORT}/health", flush=True)
+            server.serve_forever()
+        except Exception as e:
+            print(f"[HTTP] admin server died ({e}) — restarting in 2s", flush=True)
+            traceback.print_exc()
+            time.sleep(2)
 
 
 # ── WebSocket ────────────────────────────────────────────────────────────────
@@ -258,7 +274,12 @@ async def main():
     async with websockets.serve(
         handle_websocket, "127.0.0.1", WS_PORT,
         ping_interval=20, ping_timeout=20,
-    ):
+    ) as _ws_server:
+        for _s in _ws_server.sockets or []:
+            try:
+                _LISTEN_FDS.add(_s.fileno())
+            except OSError:
+                pass
         await asyncio.Future()
 
 
