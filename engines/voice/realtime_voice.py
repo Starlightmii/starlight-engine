@@ -664,17 +664,20 @@ def handle_cli(action, *args):
             print(r)
         print(f"\n  Check TUI (starlight voice ui) or events to see pipeline fire")
     elif action == "tts":
-        # Toggle TTS on/off
+        # Toggle TTS on/off — GPT-SoVITS kill-switch (2026-09-01).
+        # DELEGATES to switchboard tts_power: a bare `systemctl stop` here was
+        # resurrected within 60s by the guardian timer + gpu-manager + sysmon
+        # heal. The switchboard stops all auto-restarters FIRST (proven order)
+        # and writes /tmp/starlight_tts_mode so sysmon + Pocket fallback know.
         sub = args[0] if args else ""
-        if sub == "on":
-            subprocess.run(["systemctl", "--user", "start", "moonlight-tts"], capture_output=True)
-            print("  ✓ TTS enabled (moonlight-tts started)")
-        elif sub == "off":
-            subprocess.run(["systemctl", "--user", "stop", "moonlight-tts"], capture_output=True)
-            print("  ✓ TTS disabled (moonlight-tts stopped)")
+        if sub in ("on", "off"):
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+            from cli.switchboard import Switchboard
+            Switchboard().tts_power(sub)
         else:
             r = subprocess.run(["systemctl", "--user", "is-active", "moonlight-tts"], capture_output=True, text=True)
-            print(f"  TTS: {r.stdout.strip()}")
+            mode = "off" if os.path.exists("/tmp/starlight_tts_mode") and open("/tmp/starlight_tts_mode").read().strip() == "off" else "on/auto"
+            print(f"  TTS: {r.stdout.strip()} (kill-switch mode: {mode})")
             print(f"  Usage: starlight voice tts <on|off>")
     elif action == "asr":
         # Toggle ASR on/off
