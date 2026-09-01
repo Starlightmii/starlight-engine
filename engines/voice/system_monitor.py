@@ -49,7 +49,23 @@ def active_tts_unit() -> str:
     return "starlight-omnivoice-tts" if engine == "omnivoice" else "moonlight-tts"
 
 
+def tts_mode_off() -> bool:
+    """True when the user ran `starlight tts off` (GPT-SoVITS kill-switch).
+
+    When off, the voice loop must NOT heal/resurrect the TTS unit — replies
+    fall back to Pocket TTS (:9881) instead. See cli/switchboard.py tts_power.
+    """
+    try:
+        with open("/tmp/starlight_tts_mode") as f:
+            return f.read().strip() == "off"
+    except Exception:
+        return False
+
+
 def critical_services() -> list[str]:
+    if tts_mode_off():
+        # TTS deliberately off — Pocket fallback covers replies; do not heal.
+        return list(CRITICAL_SERVICES_BASE)
     return CRITICAL_SERVICES_BASE + [active_tts_unit()]
 
 # How often to re-alert the same issue (avoid nagging)

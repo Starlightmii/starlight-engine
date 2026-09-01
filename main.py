@@ -17,6 +17,7 @@ CLI_COMMANDS = (
     "tts-say", "llm-chat", "chat", "metrics",
     "start", "stop", "restart", "restart-failed",
     "off", "on",
+    "tts",
     "enable", "disable",
     "logs", "fix", "watch",
     "test", "diagnose",

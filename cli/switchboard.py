@@ -723,6 +723,79 @@ class Switchboard:
         print(f"  Bring her back:  starlight on")
         print(f"{'='*72}\n")
 
+    def tts_power(self, mode):
+        """starlight tts off|on|status — GPT-SoVITS kill-switch.
+
+        'off' stops the auto-restarters FIRST (proven juggler order — else
+        the guardian resurrects TTS within 60s), then the engine. 'on'
+        reverses: engine + health wait + re-arm timers last. State file
+        /tmp/starlight_tts_mode is read by the voice loop's Pocket fallback.
+        """
+        MODE_FILE = "/tmp/starlight_tts_mode"
+        if mode == "off":
+            print("\n  🌙 TTS OFF — pausing auto-restarters, stopping GPT-SoVITS")
+            # 1. auto-restarters FIRST or they respawn what we stop
+            for unit in ("moonlight-guardian.timer", "moonlight-guardian.service",
+                         "starlight-gpu-manager.timer", "starlight-gpu-manager.service"):
+                self._stop_unit(unit, quiet=True)
+            # 2. the engine
+            self._stop_unit("moonlight-tts.service", quiet=True)
+            # 3. kill any orphaned server proc not owned by systemd
+            self._kill_stray_gpu_procs()
+            try:
+                open(MODE_FILE, "w").write("off")
+            except OSError:
+                pass
+            time.sleep(1)
+            mem, _, _ = self._run(
+                "nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader")
+            active = self._unit_active("moonlight-tts.service")
+            if active:
+                print(f"  {self.COLOR_FAILED}✗ moonlight-tts still active — "
+                      f"check: journalctl --user -u moonlight-tts{self.COLOR_RESET}")
+            else:
+                print(f"  ✓ moonlight-tts stopped · guardian paused · GPU: {mem.strip()}")
+            print(f"  Voice replies now fall back to Pocket TTS (:9881, CPU)\n")
+        elif mode == "on":
+            print("\n  🌙 TTS ON — starting GPT-SoVITS, re-arming guardians")
+            self._run("systemctl --user reset-failed moonlight-tts.service 2>/dev/null")
+            self._run("systemctl --user start moonlight-tts.service", timeout=30)
+            ok = False
+            for _ in range(30):
+                out, _, _ = self._run(
+                    "curl -sf -m 3 http://127.0.0.1:9880/health", timeout=5)
+                if out and '"ok"' in out:
+                    ok = True
+                    break
+                time.sleep(2)
+            # re-arm timers LAST
+            for unit in ("moonlight-guardian.timer", "starlight-gpu-manager.timer"):
+                self._run(f"systemctl --user start {unit} 2>/dev/null")
+            try:
+                open(MODE_FILE, "w").write("on")
+            except OSError:
+                pass
+            if ok:
+                print("  ✓ moonlight-tts healthy · guardian re-armed")
+            else:
+                print(f"  {self.COLOR_FAILED}⚠ engine started but :9880 not "
+                      f"healthy after 60s — check journalctl --user -u "
+                      f"moonlight-tts{self.COLOR_RESET}")
+        else:  # status
+            st = self._service_status("moonlight-tts")
+            try:
+                saved = open(MODE_FILE).read().strip()
+            except OSError:
+                saved = "(none)"
+            g = self._unit_active("moonlight-guardian.timer")
+            gm = self._unit_active("starlight-gpu-manager.timer")
+            h, _, _ = self._run("curl -sf -m 3 http://127.0.0.1:9880/health", timeout=5)
+            print(f"\n  TTS mode file:  {saved}")
+            print(f"  moonlight-tts: {st['active']}")
+            print(f"  :9880 health:  {h.strip() or 'no response'}")
+            print(f"  guardian:      {'armed' if g else 'PAUSED'}")
+            print(f"  gpu-manager:   {'armed' if gm else 'PAUSED'}")
+
     def power_on(self):
         """starlight on — restore the full stack in dependency order."""
         print(f"\n{'='*72}")
@@ -2189,6 +2262,14 @@ def main():
     elif cmd == "on":
         # starlight on — restore the full stack
         sb.power_on()
+    elif cmd == "tts":
+        # starlight tts off|on|status — GPT-SoVITS kill-switch.
+        # No args → status (menu-style default per user preference).
+        sub = sys.argv[2] if len(sys.argv) > 2 else "status"
+        if sub not in ("off", "on", "status"):
+            print("  Usage: starlight tts [off|on|status]")
+            sys.exit(1)
+        sb.tts_power(sub)
     elif cmd == "logs":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         lines = 50
