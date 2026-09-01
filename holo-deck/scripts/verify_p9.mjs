@@ -120,6 +120,16 @@ const unit = await p1.evaluate(() => {
     stage_ms: { ack_ms: 120, first_audio_out_ms: 500 },
   }, undefined, false);
   const afterVLC = useHolo.getState();
+  // 4. P10 turn-scoped events — real payload shapes (voice-loop + engine bus)
+  st.ingestEvent('CommandReady', { duration: 1.8, samples: 86400 }, undefined, false);
+  const afterCR = useHolo.getState();
+  st.ingestEvent('ASRTimeout', { speech_s: 5.2, had_partial: false }, undefined, false);
+  const afterTO = useHolo.getState();
+  st.ingestEvent('TTSStarted', { voice: 'qiqi' }, undefined, false); // open a window
+  st.ingestEvent('TurnComplete', { turn_id: 'abc12345' }, undefined, false);
+  const afterTC = useHolo.getState();
+  st.ingestEvent('ToggleChanged', { key: 'test_toggle', value: true }, undefined, false);
+  const afterTG = useHolo.getState();
   return {
     hasStore: true,
     emotionIngested: afterAvatar.emotion.energy === 0.9 && afterAvatar.emotion.humor === 0.8,
@@ -127,6 +137,11 @@ const unit = await p1.evaluate(() => {
     mouthFromAudio: afterAudio.mouth === 0.8 && afterAudio.speaking === true,
     vlcTurnMs: afterVLC.latency.last,
     vlcTurns: afterVLC.turns.length,
+    p10CmdReady: afterCR.thinking === true && afterCR.listening === false,
+    p10CmdActivity: afterCR.activity.some(a => /command batched · 1\.8s/.test(a.text)),
+    p10TimeoutActivity: afterTO.activity.some(a => /asr stall 5\.2s/.test(a.text)),
+    p10TurnComplete: afterTC.speaking === false && afterTC.thinking === false && afterTC.mouth === 0,
+    p10ToggleActivity: afterTG.activity.some(a => /toggle test_toggle = on/.test(a.text)),
   };
 });
 check('P9 live: store bridge present for unit injection', unit.hasStore === true);
@@ -134,6 +149,10 @@ check('P9 live: snake_case avatar_state → 6-axis emotion ingested', unit.emoti
 check('P9 live: avatar_state mouth value lands', unit.mouthFromAvatar === true);
 check('P9 live: snake_case audio_level → mouth + speaking', unit.mouthFromAudio === true);
 check('P9 live: VoiceLoopComplete seconds→ms conversion', unit.vlcTurnMs === 2400, `last=${unit.vlcTurnMs}ms turns=${unit.vlcTurns}`);
+check('P10: CommandReady → THINKING + activity line', unit.p10CmdReady === true && unit.p10CmdActivity === true, JSON.stringify({thinking: unit.p10CmdReady, act: unit.p10CmdActivity}));
+check('P10: ASRTimeout → activity line', unit.p10TimeoutActivity === true);
+check('P10: TurnComplete closes turn window (fallback)', unit.p10TurnComplete === true);
+check('P10: ToggleChanged → activity line', unit.p10ToggleActivity === true);
 
 // ───────────────────────── mock regression ─────────────────────────
 const p2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });

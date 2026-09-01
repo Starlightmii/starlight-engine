@@ -455,6 +455,48 @@ export const useHolo = create<HoloState>((set, get) => ({
         set({ mouth: level, speaking: level > 0.02 });
         return;
       }
+      // ── P10: turn-scoped events (voice-loop bridge + engine bus) ──────
+      case "commandready": {
+        // silence detected → command batched; the gap between speech-end
+        // and ASR result should read as THINKING, not idle
+        const dur = typeof data?.duration === "number" ? data.duration : null;
+        patch.listening = false;
+        patch.thinking = true;
+        if (!demo) {
+          get().pushActivity("system", dur !== null ? `command batched · ${dur.toFixed(1)}s audio` : "command batched", demo);
+        }
+        break;
+      }
+      case "asrtimeout": {
+        // ASR partial stall — engine restarts ASR + batch-retries
+        const speechS = typeof data?.speech_s === "number" ? data.speech_s : null;
+        if (!demo) {
+          get().pushActivity("system", speechS !== null ? `asr stall ${speechS.toFixed(1)}s — restarting` : "asr stall — restarting", demo);
+        }
+        break;
+      }
+      case "turncomplete": {
+        // every turn ends — resilience fallback: close the speaking/
+        // thinking window even if TTSFinished/VoiceLoopComplete was missed
+        patch.speaking = false;
+        patch.thinking = false;
+        patch.listening = false;
+        patch.mouth = 0;
+        break;
+      }
+      case "togglechanged": {
+        const key = String(data?.key ?? "?");
+        const val = data?.value;
+        if (!demo) {
+          get().pushActivity("system", `toggle ${key} = ${typeof val === "boolean" ? (val ? "on" : "off") : String(val)}`, demo);
+        }
+        break;
+      }
+      case "asrhealthmiss": {
+        // voice-loop watchdog blip (timeline-visible, undeclared)
+        if (!demo) get().pushActivity("system", "asr health miss — watchdog", demo);
+        break;
+      }
       default:
         break;
     }
