@@ -22,6 +22,30 @@ logger = logging.getLogger("moonlight.capture")
 MIC_PREF_PATH = os.environ.get("STARLIGHT_MIC_PREF", "/tmp/starlight_mic_device.json")
 
 
+def _punch_capture_gains() -> None:
+    """Re-apply analog capture gain controls.
+
+    2026-09-01 (kernel 7.1.9): amixer writes made BEFORE a capture stream is
+    open are silently ignored by the ALC257 — the codec ADC amp keeps its mute
+    bit (codec#0 Node 0x07 Amp-In vals 0x97) and every chunk arrives as digital
+    zeros (meter reads pre-zero audio as fine, Silero sees 0.0). Verified: the
+    same writes DO stick when a capture stream is open. So we punch the
+    controls right after opening the stream. Idempotent, best-effort.
+    """
+    import subprocess
+    for cmd in (
+        ["sset", "Capture", "63"],           # 30dB, 0-63 range
+        ["sset", "Digital", "120"],          # 30dB, 0-120 range
+        ["sset", "Mic Boost", "1"],          # +10dB
+        ["sset", "Internal Mic Boost", "1"], # +10dB
+    ):
+        try:
+            subprocess.run(["amixer", "-c", "0"] + cmd,
+                           capture_output=True, timeout=2)
+        except Exception:
+            pass
+
+
 class _SoundcardStream:
     """Adapter: wraps a `soundcard` (PipeWire-native) recorder so it exposes the
     same interface as sounddevice.InputStream — .read(n) -> (data, overflowed),
@@ -43,6 +67,11 @@ class _SoundcardStream:
         # recorder() is a context manager; enter it now so .record() works.
         self._rec = mic.recorder(samplerate=samplerate, channels=channels)
         self._rec.__enter__()
+        # Warm-up read (250ms, discarded): punching gain controls before any
+        # successful read wedges the stream (first .read() blocks forever —
+        # seen 2026-09-01 as CAPTURE-WD restart loops). A completed read first,
+        # THEN the control punch, keeps data flowing (verified live).
+        self._rec.record(numframes=max(1, samplerate // 4))
         self._closed = False
 
     def read(self, numframes: int):
@@ -240,6 +269,7 @@ class AudioCapture:
                 device=self.device, samplerate=self.native_rate,
                 channels=self.channels, dtype="float32", blocksize=native_chunk)
             self.stream.start()
+            _punch_capture_gains()
             self.running = True
             logger.info(f"[CAPTURE] Switched to [{hit['idx']}] '{hit['name']}' rate={self.native_rate}")
         except Exception as e:
@@ -413,6 +443,10 @@ class AudioCapture:
             try:
                 self.stream = _SoundcardStream(
                     mic, samplerate=self.native_rate, channels=self.channels)
+                # codec ADC mute clears only when controls are written with a
+                # capture stream open (kernel 7.1.9) — punch AFTER the open.
+                if self._device_kind == "analog":
+                    _punch_capture_gains()
                 self._backend = "soundcard"
                 self._sc_mic = mic
                 self.running = True
@@ -449,6 +483,8 @@ class AudioCapture:
             )
             self.stream.start()
             self._backend = "portaudio"
+            if self._device_kind == "analog":
+                _punch_capture_gains()
             self.running = True
             logger.info(
                 f"[CAPTURE] Stream started (portaudio): device={self.device} "
