@@ -78,7 +78,22 @@ def load_model():
 
 def _transcribe(wav_path, **transcribe_kwargs):
     with MODEL_LOCK:
-        return MODEL.transcribe([wav_path], **transcribe_kwargs)
+        # MEMORY FIX (2026-09-01): NeMo's transcribe() builds a fresh Lhotse
+        # dataloader PER CALL with num_workers=8 + pin_memory — each call
+        # forked 8 worker processes and pinned ~4-5GB of buffers, never fully
+        # released. RSS climbed 1GB→5.6GB per call cycle → ASR health misses
+        # during churn → watchdog restarted the service every ~8 minutes all
+        # day (122 restarts by 11:15). Single 2-10s utterances don't need a
+        # dataloader: batch_size=1, num_workers=0, channel_selector=None,
+        # no lhotse. One-shot latency unchanged, memory flat.
+        kwargs = dict(
+            batch_size=1,
+            num_workers=0,
+            channel_selector=None,
+            verbose=False,
+        )
+        kwargs.update(transcribe_kwargs)
+        return MODEL.transcribe([wav_path], **kwargs)
 
 
 def _get_text(result):
@@ -100,6 +115,11 @@ def _get_text(result):
 
 def transcribe_audio(pcm_bytes, lang=None):
     """PCM16 LE bytes → text. Parakeet Unified is English-only."""
+    # Guard (2026-09-01): a client sending an odd-length binary frame (or a
+    # non-multiple-of-2 accumulation) crashed every partial with
+    # "buffer size must be a multiple of element size". Trim to even.
+    if len(pcm_bytes) % 2:
+        pcm_bytes = pcm_bytes[:-1]
     audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
     if audio.size == 0:
         return ""

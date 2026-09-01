@@ -609,7 +609,12 @@ class VoicePipeline:
         # Speaker verification gate — but don't block on bad scores
         # In noisy environments, verify scores can be low. Skip rejection
         # if we have decent audio duration (user clearly spoke for >2s)
-        result = self.verifier.verify(audio, wake_confidence=0.5)
+        # 2026-09-01: ECAPA inference on a 30s+ buffer held the GIL ~11s,
+        # starving the PortAudio read → capture-watchdog restart. The
+        # embedding is stable after ~5s of speech — cap the audio fed to
+        # the verifier (head 8s), capping verify at ~1-2s.
+        _verify_audio = audio[: 8 * 16000] if len(audio) > 8 * 16000 else audio
+        result = self.verifier.verify(_verify_audio, wake_confidence=0.5)
 
         if result["verified"] or duration > 2.5:
             if not result["verified"]:

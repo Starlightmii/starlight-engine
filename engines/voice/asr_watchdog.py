@@ -187,7 +187,27 @@ class ASRServiceWatchdog:
                     self._last_restart_ts = time.time()
                     logger.info("[ASR-WATCHDOG] systemd relaunched ASR — granting grace period")
                     return True
+                # FIRST observation (watchdog boot). If the ASR unit started
+                # recently (within the grace window), it is mid model-load —
+                # grant grace from its actual start time so we never kill a
+                # load we didn't witness. This was the thrash amplifier
+                # (2026-09-01): a voice-loop restart left the fresh watchdog
+                # grace-less while ASR was loading → 3 misses in 6s → restart
+                # → 96s load killed → repeat forever (36 restarts today).
                 self._last_exec_main_start = out
+                try:
+                    from datetime import datetime
+                    started = datetime.strptime(
+                        out, "%a %Y-%m-%d %H:%M:%S %Z").timestamp()
+                    age = time.time() - started
+                    if 0 <= age < self.grace_after_restart:
+                        self._last_restart_ts = started
+                        logger.info(
+                            f"[ASR-WATCHDOG] ASR started {age:.0f}s ago (mid-load) — "
+                            f"granting initial grace")
+                        return True
+                except Exception:
+                    pass
         except Exception:
             pass
         return False
