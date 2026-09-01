@@ -22,8 +22,11 @@ await new Promise(done => {
       let i;
       while ((i = buf.indexOf('\n\n')) >= 0) {
         const frame = buf.slice(0, i); buf = buf.slice(i + 2);
-        const ev = frame.match(/^event: (.+)$/m)?.[1] || 'message';
+        // engine SSE frames carry no `event:` line — the real name is in the
+        // JSON body's `event` key (mirror of the store's onmessage parser).
         const data = frame.match(/^data: (.+)$/m)?.[1] || '';
+        let ev = frame.match(/^event: (.+)$/m)?.[1] || '';
+        if (!ev) { try { ev = String(JSON.parse(data)?.event ?? 'message'); } catch { ev = 'message'; } }
         if (!events.has(ev)) events.set(ev, data.slice(0, 240));
       }
     });
