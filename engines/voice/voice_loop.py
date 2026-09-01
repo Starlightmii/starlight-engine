@@ -31,6 +31,20 @@ logger = logging.getLogger("moonlight.voice_loop")
 ASR_WS_URL = "ws://127.0.0.1:8765/ws"
 ASR_ADMIN = "http://127.0.0.1:8766"
 TTS_BASE = "http://127.0.0.1:9880"
+TTS_MODE_FILE = "/tmp/starlight_tts_mode"  # written by `starlight tts off|on`
+
+
+def tts_mode_off() -> bool:
+    """True when GPT-SoVITS is deliberately off (`starlight tts off`).
+
+    Written by cli/switchboard tts_power; read by sysmon (skip TTS heal) and
+    by tts_speak (skip the :9880 retry cycle — route replies to Pocket).
+    """
+    try:
+        with open(TTS_MODE_FILE) as f:
+            return f.read().strip() == "off"
+    except OSError:
+        return False
 LLM_BASE = "http://127.0.0.1:20128/v1"
 LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "Fastest")  # T5: cloud "Fastest" primary
 
@@ -1415,6 +1429,11 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
     # her Pocket standard voice (lola) via the :9881 adapter, always.
     if voice == "mi":
         return _pocket_emergency(text, "mi")
+    # TTS KILL-SWITCH (2026-09-01): when GPT-SoVITS is deliberately off
+    # (`starlight tts off`), skip the 3x-retry dead-wait against :9880 and
+    # route to Pocket immediately — replies stay instant on CPU.
+    if tts_mode_off():
+        return _pocket_emergency(text, voice)
     for attempt in range(3):
         try:
             return _post(_payload(voice))

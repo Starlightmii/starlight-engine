@@ -734,6 +734,13 @@ class Switchboard:
         MODE_FILE = "/tmp/starlight_tts_mode"
         if mode == "off":
             print("\n  🌙 TTS OFF — pausing auto-restarters, stopping GPT-SoVITS")
+            # 0. write the mode file FIRST — closes the race where a sysmon
+            # tick between the stop and the write heals TTS back to life
+            # (observed 2026-09-01: sysmon saw 'deactivating', restarted it).
+            try:
+                open(MODE_FILE, "w").write("off")
+            except OSError:
+                pass
             # 1. auto-restarters FIRST or they respawn what we stop
             for unit in ("moonlight-guardian.timer", "moonlight-guardian.service",
                          "starlight-gpu-manager.timer", "starlight-gpu-manager.service"):
@@ -742,10 +749,6 @@ class Switchboard:
             self._stop_unit("moonlight-tts.service", quiet=True)
             # 3. kill any orphaned server proc not owned by systemd
             self._kill_stray_gpu_procs()
-            try:
-                open(MODE_FILE, "w").write("off")
-            except OSError:
-                pass
             time.sleep(1)
             mem, _, _ = self._run(
                 "nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader")
