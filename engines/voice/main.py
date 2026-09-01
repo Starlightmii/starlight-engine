@@ -582,7 +582,10 @@ class VoicePipeline:
             # threshold. Real speech produces MANY consecutive above-threshold
             # windows; ambient noise only produces isolated spikes. Require at
             # least 3 above-threshold windows (>=0.3s of genuine speech energy).
-            # Threshold lowered to 0.04 (ambient p90) so quiet/phone audio passes.
+            # 2026-09-01: 0.04 → 0.02 — measured ambient now runs rms ~0.002-0.008
+            # (quiet room, mic gain 56%), so far/normal-distance speech at
+            # ~0.02-0.04 was being rejected as "quiet audio" after a clap wake.
+            # 0.02 is still ~3x above ambient p90 — spikes stay rejected.
             speech_windows = 0
             if len(audio):
                 audio_f = audio.astype(np.float32) / 32768.0
@@ -590,7 +593,7 @@ class VoicePipeline:
                 n_win = max(1, len(audio_f) // win)
                 wins = audio_f[: n_win * win].reshape(n_win, win)
                 win_rms = np.sqrt(np.mean(wins ** 2, axis=1))
-                speech_windows = int((win_rms > 0.04).sum())
+                speech_windows = int((win_rms > 0.02).sum())
             if speech_windows < 3:
                 logger.info(f"[PIPELINE] Quiet audio ({speech_windows} speech-windows < 3), skipping transcription")
                 self.live_asr.cancel()
