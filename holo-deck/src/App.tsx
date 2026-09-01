@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useHolo, startMouthTicker, stopMouthTicker, startMock, startObserverHeartbeat } from "./store";
 import { startConnections } from "./connections";
 import { TopBar, StateCaption, VoicePanel, PerfPanel, BottomPanel, DebugTicker, OptionsPanel, SideTelemetry, WarpCaption, HelpOverlay } from "./panels";
+import { VoiceRegistryPanel } from "./voicereg";
 import { HoloScene } from "./scene";
 import AsciiAvatar from "./ascii";
 import MindGraph from "./mindgraph";
@@ -58,6 +59,8 @@ export default function App() {
       if (k === "a") { lowStreak = 0; useHolo.getState().setView("ascii"); setToast(""); }
       if (k === "b") { lowStreak = 0; useHolo.getState().setView("both"); setToast(""); }
       if (k === "e") setDebugOpen((d) => !d);
+      // P9b: R toggles the voice registry panel (read-only RVC browser)
+      if (k === "r") useHolo.getState().setVoicePanelOpen(!useHolo.getState().voicePanelOpen);
       // P8: H hide UI · O options
       if (k === "h") useHolo.getState().setUiVisible(!useHolo.getState().uiVisible);
       if (k === "o") useHolo.getState().setOptionsOpen(!useHolo.getState().optionsOpen);
@@ -221,6 +224,9 @@ export default function App() {
 
       {/* P8: options panel (key O) */}
       <OptionsPanel />
+
+      {/* P9b: voice registry (key R) — read-only RVC/model browser */}
+      <VoiceRegistryPanel />
 
       {/* P8e: video-style side telemetry (GLOBAL) + warp captions (WARP) */}
       <SideTelemetry />

@@ -181,6 +181,16 @@ interface HoloState {
   lastResponse: string;
   activity: ActivityLine[];
 
+  // P9b: RVC voice registry (read-only, from moonlight :9880/voices)
+  voiceRegistry: {
+    personas: Array<{ id: string; display: string; loaded: boolean; engine: "gpt_sovits" | "pocket"; weights: string; style: string }>;
+    workers: Array<{ id: string; pocketVoice: string; supervisor: string; role: string }>;
+    ts: number;
+  } | null;
+  /** P9b: R toggles the read-only voice-registry panel */
+  voicePanelOpen: boolean;
+  setVoicePanelOpen: (v: boolean) => void;
+
   // view (P7a: sphere default; B = both side by side; ascii = fallback/A)
   view: ViewMode;
   autoAscii: boolean;
@@ -232,6 +242,7 @@ interface HoloState {
   setShowRings: (v: boolean) => void;
   setShowWave: (v: boolean) => void;
   setShowCaption: (v: boolean) => void;
+  setVoiceRegistry: (r: HoloState["voiceRegistry"]) => void;
 }
 
 let evId = 0;
@@ -278,6 +289,7 @@ function mouthEnvelope(speaking: boolean): number {
 }
 
 export const useHolo = create<HoloState>((set, get) => ({
+
   sseOpen: false,
   online: false,
   mock: false,
@@ -325,6 +337,10 @@ export const useHolo = create<HoloState>((set, get) => ({
   lastResponse: "",
   activity: [],
 
+  // P9b: voice registry (read-only mirror of moonlight :9880/voices)
+  voiceRegistry: null,
+  voicePanelOpen: false,
+
   view: "sphere", // P7a: sphere default; B = both side by side; ascii = fallback/A
   autoAscii: false,
   fps: 60,
@@ -344,12 +360,16 @@ export const useHolo = create<HoloState>((set, get) => ({
   ingestEvent: (name, data, ts, demo) => {
     const now = ts ?? Date.now() / 1000;
     const n = name.toLowerCase();
+    // P9a gauntlet fix: the real engine sends snake_case names (avatar_state,
+    // audio_level, system_fault, core_wake …). Normalizing underscores out
+    // here means every existing case keeps working for both mock and live.
+    const nn = n.replace(/_/g, "");
     const s = get();
 
     const events = [{ id: ++evId, name, ts: now, data, demo }, ...s.events].slice(0, EVENT_CAP);
     let patch: Partial<HoloState> = { events };
 
-    switch (n) {
+    switch (nn) {
       case "wakedetected": {
         const persona = data?.persona === "zero_two" ? "zero_two" : "moonlight";
         patch.persona = persona;
@@ -439,8 +459,11 @@ export const useHolo = create<HoloState>((set, get) => ({
         break;
     }
 
-    // emotion (P7b) — engine avatar_state carries a 6-axis vector; tolerant
-    if (n === "avatarstate" && data?.emotion && typeof data.emotion === "object") {
+    // emotion (P7b) — engine avatar_state carries a 6-axis vector; tolerant.
+    // P9a gauntlet fix: the REAL engine (engines/core/engine.py) sends
+    // snake_case "avatar_state" via SSE message frames; `nn` above strips
+    // underscores so one case handles both mock ("avatarstate") and live.
+    if (nn === "avatarstate" && data?.emotion && typeof data.emotion === "object") {
       const e = data.emotion as Record<string, unknown>;
       patch.emotion = {
         energy: num(e.energy, get().emotion.energy),
@@ -450,14 +473,26 @@ export const useHolo = create<HoloState>((set, get) => ({
         curiosity: num(e.curiosity, get().emotion.curiosity),
         seriousness: num(e.seriousness, get().emotion.seriousness),
       };
+      // P9a: avatar_state also carries live mouth + speaking mode —
+      // 10Hz ground truth. Only applied when not overridden by the 20Hz
+      // audio_level tick (that case returns early above).
+      if (typeof data?.mouth === "number") patch.mouth = data.mouth;
+      if (data?.mode === "talking" && data.mouth === 0 && !get().speaking) {
+        // engine says talking but level is 0 — keep SPEAKING state, mouth 0
+        patch.speaking = true;
+      }
     }
 
     set(patch);
     useHolo.setState((st) => ({ lifeState: deriveLife(st) }));
 
-    // VoiceLoopComplete — turn record + latency + activity
-    if (n === "voiceloopcomplete") {
-      const totalMs = typeof data?.latency === "number" ? data.latency : null;
+    // VoiceLoopComplete — turn record + latency + activity.
+    // P9a gauntlet fix: the real engine (engines/voice/main.py:657) sends
+    // `latency` in SECONDS (total_latency float). Mock sends ms. Values < 10
+    // are seconds → scale to ms; >= 10 treated as ms already.
+    if (nn === "voiceloopcomplete") {
+      const rawLat = typeof data?.latency === "number" ? data.latency : null;
+      const totalMs = rawLat === null ? null : rawLat < 10 ? Math.round(rawLat * 1000) : Math.round(rawLat);
       const stageMs = (data?.stage_ms ?? {}) as Record<string, number>;
       const turn: TurnRecord = {
         ts: now,
@@ -518,6 +553,10 @@ export const useHolo = create<HoloState>((set, get) => ({
   setShowRings: (v) => set({ showRings: v }),
   setShowWave: (v) => set({ showWave: v }),
   setShowCaption: (v) => set({ showCaption: v }),
+
+  // P9b: read-only voice registry from moonlight TTS :9880/voices
+  setVoiceRegistry: (r) => set({ voiceRegistry: r }),
+  setVoicePanelOpen: (v) => set({ voicePanelOpen: v }),
   setGraphView: (v) => set({ graphView: v }),
   tier: "FULL",
   setTier: (t) => set({ tier: t }),

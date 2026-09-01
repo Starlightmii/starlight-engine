@@ -15,6 +15,13 @@ export default defineConfig({
         ws: false, // SSE only — plain HTTP long-stream
         rewrite: (p) => p.replace(/^\/engine/, ""),
       },
+      // P9b: moonlight TTS voice registry — read-only GET /voices
+      "/moon": {
+        target: "http://127.0.0.1:9880",
+        changeOrigin: true,
+        ws: false,
+        rewrite: (p) => p.replace(/^\/moon/, ""),
+      },
     },
   },
 });

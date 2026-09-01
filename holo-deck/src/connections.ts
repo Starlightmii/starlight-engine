@@ -178,4 +178,52 @@ export function startConnections() {
   // boot one-shots
   getJSON("/engine/voice").then(() => {});
   getJSON("/engine/capabilities").then(() => {});
+
+  // P9b: voice registry 30s → read-only mirror of moonlight :9880/voices
+  const pullVoices = async () => {
+    const d = (await getJSON("/moon/voices", 5000)) as
+      | {
+          [k: string]: { loaded?: boolean; config?: string; weights?: string[] | string } | { pocket_voice?: string; supervisor?: string; role?: string };
+        }
+      | null;
+    if (!d || typeof d !== "object") return;
+    const personas: Array<{ id: string; display: string; loaded: boolean; engine: "gpt_sovits" | "pocket"; weights: string; style: string }> = [];
+    const workers: Array<{ id: string; pocketVoice: string; supervisor: string; role: string }> = [];
+    const pushWorker = (id: string, wk: { pocket_voice?: string; supervisor?: string; role?: string }) =>
+      workers.push({
+        id,
+        pocketVoice: wk.pocket_voice ?? id,
+        supervisor: wk.supervisor ?? "—",
+        role: wk.role ?? "",
+      });
+    for (const [id, v] of Object.entries(d)) {
+      if (!v || typeof v !== "object") continue;
+      const any = v as { loaded?: boolean; config?: string; weights?: string[] | string };
+      // personas carry config/weights; worker entries carry pocket_voice
+      if (typeof any.config === "string" || Array.isArray(any.weights) || typeof any.weights === "string") {
+        const wArr = Array.isArray(any.weights) ? any.weights : typeof any.weights === "string" ? [any.weights] : [];
+        const ckpt = wArr.find((w) => typeof w === "string" && w.endsWith(".pth")) ?? wArr[0] ?? "—";
+        personas.push({
+          id,
+          display: id.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+          loaded: any.loaded === true,
+          engine: any.config ? "gpt_sovits" : "pocket",
+          weights: String(ckpt),
+          style: "",
+        });
+      } else if (id === "workers") {
+        // top-level workers map — 26 pocket delegate voices
+        for (const [wid, wv] of Object.entries(v as Record<string, { pocket_voice?: string; supervisor?: string; role?: string }>)) {
+          pushWorker(wid, wv);
+        }
+      } else {
+        pushWorker(id, v as { pocket_voice?: string; supervisor?: string; role?: string });
+      }
+    }
+    if (personas.length + workers.length > 0) {
+      useHolo.getState().setVoiceRegistry({ personas, workers, ts: Date.now() / 1000 });
+    }
+  };
+  pullVoices();
+  window.setInterval(pullVoices, 30000);
 }

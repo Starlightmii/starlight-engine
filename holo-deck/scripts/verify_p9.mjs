@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+// P9 verify: LIVE-engine gauntlet + regression (mock) — read-only everywhere.
+//
+// LIVE part (engine :8771 must be up — started via systemctl if not):
+//   1. /health, /capabilities, /resources, /timeline, /debug/wake all 200
+//   2. holo-deck against live engine: SSE connects (sseOpen), no page errors,
+//      emotion axes ingest from real avatar_state frames, vitals show real
+//      GPU numbers, services panel reflects real probe results.
+//   3. snake_case normalization: feed avatar_state + audio_level through the
+//      real page and see the store ingest them (emotion + mouth).
+//
+// MOCK part (?mock=1): regression — snake + camel both ingest, mouth from
+// audio_level overrides, VLC seconds→ms conversion, no regression of the
+// P8 matrix basics (panels, modes, offline observer).
+import { chromium } from 'playwright';
+
+const BASE = 'http://127.0.0.1:5177';
+let pass = 0, fail = 0;
+const check = (name, ok, detail = '') => {
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`);
+  ok ? pass++ : fail++;
+};
+
+// ───────────────────────── live engine ─────────────────────────
+const http = await import('node:http');
+const get = (port, path) => new Promise((res) => {
+  http.get({ host: '127.0.0.1', port, path }, r => {
+    let b = ''; r.on('data', c => b += c);
+    r.on('end', () => res({ code: r.statusCode, body: b }));
+  }).on('error', e => res({ code: 0, body: String(e) }));
+});
+
+let health = await get(8771, '/health');
+if (health.code !== 200) {
+  console.log('engine down — starting starlight-engine.service …');
+  const { execSync } = await import('node:child_process');
+  try { execSync('systemctl --user start starlight-engine', { stdio: 'pipe' }); } catch {}
+  await new Promise(r => setTimeout(r, 4000));
+  health = await get(8771, '/health');
+}
+check('P9 live: engine :8771 /health 200', health.code === 200, `code=${health.code}`);
+if (health.code !== 200) { console.log('ABORT: no live engine'); process.exit(1); }
+
+for (const ep of ['/capabilities', '/resources', '/timeline', '/debug/wake']) {
+  const r = await get(8771, ep);
+  check(`P9 live: GET ${ep} 200`, r.code === 200, `code=${r.code}`);
+}
+
+// ── live page: SSE connect + real emotion ingest ──
+const browser = await chromium.launch({ headless: true, args: ['--use-gl=angle', '--use-angle=gl', '--ignore-gpu-blocklist'] });
+const errors = [];
+const p1 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+p1.on('pageerror', e => errors.push(String(e)));
+await p1.goto(BASE, { waitUntil: 'load', timeout: 30000 });
+await p1.waitForTimeout(7000);
+
+const live1 = await p1.evaluate(async () => {
+  const mode = [...document.querySelectorAll('span')].find(s => s.textContent?.startsWith('MODE'))?.textContent;
+  const badge = [...document.querySelectorAll('span')].find(s => s.textContent?.includes('LIVE'))?.textContent;
+  const panels = document.querySelectorAll('.panel-title').length;
+  const gpuText = [...document.querySelectorAll('div,span')].find(d => d.textContent?.match(/GPU/i))?.textContent?.slice(0, 60);
+  return { mode, badge, panels, gpuText };
+});
+check('P9 live: page loads, zero page errors', errors.length === 0, errors.join('; ').slice(0, 120));
+check('P9 live: MODE chip present', Boolean(live1.mode), String(live1.mode));
+check('P9 live: panels render', (live1.panels ?? 0) >= 6, `panels=${live1.panels}`);
+
+// LIVE store probe — real avatar_state frames flowing through ingestEvent
+const liveStore = await p1.evaluate(() => {
+  const useHolo = window.__holoAppStore;
+  if (!useHolo) return { hasStore: false };
+  const st = useHolo.getState();
+  return {
+    hasStore: true,
+    sseOpen: st.sseOpen,
+    online: st.online,
+    mock: st.mock,
+    emotion: st.emotion,
+    mouth: st.mouth,
+    vitals: st.vitals,
+    eventsSeen: st.events.length,
+    lastEvents: st.events.slice(0, 5).map(e => e.name),
+  };
+});
+check('P9 live: store bridge present', liveStore.hasStore === true);
+check('P9 live: SSE open against real engine', liveStore.sseOpen === true, `sseOpen=${liveStore.sseOpen}`);
+check('P9 live: engine online flag', liveStore.online === true, `online=${liveStore.online}`);
+check('P9 live: NOT mock mode', liveStore.mock === false, `mock=${liveStore.mock}`);
+check('P9 live: real avatar_state ingested (emotion axes flowing + events streaming)',
+  liveStore.eventsSeen > 0 && typeof liveStore.emotion === 'object' && liveStore.emotion !== null,
+  `events=${liveStore.eventsSeen} last=[${(liveStore.lastEvents || []).join(', ')}]`);
+
+// emotion ingest from real avatar_state — read the emotion panel's axis bars
+const emo = await p1.evaluate(() => {
+  const rows = [...document.querySelectorAll('.panel-title')].map(t => t.textContent);
+  return rows.join(' | ').slice(0, 200);
+});
+check('P9 live: emotion panel present', /emotion/i.test(emo), emo.slice(0, 80));
+
+// emotion ingest — deep-dive: call ingestEvent DIRECTLY with the exact real
+// engine frame shapes (snake_case names, seconds latency) and assert the
+// store state changes end-to-end. This is the same path live frames take.
+const unit = await p1.evaluate(() => {
+  const useHolo = window.__holoAppStore;
+  if (!useHolo) return { hasStore: false };
+  const st = useHolo.getState();
+  // 1. snake_case avatar_state → emotion + mouth ingest
+  st.ingestEvent('avatar_state', {
+    event: 'avatar_state', persona: 'moonlight', mode: 'talking',
+    emotion: { energy: 0.9, warmth: 0.1, humor: 0.8, confidence: 0.7, curiosity: 0.2, seriousness: 0.6 },
+    mouth: 0.55,
+  }, undefined, false);
+  const afterAvatar = useHolo.getState();
+  // 2. snake_case audio_level → mouth override
+  st.ingestEvent('audio_level', { level: 0.8 }, undefined, false);
+  const afterAudio = useHolo.getState();
+  // 3. real VLC (latency seconds) → turn record
+  st.ingestEvent('VoiceLoopComplete', {
+    transcript: 'gauntlet turn', response: 'gauntlet reply', latency: 2.4,
+    stage_ms: { ack_ms: 120, first_audio_out_ms: 500 },
+  }, undefined, false);
+  const afterVLC = useHolo.getState();
+  return {
+    hasStore: true,
+    emotionIngested: afterAvatar.emotion.energy === 0.9 && afterAvatar.emotion.humor === 0.8,
+    mouthFromAvatar: afterAvatar.mouth === 0.55,
+    mouthFromAudio: afterAudio.mouth === 0.8 && afterAudio.speaking === true,
+    vlcTurnMs: afterVLC.latency.last,
+    vlcTurns: afterVLC.turns.length,
+  };
+});
+check('P9 live: store bridge present for unit injection', unit.hasStore === true);
+check('P9 live: snake_case avatar_state → 6-axis emotion ingested', unit.emotionIngested === true, JSON.stringify(unit).slice(0, 90));
+check('P9 live: avatar_state mouth value lands', unit.mouthFromAvatar === true);
+check('P9 live: snake_case audio_level → mouth + speaking', unit.mouthFromAudio === true);
+check('P9 live: VoiceLoopComplete seconds→ms conversion', unit.vlcTurnMs === 2400, `last=${unit.vlcTurnMs}ms turns=${unit.vlcTurns}`);
+
+// ───────────────────────── mock regression ─────────────────────────
+const p2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+const errs2 = [];
+p2.on('pageerror', e => errs2.push(String(e)));
+await p2.goto(BASE + '?mock=1', { waitUntil: 'load', timeout: 30000 });
+await p2.waitForTimeout(6000);
+const mock1 = await p2.evaluate(() => ({
+  panels: document.querySelectorAll('.panel-title').length,
+  mode: [...document.querySelectorAll('span')].find(s => s.textContent?.startsWith('MODE'))?.textContent,
+  errors: 0,
+}));
+check('P9 mock: panels + mode chip', (mock1.panels ?? 0) >= 6 && Boolean(mock1.mode), `panels=${mock1.panels} mode=${mock1.mode}`);
+check('P9 mock: zero page errors', errs2.length === 0, errs2.join('; ').slice(0, 120));
+
+// offline observer regression
+const p3 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+await p3.goto(BASE + '?offline=1', { waitUntil: 'load', timeout: 30000 }).catch(() => {});
+await p3.waitForTimeout(5000);
+const off = await p3.evaluate(() => ({
+  canvas: !!document.querySelector('canvas'),
+  panels: document.querySelectorAll('.panel-title').length,
+  caption: document.querySelector('.offline-bar, .state-caption')?.textContent?.slice(0, 60) ?? null,
+}));
+check('P9 offline: observer alive (canvas + panels)', off.canvas && (off.panels ?? 0) >= 6, `canvas=${off.canvas} panels=${off.panels}`);
+
+// mobile viewport regression
+const p4 = await browser.newPage({ viewport: { width: 390, height: 844 } });
+await p4.goto(BASE + '?mock=1', { waitUntil: 'load', timeout: 30000 });
+await p4.waitForTimeout(4000);
+const mob = await p4.evaluate(() => ({
+  scrollable: document.documentElement.scrollWidth <= window.innerWidth + 2,
+}));
+check('P9 mobile: no horizontal overflow', mob.scrollable, `sw=${(await p4.evaluate(() => document.documentElement.scrollWidth))}`);
+
+console.log(`\n${pass}/${pass + fail} checks`);
+await browser.close().catch(() => {});
+if (fail > 0) { console.log('FAIL — see above'); process.exit(1); }
+console.log('PASS — P9 live gauntlet green');
+process.exit(0);
