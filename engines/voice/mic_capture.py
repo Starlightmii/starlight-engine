@@ -324,10 +324,16 @@ class AudioCapture:
         dev_idx, dev_info = self._pick_input_device()
         if dev_idx is not None and dev_info is not None:
             self.device = dev_idx
-            self.native_rate = int(dev_info["default_samplerate"])
             self._device_label = "analog"
             self._device_name = dev_info["name"]
             self._device_kind = "analog"
+            # 2026-09-01: ALC257 capture at 44.1/48k is bass-mangled (20-60Hz
+            # rumble, no speech band) — regression after kernel 7.1.9 (Aug 26).
+            # 16k capture verified clean (gate 0.998, wake 0.976, ASR perfect).
+            # PipeWire reconfigures the hw to the client rate, so requesting
+            # 16k through PipeWire gives clean audio AND feeds the wake models
+            # their native rate with zero resampling.
+            self.native_rate = 16000
             logger.info(
                 f"[CAPTURE] Selected input [{dev_idx}] '{dev_info['name']}' "
                 f"rate={self.native_rate} ch={dev_info['max_input_channels']}"
@@ -355,13 +361,16 @@ class AudioCapture:
 
         soundcard sees PipeWire source nodes by name/id. We match on the device
         name (e.g. 'realme Buds Wireless 3') or fall back to the default mic.
+        2026-09-01: monitors are NEVER acceptable fallbacks (capturing the
+        speaker monitor hears TTS, not the user), and the built-in analog mic
+        is matched by its stable PipeWire node id when names don't align.
         """
         try:
             import soundcard as sc
         except Exception as e:
             logger.error(f"[CAPTURE] soundcard not available: {e}")
             return None
-        mics = sc.all_microphones()
+        mics = [m for m in sc.all_microphones() if not getattr(m, "ismonitor", False)]
         want = (self._device_name or "").lower()
         # exact-ish name match first
         for m in mics:
@@ -369,6 +378,13 @@ class AudioCapture:
             mid = (getattr(m, "id", "") or "").lower()
             if want and (want in nm or want in mid or nm in want):
                 return m
+        # stable node-id match for the built-in analog mic (PortAudio names
+        # like 'HDA Intel PCH: ALC257 Analog' never substring-match PipeWire's
+        # 'Built-in Audio Analog Stereo')
+        if self._device_kind == "analog":
+            for m in mics:
+                if "alsa_input.pci-0000_00_1f.3" in (getattr(m, "id", "") or ""):
+                    return m
         # bluetooth keyword match
         for m in mics:
             mid = (getattr(m, "id", "") or "").lower()
@@ -383,39 +399,42 @@ class AudioCapture:
     def _open_stream(self):
         """Open + start the capture stream on self.device/self.native_rate.
 
-        BACKEND SELECT: Bluetooth / PipeWire-routed devices use `soundcard`
-        (PipeWire-native, no crash). The direct ALSA hardware mic uses
-        PortAudio (sounddevice) as before.
+        BACKEND SELECT: `soundcard` (PipeWire-native) first for EVERY device —
+        it keeps the mic node alive inside PipeWire (a direct PortAudio hw grab
+        starves PipeWire: mic node vanishes, system default falls back to the
+        speaker monitor). Bluetooth REQUIRES soundcard anyway (PortAudio
+        SIGABRTs on PipeWire nodes). PortAudio remains as fallback for analog.
         """
         native_chunk = int(self.native_rate * self.chunk_ms / 1000)
 
-        # Bluetooth → soundcard backend (PortAudio SIGABRTs on PipeWire nodes).
+        # soundcard backend (PipeWire-native) — preferred for all devices.
+        mic = self._find_soundcard_mic()
+        if mic is not None:
+            try:
+                self.stream = _SoundcardStream(
+                    mic, samplerate=self.native_rate, channels=self.channels)
+                self._backend = "soundcard"
+                self._sc_mic = mic
+                self.running = True
+                logger.info(
+                    f"[CAPTURE] Stream started (soundcard/PipeWire): "
+                    f"'{getattr(mic,'name',mic.id)}' native={self.native_rate}Hz "
+                    f"chunk={native_chunk} → target={self.target_rate}Hz"
+                )
+                return
+            except Exception as e:
+                logger.error(f"[CAPTURE] soundcard open failed: {e} — trying PortAudio")
+        else:
+            logger.error("[CAPTURE] no soundcard mic matched — trying PortAudio")
+
         if self._device_kind == "bluetooth":
-            mic = self._find_soundcard_mic()
-            if mic is not None:
-                try:
-                    self.stream = _SoundcardStream(
-                        mic, samplerate=self.native_rate, channels=self.channels)
-                    self._backend = "soundcard"
-                    self._sc_mic = mic
-                    self.running = True
-                    logger.info(
-                        f"[CAPTURE] Stream started (soundcard/PipeWire): "
-                        f"'{getattr(mic,'name',mic.id)}' native={self.native_rate}Hz "
-                        f"chunk={native_chunk} → target={self.target_rate}Hz"
-                    )
-                    return
-                except Exception as e:
-                    logger.error(f"[CAPTURE] soundcard open failed: {e} — falling back to analog")
-            else:
-                logger.error("[CAPTURE] no soundcard mic matched — falling back to analog")
             # fall through to analog/PortAudio
             self._device_kind = "analog"
             self._device_label = "analog"
             dev_idx, dev_info = self._pick_input_device()
             if dev_idx is not None and dev_info is not None:
                 self.device = dev_idx
-                self.native_rate = int(dev_info["default_samplerate"])
+                self.native_rate = 16000  # 44.1/48k capture is bass-mangled on ALC257 (2026-09-01)
                 self._device_name = dev_info["name"]
                 native_chunk = int(self.native_rate * self.chunk_ms / 1000)
 
