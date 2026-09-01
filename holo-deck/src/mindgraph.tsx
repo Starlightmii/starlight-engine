@@ -429,10 +429,28 @@ export default function MindGraph() {
       recallDebounce = window.setTimeout(async () => {
         if (!g) return;
         try {
-          const r = await fetch(`/engine/memory/search?q=${encodeURIComponent(transcript.slice(0, 80))}`);
-          const j = await r.json();
-          const results = String(j?.results ?? "");
-          if (!results || results.includes("No results")) return; // <1 hit → silent skip
+          // P11b: recall retry ladder — the engine's catalog search is
+          // exact-substring, so imperfect speech ("monlight engine") finds
+          // nothing. On empty: retry the longest word alone, then its
+          // 4-char prefix (progressive relaxation). Max 3 tries, 200ms apart.
+          const query = (q: string) => fetch(`/engine/memory/search?q=${encodeURIComponent(q)}`).then((r) => r.json()).then((j) => String(j?.results ?? ""));
+          let results = await query(transcript.slice(0, 80));
+          let fuzzy = false;
+          if (!results || results.includes("No results")) {
+            const words = transcript.toLowerCase().split(/\W+/).filter((w: string) => w.length > 3).sort((a, b) => b.length - a.length);
+            for (const w of words.slice(0, 2)) {
+              await new Promise((res) => setTimeout(res, 200));
+              results = await query(w);
+              if (results && !results.includes("No results")) { fuzzy = true; break; }
+              if (w.length > 4) {
+                await new Promise((res) => setTimeout(res, 200));
+                results = await query(w.slice(0, 4));
+                if (results && !results.includes("No results")) { fuzzy = true; break; }
+              }
+            }
+          }
+          if (!results || results.includes("No results")) return; // nothing anywhere → silent skip
+          if (fuzzy) useHolo.getState().pushActivity("system", `recall relaxed → ${transcript.slice(0, 18)}…`, false);
           // score lore/memory nodes by keyword overlap with transcript + results
           const words = (transcript.toLowerCase() + " " + results.toLowerCase()).split(/\W+/).filter((w: string) => w.length > 3);
           const scored = g.nodes

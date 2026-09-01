@@ -520,6 +520,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         u.uniforms.uSrs.value = st.emotion.seriousness;
         u.uniforms.uCur.value = st.emotion.curiosity * (u.key === "zero_two" ? 1.4 : 0.8);
         u.uniforms.uHumor.value = st.emotion.humor;
+        // P11c: THE DREAM EMOTION — energy is the speed of her breathing,
+        // warmth is the gold in her light (the color of comfort).
+        u.uniforms.uEnergy.value = st.emotion.energy;
+        u.uniforms.uWarmth.value = st.emotion.warmth;
         // THE DREAM - SLEEP dissolves into a resting constellation; WAKE gathers back
         const sleepT = st.lifeState === "SLEEPING" ? 1 : 0;
         u.uniforms.uSleep.value += (sleepT - u.uniforms.uSleep.value) * Math.min(1, dt * 1.6);

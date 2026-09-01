@@ -130,6 +130,8 @@ uniform float uCur;
 uniform float uScale;
 uniform float uSleep;   // 0..1 — dissolve into a resting constellation
 uniform float uCnf;      // confidence → core brightness
+uniform float uEnergy;   // P11c: energy → breathing intensity (speed of life)
+uniform float uWarmth;   // P11c: warmth → hue shift toward gold
 uniform vec3 uPersona;          // arm hue
 uniform vec3 uCore;             // hot core color
 uniform float uHalo;            // 0..1 — constellation/sphere bias to cluster hues
@@ -140,7 +142,10 @@ void main() {
   p *= mix(1.0, 0.82, uSrs * 0.5);
   p.x += uCur * 0.12 * p.z;
   p.y -= uCur * 0.06 * abs(p.x);
-  float br = 1.0 + uBreath * sin(uTime * uBreathRate + aPhase * 6.28318);
+  // P11c: energy scales the breathing amplitude — she breathes faster and
+  // deeper when energized, faint and slow when drained (DREAM: EMOTION).
+  float breathAmp = uBreath * (0.35 + 0.65 * uEnergy);
+  float br = 1.0 + breathAmp * sin(uTime * uBreathRate * (0.6 + 0.4 * uEnergy) + aPhase * 6.28318);
   p *= br;
   p *= 1.0 + uAudio * 0.14 * (0.6 + 0.4 * sin(aPhase * 6.28318 + uTime * 18.0));
   if (uListen > 0.01) {
@@ -183,6 +188,9 @@ void main() {
   float r = length(p);
   float coreMix = smoothstep(0.55, 0.0, r);        // 1 at center, 0 at edge
   vec3 armCol = mix(uPersona, aColor, uHalo);      // cluster hues in graph modes
+  // P11c: warmth leans the whole field toward gold — the color of comfort
+  // (DREAM: "the color of comfort"). Lerp inside the ramp, not a flat tint.
+  armCol = mix(armCol, armCol * vec3(1.0, 0.88, 0.62) + vec3(0.05, 0.03, 0.0) * uWarmth, uWarmth * 0.5);
   vec3 col = mix(armCol, uCore, min(1.0, coreMix * (0.85 + uCnf * 0.45)));
   vColor = col;
 
@@ -226,6 +234,8 @@ export interface UniverseUniforms {
   uRippleOrigin: { value: THREE.Vector3 };
   uSrs: { value: number };
   uCur: { value: number };
+  uEnergy: { value: number };   // P11c
+  uWarmth: { value: number };   // P11c
   uScale: { value: number };
   uPersona: { value: THREE.Color };
   uCore: { value: THREE.Color };
@@ -253,6 +263,8 @@ export function makeUniverseUniforms(personaColor: THREE.Color, coreColor: THREE
     uRippleOrigin: { value: new THREE.Vector3(0, 0, 0) },
     uSrs: { value: 0 },
     uCur: { value: 0 },
+    uEnergy: { value: 0.5 },   // P11c
+    uWarmth: { value: 0.6 },   // P11c
     uScale: { value: 1 },
     uPersona: { value: personaColor.clone() },
     uCore: { value: coreColor.clone() },

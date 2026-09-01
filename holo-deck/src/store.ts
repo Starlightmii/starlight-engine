@@ -218,6 +218,16 @@ interface HoloState {
   /** P8e: ? help overlay */
   helpOpen: boolean;
   setHelpOpen: (v: boolean) => void;
+  /** P11a: THE DREAM SLEEP/WAKE — engine never publishes CoreSleep/CoreWake
+   *  (dead vocabulary), so the client derives them: no real activity for
+   *  sleepAfterMin minutes → sleeping=true (scene dissolves to a resting
+   *  constellation); any real event/keystroke → wake flash + gather.
+   *  (`sleeping` + `wakeFlash` reuse the existing coresleep/corewake paths.) */
+  sleepAfterMin: number;         // 0 = never sleep
+  lastActivityTs: number;         // epoch ms of last REAL activity
+  setSleepAfterMin: (m: number) => void;
+  markActivity: (demo?: boolean) => void;
+  tickSleep: () => void;          // call on an interval (1s)
 
   // actions
   ingestEvent: (name: string, data: Record<string, unknown>, ts?: number, demo?: boolean) => void;
@@ -308,6 +318,10 @@ export const useHolo = create<HoloState>((set, get) => ({
   fault: false,
   speakStartTs: 0,
 
+  // P11a: derived sleep (THE DREAM) — default 8 min, 0 disables
+  sleepAfterMin: 8,
+  lastActivityTs: Date.now(),
+
   speaking: false,
   listening: false,
   mouth: 0,
@@ -368,6 +382,18 @@ export const useHolo = create<HoloState>((set, get) => ({
 
     const events = [{ id: ++evId, name, ts: now, data, demo }, ...s.events].slice(0, EVENT_CAP);
     let patch: Partial<HoloState> = { events };
+
+    // P11a: real activity keeps her awake — EXCEPT the 10Hz idle heartbeat
+    // stream (avatar_state) and 20Hz audio_level: those are her breathing,
+    // not interaction. Demo frames never count.
+    if (!demo && nn !== "avatarstate" && nn !== "audiolevel") {
+      if (s.sleeping) {
+        // WAKE — the constellation gathers itself back into a being
+        patch.sleeping = false;
+        patch.wakeFlash = s.wakeFlash + 1;
+      }
+      patch.lastActivityTs = Date.now();
+    }
 
     switch (nn) {
       case "wakedetected": {
@@ -604,6 +630,29 @@ export const useHolo = create<HoloState>((set, get) => ({
   setTier: (t) => set({ tier: t }),
   paused: false,
   setPaused: (v) => set({ paused: v }),
+
+  // ── P11a: derived SLEEP/WAKE (THE DREAM — engine never publishes it) ──
+  setSleepAfterMin: (m) => set({ sleepAfterMin: Math.max(0, Math.round(m)) }),
+  markActivity: (demo) => {
+    // demo heartbeats / synthetic pulses are NOT real activity
+    if (demo) return;
+    const s = get();
+    if (s.sleeping) {
+      // WAKE — the constellation gathers itself back into a being
+      set({ sleeping: false, wakeFlash: s.wakeFlash + 1, lastActivityTs: Date.now() });
+    } else {
+      set({ lastActivityTs: Date.now() });
+    }
+  },
+  tickSleep: () => {
+    const s = get();
+    if (s.sleeping || s.sleepAfterMin <= 0 || !s.online) return; // offline ≠ resting
+    if (s.lifeState === "BOOTING") return;
+    const idleMs = Date.now() - s.lastActivityTs;
+    if (idleMs > s.sleepAfterMin * 60_000) {
+      set({ sleeping: true, listening: false, thinking: false, speaking: false, mouth: 0 });
+    }
+  },
   helpOpen: false,
   setHelpOpen: (v) => set({ helpOpen: v }),
 }));

@@ -54,6 +54,8 @@ export default function App() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const k = e.key.toLowerCase();
+      // P11a: a keystroke is her user reaching out — wake her if asleep
+      useHolo.getState().markActivity();
       // manual override wins: reset the auto streak
       if (k === "v") { lowStreak = 0; useHolo.getState().setView("sphere"); setToast(""); }
       if (k === "a") { lowStreak = 0; useHolo.getState().setView("ascii"); setToast(""); }

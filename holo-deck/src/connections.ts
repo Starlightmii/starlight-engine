@@ -102,6 +102,9 @@ export function startConnections() {
   started = true;
   connectSSE();
 
+  // P11a: derived SLEEP/WAKE ticker — 1s check on the idle timer
+  window.setInterval(() => useHolo.getState().tickSleep(), 1000);
+
   // /resources 1s → vitals + gpu trend
   window.setInterval(async () => {
     const d = (await getJSON("/engine/resources")) as

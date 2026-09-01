@@ -154,7 +154,70 @@ check('P10: ASRTimeout → activity line', unit.p10TimeoutActivity === true);
 check('P10: TurnComplete closes turn window (fallback)', unit.p10TurnComplete === true);
 check('P10: ToggleChanged → activity line', unit.p10ToggleActivity === true);
 
-// ───────────────────────── mock regression ─────────────────────────
+// ───────────────── P11a: derived SLEEP/WAKE (unit, via store bridge) ─────────────────
+const p11 = await p1.evaluate(async () => {
+  const useHolo = window.__holoAppStore;
+  if (!useHolo) return { hasStore: false };
+  const st = useHolo.getState();
+  // 1. short timer → sleep. Use a tiny sleepAfterMin via setSleepAfterMin
+  //    (0 disables; we can't wait minutes, so assert tickSleep logic with a
+  //    forged lastActivityTs — same code path).
+  st.setSleepAfterMin(8);
+  useHolo.setState({ sleeping: false, online: true, lifeState: 'IDLE' });
+  useHolo.setState({ lastActivityTs: Date.now() - 9 * 60_000 });
+  st.tickSleep();
+  const afterSleep = useHolo.getState();
+  // 2. a real event wakes her (avatar_state must NOT count)
+  st.ingestEvent('avatar_state', { event: 'avatar_state' }, undefined, false);
+  const afterHeartbeat = useHolo.getState();
+  // 3. a real wake event gathers her back
+  st.ingestEvent('WakeDetected', { persona: 'moonlight', confidence: 0.9 }, undefined, false);
+  const afterWake = useHolo.getState();
+  // 4. energy/warmth uniforms exist in scene (via store defaults)
+  const em = afterWake.emotion;
+  return {
+    hasStore: true,
+    slept: afterSleep.sleeping === true,
+    heartbeatDidntWake: afterHeartbeat.sleeping === true,
+    wokeOnEvent: afterWake.sleeping === false && afterWake.wakeFlash > afterSleep.wakeFlash,
+    energyWarmthFields: typeof em.energy === 'number' && typeof em.warmth === 'number',
+    slider: afterSleep.sleepAfterMin === 8,
+  };
+});
+check('P11a: idle → derived SLEEP', p11.slept === true, JSON.stringify(p11).slice(0, 90));
+check('P11a: 10Hz heartbeat does NOT keep her awake', p11.heartbeatDidntWake === true);
+check('P11a: real event → WAKE + flash', p11.wokeOnEvent === true);
+check('P11a: sleep options slider + emotion fields', p11.slider === true && p11.energyWarmthFields === true);
+
+// ───────────────── P11d: synthetic live turn (POST /engine/turn) ─────────────────
+// Engine's own test endpoint (engine.py:196) publishes the full turn onto the
+// REAL bus — proving the P10 store cases fire from live SSE frames end-to-end.
+const turnBefore = await p1.evaluate(() => {
+  const st = window.__holoAppStore.getState();
+  return { turns: st.turns.length, wakeFlash: st.wakeFlash, sseOpen: st.sseOpen };
+});
+const turnFired = await p1.evaluate(async () => {
+  const r = await fetch('/engine/turn', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ persona: 'moonlight', text: 'live gauntlet turn' }) });
+  return r.status;
+});
+await p1.waitForTimeout(2500); // let 7 events land over SSE + bridge
+const turnAfter = await p1.evaluate(() => {
+  const st = window.__holoAppStore.getState();
+  return {
+    transcript: st.transcript, turns: st.turns.length,
+    sseOpen: st.sseOpen, sleeping: st.sleeping,
+    closed: st.listening === false && st.thinking === false && st.speaking === false,
+    activity: st.activity.slice(0, 3).map(a => a.text),
+    sawWake: st.wakeFlash,
+  };
+});
+check('P11d: POST /turn accepted (200)', turnFired === 200, `status=${turnFired}`);
+check('P11d: live transcript landed via SSE', turnAfter.transcript === 'live gauntlet turn', `transcript="${turnAfter.transcript}"`);
+check('P11d: turn window closed (TurnComplete live)', turnAfter.closed === true, JSON.stringify({ l: turnAfter.closed, sleep: turnAfter.sleeping }));
+check('P11d: SSE stayed open, no synthetic turn record', turnAfter.sseOpen === true && turnAfter.turns === turnBefore.turns,
+  `sse=${turnAfter.sseOpen} turns ${turnBefore.turns}→${turnAfter.turns}`);
+
+// ───────────────── mock regression ─────────────────
 const p2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 const errs2 = [];
 p2.on('pageerror', e => errs2.push(String(e)));

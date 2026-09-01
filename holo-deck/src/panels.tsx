@@ -488,6 +488,8 @@ export function OptionsPanel() {
       {/* sliders */}
       <Slider label="CONNECT WEB" value={s.connDensity} onChange={(v) => s.setConnDensity(v)} />
       <Slider label="EMOTION COLOR" value={s.colorIntensity} onChange={(v) => s.setColorIntensity(v)} />
+      {/* P11a: THE DREAM — her sleep. 0 = never sleeps. */}
+      <Slider label={`SLEEP AFTER · ${s.sleepAfterMin === 0 ? "NEVER" : s.sleepAfterMin + " MIN"}`} value={s.sleepAfterMin / 30} onChange={(v) => s.setSleepAfterMin(Math.round(v * 30))} />
 
       {/* toggles */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4, marginTop: 8 }}>
