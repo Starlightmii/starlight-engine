@@ -79,7 +79,14 @@ for(let i=0;i<N;i++){
     sz:Math.random()*2.2+0.6,ph:Math.random()*Math.PI*2,orb:Math.random()*0.12});
 }
 
-function setState(st){ if(S.status!==st){S.status=st; document.getElementById('state').textContent=st.toUpperCase();} }
+function setState(st){
+  if(S.status!==st){
+    S.status=st;
+    const el=document.getElementById('state');
+    el.textContent = st==='mic_stalled' ? 'MIC STALLED — WATCHDOG RESTARTING' : st.toUpperCase();
+    el.style.color = st==='mic_stalled' ? '#ff5555' : '';
+  }
+}
 
 // ── polling ──────────────────────────────────────────────
 let lastEventTs=0, lastCompleteTs=0;
@@ -100,7 +107,9 @@ async function poll(){
       // derive status
       const speaking=wake.post_wake;
       const vad=wake.vad||{};
-      if(speaking) setState('thinking');
+      const micAge=(wake.vad_gate && typeof wake.vad_gate.mic_age_s==='number')?wake.vad_gate.mic_age_s:0;
+      if(micAge>10){ setState('mic_stalled'); }
+      else if(speaking) setState('thinking');
       else if(vad.is_speaking||S.rms>0.02) setState('listening');
       else setState('idle');
       document.getElementById('metrics').innerHTML=

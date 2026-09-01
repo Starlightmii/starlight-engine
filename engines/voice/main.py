@@ -1127,6 +1127,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "speech_frames": g.speech_frames,
                     "chunks_seen": g.chunks_seen,
                     "silent_chunks_skipped": PIPELINE.wake._silent_chunks_skipped,
+                    "mic_age_s": round(PIPELINE.capture.last_chunk_age_s(), 1),
                 },
                 "post_wake": PIPELINE.post_wake,
             })
@@ -1500,6 +1501,39 @@ class DebugHandler(BaseHTTPRequestHandler):
 def main():
     global PIPELINE
     PIPELINE = VoicePipeline()
+
+    # CAPTURE-FREEZE WATCHDOG (2026-09-01): the PortAudio blocking read can
+    # wedge silently (observed 3h+ frozen mic, service 'active', UI bars dead,
+    # zero exceptions anywhere). The audio thread blocks inside stream.read()
+    # forever; systemd sees a healthy process. This watchdog polls chunk
+    # staleness (mic_capture.last_chunk_age_s) and does a clean service
+    # restart — the only proven-safe recovery (in-place PortAudio stream
+    # re-negotiation SIGABRTs the process; restart takes ~10-20s and
+    # conversation memory persists via JSONL).
+    def _capture_watchdog():
+        import subprocess
+        while True:
+            time.sleep(5)
+            try:
+                cap = PIPELINE.capture
+                if not getattr(cap, "running", False):
+                    continue
+                age = cap.last_chunk_age_s()
+                if age > 10.0:
+                    logger.error(
+                        f"[CAPTURE-WD] mic frozen {age:.0f}s — restarting voice-loop")
+                    log_event("MicFrozenRestart", {"age_s": round(age, 1)})
+                    subprocess.run(
+                        ["systemctl", "--user", "restart",
+                         "starlight-voice-loop.service"],
+                        timeout=30)
+                    return  # this process is being replaced
+            except Exception as e:
+                logger.debug(f"[CAPTURE-WD] error: {e}")
+
+    threading.Thread(target=_capture_watchdog, daemon=True,
+                     name="capture-wd").start()
+
 
     # Learn the vault at startup (GOAL.md A) — build the fast recall index
     # in a background thread so it never delays the voice loop coming up.

@@ -10,6 +10,7 @@ import sounddevice as sd
 import logging
 import os
 import json
+import time
 from typing import Optional, Tuple
 
 logger = logging.getLogger("moonlight.capture")
@@ -65,7 +66,7 @@ class _SoundcardStream:
 class AudioCapture:
     """Capture audio from system default input via PipeWire."""
 
-    def __init__(self, target_rate: int = 16000, chunk_ms: int = 80):
+    def __init__(self, target_rate: int = 16000, chunk_ms: int = 16):
         self.device = None           # system default → PipeWire
         self.native_rate = None       # queried at start (44100 or 48000 on ALC257)
         self.target_rate = target_rate
@@ -94,6 +95,11 @@ class AudioCapture:
         self._sc_mic = None  # soundcard.Microphone when backend == "soundcard"
         self._device_name = ""
         self._device_kind = "analog"
+        # CAPTURE-FREEZE WATCHDOG (2026-09-01): stream.read() on the analog
+        # mic can block FOREVER (observed 3h+ freeze, service 'active',
+        # UI bars frozen — PortAudio/PipeWire wedge). The watchdog thread in
+        # main.py polls last_chunk_age_s() and restarts the loop on staleness.
+        self._last_chunk_ts = time.time()
 
     # ── MIC SETTINGS (2026-08-18) ─────────────────────────────────
     @staticmethod
@@ -465,6 +471,10 @@ class AudioCapture:
 
         native_chunk = int(self.native_rate * self.chunk_ms / 1000)
         data, overflowed = self.stream.read(native_chunk)
+        # freeze-watchdog heartbeat: a successful read means the audio thread
+        # is alive. If this stops advancing while running=True, the blocking
+        # read has wedged (PortAudio/PipeWire) and the watchdog restarts us.
+        self._last_chunk_ts = time.time()
 
         # Handle overflow
         if overflowed:
@@ -488,7 +498,6 @@ class AudioCapture:
         int16_chunk = (np.clip(resampled, -1.0, 1.0) * 32767).astype(np.int16)
 
         # Stats
-        import time
         self._chunk_count += 1
         now = time.time()
         if now - self._last_stat_time >= 5.0:
@@ -501,6 +510,14 @@ class AudioCapture:
             self._last_stat_time = now
 
         return int16_chunk, self.rms_meter
+
+    def last_chunk_age_s(self) -> float:
+        """Seconds since the last successful chunk read (watchdog input).
+
+        Updated by read_chunk on every successful stream.read; a large value
+        while running=True means the PortAudio blocking read has wedged.
+        """
+        return time.time() - self._last_chunk_ts
 
     def _resample(self, data: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
         """Linear interpolation resample (fast, good enough for speech)."""
