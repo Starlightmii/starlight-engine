@@ -18,6 +18,22 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { useHolo, STATE_UNIFORMS, mouthLive } from "./store";
+
+// P12: WebGL capability probe — Firefox on some systems blocklists WebGL2
+// (AllowWebgl2:false) or WebGL entirely; THREE.WebGLRenderer then THROWS,
+// which unmounts the whole app. Probe once, lazily; result cached.
+let glProbe: boolean | null = null;
+export function webglAvailable(): boolean {
+  if (glProbe !== null) return glProbe;
+  try {
+    const c = document.createElement("canvas");
+    const gl = c.getContext("webgl2") || c.getContext("webgl");
+    glProbe = !!gl;
+  } catch {
+    glProbe = false;
+  }
+  return glProbe;
+}
 import {
   buildShapeTargets, makeUniverseUniforms, shapeWeightsMorph,
   GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, CORE_COLORS, type ShapeIdx,
@@ -56,6 +72,9 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
+    // P12: no WebGL → don't even try to build a renderer (it throws and
+    // unmounts the app). The fallback UI (ascii view) is chosen by App.
+    if (!webglAvailable()) return;
     const W = () => mount.clientWidth || 640;
     const H = () => mount.clientHeight || 800;
 

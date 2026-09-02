@@ -16,6 +16,7 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { useHolo } from "./store";
 import { makeGlowTexture } from "./scene-shared";
+import { webglAvailable } from "./scene";
 
 export type GraphView = "PERSONA" | "WARP" | "GLOBAL";
 
@@ -248,6 +249,9 @@ export default function MindGraph() {
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
+    // P12: WebGL guard — same as HoloScene; without it the renderer ctor
+    // throws on WebGL-blocklisted browsers and kills the whole app
+    if (!webglAvailable()) return;
     const W = () => mount.clientWidth || 1280;
     const H = () => mount.clientHeight || 800;
 

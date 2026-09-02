@@ -3,7 +3,7 @@ import { useHolo, startMouthTicker, stopMouthTicker, startMock, startObserverHea
 import { startConnections } from "./connections";
 import { TopBar, StateCaption, VoicePanel, PerfPanel, BottomPanel, DebugTicker, OptionsPanel, SideTelemetry, WarpCaption, HelpOverlay } from "./panels";
 import { VoiceRegistryPanel } from "./voicereg";
-import { HoloScene } from "./scene";
+import { HoloScene, webglAvailable } from "./scene";
 import AsciiAvatar from "./ascii";
 import MindGraph from "./mindgraph";
 import Boot from "./boot";
@@ -37,6 +37,12 @@ export default function App() {
     } else {
       startConnections();
       startObserverHeartbeat(); // P7e: alive observer mode
+    }
+    // P12: WebGL blocklisted (Firefox AllowWebgl2:false etc.) → the 3D
+    // sphere/mindgraph can't exist. Force the 2D-canvas ascii avatar so the
+    // app still boots instead of crashing on the renderer ctor.
+    if (!webglAvailable()) {
+      useHolo.getState().setView("ascii");
     }
     startMouthTicker();
     return () => { stopMouthTicker(); };
