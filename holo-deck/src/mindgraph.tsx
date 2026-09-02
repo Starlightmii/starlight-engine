@@ -21,11 +21,17 @@ import { webglAvailable } from "./scene";
 export type GraphView = "PERSONA" | "WARP" | "GLOBAL";
 
 interface GNode {
-  id: number; type: "core" | "hub" | "memory" | "agent" | "task" | "signal";
+  id: number; type: "core" | "hub" | "memory" | "agent" | "task" | "signal" | "wiki";
   label: string; importance: number; activity: number; phase: number;
   cluster: "core" | "memory" | "agents" | "tasks" | "signals";
   x: number; y: number; z: number;
 }
+/** P13-B2: vault page node from /engine/memory/graph (id = "Wiki/<region>/<title>"). */
+interface WikiPage {
+  id: string; title: string; region: string;
+  links: number; indeg: number; mtime: number;
+}
+interface WikiLink { source: string; target: string }
 interface GEdge { a: number; b: number; w: number; active: boolean }
 interface Graph {
   nodes: GNode[]; edges: GEdge[];
@@ -67,6 +73,7 @@ function buildGraph(kind: "fake" | "real", realData?: {
   agents: Array<{ label: string; up: boolean }>;
   turns: Array<{ snippet: string }>;
   signals: Array<{ label: string; norm: number }>;
+  wiki: { nodes: WikiPage[]; edges: WikiLink[] };
 }): Graph {
   const nodes: GNode[] = [];
   const edges: GEdge[] = [];
@@ -101,6 +108,52 @@ function buildGraph(kind: "fake" | "real", realData?: {
     };
   };
   if (kind === "real" && realData) {
+    // P13-B2: VAULT WIKI — real pages from /memory/graph placed in a
+    // region-sorted galaxy around the memory hub, with REAL wikilink
+    // edges between them (page↔page, not just hub spokes). Highest-degree
+    // pages sit nearer the hub; recency warms activity.
+    const wikiNodeIds = new Map<string, number>();
+    const wikiSet = new Set(realData.wiki.nodes.map((p) => p.id));
+    const now = Date.now() / 1000;
+    const WIKI_R = 10.5;
+    realData.wiki.nodes.forEach((p, i) => {
+      const n = realData.wiki.nodes.length;
+      const deg = p.links + p.indeg;
+      // region → sub-angle so Concepts/Entities/Topics fan out separately
+      const regions = ["Concepts", "Entities", "Topics", "Projects", "Beings", "Logs"];
+      const rIdx = Math.max(0, regions.indexOf(p.region));
+      const sub = (rIdx / 6) * Math.PI * 2;
+      const golden = Math.PI * (3 - Math.sqrt(5));
+      const y = 1 - (i / Math.max(1, n - 1)) * 2;
+      const rad = Math.sqrt(Math.max(0, 1 - y * y));
+      const th = golden * i + sub;
+      const rScale = WIKI_R * (1.15 - Math.min(1, deg / 14) * 0.5); // hubs closer
+      const hub = hubs.memory;
+      const id = push({
+        type: "wiki", label: p.title.slice(0, 24),
+        importance: Math.min(1, 0.45 + deg / 20),
+        activity: Math.min(1, 0.35 + Math.max(0, 1 - (now - p.mtime) / (30 * 24 * 3600)) * 0.5),
+        phase: (i * 0.37) % 1, cluster: "memory",
+        x: nodes[hub].x + Math.cos(th) * rad * rScale,
+        y: nodes[hub].y + y * rScale * 0.7,
+        z: nodes[hub].z + Math.sin(th) * rad * rScale,
+      });
+      wikiNodeIds.set(p.id, id);
+      addEdge(id, hub, Math.min(0.9, 0.35 + deg / 18), deg >= 10);
+    });
+    // real wikilink edges between placed pages
+    let wikiEdgeCount = 0;
+    for (const le of realData.wiki.edges) {
+      const a = wikiNodeIds.get(le.source);
+      const b = wikiNodeIds.get(le.target);
+      if (a === undefined || b === undefined) continue;
+      addEdge(a, b, 0.6, false);
+      if (++wikiEdgeCount >= 90) break; // cap: buffer budget
+    }
+    // P13-B test hook: expose wiki build stats for verify scripts
+    (window as unknown as Record<string, unknown>).__holoWiki = {
+      pages: wikiNodeIds.size, links: wikiEdgeCount, real: true,
+    };
     realData.memories.slice(0, 26).forEach((m, i) => {
       const p = place(hubs.memory, i, realData.memories.length, 8.5);
       const id = push({ type: "memory", label: m.title.slice(0, 22), importance: 0.9 - i * 0.03, activity: 0.8 - i * 0.03, phase: (i * 0.61) % 1, cluster: "memory", ...p });
@@ -145,6 +198,7 @@ async function fetchRealSources(): Promise<{
   agents: Array<{ label: string; up: boolean }>;
   turns: Array<{ snippet: string }>;
   signals: Array<{ label: string; norm: number }>;
+  wiki: { nodes: WikiPage[]; edges: WikiLink[] };
 } | null> {
   const jget = async (url: string, ms = 3000): Promise<unknown | null> => {
     const ctrl = new AbortController();
@@ -161,7 +215,7 @@ async function fetchRealSources(): Promise<{
     try { await fetch(url, { signal: ctrl.signal }); return true; }
     catch { return false; } finally { clearTimeout(t); }
   };
-  const [memJ, tlJ, resJ, eng, asr, ttsQ, rtr] = await Promise.all([
+  const [memJ, tlJ, resJ, eng, asr, ttsQ, rtr, wikiJ] = await Promise.all([
     jget("/engine/memory/recent"),
     jget("/engine/timeline"),
     jget("/engine/resources"),
@@ -169,6 +223,7 @@ async function fetchRealSources(): Promise<{
     reachable("/asr/health"),
     reachable("/tts/admin/state"),
     reachable("/router/healthz"),
+    jget("/engine/memory/graph", 5000), // P13-B2: the vault mind-graph
   ]);
   const memories = ((memJ as { entries?: Array<{ title?: string }> })?.entries ?? [])
     .map((e) => ({ title: String(e.title ?? "untitled") }));
@@ -184,7 +239,13 @@ async function fetchRealSources(): Promise<{
     if (typeof g.vram_used_mb === "number") signals.push({ label: "vram", norm: Math.min(1, g.vram_used_mb / (g.vram_total_mb || 6144)) });
   }
   signals.push({ label: "mic rms", norm: Math.min(1, useHolo.getState().micRms / 0.5) || 0.05 });
-  const real = memories.length > 0 || turns.length > 0;
+  // P13-B2: /engine/memory/graph — real vault pages + wikilink edges
+  const wikiRaw = wikiJ as { nodes?: WikiPage[]; edges?: WikiLink[] } | null;
+  const wiki = {
+    nodes: (wikiRaw?.nodes ?? []).slice(0, 44), // top pages by degree (engine sorts)
+    edges: wikiRaw?.edges ?? [],
+  };
+  const real = memories.length > 0 || turns.length > 0 || wiki.nodes.length > 0;
   if (!real) return null;
   return {
     memories,
@@ -194,6 +255,7 @@ async function fetchRealSources(): Promise<{
     ],
     turns,
     signals: signals.slice(0, 6),
+    wiki,
   };
 }
 
@@ -298,7 +360,7 @@ export default function MindGraph() {
       const phase = new Float32Array(N), color = new Float32Array(N * 3);
       gr.nodes.forEach((n, i) => {
         pos[i * 3] = n.x; pos[i * 3 + 1] = n.y; pos[i * 3 + 2] = n.z;
-        size[i] = n.type === "core" ? 26 : n.type === "hub" ? 14 : 4.5 + n.importance * 6;
+        size[i] = n.type === "core" ? 26 : n.type === "hub" ? 14 : n.type === "wiki" ? 5 + n.importance * 7 : 4.5 + n.importance * 6;
         heat[i] = n.activity; phase[i] = n.phase;
         const c = CLUSTER_RGB[n.cluster];
         color[i * 3] = c[0] / 255; color[i * 3 + 1] = c[1] / 255; color[i * 3 + 2] = c[2] / 255;
@@ -377,7 +439,7 @@ export default function MindGraph() {
 
       agentsSpoke = gr.edgeByPair.get(`0_${gr.hubs.agents}`) ?? -1;
 
-      // labels: hubs + agents always
+      // labels: hubs + agents always; P13-B2: top wiki pages (deg ≥ 12)
       (Object.keys(gr.hubs) as Array<keyof typeof gr.hubs>).forEach((c) => {
         const el = mkLabel(`rgb(${CLUSTER_RGB[c].join(",")})`);
         el.textContent = c.toUpperCase();
@@ -386,6 +448,11 @@ export default function MindGraph() {
       gr.nodes.forEach((n, i) => {
         if (n.type === "agent") {
           const el = mkLabel("rgb(150,180,255)");
+          el.textContent = n.label;
+          labels.push({ el, id: i });
+        }
+        if (n.type === "wiki" && n.importance >= 0.85) { // ≈ deg ≥ 8
+          const el = mkLabel("rgb(196,181,253)");
           el.textContent = n.label;
           labels.push({ el, id: i });
         }
@@ -407,6 +474,12 @@ export default function MindGraph() {
       viewRef.current = v; setView(v);
       useHolo.getState().setGraphView(v); // P8a: shared view — sphere scene fades
     };
+    // P13-B3: external graphView flips (setGraphView from scripts/other panes)
+    // must reach viewRef too — recall + camera gates read viewRef, and before
+    // this sync a store-level flip left them stuck on the stale view.
+    useHolo.subscribe((st, prev) => {
+      if (st.graphView !== prev.graphView) viewRef.current = st.graphView;
+    });
 
     // ── recall timeline ──
     let recall: { t: number; candidates: number[]; winner: number; pathEdges: number[] } | null = null;
@@ -477,6 +550,12 @@ export default function MindGraph() {
           if (e1 !== undefined) pathEdges.push(e1);
           if (e2 !== undefined) pathEdges.push(e2);
           recall = { t: 0, candidates: scored.map((s) => s.i), winner, pathEdges };
+          // P13-B3 test hook: last recall outcome for verify scripts
+          (window as unknown as Record<string, unknown>).__holoRecall = {
+            ok: true, winner, winnerLabel: g.nodes[winner].label,
+            winnerType: g.nodes[winner].type, edges: pathEdges.length,
+            fuzzy,
+          };
           useHolo.getState().pushActivity("recall", `${transcript.slice(0, 24)} → ${g.nodes[winner].label}`);
         } catch {
           /* offline → silent */

@@ -318,6 +318,10 @@ interface HoloState {
   colorIntensity: number; // 0..1 — emotion→color engine strength
   calmMode: boolean; // reduced motion
   showRings: boolean;
+  /** P13: legacy look = the ORIGINAL P1 palette + soft cores (blue/red);
+   *  off = film v3 wash (white-hot cores, violet/pink). Default ON. */
+  legacyLook: boolean;
+  setLegacyLook: (v: boolean) => void;
   showWave: boolean;
   showCaption: boolean;
   /** P8a: mind-graph view (shared — the sphere scene fades when GLOBAL) */
@@ -518,6 +522,8 @@ export const useHolo = create<HoloState>((set, get) => ({
   colorIntensity: 0.6,
   calmMode: false,
   showRings: true,
+  legacyLook: true,
+  setLegacyLook: (v) => set({ legacyLook: v }),
   showWave: true,
   showCaption: true,
   graphView: "PERSONA",
@@ -991,8 +997,16 @@ export function startMock() {
   const params = new URLSearchParams(window.location.search);
   const pinGpu = params.get("gpu");
   useHolo.setState({ mock: true, online: true, sseOpen: true });
-  const push = (name: string, data: Record<string, unknown> = {}) =>
+  // P13: test gate — verify scripts can pause the scripted cycle. Pausing
+  // blocks both NEW cycles and the in-flight setTimeout script (push itself
+  // gates), so sleep/wake drives are fully deterministic.
+  // window.__holoMockPaused = true;
+  (window as unknown as Record<string, unknown>).__holoMockPaused = false;
+  const live = () => !(window as unknown as Record<string, unknown>).__holoMockPaused;
+  const push = (name: string, data: Record<string, unknown> = {}) => {
+    if (!live()) return;
     useHolo.getState().ingestEvent(name, data);
+  };
 
   // vitals + wake + services
   window.setInterval(() => {
@@ -1035,6 +1049,7 @@ export function startMock() {
     "zero two, status report",
   ];
   const cycle = () => {
+    if (!live()) return; // P13: paused for deterministic verify drives
     demoTurn++;
     const persona = demoTurn % 3 === 0 ? "zero_two" : "moonlight";
     const text = lines[demoTurn % lines.length];

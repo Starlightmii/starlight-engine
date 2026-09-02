@@ -497,6 +497,8 @@ export function OptionsPanel() {
         <OptBtn active={s.showWave} onClick={() => s.setShowWave(!s.showWave)}>WAVE {s.showWave ? "ON" : "OFF"}</OptBtn>
         <OptBtn active={s.showCaption} onClick={() => s.setShowCaption(!s.showCaption)}>CAPTION {s.showCaption ? "ON" : "OFF"}</OptBtn>
         <OptBtn active={s.calmMode} onClick={() => s.setCalmMode(!s.calmMode)}>CALM {s.calmMode ? "ON" : "OFF"}</OptBtn>
+        {/* P13: LEGACY LOOK — original blue/red palette + soft cores vs film wash */}
+        <OptBtn active={s.legacyLook} onClick={() => s.setLegacyLook(!s.legacyLook)}>LEGACY LOOK {s.legacyLook ? "ON" : "OFF"}</OptBtn>
       </div>
 
       <div style={{ fontSize: 8.5, color: "var(--text-dim)", marginTop: 9, letterSpacing: "0.1em", lineHeight: 1.7 }}>

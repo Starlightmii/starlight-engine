@@ -55,6 +55,10 @@ export default function App() {
     let lowStreak = 0;
     let lowTierStreak = 0; // P8f: auto-degrade window
     let tierManual = false; // P8f: F pins tier for the session
+    // ?noauto=1 — disable auto-ascii/tier fallbacks (headless verification,
+    // low-power machines that prefer the 3D scene even at low fps). Same
+    // escape hatch the original HUD had (Scene.tsx PerfMonitor).
+    const noAuto = new URLSearchParams(window.location.search).has("noauto");
 
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -111,7 +115,7 @@ export default function App() {
       useHolo.getState().setFps(Math.round(fps));
 
       const st = useHolo.getState();
-      if (st.view === "sphere" || st.view === "both") {
+      if (!noAuto && (st.view === "sphere" || st.view === "both")) {
         const gpuHot = (st.vitals.gpuUtil ?? 0) > 85;
         if (fps < 24 || gpuHot) lowStreak++; else lowStreak = 0;
         if (lowStreak >= 3) {
@@ -122,7 +126,7 @@ export default function App() {
 
       // P8f: auto-tier — degrade <45 sustained (3 windows), recover >55.
       // Manual F pins for the session. TEXT tier = ascii hub-list stage.
-      if (!tierManual && st.tier !== "TEXT") {
+      if (!noAuto && !tierManual && st.tier !== "TEXT") {
         const order = ["FULL", "MED", "LOW"] as const;
         const idx = order.indexOf(st.tier as "FULL" | "MED" | "LOW");
         if (fps < 45) {

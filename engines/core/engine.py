@@ -23,6 +23,7 @@ Run: python3 /home/starlight/Projects/starlight/engines/core/engine.py
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -786,8 +787,7 @@ async def handle_memory_search(request):
 
 
 async def handle_memory_recent(request):
-    """/memory/recent — HOLO-DECK H3: last 10 Starlight Memories log entries.
-    Parses Wiki/log.md (read-only). Each entry: '## [YYYY-MM-DD HH:MM] title'
+    """Parses Wiki/log.md (read-only). Each entry: '## [YYYY-MM-DD HH:MM] title'
     followed by a description line."""
     vault = os.path.expanduser("~/Documents/Starlight Memories")
     log_path = os.path.join(vault, "Wiki", "log.md")
@@ -809,6 +809,106 @@ async def handle_memory_recent(request):
         entries.append({"ts": ts, "title": title, "desc": desc[:200]})
     entries = entries[-10:][::-1]  # newest first, last 10
     return web.json_response({"entries": entries, "count": len(entries)})
+
+
+# ── /memory/graph — HOLO-DECK P8a/B1: the MIND GRAPH source of truth ─────────
+# Walks Wiki/**/*.md (read-only), resolves [[wikilinks]] to page nodes,
+# returns {nodes, edges} for the 3D force layout. 60s cache (vault edits
+# land within a minute; an 80-page scan is ~50ms anyway).
+_GRAPH_CACHE: dict = {"ts": 0.0, "data": None}
+_GRAPH_TTL = 60.0
+
+def _memory_graph_scan() -> dict:
+    vault = os.path.expanduser("~/Documents/Starlight Memories")
+    wiki = os.path.join(vault, "Wiki")
+    if not os.path.isdir(wiki):
+        return {"nodes": [], "edges": [], "error": "vault Wiki missing"}
+
+    # 1. collect pages: path -> {id, title, region, updated}
+    pages: dict = {}  # resolved node id -> page info
+    title_to_id: dict = {}  # lowercase title -> id
+    region_of: dict = {}
+
+    def node_id(rel: str) -> str:
+        return rel[:-3] if rel.endswith(".md") else rel  # strip .md
+
+    idx = 0
+    for root, _dirs, fnames in os.walk(wiki):
+        for fn in fnames:
+            if not fn.endswith(".md") or fn == "index.md":
+                continue
+            rel = os.path.relpath(os.path.join(root, fn), vault)
+            nid = node_id(rel)
+            # region = first dir under Wiki/ (Concepts, Entities, Topics, …)
+            parts = rel.split(os.sep)
+            region = parts[1] if len(parts) > 2 else "Wiki"
+            title = fn[:-3]
+            pages[nid] = {
+                "id": nid, "title": title, "region": region,
+                "mtime": os.path.getmtime(os.path.join(root, fn)),
+                "links": [],
+            }
+            title_to_id.setdefault(title.lower(), nid)
+            # also index the basename without dashes (obsidian-style links)
+            title_to_id.setdefault(title.lower().replace("-", " "), nid)
+            idx += 1
+
+    # 2. resolve [[links]] — accept [[Title]], [[Wiki/Title]], [[path/like#anchor|label]]
+    link_re = re.compile(r"\[\[([^\]|#]+?)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+    for nid, page in pages.items():
+        try:
+            with open(os.path.join(vault, nid + ".md"), "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for m in link_re.finditer(text):
+            raw = m.group(1).strip()
+            cand = [
+                node_id(raw) if "/" in raw else "",
+                title_to_id.get(raw.lower(), ""),
+                title_to_id.get(raw.lower().replace("-", " "), ""),
+            ]
+            target = next((c for c in cand if c in pages), "")
+            if target and target != nid:
+                page["links"].append(target)
+
+    # 3. emit nodes + deduped edges; count in-degree for hub sizing
+    indeg: dict = {}
+    edges: list = []
+    seen_edges: set = set()
+    for nid, page in pages.items():
+        for tgt in set(page["links"]):
+            key = (nid, tgt) if nid < tgt else (tgt, nid)
+            if key in seen_edges:
+                continue
+            seen_edges.add(key)
+            edges.append({"source": nid, "target": tgt})
+            indeg[tgt] = indeg.get(tgt, 0) + 1
+            indeg[nid] = indeg.get(nid, 0)  # touch both ends
+    nodes = [
+        {
+            "id": p["id"], "title": p["title"], "region": p["region"],
+            "links": len(set(p["links"])),
+            "indeg": indeg.get(p["id"], 0),
+            "mtime": p["mtime"],
+        }
+        for p in pages.values()
+    ]
+    nodes.sort(key=lambda n: -(n["indeg"] + n["links"]))
+    return {"nodes": nodes, "edges": edges, "generated": time.time()}
+
+
+async def handle_memory_graph(request):
+    """/memory/graph — vault pages + wikilink edges for the mind-graph view."""
+    now = time.time()
+    if _GRAPH_CACHE["data"] is None or now - _GRAPH_CACHE["ts"] > _GRAPH_TTL:
+        loop = asyncio.get_event_loop()
+        try:
+            _GRAPH_CACHE["data"] = await loop.run_in_executor(None, _memory_graph_scan)
+            _GRAPH_CACHE["ts"] = now
+        except Exception as e:  # never 500 the deck; empty graph = graceful
+            return web.json_response({"nodes": [], "edges": [], "error": str(e)})
+    return web.json_response(_GRAPH_CACHE["data"])
 
 
 # ── App setup ────────────────────────────────────────────────────────────────
@@ -886,6 +986,7 @@ def build_app():
     app.router.add_get("/capabilities", handle_capabilities)
     app.router.add_get("/memory/search", handle_memory_search)
     app.router.add_get("/memory/recent", handle_memory_recent)
+    app.router.add_get("/memory/graph", handle_memory_graph)
 
     async def _options_noop(request):
         return web.Response(status=204)

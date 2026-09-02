@@ -9,7 +9,11 @@ p.on("console", (m) => {
   if (m.type() === "error" && !/resource|500|404|WebSocket|EventSource|net::|ERR_/i.test(m.text())) errs.push("CE:" + m.text().slice(0, 150));
 });
 await p.goto("http://127.0.0.1:5177/?mock=1", { waitUntil: "load", timeout: 30000 }).catch(() => {});
-await p.waitForTimeout(6000);
+// P13: freeze the scripted cycle for deterministic sleep/wake drives — the
+// cycle's stray events (VoiceLoopComplete/WakeDetected) used to land inside
+// the sleep window and wake her mid-verify (timing flake, not a regression)
+await p.waitForTimeout(3000);
+await p.evaluate(() => { window.__holoMockPaused = true; });
 
 // 1. Her name glows beneath her (THE WAKE)
 const nameEl = await p.evaluate(() => {
@@ -60,6 +64,9 @@ const mass = await p.evaluate(() => {
 });
 
 // 5. full state table still breathes (mock cycle covers LISTENING→…)
+// P13: resume the frozen mock cycle first — the scripted loop drives the
+// remaining states (LISTENING/THINKING/SPEAKING) for the coverage check.
+await p.evaluate(() => { window.__holoMockPaused = false; });
 const seen = [];
 for (let i = 0; i < 24; i++) {
   const st = await p.evaluate(() => window.__holoAppStore.getState().lifeState);

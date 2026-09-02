@@ -14,14 +14,23 @@
 import * as THREE from "three";
 
 export const UNIVERSE_COLORS = {
-  moonlight: new THREE.Color("#C4B5FD"),
-  zero_two: new THREE.Color("#F472B6"),
+  // P13: OLD LOOK RESTORED — the original P1 Living Field palette.
+  // Moonlight = the ambient blue of her ring (#7DD3FC); Zero Two = red of love (#F87171).
+  moonlight: new THREE.Color("#7DD3FC"),
+  zero_two: new THREE.Color("#F87171"),
 } as const;
 
-// warm cores (film HUDs: white-hot center fading to the persona hue)
+// P13: cores now persona-TINTED (soft hi), not white-hot — the film v3 wash
+// merged both universes into near-white. Soft glow cores read as "her".
 export const CORE_COLORS = {
-  moonlight: new THREE.Color("#F3E8FF"),
-  zero_two: new THREE.Color("#FFE3EE"),
+  moonlight: new THREE.Color("#BAE6FD"),
+  zero_two: new THREE.Color("#FECACA"),
+} as const;
+
+// P13: per-persona life rhythm from the ORIGINAL build (Core.tsx PERSONA_THEME).
+export const PERSONA_RHYTHM = {
+  moonlight: { motion: 1.0, breathHz: 0.16 },
+  zero_two: { motion: 1.5, breathHz: 0.24 },
 } as const;
 
 export type ShapeIdx = 0 | 1 | 2 | 3;
@@ -135,7 +144,7 @@ uniform float uWarmth;   // P11c: warmth → hue shift toward gold
 uniform vec3 uPersona;          // arm hue
 uniform vec3 uCore;             // hot core color
 uniform float uHalo;            // 0..1 — constellation/sphere bias to cluster hues
-varying vec3 vColor; varying float vTwinkle; varying float vGlow;
+varying vec3 vColor; varying float vTwinkle; varying float vGlow; varying float vFres;
 
 void main() {
   vec3 p = aPos0 * uShapeW.x + aPos1 * uShapeW.y + aPos2 * uShapeW.z + aPos3 * uShapeW.w;
@@ -184,21 +193,37 @@ void main() {
 
   p *= uScale;
 
-  // ── COLOR: radial gradient — hot core → cool persona arms; dense = brighter
+  // ── P13: FRESNEL RIM (from the original P1 core shader) — view-facing
+  // factor: front dots bright, edge-of-sphere dots glow (the soft halo rim
+  // of a living field in a dark void), back dots dim. No postprocessing.
+  vec3 nrm = normalize(p + 0.0001);
+  vec4 mvP = modelViewMatrix * vec4(p, 1.0);
+  vec3 viewDir = normalize(-mvP.xyz);
+  // approximate normal in view space: rotate the object normal by the model
+  // rotation (spin is around Y; this is cheap and reads correctly)
+  vec3 nView = normalize((modelViewMatrix * vec4(nrm, 0.0)).xyz);
+  vFres = 1.0 - abs(dot(nView, viewDir));          // 0 center .. 1 rim
+  vFres = pow(vFres, 1.6);                          // tighten the rim band
+
+  // ── COLOR: radial gradient — soft persona core → persona arms; dense = brighter
   float r = length(p);
   float coreMix = smoothstep(0.55, 0.0, r);        // 1 at center, 0 at edge
   vec3 armCol = mix(uPersona, aColor, uHalo);      // cluster hues in graph modes
   // P11c: warmth leans the whole field toward gold — the color of comfort
   // (DREAM: "the color of comfort"). Lerp inside the ramp, not a flat tint.
   armCol = mix(armCol, armCol * vec3(1.0, 0.88, 0.62) + vec3(0.05, 0.03, 0.0) * uWarmth, uWarmth * 0.5);
-  vec3 col = mix(armCol, uCore, min(1.0, coreMix * (0.85 + uCnf * 0.45)));
+  // P13: core tint mix capped — keep the PERSONA hue dominant (old look),
+  // never wash to white. Confidence brightens, it does not bleach.
+  vec3 col = mix(armCol, uCore, min(0.62, coreMix * (0.55 + uCnf * 0.35)));
+  // P13: rim adds the persona's hi tone — soft glow halo at the silhouette
+  col = mix(col, uCore, vFres * 0.35);
   vColor = col;
 
   float plen = max(0.0001, length(p));
-  vGlow = aDensity * (0.35 + 0.65 * coreMix) + coreMix * (0.5 + uCnf * 0.8);
+  vGlow = aDensity * (0.35 + 0.65 * coreMix) + coreMix * (0.4 + uCnf * 0.6) + vFres * 0.30;
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
   vTwinkle = 0.5 + 0.5 * sin(uTime * 2.0 + aPhase * 6.28318);
-  gl_PointSize = aSize * (1.0 + aDensity * 0.9 + coreMix * 1.4) * (300.0 / max(0.1, -mv.z));
+  gl_PointSize = aSize * (1.0 + aDensity * 0.9 + coreMix * 1.2 + vFres * 0.6) * (300.0 / max(0.1, -mv.z));
   gl_Position = projectionMatrix * mv;
 }`;
 
@@ -207,7 +232,7 @@ uniform float uHumor;
 uniform float uCnf;
 uniform float uDim;
 uniform float uOpacity;
-varying vec3 vColor; varying float vTwinkle; varying float vGlow;
+varying vec3 vColor; varying float vTwinkle; varying float vGlow; varying float vFres;
 
 void main() {
   vec2 uv = gl_PointCoord - 0.5;
@@ -215,8 +240,9 @@ void main() {
   if (d > 0.5) discard;
   float glow = pow(smoothstep(0.5, 0.0, d), 2.2);
   float tw = mix(0.72, 1.0, step(1.0 - uHumor, vTwinkle));
-  float a = glow * (0.30 + 0.62 * tw) * uOpacity * (1.0 - uDim) * (0.55 + vGlow * 0.75);
-  gl_FragColor = vec4(vColor * (0.55 + glow * 1.05), a);
+  // P13: fresnel rim dots render softer + wider-feeling — the halo breathes
+  float a = glow * (0.30 + 0.62 * tw) * uOpacity * (1.0 - uDim) * (0.55 + vGlow * 0.75) * (0.75 + vFres * 0.45);
+  gl_FragColor = vec4(vColor * (0.55 + glow * 1.05 + vFres * 0.25), a);
 }`;
 
 export interface UniverseUniforms {

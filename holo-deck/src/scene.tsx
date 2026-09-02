@@ -36,13 +36,24 @@ export function webglAvailable(): boolean {
 }
 import {
   buildShapeTargets, makeUniverseUniforms, shapeWeightsMorph,
-  GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, CORE_COLORS, type ShapeIdx,
+  GALAXY_VERT, GALAXY_FRAG, UNIVERSE_COLORS, CORE_COLORS, PERSONA_RHYTHM, type ShapeIdx,
 } from "./universe";
 import { buildLoreCatalog, layoutConstellation, loreWeight } from "./lore";
 import { GestureBus } from "./gesture";
 
 const MOONLIGHT = UNIVERSE_COLORS.moonlight;
 const ZERO_TWO = UNIVERSE_COLORS.zero_two;
+
+// P13: the film v3 palette (pre-P13 look) kept for the LEGACY LOOK toggle OFF.
+// White-hot cores + violet/pink arms — the "washed" look some builds loved.
+const FILM_COLORS = {
+  moonlight: new THREE.Color("#C4B5FD"),
+  zero_two: new THREE.Color("#F472B6"),
+} as const;
+const FILM_CORES = {
+  moonlight: new THREE.Color("#F3E8FF"),
+  zero_two: new THREE.Color("#FFE3EE"),
+} as const;
 
 // layout: binary star — moonlight orbits -3.6 on x, zero two +3.6 (wide
 // enough for two full galaxies); scale keeps each galaxy ~6 world units
@@ -317,21 +328,58 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     };
     rebuildBridge();
 
-    // ── tick rings per universe (video-style orbital ellipse) ──────────
-    interface TickRing { pts: THREE.Points; mat: THREE.PointsMaterial; speed: number; group: THREE.Group; }
+    // ── tick rings per universe — P13: OLD-LOOK DOTTED COMET RINGS ─────────
+    // Ported from the original build's Rings.tsx: per-dot twinkle (seed),
+    // one traveling comet arc sweeping each orbit, phase-reactive speed,
+    // audio-reactive dot size, wake flare. Same 110-dot budget per ring.
+    interface TickRing { pts: THREE.Points; mat: THREE.ShaderMaterial; speed: number; group: THREE.Group; key: "moonlight" | "zero_two"; }
     const tickRings: TickRing[] = [];
+    const RING_VERT = `
+      attribute float aSeed; attribute float aAng;
+      uniform float uTime; uniform float uComet; uniform float uSize; uniform float uFlash; uniform float uMouth;
+      varying float vTw; varying float vComet;
+      void main() {
+        vTw = 0.6 + 0.4 * sin(uTime * (1.4 + aSeed * 1.8) + aSeed * 6.28318);
+        float dAng = aAng - uComet;
+        dAng = mod(dAng + 3.14159265, 6.28318530) - 3.14159265;
+        vComet = smoothstep(1.1, 0.0, abs(dAng));        // bright arc near comet head
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = uSize * (1.0 + uMouth * 0.7 + uFlash * 0.9 + vComet * 1.6 + vTw * 0.25) * (140.0 / max(0.1, -mv.z));
+        gl_Position = projectionMatrix * mv;
+      }`;
+    const RING_FRAG = `
+      uniform vec3 uColor; uniform float uOpacity; uniform float uFlash;
+      varying float vTw; varying float vComet;
+      void main() {
+        vec2 uv = gl_PointCoord - 0.5;
+        float d = length(uv);
+        if (d > 0.5) discard;
+        float glow = pow(smoothstep(0.5, 0.0, d), 2.0);
+        float a = glow * uOpacity * (0.35 + vTw * 0.5 + vComet * 0.65 + uFlash * 0.8);
+        gl_FragColor = vec4(uColor * (0.7 + vComet * 1.1 + uFlash), a);
+      }`;
     const mkTickRing = (key: "moonlight" | "zero_two", r: number, tilt: [number, number, number], speed: number) => {
       const DOTS = 110;
       const rp = new Float32Array(DOTS * 3);
+      const seeds = new Float32Array(DOTS);
+      const angs = new Float32Array(DOTS);
       for (let i = 0; i < DOTS; i++) {
         const a = (i / DOTS) * Math.PI * 2;
         rp[i * 3] = Math.cos(a) * r; rp[i * 3 + 1] = 0; rp[i * 3 + 2] = Math.sin(a) * r * 0.86; // ellipse
+        seeds[i] = Math.random(); angs[i] = a;
       }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(rp, 3));
-      const mat = new THREE.PointsMaterial({
-        size: 0.1, map: glowTex, color: (key === "moonlight" ? MOONLIGHT : ZERO_TWO).clone(),
-        transparent: true, opacity: 0.4, depthWrite: false, blending: THREE.AdditiveBlending,
+      geo.setAttribute("aSeed", new THREE.BufferAttribute(seeds, 1));
+      geo.setAttribute("aAng", new THREE.BufferAttribute(angs, 1));
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: RING_VERT, fragmentShader: RING_FRAG,
+        transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+        uniforms: {
+          uTime: { value: 0 }, uComet: { value: 0 }, uSize: { value: 0.16 },
+          uFlash: { value: 0 }, uMouth: { value: 0 }, uOpacity: { value: 0.4 },
+          uColor: { value: (key === "moonlight" ? MOONLIGHT : ZERO_TWO).clone() },
+        },
       });
       const pts = new THREE.Points(geo, mat);
       pts.rotation.set(tilt[0], tilt[1], tilt[2]);
@@ -339,7 +387,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       group.position.x = UNIVERSE_OFFSET[key];
       group.add(pts);
       scene.add(group);
-      tickRings.push({ pts, mat, speed, group });
+      tickRings.push({ pts, mat, speed, group, key });
     };
     mkTickRing("moonlight", 7.4, [0.42, 0, 0.3], 0.16);
     mkTickRing("zero_two", 6.9, [-0.28, 0.25, -0.44], -0.24);
@@ -451,6 +499,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     let lastWake = 0, lastShock = 0, lastVerify = 0, lastReject = 0;
     let flashT = 0, verifyT = 0, rejectT = 0;
     let globalFade = 0;
+    const legacyLookRef = { current: useHolo.getState().legacyLook };
 
     let raf = 0;
     let hidden = false;
@@ -531,7 +580,11 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
 
         // state/emotion uniforms
         u.uniforms.uTime.value = t;
-        u.uniforms.uBreathRate.value = su.breathRate * (u.key === "zero_two" ? 1.25 : 1);
+        // P13: per-persona life rhythm from the ORIGINAL build — Moonlight
+        // breathes at 0.16Hz calm, Zero Two at 0.24Hz (PERSONA_RHYTHM). The
+        // life-state rate multiplies it (thinking = faster breath).
+        const rhythm = PERSONA_RHYTHM[u.key];
+        u.uniforms.uBreathRate.value = su.breathRate * rhythm.motion;
         u.uniforms.uAudio.value = (mouthLive.v) * (u.key === st.persona ? 1 : 0.35);
         u.uniforms.uListen.value = su.flowIn;
         u.uniforms.uThink.value = su.turbulence * 1.2;
@@ -599,15 +652,41 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
           u.uniforms.uPersona.value.lerp(new THREE.Color("#EF4444"), Math.min(0.9, rejectT / 1.2));
           u.uniforms.uScale.value *= 1 - 0.08 * (rejectT / 1.2);
         } else {
-          u.uniforms.uPersona.value.lerp(st.persona === "zero_two" ? ZERO_TWO : MOONLIGHT, Math.min(1, dt * 3));
+          // P13: LEGACY LOOK swaps the whole palette live (blue/red vs
+          // film violet/pink) — cores follow the mode too.
+          const armCol = st.legacyLook ? (st.persona === "zero_two" ? ZERO_TWO : MOONLIGHT)
+            : (st.persona === "zero_two" ? FILM_COLORS.zero_two : FILM_COLORS.moonlight);
+          const coreCol = st.legacyLook ? (u.key === "moonlight" ? CORE_COLORS.moonlight : CORE_COLORS.zero_two)
+            : (u.key === "moonlight" ? FILM_CORES.moonlight : FILM_CORES.zero_two);
+          u.uniforms.uPersona.value.lerp(armCol, Math.min(1, dt * 3));
+          u.uniforms.uCore.value.lerp(coreCol, Math.min(1, dt * 3));
+        }
+      }
+      // P13: non-active universe follows the look mode as well (both swap)
+      if (legacyLookRef.current !== st.legacyLook) {
+        legacyLookRef.current = st.legacyLook;
+        for (const u of universes) {
+          const armCol = st.legacyLook ? UNIVERSE_COLORS[u.key] : FILM_COLORS[u.key];
+          const coreCol = st.legacyLook ? CORE_COLORS[u.key] : FILM_CORES[u.key];
+          u.uniforms.uPersona.value.copy(armCol);
+          u.uniforms.uCore.value.copy(coreCol);
+        }
+        for (const tr of tickRings) {
+          (tr.mat.uniforms.uColor.value as THREE.Color).copy(st.legacyLook ? UNIVERSE_COLORS[tr.key] : FILM_COLORS[tr.key]);
         }
       }
 
       // tick rings: speed by LifeState + calm mode; fade with global
+      // P13: comet arcs sweep, mouth envelope swells dots, wake flare.
       const ringMul = (st.calmMode ? 0.4 : 1) * (st.lifeState === "SPEAKING" ? 1.6 : st.lifeState === "THINKING" ? 1.3 : 1);
       for (const tr of tickRings) {
         tr.pts.rotation.y += tr.speed * ringMul * dt;
-        tr.mat.opacity = (1 - globalFade) * (0.3 + st.emotion.energy * 0.18);
+        const uu = tr.mat.uniforms;
+        uu.uTime.value = t;
+        uu.uComet.value = (uu.uComet.value as number + Math.abs(tr.speed) * ringMul * dt * 1.8) % (Math.PI * 2);
+        uu.uMouth.value = tr.key === st.persona ? mouthLive.v * 0.8 : mouthLive.v * 0.3;
+        uu.uFlash.value = Math.max(0, (uu.uFlash.value as number) - dt * 4) + (flashT > 0 ? dt * 14 : 0);
+        uu.uOpacity.value = (1 - globalFade) * (0.34 + st.emotion.energy * 0.2);
         tr.group.visible = st.showRings;
       }
 
