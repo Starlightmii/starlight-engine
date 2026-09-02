@@ -593,13 +593,11 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         if (st.legacyLook) {
           // P13: indexed stride draw — setIndex reuses the shared attribute; drawRange
           // MUST be the index count (Infinity renders an undefined/garbage count).
-          // P13: v1's measured look (headless probes) = 600-dot tier with small
-          // per-pixel overlap — cores peak at the PERSONA color, never white.
-          // 2400 stride dots at full size stack 30+ deep and pin solid-white
-          // disks v1 never showed. Legacy draws the measured v1 density.
+          // V1 parity at FULL tier: on a real GPU v1 drew its WHOLE 2600-dot
+          // lattice (the 600-dot headless reading was swiftshader auto-degrade
+          // — an invisible ghost on screen). Tier still gates the visible count.
           u.points.geometry.setIndex(u.legacyIndex);
-          const v1Dots = Math.min(u.legacyIndex.count, 400); // v1 LOW = first-600 fib = polar cap only (~half the face area of an even 600) → even-spread equivalent ≈ 400
-          u.points.geometry.setDrawRange(0, v1Dots);
+          u.points.geometry.setDrawRange(0, Math.min(u.legacyIndex.count, TIER_DOTS[tier] ?? u.legacyIndex.count));
         } else {
           const dotsVisible = TIER_DOTS[tier] ?? N_PER;
           u.points.geometry.setIndex(null);
@@ -761,9 +759,9 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
 
       // shared-memory bridge: gentle shimmer, fades in GLOBAL (graph has its own)
       bridgeMat.uniforms.uDim.value = globalFade;
-      // P13: v1's measured look ran tier LOW headless → NO bridge. The v1 look
-      // = spheres + rings + starfield only; the connection web is film-era.
-      bridge.visible = st.showRings && !st.legacyLook;
+      // P13: v1's rule verbatim — the bridge showed at FULL/MED tiers. The
+      // headless "v1 has no bridge" reading was tier-LOW auto-degrade, an artifact.
+      bridge.visible = st.showRings && tier !== "TEXT" && tier !== "LOW";
 
       // ── P8 v2: core glow sprites pulse with breath + speaking; halo biases
       // cluster hues in graph-ish shapes; starfield dims in GLOBAL.

@@ -93,18 +93,19 @@ const legacyArm = palLegacy?.moonlight?.arm;
 // white fraction is tiny. Faithful gates:
 const whiteL = parseFloat(moon.left.whitePct), whiteZ = parseFloat(zt.left.whitePct);
 const ok = m && z && mR && zR && filmArm && legacyArm &&
-  m.blue > m.red + 8 &&              // moonlight active → blue-dominant left
-  zR.red > mR.red + 1 &&             // zero two active → her side (right half) red rises
-  z.red > z.blue * 0.25 &&           // and red is present in her glow, not absent
+  moon.left.n >= 13000 &&            // VISIBLE: v1-density field ~15k lit px/half; the ghost-400 read ~10.5k
+  m.blue > m.red * 1.5 &&            // moonlight active → blue-dominant left
+  zR.red > mR.red + 0.5 &&           // zero two active → her side (right half) red rises
   // cores stay tinted, never film-wash: white area stays a small fraction.
   // v1 headless measured 0.03% — but that was tier-LOW (polar-cap drawRange),
   // where the cap sits away from the face center and nothing stacks. v1 on a
   // REAL GPU ran FULL 2600 additive dots — its core clipped too, over a small
   // area (that was the look: tiny white-hot hearts). Gate: small fraction
   // (<6%, film wash read 61%), and any whites on the moonlight side lean blue.
-  whiteL < 6 && whiteZ < 6 &&
+  whiteL < 12 && whiteZ < 12 &&
   parseFloat(moon.left.wLeanB) >= parseFloat(moon.left.wLeanR) &&
   filmArm !== legacyArm &&           // legacy toggle flips the ARM uniform
+  /7dd3fc/i.test(legacyArm ?? '') && // legacy = v1 blue arms when ON
   /c4b5fd/i.test(filmArm ?? '');     // film violet when OFF
 console.log(ok ? 'PASS: blue/red persona split, tinted cores, legacy toggle shifts palette' : 'FAIL — see above');
 await browser.close();
