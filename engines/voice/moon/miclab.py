@@ -28,6 +28,8 @@ ENGINE = "http://127.0.0.1:8760"
 # then press i on the Mic Lab page — they become scored takes of the
 # currently selected word (w switches).
 IMPORT_DIR = os.path.join(MICLAB_DIR, "import")
+GOOD_GATE = 0.52   # min speech-gate peak for a usable take
+GOOD_WORD = 0.50   # min target-word model score for a usable take
 AUDIO_EXT = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".webm",
              ".aac", ".wma", ".mp4")
 
@@ -407,9 +409,9 @@ class MicLab:
                         f"zt {res['zero_two_best']:.3f}",
                         "verdict: " + (
                             "chain HEALTHY — clip crosses gate+model"
-                            if res["gate_max"] > 0.52 and max(
+                            if res["gate_max"] > GOOD_GATE and max(
                                 res["moonlight_best"],
-                                res["zero_two_best"]) > 0.5
+                                res["zero_two_best"]) > GOOD_WORD
                             else "chain BROKEN — audio never becomes speech"
                                  " (gain/path) or model starved"),
                     ]
@@ -464,8 +466,8 @@ class MicLab:
                         sc = json.load(sf)
                     target = ("moonlight_best" if src_word == "moonlight_pos"
                               else "zero_two_best")
-                    if not (sc.get("gate_max", 0) > 0.52
-                            and sc.get(target, 0) > 0.5):
+                    if not (sc.get("gate_max", 0) > GOOD_GATE
+                            and sc.get(target, 0) > GOOD_WORD):
                         skipped += 1
                         continue
                 except (OSError, ValueError):
@@ -543,7 +545,7 @@ class MicLab:
                                        "imported": name}, sf)
                     except Exception:
                         pass
-                    tag = ("✓" if res.get("gate_max", 0) > 0.52 else
+                    tag = ("✓" if res.get("gate_max", 0) > GOOD_GATE else
                            "△ scored (low gate)")
                     out.append(f"  {tag} {word}_{dst_n:03d}.wav  "
                                f"gate {res.get('gate_max', 0):.2f} "
