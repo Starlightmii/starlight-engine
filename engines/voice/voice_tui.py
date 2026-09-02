@@ -1441,7 +1441,8 @@ def make_miclab_panel():
             "",
             "r  record a take (countdown, then say the word)",
             "i  import your own clips → takes (any audio format)",
-            f"   drop files in {_MICLAB_IMPORT} first",
+            "   type a path (file/folder) or Enter for the drop folder:",
+            f"   {_MICLAB_IMPORT}",
             "d  diagnose the live chain (gate · wake · gains)",
             "t  autotune mic gains into the healthy band",
             "w  switch wake word (moonlight ⇄ zero_two)",
@@ -1479,6 +1480,17 @@ def _miclab_key(ch):
     """Route dash keys to miclab while page 4 is active. ESC leaves the page."""
     lab = _miclab()
     if lab is None:
+        return
+    if lab.input_buf is not None:
+        # path-entry mode: feed every printable key + Enter/Backspace
+        if ch in ("\r", "\n"):
+            lab.key(13)
+        elif ch in ("\x7f", "\x08"):
+            lab.key(127)
+        elif ch >= " " or ord(ch) > 127:
+            for c in ch:
+                lab.key(ord(c))
+        RENDER_NOW.set()
         return
     if ch == "\x1b":
         UI_STATE["page"] = 0

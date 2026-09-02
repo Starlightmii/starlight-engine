@@ -196,6 +196,7 @@ class MicLab:
         self.word = "moonlight"
         self.seconds = 4
         self.epochs = 120           # e cycles 60/120/240/300
+        self.input_buf = None       # None = not typing; str = typing a path
         self.take = self._next_take()
         self._countdown = 0
 
@@ -211,6 +212,22 @@ class MicLab:
 
     # ── keys (called from app._key when active) ───────────────────────
     def key(self, ch):
+        # path-entry mode (after i): Enter=go, Esc=cancel, else type it
+        if self.input_buf is not None:
+            if ch in (13, 10):             # Enter → import from typed path
+                path = self.input_buf.strip()
+                self.input_buf = None
+                self._start_import(path or None)
+            elif ch == 27:                 # Esc → cancel back to menu
+                self.input_buf = None
+                self.lines = []
+            elif ch in (8, 127):           # backspace
+                self.input_buf = self.input_buf[:-1]
+                self.lines[1] = self.input_buf
+            elif ch >= 32:
+                self.input_buf += chr(ch)
+                self.lines[1] = self.input_buf
+            return True
         if ch == 27:                       # ESC
             if self.mode == "tuning" and self.worker:
                 self.notify("autotune runs to completion — wait")
@@ -237,7 +254,10 @@ class MicLab:
         elif ch in (ord("p"), ord("P")):
             self._promote()
         elif ch in (ord("i"), ord("I")):
-            self._start_import()
+            # type a path; empty + Enter = the fixed drop folder
+            self.input_buf = ""
+            self.lines = ["import path (Enter=go · empty=drop folder · "
+                          "Esc=cancel):", ""]
         elif ch in (ord("e"), ord("E")):
             e = self.epochs               # 60 → 120 → 240 → 300 → 60
             self.epochs = (60 if e >= 300 else 300 if e >= 240 else e * 2)
@@ -464,18 +484,33 @@ class MicLab:
         self.notify(msg)
 
     # ── import (i): user's own clips, any format ffmpeg reads ────────
-    def _start_import(self):
-        """Transcode everything in miclab/import/ (mp3/wav/flac/m4a/ogg/…)
-        to 16k mono wav takes of the selected word, score each, write
-        sidecars. Files are consumed (moved into the word's folder as
-        <word>_NNN.wav). Drop files in ~/.hermes/moonlight-voice/data/
-        wakewords/miclab/import/ first."""
-        if not os.path.isdir(IMPORT_DIR):
-            os.makedirs(IMPORT_DIR, exist_ok=True)
-        files = sorted(f for f in os.listdir(IMPORT_DIR)
-                       if f.lower().endswith(AUDIO_EXT))
-        if not files:
-            self.notify(f"import: no clips in {IMPORT_DIR} — drop files there")
+    def _start_import(self, src_path=None):
+        """Transcode clips from src_path (file, dir, or the default
+        miclab/import/ drop folder — mp3/wav/flac/m4a/ogg/…) to 16k mono
+        wav takes of the selected word, score each, write sidecars.
+        Files are consumed (moved into the word's folder as
+        <word>_NNN.wav)."""
+        if src_path:
+            src_path = os.path.expanduser(src_path)
+            if os.path.isfile(src_path):
+                workdir = os.path.dirname(src_path)
+                names = [os.path.basename(src_path)]
+            elif os.path.isdir(src_path):
+                workdir = src_path
+                names = sorted(
+                    f for f in os.listdir(workdir)
+                    if f.lower().endswith(AUDIO_EXT))
+            else:
+                self.notify(f"import: no such file or dir: {src_path}")
+                return
+        else:
+            workdir = IMPORT_DIR
+            names = sorted(
+                f for f in os.listdir(workdir)
+                if f.lower().endswith(AUDIO_EXT)) \
+                if os.path.isdir(workdir) else []
+        if not names:
+            self.notify(f"import: no clips found in {workdir}")
             return
         self.mode = "tuning"
         d = os.path.join(MICLAB_DIR, self.word)
@@ -485,12 +520,12 @@ class MicLab:
         def run():
             out = []
             ok = 0
-            for idx, name in enumerate(files, 1):
-                src = os.path.join(IMPORT_DIR, name)
+            for idx, name in enumerate(names, 1):
+                src = os.path.join(workdir, name)
                 base = os.path.splitext(name)[0].replace(" ", "_")
                 dst_n = self._next_take()
                 dst = os.path.join(d, f"{word}_{dst_n:03d}.wav")
-                out.append(f"[{idx}/{len(files)}] {name}")
+                out.append(f"[{idx}/{len(names)}] {name}")
                 self.lines = ["import:"] + out[-12:]
                 r = subprocess.run(
                     ["ffmpeg", "-y", "-i", src, "-ac", "1", "-ar", "16000",
@@ -519,10 +554,10 @@ class MicLab:
                 ok += 1
             self.take = self._next_take()
             self.mode = "done"
-            self.lines = ([f"import: {ok}/{len(files)} clips → {word}/ takes"]
+            self.lines = ([f"import: {ok}/{len(names)} clips → {word}/ takes"]
                           + out[-12:]
                           + ["", "p promotes scored takes into the pool"])
-            self.notify(f"imported {ok}/{len(files)} clips → {word}")
+            self.notify(f"imported {ok}/{len(names)} clips → {word}")
         self.worker = threading.Thread(target=run, daemon=True)
         self.worker.start()
 
