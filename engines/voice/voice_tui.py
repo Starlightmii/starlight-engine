@@ -1437,20 +1437,24 @@ def make_miclab_panel():
                      box=box.ROUNDED)
     if lab.mode == "menu" and not lab.lines:
         lab.lines = [
-            "why can't she hear you? find out here.",
+            "teach her to wake when YOU say the word.",
+            "pick a section — ESC always goes back:",
             "",
-            "r  RECORD — guided takes with per-cycle QA",
-            "i  TRAIN — import or record a dataset, then train",
-            "d  DIAGNOSE — verify both words · mic info · advice",
-            "t  AUTOTUNE — walk gains until she hears you",
+            "r  RECORD — she counts down, you speak, she grades",
+            "   every take ✓/✗ and re-asks the bad ones",
+            "i  TRAIN — give her recordings (import files or",
+            "   record new), then she practices (trains) on them",
+            "d  DIAGNOSE — she's ignoring you? find out why:",
+            "   checks mic, speech-gate and both word models",
+            "t  AUTOTUNE — fixes mic loudness automatically",
             "",
-            "ESC inside a section goes back · ESC again closes Mic Lab",
+            "new here? t once, then r a few takes, then i → g.",
         ]
     lines = Text()
     # inline ack (promote/retrain/reload notices) — visible ON the F4 page
     if UI_STATE.get("ack") and (time.time() - UI_STATE.get("ack_ts", 0) < 6.0):
         lines.append(f"● {UI_STATE['ack']}\n", style=f"bold {C_HEALTHY}")
-    for ln in lab.lines[-14:]:
+    for ln in lab.lines[-20:]:
         style = "white"
         if "✓" in ln or "PASS" in ln:
             style = C_HEALTHY

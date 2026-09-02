@@ -255,9 +255,9 @@ class MicLab:
                 path = self.input_buf.strip()
                 self.input_buf = None
                 self._start_import(path or None)
-            elif ch == 27:                 # Esc → cancel back to menu
+            elif ch == 27:                 # Esc → cancel, back to TRAIN
                 self.input_buf = None
-                self.lines = []
+                self._menu_train()
             elif ch in (8, 127):           # backspace
                 self.input_buf = self.input_buf[:-1]
                 self.lines[1] = self.input_buf
@@ -279,7 +279,12 @@ class MicLab:
         # once its run() is done (a dead Thread object stays truthy).
         if self.worker and not self.worker.is_alive():
             self.worker = None
-        if self.worker:                    # genuinely busy — ignore keys
+        if self.worker:                    # genuinely busy — explain, don't die
+            if self.sub == "record" and ch in (ord("x"), ord("X")):
+                self.cycles_target = 0     # wizard stops after this cycle
+                self.notify("stopping after this cycle…")
+            else:
+                self.notify("busy — wait for the current job to finish")
             return True
         if self.sub == "record":
             return self._key_record(ch)
@@ -306,60 +311,91 @@ class MicLab:
         self.lines = []
         return True
 
+    # one-line "what happens when I press this" helper
+    def _nav(self, extra=None):
+        rows = ["", "ESC = back · x = reload panel"]
+        if extra:
+            rows = ["", extra] + rows
+        return rows
+
     def _menu_record(self):
         self.mode = "menu"
         self.lines = [
-            "RECORD — say the word, she grades each take",
+            "RECORD — she listens and grades every take",
             "",
-            f" w  word: {self.word}          s  length: {self.seconds}s",
-            f" 1..9  takes wanted: {self.cycles_target or 'not set'}",
-            " g  GO — start cycles",
+            " 1  w     pick the word to teach (now: " + self.word + ")",
+            " 2  s     take length (now: " + str(self.seconds) + "s)",
+            " 3  1..9  how many takes (now: "
+            + str(self.cycles_target or "not set")
+            + ") — 5+ is a good start",
+            " 4  g     GO — she counts 3-2-1, then you speak",
             "",
-            " each take auto-scored: ✓ keep / ✗ bad (deleted, retaken)",
-            " ESC back",
-        ]
+            " every take is graded: ✓ keep (saved) · ✗ bad",
+            " (too quiet/noisy — deleted, she re-asks you)",
+            " x while recording = stop after this take",
+        ] + self._nav()
         return True
 
     def _menu_train(self):
         n = self._pool_count()
+        ready = self._ready_count()
         self.mode = "menu"
         self.lines = [
-            "TRAIN — build the dataset, then train the wake models",
+            "TRAIN — teach her your voice saying the word",
             "",
-            f" i  import audio files (type a path)",
-            f" r  record takes now (cycle wizard for {self.word})",
-            f" pool: {self.word}_pos has {n} wavs · "
-            f"good takes ready: {self._ready_count()}",
-            f" e  epochs: {self.epochs}          w  train word: {self.word}",
-            " g  GO — promote good takes + retrain",
+            " you need many recordings (takes) of you saying it.",
+            " i  IMPORT — have audio files? press i, type the",
+            "    path, Enter (empty = the drop folder)",
+            " r  RECORD — no files? opens RECORD; get 5+ takes,",
+            "    then come back here",
             "",
-            " promote happens here at train time — no separate key",
-            " ESC back",
-        ]
+            f" pool  {self.word}_pos: {n} trained on · {ready} ready to add",
+            f" e  epochs {self.epochs} — practice rounds (120 is fine)",
+            f" w  word to train: {self.word}",
+            "",
+            " g  GO — adds good takes to the pool, then trains",
+            "    (~35-40 min; log streams here). she keeps the new",
+            "    model only if it validates better — always safe.",
+        ] + self._nav()
         return True
 
     def _menu_diagnose(self):
         self.mode = "menu"
         self.lines = [
-            "DIAGNOSE — is the chain alive, can she hear the words?",
+            "DIAGNOSE — why isn't she waking? find out here",
             "",
-            " v  verify wake for BOTH words (scores latest takes)",
-            " m  mic + device info",
-            " l  live chain (gate · vad · rms · skipped)",
-            " ESC back",
-        ]
+            " use this when she ignores you. it checks the three",
+            " links of the chain: mic → speech-gate → word models.",
+            "",
+            " v  VERIFY WAKES — replays your latest takes through",
+            "    both word models and prints would-wake / wouldn't",
+            "    per word, plus what to do next (train? autotune?)",
+            " m  MIC INFO — device, sample rate, live loudness (rms),",
+            "    ALSA gains, PA source. for checking hardware",
+            " l  LIVE CHAIN — what she hears right this second:",
+            "    speech-gate prob, chunks skipped, last scores",
+            "",
+            " not sure? press v first — it ends with advice.",
+        ] + self._nav()
         return True
 
     def _menu_tune(self):
         g = _gains()
         self.mode = "menu"
         self.lines = [
-            "AUTOTUNE — walk gains until ambient sits in the healthy band",
+            "AUTOTUNE — fix mic loudness so she can hear you",
             "",
-            f" current: boost {g['boost']} capture {g['capture']}",
-            f" ambient band {AMBIENT_LO}–{AMBIENT_HI}",
-            " g  start (ladder walk, ~2.5s per step)      ESC back",
-        ]
+            " she needs your room's background noise to sit in a",
+            f" healthy band (now {AMBIENT_LO}–{AMBIENT_HI}).",
+            "",
+            " g  START — she walks through mic gain settings,",
+            "    listens ~2.5s at each, stops at the first good one,",
+            "    then records a 3s proof take: say the wake word",
+            "    when you see ● REC.",
+            "",
+            f" current gains: boost {g['boost']} capture {g['capture']}",
+            " run this if takes keep scoring ✗ bad.",
+        ] + self._nav()
         return True
 
     # ── submode key handlers ──────────────────────────────────────────
@@ -398,8 +434,15 @@ class MicLab:
         elif ch in (ord("i"), ord("I")):
             # type a path; empty + Enter = the fixed drop folder
             self.input_buf = ""
-            self.lines = ["import path (Enter=go · empty=drop folder · "
-                          "Esc=cancel):", ""]
+            self.lines = [
+                "IMPORT — paste or type a path to a file or a folder",
+                "of audio (mp3/wav/flac/m4a/ogg/opus/webm…)",
+                "",
+                " Enter  with empty line = use the drop folder:",
+                f"        {IMPORT_DIR}",
+                " Esc    cancel, back to TRAIN",
+                "",
+                " path:"]
         elif ch in (ord("r"), ord("R")):
             self.sub = "record"
             self._menu_record()
