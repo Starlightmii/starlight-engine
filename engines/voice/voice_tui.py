@@ -40,6 +40,7 @@ try:
     from rich.bar import Bar
     from rich import box
     from rich.columns import Columns
+    from rich.console import Group
 except ImportError:
     print("✗ rich not installed. Run: pip3 install --user rich")
     sys.exit(1)
@@ -436,7 +437,7 @@ UI_STATE = {
     "ack": "",             # last action feedback
     "ack_ts": 0.0,         # when the ack landed (auto-fade 3s)
 }
-PAGES = ["main", "system", "workers"]
+PAGES = ["main", "system", "workers", "miclab"]
 REFRESH_CYCLES = [100, 200, 300, 500, 800, 1000]
 
 # ── Login gate ────────────────────────────────────────────────
@@ -589,18 +590,18 @@ def _input_thread():
                 r, _, _ = _sel.select([fd], [], [], 0.03)
                 if r:
                     b2 = os.read(fd, 1).decode("utf-8", "ignore")
-                    if b2 == "O":            # ESC O P/Q/R = F1/F2/F3 (foot/kitty SS3)
+                    if b2 == "O":            # ESC O P/Q/R/S = F1/F2/F3/F4 (foot/kitty SS3)
                         f = os.read(fd, 1).decode("utf-8", "ignore")
-                        m = {"P": 0, "Q": 1, "R": 2}.get(f)
+                        m = {"P": 0, "Q": 1, "R": 2, "S": 3}.get(f)
                         if m is not None:
                             UI_STATE["page"] = m
                             RENDER_NOW.set()
                             continue
-                    elif b2 == "[":          # ESC [ 11/12/13 ~ = F1/F2/F3 (some terms)
+                    elif b2 == "[":          # ESC [ 11/12/13/14 ~ = F1/F2/F3/F4 (some terms)
                         b3 = os.read(fd, 1).decode("utf-8", "ignore")
                         if b3 in ("1",):
                             b4 = os.read(fd, 1).decode("utf-8", "ignore")
-                            m = {"1": 0, "2": 1, "3": 2}.get(b4)
+                            m = {"1": 0, "2": 1, "3": 2, "4": 3}.get(b4)
                             if m is not None:
                                 UI_STATE["page"] = m
                                 RENDER_NOW.set()
@@ -612,12 +613,22 @@ def _input_thread():
                             break
                         os.read(fd, 1)
                     continue
-                # bare ESC (no continuation) — treat as palette close if open
+                # bare ESC (no continuation) — palette close, or leave miclab
                 if UI_STATE["mode"] == "palette":
                     UI_STATE["mode"] = "dash"
                     RENDER_NOW.set()
                     continue
+                if UI_STATE["page"] == 3:
+                    UI_STATE["page"] = 0       # ESC leaves mic lab
+                    RENDER_NOW.set()
+                    continue
                 _drain_escape(fd)
+                continue
+            # miclab page (F4): r/d/t/w/s/p/g act on the lab, ESC leaves
+            if UI_STATE["page"] == 3:
+                if ch in ("\r", "\n"):
+                    continue
+                _miclab_key(ch)
                 continue
             # dash mode: type-to-talk
             if ch in ("\r", "\n"):
@@ -1380,6 +1391,79 @@ def make_intro():
     return Panel(content, title="[bold]BOOT[/]", border_style=C_MOONLIGHT, box=box.ROUNDED)
 
 
+# ── Mic Lab page (F4) ─────────────────────────────────────────
+try:
+    from engines.voice.moon.miclab import MicLab as _MicLabEngine
+except Exception:
+    _MicLabEngine = None
+
+_MICLAB = {"lab": None}
+
+
+def _miclab():
+    """Lazy singleton of the MicLab engine (import-safe if deps missing)."""
+    if _MicLabEngine is None:
+        return None
+    if _MICLAB["lab"] is None:
+        _MICLAB["lab"] = _MicLabEngine(notify=_ack)
+    return _MICLAB["lab"]
+
+
+def make_miclab_panel():
+    """The F4 page: record → score → diagnose → autotune → promote → retrain."""
+    lab = _miclab()
+    if lab is None:
+        body = Text(" miclab engine unavailable (engines/voice/moon/miclab.py)",
+                    style=C_FAILED)
+        return Panel(body, title="[bold]MIC LAB[/]", border_style=C_FAILED,
+                     box=box.ROUNDED)
+    if lab.mode == "menu" and not lab.lines:
+        lab.lines = [
+            "why can't she hear you? find out here.",
+            "",
+            "r  record a take (countdown, then say the word)",
+            "d  diagnose the live chain (gate · wake · gains)",
+            "t  autotune mic gains into the healthy band",
+            "w  switch wake word (moonlight ⇄ zero_two)",
+            "s  take length (4/6/8/10 s)",
+            "p  promote takes into the training pool",
+            "g  retrain wake models (retrain_both_v3)",
+        ]
+    lines = Text()
+    for ln in lab.lines[-14:]:
+        style = "white"
+        if "✓" in ln or "PASS" in ln:
+            style = C_HEALTHY
+        elif "✗" in ln or "BROKEN" in ln or "FAILED" in ln:
+            style = C_FAILED
+        elif "↓ hot" in ln or "↑ low" in ln:
+            style = C_WAITING
+        lines.append(ln + "\n", style=style)
+    hint = Text()
+    hint.append(" r record · d diagnose · t autotune · w word · s secs · "
+                "p promote · g retrain", style=C_DIM)
+    if lab.mode == "record" and lab._countdown:
+        lines.append(f"\n  ● in {lab._countdown}…\n", style=f"bold {C_WAITING}")
+    body = Group(lines, hint)
+    border = C_ACCENT if lab.worker and lab.worker.is_alive() else C_MOONLIGHT
+    return Panel(body, title="[bold]MIC LAB[/]", border_style=border,
+                 box=box.ROUNDED)
+
+
+def _miclab_key(ch):
+    """Route dash keys to miclab while page 4 is active. ESC leaves the page."""
+    lab = _miclab()
+    if lab is None:
+        return
+    if ch == "\x1b":
+        UI_STATE["page"] = 0
+        RENDER_NOW.set()
+        return
+    if ch in ("r", "d", "t", "w", "s", "p", "g"):
+        lab.key(ord(ch))
+        RENDER_NOW.set()
+
+
 def make_footer():
     """Footer with controls."""
     footer = Text()
@@ -1390,7 +1474,7 @@ def make_footer():
     footer.append(" persona  │  ", style=C_DIM)
     footer.append("Ctrl+P", style="bold white")
     footer.append(" palette  │  ", style=C_DIM)
-    footer.append("F1·2·3", style="bold white")
+    footer.append("F1·2·3·4", style="bold white")
     footer.append(" pages  │  ", style=C_DIM)
     footer.append("Ctrl+C", style="bold white")
     footer.append(" exit", style=C_DIM)
@@ -1412,6 +1496,13 @@ def build_dashboard():
     if page == "workers":
         # Single full-width workers registry
         layout["body"].update(make_workers())
+        layout["header"].update(make_header(mode))
+        layout["footer"].update(make_footer())
+        return layout
+
+    if page == "miclab":
+        # Single full-width Mic Lab — record/score/diagnose/autotune/train
+        layout["body"].update(make_miclab_panel())
         layout["header"].update(make_header(mode))
         layout["footer"].update(make_footer())
         return layout
