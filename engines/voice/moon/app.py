@@ -187,6 +187,8 @@ class MoonApp:
         self._metrics = False      # m: show the quiet numbers line
         self._input = False
         self._buf = ""
+        from .miclab import MicLab
+        self.miclab = MicLab(notify=lambda s: self._notify(s))
         self._toast = ""
         self._toast_until = 0.0
         self._boot = time.time()
@@ -380,7 +382,7 @@ class MoonApp:
         mw = max(12, min(cols - 2, int(mh * 4)))   # braille is 2x4 dots
         mx = (cols - mw) // 2
         # skip the moon render entirely while the transcript overlay is up
-        if not self._transcript:
+        if not (self._transcript or self.miclab.active):
             buf = DotBuffer(mw, mh)
             birth = min(1.0, (now - self._boot) / 1.4)  # fade in on boot
             # persona character: zero_two moves faster/sharper, moonlight drifts
@@ -419,12 +421,37 @@ class MoonApp:
                                    last.get("transcript", ""),
                                    last.get("response", ""))
 
+        # mic lab overlay (F4) — same territory as the transcript overlay
+        if self.miclab.active:
+            self._prev = {}          # lab repaints its whole area each frame
+            self.miclab.draw(chrome, win, cols, top + 2, mh - 4)
+
     # ── keys ───────────────────────────────────────────────────────────
     def _key(self, ch):
         if self._input:
             return self._input_key(ch)
         if ch in (3, 17, ord("q")):
             return False
+        # F4 (curses keys 268..271 = F1..F4 range; some terms send 286) toggles Mic Lab
+        if ch in (268, 271, 286, curses.KEY_F4 if hasattr(curses, "KEY_F4") else 268):
+            self.miclab.active = not self.miclab.active
+            self._prev = {}          # full repaint on toggle
+            try:
+                self.win.s.erase()
+            except Exception:
+                pass
+            self._notify("mic lab" if self.miclab.active else "")
+            return True
+        if self.miclab.active:
+            if ch == 27:             # ESC closes the lab, not the app
+                self.miclab.key(27)
+                self._prev = {}
+                try:
+                    self.win.s.erase()
+                except Exception:
+                    pass
+                return True
+            return self.miclab.key(ch)
         if ch == ord("/"):
             self._input = True
             self._buf = ""
