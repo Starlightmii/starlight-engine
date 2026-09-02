@@ -210,7 +210,11 @@ class MicLab:
                 return True
             self.active = False
             return True
-        if self.worker:                    # busy — ignore everything
+        # Finished worker threads must NOT block new keys: clear the slot
+        # once its run() is done (a dead Thread object stays truthy).
+        if self.worker and not self.worker.is_alive():
+            self.worker = None
+        if self.worker:                    # genuinely busy — ignore keys
             return True
         if ch in (ord("r"), ord("R")):
             self._start_record()
