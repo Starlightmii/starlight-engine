@@ -74,18 +74,17 @@ class WakeWordDetector:
             from openwakeword.utils import AudioFeatures
 
             onnx_files = {
-                # v3 (2026-08-31): retrained on 53 fresh clips + 53 old —
-                # 106/106 positives @0.98, cross-trigger on zero_two 0.077.
-                # 2026-09-01 live-path verified on the new m4a samples: 155
-                # fires / 0 cross. Kept (v4 retrain attempts free-fired on
-                # owner voice — single-session positives teach a voice
-                # shortcut; see retrain_both_v2.py history).
-                "moonlight": os.path.join(self.models_dir, "moonlight_v3.onnx"),
-                # v2 (2026-09-01): retrained with random-window alignment
-                # augmentation + cleaned negatives. Live path: 616/616 word
-                # detections, 0 cross, 1 fire/63s owner speech (v1: 57
-                # detections). Word-keyed, not voice-keyed.
-                "zero_two": os.path.join(self.models_dir, "zero_two_v2.onnx"),
+                # v6 (2026-09-02): word-keyed semantics restored — owner-saying-
+                # "moonlight" clips moved from negatives (v4's flaw) to positives;
+                # live-room noise augmentation (ambient @0-25dB SNR, p=0.6).
+                # Bench: 60/60 pos ≥0.951, noise-proof @15dB, zt-speech max 0.604
+                # (stateless ≤0.125; v3's was 0.978). Deployed with threshold 0.5.
+                "moonlight": os.path.join(self.models_dir, "moonlight_v6.onnx"),
+                # v3 (2026-09-02): same noise-aug recipe. Root-cause fix —
+                # v2 (clean phone clips) collapsed on the live mic (0.002-0.008)
+                # because the room's ~18k-RMS ambient at just 20dB SNR was out
+                # of distribution. v3: 60/60 pos, 0.999 @15dB SNR, zt-word cross 0.003.
+                "zero_two": os.path.join(self.models_dir, "zero_two_v3.onnx"),
             }
             # graceful fallbacks to older models if newer are missing
             if not os.path.isfile(onnx_files["moonlight"]):

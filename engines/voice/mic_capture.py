@@ -33,11 +33,16 @@ def _punch_capture_gains() -> None:
     controls right after opening the stream. Idempotent, best-effort.
     """
     import subprocess
+    # Calibrated 2026-09-02: the old profile (Capture 63 + both boosts +
+    # Digital 120 ≈ +80dB) clipped constantly → 8kHz harmonic hash → models
+    # starved (zero_two 0.002 on live speech, moonlight free-fires). New:
+    # boosts OFF, Capture 30 (~15dB), Digital 120 (~30dB) → ambient ~0.02 rms,
+    # speech lands in the training-clip band (median 0.052).
     for cmd in (
-        ["sset", "Capture", "63"],           # 30dB, 0-63 range
-        ["sset", "Digital", "120"],          # 30dB, 0-120 range
-        ["sset", "Mic Boost", "1"],          # +10dB
-        ["sset", "Internal Mic Boost", "1"], # +10dB
+        ["sset", "Mic Boost", "0"],
+        ["sset", "Internal Mic Boost", "0"],
+        ["sset", "Capture", "30"],
+        ["sset", "Digital", "120"],
     ):
         try:
             subprocess.run(["amixer", "-c", "0"] + cmd,
