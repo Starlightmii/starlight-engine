@@ -16,6 +16,7 @@ import json
 import logging
 import threading
 import subprocess
+import wave as _wave
 import numpy as np
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -144,6 +145,12 @@ class VoicePipeline:
         # thresholds measured on the owner's real recordings (ambient p99/p95).
         # VADEngine below stays for the POST-WAKE command VAD (main loop :1564).
         self.vad_gate = VADGate()
+        # MIC LAB tap (2026-09-02): while active, the loop appends post-AEC
+        # chunks to _tap_chunks so /mic/record records EXACTLY what the wake
+        # models hear (no pw-record divergence), and wake/clap/conversation
+        # triggers are muted so saying the wake word during a take doesn't
+        # fire the assistant.
+        self._tap_chunks = None          # None = off, else list of int16 arrays
         self.wake = WakeWordDetector(
             threshold=CONFIG["wake"]["threshold"],
             cooldown=CONFIG["wake"]["cooldown"],
@@ -301,6 +308,16 @@ class VoicePipeline:
                 # Conversational mode: after TTS, stay listening for follow-ups (no wake needed)
                 # ChatGPT Live Voice / Gemini Live approach — 10s window after TTS
                 in_conversation = (time.time() - self._tts_stop_time) < self.conversation_window if self._tts_stop_time > 0 else False
+                # MIC LAB tap: capture post-AEC audio for /mic/record takes.
+                # While a take is live, ALL wake triggers are muted (recording
+                # the wake word must not fire the assistant); the conv streak
+                # still updates so pipeline state stays sane.
+                chunks = self._tap_chunks
+                if chunks is not None:
+                    chunks.append(clean_chunk)
+                else:
+                    self._tap_maybe_trigger(vad_state, in_conversation,
+                                            clean_chunk, in_tts_cooldown)
                 # Sustained-speech requirement (2026-08-18): a single VAD blip
                 # of residual speaker echo used to auto-trigger a new turn →
                 # she transcribed her own voice → endless self-reply loop.
@@ -309,33 +326,9 @@ class VoicePipeline:
                     self._conv_speech_streak += 1
                 else:
                     self._conv_speech_streak = 0
-                if in_conversation and not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
-                    # Auto-detect speech in conversation mode — VAD triggers command buffer
-                    if self._conv_speech_streak >= 8 and not self.cmd_buf.is_recording:
-                        logger.info(f"[PIPELINE] Conversation mode: sustained speech ({self._conv_speech_streak} chunks), starting recording")
-                        self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
-                
-                # Normal wake word detection
-                if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown and self.wake.mode in ("onnx", "verifier"):
-                    if self.wake.mode == "onnx" or vad_state:
-                        persona = self.wake.check_wake(clean_chunk)
-                        if persona:
-                            self._on_wake({"persona": persona, "confidence": 0.5})
-
-                # Clap activation (GOAL.md M): double-clap wakes Moonlight.
-                # Runs on AEC-cleaned audio so TTS echo can't trigger it.
-                # VAD acceptance (2026-09-01): claps are non-speech transients —
-                # Silero prob stays low on them. If the gate says speech (vocal
-                # music, TV talk), the candidate is rejected. This kills the
-                # music/speech false-trigger class the DSP tests alone missed.
-                if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
-                    clap_gate = self.vad_gate.last_prob if hasattr(self.vad_gate, "last_prob") else 0.0
-                    if (self.wake.last_vad is not None and self.wake.last_vad.get("prob") is not None
-                            and self.wake.last_vad.get("is_speech")):
-                        pass  # gate says speech → clap suppressed
-                    elif self.clap.process(clean_chunk):
-                        log_event("ClapWake", {"claps": self.clap.claps_required})
-                        self._on_wake({"persona": "moonlight", "confidence": 0.6, "clap": True})
+                if chunks is None:
+                    self._wake_and_clap(vad_state, clean_chunk,
+                                        in_tts_cooldown)
 
                 # 5. Command buffer: add chunks while recording
                 if self.cmd_buf.is_recording:
@@ -401,6 +394,41 @@ class VoicePipeline:
             except Exception as e:
                 logger.error(f"Pipeline error: {e}", exc_info=True)
                 time.sleep(0.01)
+
+    # ── MIC LAB tap helpers (2026-09-02) ─────────────────────────────
+    def _tap_maybe_trigger(self, vad_state, in_conversation,
+                           clean_chunk, in_tts_cooldown):
+        """Conversation-mode auto-trigger (extracted verbatim from the loop
+        so /mic/record takes can bypass ALL wake triggers while tapping)."""
+        if in_conversation and not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
+            if self._conv_speech_streak >= 8 and not self.cmd_buf.is_recording:
+                logger.info(f"[PIPELINE] Conversation mode: sustained speech ({self._conv_speech_streak} chunks), starting recording")
+                self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
+
+    def _wake_and_clap(self, vad_state, clean_chunk, in_tts_cooldown):
+        """Normal wake-word + clap detection (extracted verbatim from the
+        loop; skipped entirely while a Mic Lab take is being tapped)."""
+        # Normal wake word detection
+        if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown and self.wake.mode in ("onnx", "verifier"):
+            if self.wake.mode == "onnx" or vad_state:
+                persona = self.wake.check_wake(clean_chunk)
+                if persona:
+                    self._on_wake({"persona": persona, "confidence": 0.5})
+
+        # Clap activation (GOAL.md M): double-clap wakes Moonlight.
+        # Runs on AEC-cleaned audio so TTS echo can't trigger it.
+        # VAD acceptance (2026-09-01): claps are non-speech transients —
+        # Silero prob stays low on them. If the gate says speech (vocal
+        # music, TV talk), the candidate is rejected. This kills the
+        # music/speech false-trigger class the DSP tests alone missed.
+        if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
+            clap_gate = self.vad_gate.last_prob if hasattr(self.vad_gate, "last_prob") else 0.0
+            if (self.wake.last_vad is not None and self.wake.last_vad.get("prob") is not None
+                    and self.wake.last_vad.get("is_speech")):
+                pass  # gate says speech → clap suppressed
+            elif self.clap.process(clean_chunk):
+                log_event("ClapWake", {"claps": self.clap.claps_required})
+                self._on_wake({"persona": "moonlight", "confidence": 0.6, "clap": True})
 
     def _predictive_preload_voice(self, persona: str):
         """PERF FIX (2026-08-17): preload the persona's TTS voice the instant
@@ -1308,6 +1336,38 @@ class DebugHandler(BaseHTTPRequestHandler):
                         "systemctl --user restart starlight-voice-loop")).start()
             except Exception as e:
                 self._send_json(500, {"status": "error", "error": str(e)})
+        elif path == "/mic/record":
+            # MIC LAB (2026-09-02): record a take through the LIVE capture
+            # path. The pipeline loop appends post-AEC chunks to _tap_chunks
+            # while the tap is active — identical audio the wake models see,
+            # and all wake triggers are muted for the duration. body:
+            # {"seconds": 4, "path": "/abs/dir/word_000.wav"} → the wav is
+            # written at `path` (parent dirs must exist).
+            secs = min(max(float(body.get("seconds", 4)), 1.0), 15.0)
+            out = body.get("path", "")
+            if not out or not os.path.isabs(out):
+                self._send_json(400, {"status": "error",
+                                      "error": "need absolute 'path'"})
+            else:
+                try:
+                    PIPELINE._tap_chunks = []
+                    time.sleep(secs)
+                    chunks = PIPELINE._tap_chunks
+                    PIPELINE._tap_chunks = None
+                    audio = (np.concatenate(chunks).astype(np.int16)
+                             if chunks else np.zeros(1, dtype=np.int16))
+                    with _wave.open(out, "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(16000)
+                        w.writeframes(audio.tobytes())
+                    self._send_json(200, {
+                        "status": "ok", "path": out,
+                        "seconds": round(len(audio) / 16000.0, 2),
+                        "chunks": len(chunks) if chunks else 0})
+                except Exception as e:
+                    PIPELINE._tap_chunks = None
+                    self._send_json(500, {"status": "error", "error": str(e)})
         elif path == "/config":
             # HOLO-DECK H3: live-tunable voice-pipeline config.
             # Accepts: wake_enabled (legacy), vad.silence_threshold,

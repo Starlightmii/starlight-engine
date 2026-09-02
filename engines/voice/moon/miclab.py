@@ -15,6 +15,7 @@ Data layout (matches retrain_both_v3.py expectations):
     ~/.hermes/moonlight-voice/data/wakewords/miclab/<word>/<word>_NNN.wav
 """
 import os
+import json
 import subprocess
 import threading
 import time
@@ -122,12 +123,30 @@ def _score_wav(path):
 
 
 def _record_wav(path, seconds):
-    """pw-record from the system default source for exactly `seconds`.
+    """Record a take: engine tap first, pw-record fallback.
+
+    Engine tap (2026-09-02): POST /mic/record on the LIVE loop — the wav is
+    assembled from the exact post-AEC chunks the wake models see, and wake
+    triggers are muted during the take. Falls back to pw-record from the
+    system default source when the engine is unreachable.
 
     pw-record has no duration flag — it records until the stream is closed.
     So: Popen, wait `seconds` (+grace), SIGTERM (finalizes the wav header).
     Returns 0 when a take was captured, non-zero on early death.
     """
+    try:
+        import json as _json
+        import urllib.request
+        req = urllib.request.Request(
+            ENGINE + "/mic/record",
+            data=_json.dumps({"seconds": seconds, "path": path}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=seconds + 20) as resp:
+            if _json.loads(resp.read().decode()).get("status") == "ok" \
+                    and os.path.isfile(path):
+                return 0
+    except Exception:
+        pass
     proc = subprocess.Popen(
         ["pw-record", "--target", _default_source(),
          "--format", "s16", "--rate", "16000", "--channels", "1", path],
@@ -236,6 +255,13 @@ class MicLab:
             if rc == 0 and os.path.isfile(path):
                 self.take += 1
                 res = _score_wav(path)
+                if res:
+                    # score sidecar: promote() gates on this
+                    try:
+                        with open(path[:-4] + ".score.json", "w") as sf:
+                            json.dump({**res, "word": self.word}, sf)
+                    except Exception:
+                        pass
                 self.mode = "done"
                 self.lines = [f"✓ saved {os.path.basename(path)} ({dt:.1f}s)"]
                 if res:
@@ -375,25 +401,51 @@ class MicLab:
 
     # ── training loop (p promote · g retrain) ─────────────────────────
     def _promote(self):
-        """Copy all miclab takes into the *real* training pools that
-        retrain_both_v3.py reads (moonlight_pos / zerotwo_pos)."""
+        """Copy miclab takes into the *real* training pools that
+        retrain_both_v3.py reads (moonlight_pos / zerotwo_pos).
+
+        GATED (2026-09-02): a take is promoted only if its sidecar
+        <take>.score.json proves it — gate_max > 0.52 (real speech, not
+        silence/line-hum) and the TARGET word's score > 0.5. Takes without
+        a sidecar (scored before this existed) are left behind: re-record
+        them to grade them. Non-matching takes would poison the pool with
+        near-miss audio, which is exactly what retraining must NOT learn.
+        """
         src_word = {"moonlight": "moonlight_pos",
                     "zero_two": "zerotwo_pos"}[self.word]
         src = os.path.join(MICLAB_DIR, self.word)
         dst = os.path.join(WAKEDATA, src_word)
         os.makedirs(dst, exist_ok=True)
         n = 0
+        skipped = 0
         try:
             for f in sorted(os.listdir(src)):
-                if f.endswith(".wav"):
-                    import shutil
-                    shutil.copy2(os.path.join(src, f),
-                                 os.path.join(dst, f))
-                    n += 1
+                if not f.endswith(".wav"):
+                    continue
+                sc_path = os.path.join(src, f[:-4] + ".score.json")
+                try:
+                    with open(sc_path) as sf:
+                        sc = json.load(sf)
+                    target = ("moonlight_best" if src_word == "moonlight_pos"
+                              else "zero_two_best")
+                    if not (sc.get("gate_max", 0) > 0.52
+                            and sc.get(target, 0) > 0.5):
+                        skipped += 1
+                        continue
+                except (OSError, ValueError):
+                    skipped += 1
+                    continue
+                import shutil
+                shutil.copy2(os.path.join(src, f),
+                             os.path.join(dst, f))
+                n += 1
         except OSError as e:
             self.notify(f"promote failed: {e}")
             return
-        self.notify(f"promoted {n} takes → {src_word}/")
+        msg = f"promoted {n} takes → {src_word}/"
+        if skipped:
+            msg += f"  ({skipped} skipped: low score / unscored)"
+        self.notify(msg)
 
     def _start_retrain(self):
         """Spawn retrain_both_v3.py; tail its output into the panel."""
