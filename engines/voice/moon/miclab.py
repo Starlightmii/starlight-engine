@@ -24,6 +24,12 @@ WAKEDATA = os.path.expanduser(
     "~/.hermes/moonlight-voice/data/wakewords")
 MICLAB_DIR = os.path.join(WAKEDATA, "miclab")
 ENGINE = "http://127.0.0.1:8760"
+# Drop clips here (any format ffmpeg reads: mp3/wav/flac/m4a/ogg/opus/webm…)
+# then press i on the Mic Lab page — they become scored takes of the
+# currently selected word (w switches).
+IMPORT_DIR = os.path.join(MICLAB_DIR, "import")
+AUDIO_EXT = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".webm",
+             ".aac", ".wma", ".mp4")
 
 # the verified-good gain profile (mic_capture._punch_capture_gains v2):
 # Mic Boost 0 + Internal Mic Boost 1 + Capture ladder + Digital 120, PA 15%
@@ -189,6 +195,7 @@ class MicLab:
         self.worker = None
         self.word = "moonlight"
         self.seconds = 4
+        self.epochs = 120           # e cycles 60/120/240/300
         self.take = self._next_take()
         self._countdown = 0
 
@@ -229,6 +236,11 @@ class MicLab:
             self.take = self._next_take()
         elif ch in (ord("p"), ord("P")):
             self._promote()
+        elif ch in (ord("i"), ord("I")):
+            self._start_import()
+        elif ch in (ord("e"), ord("E")):
+            e = self.epochs               # 60 → 120 → 240 → 300 → 60
+            self.epochs = (60 if e >= 300 else 300 if e >= 240 else e * 2)
         elif ch in (ord("g"), ord("G")):
             self._start_retrain()
         return True
@@ -451,33 +463,118 @@ class MicLab:
             msg += f"  ({skipped} skipped: low score / unscored)"
         self.notify(msg)
 
+    # ── import (i): user's own clips, any format ffmpeg reads ────────
+    def _start_import(self):
+        """Transcode everything in miclab/import/ (mp3/wav/flac/m4a/ogg/…)
+        to 16k mono wav takes of the selected word, score each, write
+        sidecars. Files are consumed (moved into the word's folder as
+        <word>_NNN.wav). Drop files in ~/.hermes/moonlight-voice/data/
+        wakewords/miclab/import/ first."""
+        if not os.path.isdir(IMPORT_DIR):
+            os.makedirs(IMPORT_DIR, exist_ok=True)
+        files = sorted(f for f in os.listdir(IMPORT_DIR)
+                       if f.lower().endswith(AUDIO_EXT))
+        if not files:
+            self.notify(f"import: no clips in {IMPORT_DIR} — drop files there")
+            return
+        self.mode = "tuning"
+        d = os.path.join(MICLAB_DIR, self.word)
+        os.makedirs(d, exist_ok=True)
+        word = self.word
+
+        def run():
+            out = []
+            ok = 0
+            for idx, name in enumerate(files, 1):
+                src = os.path.join(IMPORT_DIR, name)
+                base = os.path.splitext(name)[0].replace(" ", "_")
+                dst_n = self._next_take()
+                dst = os.path.join(d, f"{word}_{dst_n:03d}.wav")
+                out.append(f"[{idx}/{len(files)}] {name}")
+                self.lines = ["import:"] + out[-12:]
+                r = subprocess.run(
+                    ["ffmpeg", "-y", "-i", src, "-ac", "1", "-ar", "16000",
+                     "-sample_fmt", "s16", dst],
+                    capture_output=True, timeout=60)
+                if r.returncode != 0 or not os.path.isfile(dst):
+                    out.append(f"  ✗ transcode failed")
+                    continue
+                # trim silence-only clips via score; sidecar gates promote
+                res = _score_wav(dst)
+                if res:
+                    try:
+                        with open(dst[:-4] + ".score.json", "w") as sf:
+                            json.dump({**res, "word": word,
+                                       "imported": name}, sf)
+                    except Exception:
+                        pass
+                    tag = ("✓" if res.get("gate_max", 0) > 0.52 else
+                           "△ scored (low gate)")
+                    out.append(f"  {tag} {word}_{dst_n:03d}.wav  "
+                               f"gate {res.get('gate_max', 0):.2f} "
+                               f"{word} {res.get(word + '_best', 0):.2f}")
+                else:
+                    out.append(f"  ✓ {word}_{dst_n:03d}.wav (unscored)")
+                os.remove(src)
+                ok += 1
+            self.take = self._next_take()
+            self.mode = "done"
+            self.lines = ([f"import: {ok}/{len(files)} clips → {word}/ takes"]
+                          + out[-12:]
+                          + ["", "p promotes scored takes into the pool"])
+            self.notify(f"imported {ok}/{len(files)} clips → {word}")
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
+
     def _start_retrain(self):
-        """Spawn retrain_both_v3.py; tail its output into the panel."""
+        """Spawn retrain_both_v3.py; tail its output into the panel,
+        filtered to the lines that matter (epochs / results / errors)."""
         script = os.path.expanduser(
             "~/.hermes/moonlight-voice/retrain_both_v3.py")
         if not os.path.isfile(script):
             self.notify("retrain_both_v3.py not found")
             return
+        epochs = getattr(self, "epochs", 120)
         self.mode = "tuning"
-        self.lines = ["retrain: launching retrain_both_v3.py …"]
+        self.lines = [f"retrain: launching ({epochs} epochs) …"]
         log_path = os.path.join(MICLAB_DIR, "last_retrain.log")
+
+        def _interesting(ln):
+            s = ln.strip()
+            if not s:
+                return False
+            skip = ("Skipping constant", "No unused", "PassManager",
+                    "graph signature", "Removed ", "torch.onnx",
+                    "Obtain model", "decompositions", "Translate the graph",
+                    "Optimize the ONNX")
+            if any(k in s for k in skip):
+                return False
+            # keep: epoch progress, dataset counts, results, verdicts, word tags
+            keep = ("ep", "recall", "fp=", "pos_mean", "exported",
+                    "files ->", "pos_weight", "train=", "val=", "PASS",
+                    "BEST", "best", "saved", "error", "Error", "Traceback",
+                    "input_shape")
+            return any(k in s for k in keep) or s.startswith("[moonlight]") \
+                or s.startswith("[zero_two]")
 
         def run():
             os.makedirs(MICLAB_DIR, exist_ok=True)
             with open(log_path, "w") as log:
                 proc = subprocess.Popen(
                     ["/opt/starlight-venvs/moonlight-v2/bin/python3",
-                     script, "--epochs", "120"],
+                     script, "--epochs", str(epochs)],
                     stdout=log, stderr=subprocess.STDOUT)
                 while proc.poll() is None:
                     time.sleep(2)
                     try:
                         with open(log_path) as f:
-                            tail = f.read().splitlines()[-6:]
+                            raw = f.read().splitlines()
                     except OSError:
-                        tail = []
-                    self.lines = (["retrain running (epoch log tail):"]
-                                  + tail)
+                        raw = []
+                    tail = [ln.split("INFO: ", 1)[-1] for ln in raw
+                            if _interesting(ln)][-8:]
+                    self.lines = ([f"retrain running ({epochs} epochs):"]
+                                  + (tail or ["loading datasets…"]))
                 rc = proc.returncode
             verdict = ("✓ retrain PASS — models validated"
                        if rc == 0 else
