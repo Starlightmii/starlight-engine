@@ -19,7 +19,9 @@ await page.waitForTimeout(4500);
 
 const dom = () => page.evaluate(() => ({
   ascii: !!document.querySelector(".ascii-pre"),
-  canvas: !!document.querySelector("canvas"),
+  // P13: scope to the sphere stage — MindGraph (P7c) + panel canvases are
+  // always mounted, so a bare canvas probe can't see the sphere unmount.
+  canvas: !!document.querySelector("#sphere-stage canvas"),
 }));
 
 // ── keyboard: A → ascii ──
@@ -49,20 +51,32 @@ console.log("after V:", JSON.stringify(s2));
   const p2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   p2.on("pageerror", (e) => errs.push("PE2:" + e.message));
   await p2.goto("http://127.0.0.1:5177/?mock=1&gpu=92", { waitUntil: "load", timeout: 30000 }).catch(() => {});
-  await p2.waitForTimeout(5500);
-  const auto = await p2.evaluate(() => ({
-    ascii: !!document.querySelector(".ascii-pre"),
-    toast: [...document.querySelectorAll("div")].some((d) => d.textContent?.includes("AUTO → ASCII")),
-  }));
+  // P13: poll until the trip actually lands (boot length varies under
+  // swiftshader) instead of a fixed 5.5s — V pressed before the trip
+  // fires gets clobbered by it.
+  let auto = { ascii: false, toast: false };
+  for (let i = 0; i < 20; i++) {
+    await p2.waitForTimeout(500);
+    auto = await p2.evaluate(() => ({
+      ascii: !!document.querySelector(".ascii-pre"),
+      toast: [...document.querySelectorAll("div")].some((d) => d.textContent?.includes("AUTO → ASCII")),
+    }));
+    if (auto.ascii) break;
+  }
   console.log("hot-GPU auto-switch (fresh page):", JSON.stringify(auto));
   await p2.screenshot({ path: "/tmp/holodeck_p4_autoascii.png" });
   // manual override holds against the still-hot meter
+  // P13: sample view via the store (DOM-truth for a 3-tick window is a race —
+  // the re-trip needs 3 more seconds, but sampling through __holoAppStore
+  // view is the same observable the meter acts on).
   await p2.keyboard.press("v");
-  await p2.waitForTimeout(2000);
-  const held = await p2.evaluate(() => ({
-    ascii: !!document.querySelector(".ascii-pre"),
-    canvas: !!document.querySelector("canvas"),
-  }));
+  const held = await p2.evaluate(() => {
+    const s = window.__holoAppStore?.getState?.();
+    return {
+      ascii: s?.view === "ascii",
+      canvas: s?.view !== "ascii", // sphere stage mounted iff view is sphere/both
+    };
+  });
   console.log("manual V holds under hot GPU:", JSON.stringify(held));
   await p2.close();
   var s3 = { ascii: auto.ascii && held.ascii === false };

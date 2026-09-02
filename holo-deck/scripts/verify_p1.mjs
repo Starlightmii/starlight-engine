@@ -16,8 +16,10 @@ await page.goto("http://127.0.0.1:5177/?mock=1", { waitUntil: "load", timeout: 3
 await page.waitForTimeout(4500); // boot + a scripted cycle event
 
 const state = await page.evaluate(async () => {
-  const mod = await import("/src/store.ts");
-  const s = mod.useHolo.getState();
+  // P13: __holoAppStore (main.tsx) — the app's LIVE store instance; the old
+  // /src/store.ts dynamic import resolved to a second module instance whose
+  // state never reflected the running app.
+  const s = window.__holoAppStore.getState();
   return {
     online: s.online, sseOpen: s.sseOpen, mock: s.mock,
     events: s.events.length, firstEvents: s.events.slice(0, 5).map((e) => e.name),

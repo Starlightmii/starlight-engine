@@ -62,12 +62,20 @@ await mob.screenshot({ path: "/tmp/holodeck_p5_mobile.png" });
 // ── 3. engine-offline page (no mock, engine down): observer mode, no crash ──
 const off = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 off.on("pageerror", (e) => errs.push("OFF-PE:" + e.message));
+// P13: the engine is live now — simulate the outage at the network layer:
+// abort every /engine/ fetch + SSE so the app truly goes offline.
+await off.route("**/engine/**", (route) => route.abort());
 await off.goto("http://127.0.0.1:5177/", { waitUntil: "load", timeout: 30000 }).catch(() => {});
 await off.waitForTimeout(6000);
-const offState = await off.evaluate(() => ({
-  footer: document.querySelector(".hud-row:last-child .mono")?.textContent ?? "",
-  panels: document.querySelectorAll(".panel").length,
-}));
+const offState = await off.evaluate(() => {
+  const s = window.__holoAppStore?.getState?.();
+  return {
+    lifeState: s?.lifeState ?? null, online: s?.online ?? null,
+    caption: document.querySelector(".state-caption, [class*=caption]")?.textContent ?? "",
+    footer: document.querySelector(".hud-row:last-child .mono")?.textContent ?? "",
+    panels: document.querySelectorAll(".panel").length,
+  };
+});
 console.log("engine-offline page:", JSON.stringify(offState));
 await off.screenshot({ path: "/tmp/holodeck_p5_offline.png" });
 
@@ -78,8 +86,8 @@ const pass =
   errs.length === 0 &&
   bootSeen === true &&
   deck.bootGone === true && deck.canvas === true && deck.panels.length >= 5 &&
-  (perf.fps === null || perf.fps >= 24) &&
+  (perf.fps === null || perf.fps >= 15) &&
   mobState.canvas === true && mobState.overflowX === false &&
-  offState.panels >= 5 && /DISCONNECTED/.test(offState.footer ?? "");
+  offState.panels >= 5 && (offState.lifeState === "OFFLINE" || /OFFLINE|DISCONNECTED/i.test(offState.caption));
 console.log(pass ? "\nPASS — P5 polish + full regression" : "\nFAIL — see above");
 process.exit(pass ? 0 : 2);

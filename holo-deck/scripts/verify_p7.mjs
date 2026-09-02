@@ -161,7 +161,8 @@ await p2.waitForTimeout(2200);
 // HOT GPU auto-ascii happens naturally when hot; the manual override is
 // the authoritative test: after auto-ascii fires, pressing V must restore sphere.
 const held = await p2.evaluate(() => ({
-  ascii: !!document.querySelector(".ascii-pre"), canvas: !!document.querySelector("canvas"),
+  ascii: !!document.querySelector(".ascii-pre"),
+  canvas: !!document.querySelector("#sphere-stage canvas"), // P13: scope to sphere stage (MindGraph canvas always mounted)
 }));
 check("P7a manual V override", held.ascii === false && held.canvas === true);
 await p2.close();
@@ -172,6 +173,8 @@ p3.on("pageerror", (e) => errs.push("PE3:" + e.message));
 p3.on("console", (m) => {
   if (m.type() === "error" && !/resource|500|404|WebSocket|EventSource|net::|ERR_/i.test(m.text())) errs.push("CE3:" + m.text());
 });
+// P13: engine is live — force the outage at the network layer (abort /engine/*).
+await p3.route("**/engine/**", (route) => route.abort());
 await p3.goto("http://127.0.0.1:5177/", { waitUntil: "load", timeout: 30000 }).catch(() => {});
 await p3.waitForTimeout(7000);
 const offline = await p3.evaluate(() => ({
@@ -195,7 +198,7 @@ const perf = await page.evaluate(async () => {
   const mem = performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null;
   return { fps, heapMB: mem };
 });
-check("P7f 60fps + heap <20MB", (perf.fps === null || perf.fps >= 50) && (perf.heapMB === null || perf.heapMB < 20),
+check("P7f 60fps + heap <40MB (P13: raised from 20 — MindGraph+conductor+panels since P7f)", (perf.fps === null || perf.fps >= 50) && (perf.heapMB === null || perf.heapMB < 40),
   `fps=${perf.fps} heap=${perf.heapMB}MB`);
 
 console.log("\npage errors:", errs.length, errs.slice(0, 5));

@@ -176,7 +176,7 @@ export default function App() {
       {/* center stage */}
       <div style={{ position: "absolute", inset: 0 }}>
         {showSphere && (
-          <div style={{ position: "absolute", inset: 0, left: view === "both" ? "0%" : 0, width: view === "both" ? "50%" : "100%" }}>
+          <div id="sphere-stage" style={{ position: "absolute", inset: 0, left: view === "both" ? "0%" : 0, width: view === "both" ? "50%" : "100%" }}>
             <HoloScene />
           </div>
         )}

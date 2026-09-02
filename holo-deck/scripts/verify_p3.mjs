@@ -17,8 +17,10 @@ await page.waitForTimeout(3000);
 
 // drive signals directly through the store — deterministic assertions
 const drive = await page.evaluate(async () => {
-  const m = await import("/src/store.ts");
-  const st = m.useHolo.getState();
+  // P13: freeze the mock's scripted cycle — its events land mid-drive and
+  // clobber transcript/response otherwise. Same gate verify_dream uses.
+  window.__holoMockPaused = true;
+  const st = window.__holoAppStore.getState(); // P13: live store instance
   st.ingestEvent("ASRCompleted", { transcript: "moonlight, mic test one two" });
   st.ingestEvent("LLMStarted", {});
   st.ingestEvent("LLMToken", { token: " The" });
@@ -28,9 +30,9 @@ const drive = await page.evaluate(async () => {
   st.ingestEvent("LLMFinished", {});
   st.ingestEvent("TTSStarted", { voice: "qiqi" });
   await new Promise((r) => setTimeout(r, 700)); // envelope runs @30Hz
-  const speakingSnap = { speaking: m.useHolo.getState().speaking, mouth: m.useHolo.getState().mouth };
+  const speakingSnap = { speaking: window.__holoAppStore.getState().speaking, mouth: window.__holoAppStore.getState().mouth };
   // wake spike → ripple spawn condition
-  m.useHolo.getState().setWake({ rms: 0.31 });
+  window.__holoAppStore.getState().setWake({ rms: 0.31 });
   await new Promise((r) => setTimeout(r, 250));
   st.ingestEvent("UserInterrupted", {});
   await new Promise((r) => setTimeout(r, 200));
@@ -41,7 +43,7 @@ const drive = await page.evaluate(async () => {
     stage_ms: { ack_ms: 620 },
   });
   await new Promise((r) => setTimeout(r, 200));
-  const s = m.useHolo.getState();
+  const s = window.__holoAppStore.getState();
   return {
     speakingSnap,
     afterInterrupt: { speaking: s.speaking, shockwave: s.shockwave },
