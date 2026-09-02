@@ -95,7 +95,9 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     mount.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(50, W() / H(), 0.1, 400);
-    camera.position.set(0, 9, 17);
+    // P13: camera Y is eased per-tick (camY); starts at the v1 legacy vantage
+    // so film mode "rises" into its high composition on boot.
+    camera.position.set(0, 2.6, 17);
     camera.lookAt(0, 0, 0);
 
     const glowTex = (() => {
@@ -127,6 +129,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       morphK: number;              // 1 = idle, 0→1 during morph
       spin: number;                // own yaw
       group: THREE.Group;
+      legacyIndex: THREE.BufferAttribute;  // P13: strided 2600-dot sample for legacy
     }
     const universes: Universe[] = [];
     let starfield: THREE.Points | null = null;
@@ -204,6 +207,15 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       // never cull (morph moves dots far from the origin bbox)
       geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 50);
 
+      // P13: LEGACY LOOK samples 2600 dots EVENLY (every stride-th dot) — the
+      // v1 look was 2600 dots spread over the WHOLE sphere. A plain drawRange
+      // prefix would take one fib-cap (a dense polar cluster) and stack it
+      // white; an index keeps the uniform spread.
+      const stride = Math.ceil(N_PER / 2600);
+      const legacyIdx: number[] = [];
+      for (let li = 0; li < N_PER; li += stride) legacyIdx.push(li);
+      const legacyIndex = new THREE.BufferAttribute(new Uint16Array(legacyIdx), 1);
+
       const uniforms = makeUniverseUniforms(
         key === "moonlight" ? MOONLIGHT : ZERO_TWO,
         key === "moonlight" ? CORE_COLORS.moonlight : CORE_COLORS.zero_two,
@@ -228,10 +240,31 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         morphTo: 0, morphK: 1,
         spin: key === "moonlight" ? 0.4 : -0.55,
         group,
+        legacyIndex,
       });
     };
     buildUniverse("moonlight");
     buildUniverse("zero_two");
+
+    // P13 test hook: shader-truth palette probe (screenshots are too dim to
+    // bin the legacy/film palettes apart; uniforms are the ground truth).
+    (window as unknown as Record<string, unknown>).__holoPalette = () =>
+      Object.fromEntries(universes.map((u) => [
+        u.key,
+        {
+          arm: `#${(u.uniforms.uPersona.value as THREE.Color).getHexString()}`,
+          core: `#${(u.uniforms.uCore.value as THREE.Color).getHexString()}`,
+          // P13: render-state probe — uOpacity/uLegacy/uDim feed the white-clip math
+          opacity: u.uniforms.uOpacity.value,
+          legacy: u.uniforms.uLegacy.value,
+          dim: u.uniforms.uDim.value,
+          scale: u.uniforms.uScale.value,
+          shapeW: [u.uniforms.uShapeW.value.x, u.uniforms.uShapeW.value.y, u.uniforms.uShapeW.value.z, u.uniforms.uShapeW.value.w],
+          humor: u.uniforms.uHumor.value,
+          cnf: u.uniforms.uCnf.value,
+          cam: [camera.position.x, camera.position.y, camera.position.z],
+        },
+      ]));
 
     // ── P8 v2: BACKGROUND STARFIELD — depth + layering (film-HUD trick) ────
     // 1400 far stars, tiny + dim, both hues: makes the two galaxies feel
@@ -499,9 +532,14 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     let lastWake = 0, lastShock = 0, lastVerify = 0, lastReject = 0;
     let flashT = 0, verifyT = 0, rejectT = 0;
     let globalFade = 0;
-    const legacyLookRef = { current: useHolo.getState().legacyLook };
+    // P13: init to the INVERSE of the store value so the first tick always runs
+    // the look-swap block — that block (not the ctor) is the single source of
+    // truth for palette + uLegacy + bridge/starfield/camera state.
+    const legacyLookRef = { current: !useHolo.getState().legacyLook };
 
     let raf = 0;
+    let camY = 2.6; // P13: eased camera Y — starts at v1 legacy vantage, film pulls it up
+    let sfOpacity = 0.8; // P13: eased starfield opacity (legacy fades it out)
     let hidden = false;
     const onVis = () => { hidden = document.hidden; };
     document.addEventListener("visibilitychange", onVis);
@@ -547,10 +585,26 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
 
       // ── P8f: TIER — drawRange trims visible dots; TEXT hides the universes
       // entirely (the ascii hub-list view owns the stage then).
+      // P13: LEGACY restores the v1 density via a STRIDED index (every ~5th
+      // dot — uniform over the whole sphere, like v1's 2600 fib dots) instead
+      // of a drawRange prefix, which would sample one dense fib cap.
       const tier = st.tier;
-      const dotsVisible = TIER_DOTS[tier] ?? N_PER;
       for (const u of universes) {
-        u.points.geometry.setDrawRange(0, dotsVisible);
+        if (st.legacyLook) {
+          // P13: indexed stride draw — setIndex reuses the shared attribute; drawRange
+          // MUST be the index count (Infinity renders an undefined/garbage count).
+          // P13: v1's measured look (headless probes) = 600-dot tier with small
+          // per-pixel overlap — cores peak at the PERSONA color, never white.
+          // 2400 stride dots at full size stack 30+ deep and pin solid-white
+          // disks v1 never showed. Legacy draws the measured v1 density.
+          u.points.geometry.setIndex(u.legacyIndex);
+          const v1Dots = Math.min(u.legacyIndex.count, 400); // v1 LOW = first-600 fib = polar cap only (~half the face area of an even 600) → even-spread equivalent ≈ 400
+          u.points.geometry.setDrawRange(0, v1Dots);
+        } else {
+          const dotsVisible = TIER_DOTS[tier] ?? N_PER;
+          u.points.geometry.setIndex(null);
+          u.points.geometry.setDrawRange(0, dotsVisible);
+        }
         u.points.visible = tier !== "TEXT";
       }
       for (const tr of tickRings) {
@@ -560,7 +614,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         const cnt = Math.floor((geo.getAttribute("position") as THREE.BufferAttribute).count * (TIER_RING_DOTS[tier] ?? 1));
         geo.setDrawRange(0, cnt);
       }
-      bridge.visible = tier !== "TEXT" && tier !== "LOW" && st.showRings;
+      // P13: LEGACY hides the bridge — its geometry is baked at film scale
+      // (UNIVERSE_SCALE at build time), so it would float outside the shrunken
+      // v1 spheres. Known deviation from true v1 (which had a small bridge).
+      bridge.visible = !st.legacyLook && tier !== "TEXT" && tier !== "LOW" && st.showRings;
 
       // LifeState → shape auto-bias (only when the user hasn't pinned)
       const pinned = st.shapeLock !== null && st.shapeLock <= 3;
@@ -601,8 +658,15 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         u.uniforms.uSleep.value += (sleepT - u.uniforms.uSleep.value) * Math.min(1, dt * 1.6);
         u.uniforms.uCnf.value = st.emotion.confidence;
         u.uniforms.uDim.value = Math.min(1, su.dim * 0.85 + globalFade * 0.92);
-        u.uniforms.uOpacity.value = 0.9 * (u.key === st.persona ? 1 : 0.72);
-        u.uniforms.uScale.value = (u.key === "moonlight" ? UNIVERSE_SCALE : UNIVERSE_SCALE * 0.74) * (1 - su.contract * 0.18);
+        // P13: legacy keeps cores TINTED, not clipped-neutral — film density
+        // (12k additive dots) saturates past 255,255,255 at galaxy centers
+        // when opacity runs hot. Legacy dials it down; film owns the blowout.
+        const legacyDim = 1; // P13: legacy uses v1's full opacity (0.9*cnf 0.5) — dimming was double-counted
+        u.uniforms.uOpacity.value = 0.9 * legacyDim * (u.key === st.persona ? 1 : 0.72);
+        // P13: LEGACY restores the v1 twin-sphere geometry — small dense
+        // spheres (scale 0.62), not the film's sprawling galaxies.
+        const legacyScale = st.legacyLook ? 0.62 / UNIVERSE_SCALE : 1;
+        u.uniforms.uScale.value = (u.key === "moonlight" ? UNIVERSE_SCALE : UNIVERSE_SCALE * 0.74) * legacyScale * (1 - su.contract * 0.18);
 
         // click ripple progress
         if (u.uniforms.uRipple.value > 0) {
@@ -666,6 +730,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       if (legacyLookRef.current !== st.legacyLook) {
         legacyLookRef.current = st.legacyLook;
         for (const u of universes) {
+          u.uniforms.uLegacy.value = st.legacyLook ? 1 : 0;
           const armCol = st.legacyLook ? UNIVERSE_COLORS[u.key] : FILM_COLORS[u.key];
           const coreCol = st.legacyLook ? CORE_COLORS[u.key] : FILM_CORES[u.key];
           u.uniforms.uPersona.value.copy(armCol);
@@ -673,6 +738,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         }
         for (const tr of tickRings) {
           (tr.mat.uniforms.uColor.value as THREE.Color).copy(st.legacyLook ? UNIVERSE_COLORS[tr.key] : FILM_COLORS[tr.key]);
+        }
+        for (const cg of coreGlows) {
+          const key = cg === coreGlows[0] ? "moonlight" : "zero_two";
+          (cg.material as THREE.SpriteMaterial).color.copy(st.legacyLook ? CORE_COLORS[key] : FILM_CORES[key]);
         }
       }
 
@@ -692,23 +761,38 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
 
       // shared-memory bridge: gentle shimmer, fades in GLOBAL (graph has its own)
       bridgeMat.uniforms.uDim.value = globalFade;
-      bridge.visible = st.showRings;
+      // P13: v1's measured look ran tier LOW headless → NO bridge. The v1 look
+      // = spheres + rings + starfield only; the connection web is film-era.
+      bridge.visible = st.showRings && !st.legacyLook;
 
       // ── P8 v2: core glow sprites pulse with breath + speaking; halo biases
       // cluster hues in graph-ish shapes; starfield dims in GLOBAL.
       const glowPulse = 2.6 * (1 + st.mouth * 0.35) * (1 + 0.06 * Math.sin(t * 1.4 * su.breathRate));
       coreGlows[0].scale.setScalar(glowPulse);
       coreGlows[1].scale.setScalar(glowPulse);
-      (coreGlows[0].material as THREE.SpriteMaterial).opacity = 0.42 * (1 - globalFade) * (1 - su.dim * 0.5) * (st.persona === "moonlight" ? 1.15 : 0.85);
-      (coreGlows[1].material as THREE.SpriteMaterial).opacity = 0.42 * (1 - globalFade) * (1 - su.dim * 0.5) * (st.persona === "zero_two" ? 1.15 : 0.85);
+      // P13: LEGACY LOOK keeps the old modest cores — the film's blown-out
+      // white-hot hearts only exist when the look is OFF. The 0.42 additive
+      // sprite stacked the 12k-dot centers past 255,255,255 (61% of the
+      // frame read as "white wash" — exactly what the old look didn't have).
+      const glowBase = st.legacyLook ? 0 : 0.42;
+      const glowScale = st.legacyLook ? 0.62 : 1;
+      coreGlows[0].scale.setScalar(glowPulse * glowScale);
+      coreGlows[1].scale.setScalar(glowPulse * glowScale);
+      (coreGlows[0].material as THREE.SpriteMaterial).opacity = glowBase * (1 - globalFade) * (1 - su.dim * 0.5) * (st.persona === "moonlight" ? 1.15 : 0.85);
+      (coreGlows[1].material as THREE.SpriteMaterial).opacity = glowBase * (1 - globalFade) * (1 - su.dim * 0.5) * (st.persona === "zero_two" ? 1.15 : 0.85);
       for (const u of universes) {
         // constellation weight → show cluster hues; sphere/spiral keep the
         // clean persona gradient
         const haloMix = Math.min(1, u.weights.z * 1.1 + u.weights.w * 0.35);
         u.uniforms.uHalo.value += (haloMix - u.uniforms.uHalo.value) * Math.min(1, dt * 3);
       }
+      // P13: LEGACY fades the film's starfield to near-zero — v1 had no
+      // starfield (it landed with the P8v2 film commit) and its white pixels
+      // were the last neutral wash in legacy renders.
       if (starfield) {
-        (starfield.material as THREE.PointsMaterial).opacity = 0.8 * (1 - globalFade) * (1 - su.dim * 0.4);
+        const sfTarget = st.legacyLook ? 0.06 : 0.8;
+        sfOpacity += (sfTarget - sfOpacity) * Math.min(1, dt * 2.5);
+        (starfield.material as THREE.PointsMaterial).opacity = sfOpacity * (1 - globalFade) * (1 - su.dim * 0.4);
       }
       // core glows follow the binary orbit positions
       coreGlows[0].position.x = universes[0].group.position.x;
@@ -717,7 +801,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       // camera: zoom + breathing + global pull-back (never dizzy)
       const camZ = 17 * zoom * (1 + su.dim * 0.1) * (1 + globalFade * 0.5)
         + (st.speaking ? Math.sin(t * 0.9) * 0.25 : 0);
-      camera.position.set(0, camZ * 0.55, camZ);
+      // P13: LEGACY eases back to the v1 vantage (y=2.6 vs film's high y=0.55*camZ)
+      const camYTgt = st.legacyLook ? 2.6 : camZ * 0.55;
+      camY += (camYTgt - camY) * Math.min(1, dt * 2.5);
+      camera.position.set(0, camY, camZ);
       camera.lookAt(0, 0, 0);
 
       renderer.render(scene, camera);

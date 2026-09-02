@@ -141,10 +141,11 @@ uniform float uSleep;   // 0..1 — dissolve into a resting constellation
 uniform float uCnf;      // confidence → core brightness
 uniform float uEnergy;   // P11c: energy → breathing intensity (speed of life)
 uniform float uWarmth;   // P11c: warmth → hue shift toward gold
+uniform float uLegacy;    // P13: 1 = ORIGINAL v1 look — v1 point size (no core/density inflation)
 uniform vec3 uPersona;          // arm hue
 uniform vec3 uCore;             // hot core color
 uniform float uHalo;            // 0..1 — constellation/sphere bias to cluster hues
-varying vec3 vColor; varying float vTwinkle; varying float vGlow; varying float vFres;
+varying vec3 vColor; varying float vTwinkle; varying float vGlow; varying float vFres; varying float vDepth;
 
 void main() {
   vec3 p = aPos0 * uShapeW.x + aPos1 * uShapeW.y + aPos2 * uShapeW.z + aPos3 * uShapeW.w;
@@ -214,16 +215,24 @@ void main() {
   armCol = mix(armCol, armCol * vec3(1.0, 0.88, 0.62) + vec3(0.05, 0.03, 0.0) * uWarmth, uWarmth * 0.5);
   // P13: core tint mix capped — keep the PERSONA hue dominant (old look),
   // never wash to white. Confidence brightens, it does not bleach.
-  vec3 col = mix(armCol, uCore, min(0.62, coreMix * (0.55 + uCnf * 0.35)));
+  vec3 colFilm = mix(armCol, uCore, min(0.62, coreMix * (0.55 + uCnf * 0.35)));
   // P13: rim adds the persona's hi tone — soft glow halo at the silhouette
-  col = mix(col, uCore, vFres * 0.35);
-  vColor = col;
+  colFilm = mix(colFilm, uCore, vFres * 0.35);
+  // P13 LEGACY: the ORIGINAL v1 had NO uCore — dot color was purely
+  // uPersona mixed with cluster hues (45%). uCore is the film's near-white
+  // heart; mixing it 62% into core dots is what pins legacy centers to 255.
+  vec3 colLegacy = mix(uPersona, aColor, 0.45);
+  vColor = mix(colFilm, colLegacy, uLegacy);
 
   float plen = max(0.0001, length(p));
   vGlow = aDensity * (0.35 + 0.65 * coreMix) + coreMix * (0.4 + uCnf * 0.6) + vFres * 0.30;
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  vDepth = -mv.z;  // P13: v1's depth for the legacy coreBoost
   vTwinkle = 0.5 + 0.5 * sin(uTime * 2.0 + aPhase * 6.28318);
-  gl_PointSize = aSize * (1.0 + aDensity * 0.9 + coreMix * 1.2 + vFres * 0.6) * (300.0 / max(0.1, -mv.z));
+  // P13: LEGACY uses v1's plain size — the film's coreMix/density inflation is
+  // what stacks 30+ fat sprites per center pixel and pins the cores white.
+  float sizeMul = mix(1.0 + aDensity * 0.9 + coreMix * 1.2 + vFres * 0.6, 1.0, uLegacy); // P13: v1 point sizes verbatim
+  gl_PointSize = aSize * sizeMul * (300.0 / max(0.1, -mv.z));
   gl_Position = projectionMatrix * mv;
 }`;
 
@@ -232,7 +241,8 @@ uniform float uHumor;
 uniform float uCnf;
 uniform float uDim;
 uniform float uOpacity;
-varying vec3 vColor; varying float vTwinkle; varying float vGlow; varying float vFres;
+uniform float uLegacy;
+varying vec3 vColor; varying float vTwinkle; varying float vGlow; varying float vFres; varying float vDepth;
 
 void main() {
   vec2 uv = gl_PointCoord - 0.5;
@@ -240,9 +250,17 @@ void main() {
   if (d > 0.5) discard;
   float glow = pow(smoothstep(0.5, 0.0, d), 2.2);
   float tw = mix(0.72, 1.0, step(1.0 - uHumor, vTwinkle));
-  // P13: fresnel rim dots render softer + wider-feeling — the halo breathes
-  float a = glow * (0.30 + 0.62 * tw) * uOpacity * (1.0 - uDim) * (0.55 + vGlow * 0.75) * (0.75 + vFres * 0.45);
-  gl_FragColor = vec4(vColor * (0.55 + glow * 1.05 + vFres * 0.25), a);
+  // P13: LEGACY restores the v1 alpha + color gain. v1's coreBoost keyed on
+  // DEPTH (smoothstep(28,8) ≈ 0.66 at our camera → boost ~1.12); today's
+  // vGlow clamp pushed it to 1.25 and bleached the cores. Use v1's formula.
+  float coreBoostV1 = mix(1.0, 1.35, uCnf * smoothstep(28.0, 8.0, vDepth));
+  float coreBoostFilm = mix(1.0, 1.35, uCnf * clamp(vGlow, 0.0, 1.0));
+  float coreBoost = mix(coreBoostFilm, coreBoostV1, uLegacy);
+  float aV1 = glow * (0.32 + 0.5 * tw) * uOpacity * (1.0 - uDim) * coreBoost;
+  float aFilm = glow * (0.30 + 0.62 * tw) * uOpacity * (1.0 - uDim) * (0.55 + vGlow * 0.75) * (0.75 + vFres * 0.45);
+  float a = mix(aFilm, aV1, uLegacy);
+  vec3 col = mix(vColor * (0.55 + glow * 1.05 + vFres * 0.25), vColor * (0.5 + glow * 0.9), uLegacy);
+  gl_FragColor = vec4(col, a);
 }`;
 
 export interface UniverseUniforms {
@@ -271,6 +289,7 @@ export interface UniverseUniforms {
   uCnf: { value: number };
   uDim: { value: number };
   uOpacity: { value: number };
+  uLegacy: { value: number };
 }
 
 export function makeUniverseUniforms(personaColor: THREE.Color, coreColor: THREE.Color): UniverseUniforms {
@@ -300,6 +319,7 @@ export function makeUniverseUniforms(personaColor: THREE.Color, coreColor: THREE
     uCnf: { value: 0.5 },
     uDim: { value: 0 },
     uOpacity: { value: 0.9 },
+    uLegacy: { value: 0 },   // P13: 0 = film look, 1 = ORIGINAL v1 look
   };
 }
 
