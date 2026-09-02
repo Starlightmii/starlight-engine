@@ -481,12 +481,14 @@ def voice_start():
         ["pactl", "set-default-source", "alsa_input.pci-0000_00_1f.3.analog-stereo"],
         capture_output=True, text=True, timeout=5
     )
-    # Fix mic gain (ensure 56%)
+    # Fix mic gain (verified 2026-09-02 v2: 15% — paired with ALSA Internal Mic
+    # Boost 1 / Capture 37 in mic_capture._punch_capture_gains; 56% clips hard,
+    # rms 0.72 ambient at 70%, wake models starved on the old quiet profile)
     r = subprocess.run(
-        ["pactl", "set-source-volume", "alsa_input.pci-0000_00_1f.3.analog-stereo", "56%"],
+        ["pactl", "set-source-volume", "alsa_input.pci-0000_00_1f.3.analog-stereo", "15%"],
         capture_output=True, text=True, timeout=5
     )
-    gain_status = "✓ mic gain 56%" if r.returncode == 0 else "⚠ mic gain failed"
+    gain_status = "✓ mic gain 15%" if r.returncode == 0 else "⚠ mic gain failed"
 
     # Ensure GPU services are running (ASR + TTS).
     # T5: starlight-llm (MiniCPM5) is NOT auto-started — cloud "Fastest" is

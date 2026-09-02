@@ -33,15 +33,17 @@ def _punch_capture_gains() -> None:
     controls right after opening the stream. Idempotent, best-effort.
     """
     import subprocess
-    # Calibrated 2026-09-02: the old profile (Capture 63 + both boosts +
-    # Digital 120 ≈ +80dB) clipped constantly → 8kHz harmonic hash → models
-    # starved (zero_two 0.002 on live speech, moonlight free-fires). New:
-    # boosts OFF, Capture 30 (~15dB), Digital 120 (~30dB) → ambient ~0.02 rms,
-    # speech lands in the training-clip band (median 0.052).
+    # Calibrated 2026-09-02 v2 (live-verified): the original recal (boosts OFF,
+    # Capture 30) was 4x too quiet on this unit — ambient 0.0055 rms, Silero
+    # gate never crossed 0.13 even on direct speech, wake models starved
+    # (moonlight deaf). Fix = re-enable Internal Mic Boost +10dB and Capture
+    # 37, PA source 15%: ambient ~0.023 rms, speech matches the wake training
+    # clips (median int16 rms ~1600). Clipping NOT reintroduced (old broken
+    # profile was Capture 63 + BOTH boosts ≈ +80dB).
     for cmd in (
         ["sset", "Mic Boost", "0"],
-        ["sset", "Internal Mic Boost", "0"],
-        ["sset", "Capture", "30"],
+        ["sset", "Internal Mic Boost", "1"],
+        ["sset", "Capture", "37"],
         ["sset", "Digital", "120"],
     ):
         try:
