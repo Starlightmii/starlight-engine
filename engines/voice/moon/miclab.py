@@ -564,6 +564,7 @@ class MicLab:
 
         def run():
             out = []
+            samples = []          # (rms_peak, boost, capture) per step
             best = None
             _amixer("sset", "Mic Boost", "0")
             for boost, capture in TUNE_LADDER:
@@ -578,6 +579,7 @@ class MicLab:
                     rms_peak = max(rms_peak, rms)
                     time.sleep(0.25)
                 ok = AMBIENT_LO <= rms_peak <= AMBIENT_HI
+                samples.append((rms_peak, boost, capture))
                 out.append(f"boost {boost}  capture {capture}  "
                            f"ambient {rms_peak:.4f}  "
                            f"{'✓ in band' if ok else ('↑ low' if rms_peak < AMBIENT_LO else '↓ hot')}")
@@ -595,12 +597,48 @@ class MicLab:
                               + out
                               + ["", f"final: boost {g['boost']} "
                                  f"capture {g['capture']} (PA 15%)",
-                                 "say the wake word now — live check:"])
+                                 "recording a 3s proof take — say the word:"])
             else:
+                # closest step to the healthy band, so the user gets a
+                # usable gain even when nothing lands cleanly
+                closest = None
+                for rms, b, c in samples:
+                    dist = (AMBIENT_LO - rms if rms < AMBIENT_LO
+                            else rms - AMBIENT_HI)
+                    if closest is None or dist < closest[0]:
+                        closest = (dist, f"boost {b} capture {c} "
+                                         f"(ambient {rms:.4f})")
                 self.lines = (["autotune: no clean band found", ""]
                               + out
-                              + ["", "mic hardware may be degraded —",
+                              + ["", "closest: "
+                                 + (closest[1] if closest else "?"),
+                                 "mic hardware may be degraded —",
                                  "check with `pw-record` manually"])
+            # proof take: does the word actually score now?
+            try:
+                take = self._next_take()
+                d = os.path.join(MICLAB_DIR, self.word)
+                os.makedirs(d, exist_ok=True)
+                path = os.path.join(d, f"{self.word}_{take:03d}.wav")
+                self.lines.append("● REC say \""
+                                  + self.word.replace("_", " ")
+                                  + "\" (3s)")
+                rc = _record_wav(path, 3)
+                res = _score_wav(path) if rc == 0 else None
+                if res:
+                    gate = res.get("gate_max", 0)
+                    wsc = res.get("moonlight_best" if self.word == "moonlight"
+                                  else "zero_two_best", 0)
+                    self.lines += [
+                        f"proof: gate {gate:.2f} · word {wsc:.2f} → "
+                        + ("✓ she hears you"
+                           if gate > GOOD_GATE and wsc > GOOD_WORD
+                           else "△ still muffled — try d (diagnose)"),
+                    ]
+                else:
+                    self.lines.append("proof: scorer unavailable")
+            except Exception as e:      # proof is best-effort, never fatal
+                self.lines.append(f"proof: skipped ({e})")
             self.mode = "done"
         self.worker = threading.Thread(target=run, daemon=True)
         self.worker.start()
