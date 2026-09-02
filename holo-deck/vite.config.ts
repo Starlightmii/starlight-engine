@@ -15,6 +15,33 @@ export default defineConfig({
         ws: false, // SSE only — plain HTTP long-stream
         rewrite: (p) => p.replace(/^\/engine/, ""),
       },
+      // P12: service probes — real endpoints, proxied (Vite 404 previously
+      // counted as "up" in getReachable, so the services panel could never
+      // show a real outage)
+      "/asr": {
+        target: "http://127.0.0.1:8766",
+        changeOrigin: true,
+        ws: false,
+        rewrite: (p) => p.replace(/^\/asr/, ""),
+      },
+      "/tts": {
+        target: "http://127.0.0.1:9880",
+        changeOrigin: true,
+        ws: false,
+        rewrite: (p) => p.replace(/^\/tts/, ""),
+      },
+      "/fast": {
+        target: "http://127.0.0.1:9890",
+        changeOrigin: true,
+        ws: false,
+        rewrite: (p) => p.replace(/^\/fast/, ""),
+      },
+      "/router": {
+        target: "http://127.0.0.1:20128",
+        changeOrigin: true,
+        ws: false,
+        rewrite: (p) => p.replace(/^\/router/, ""),
+      },
       // P9b: moonlight TTS voice registry — read-only GET /voices
       "/moon": {
         target: "http://127.0.0.1:9880",

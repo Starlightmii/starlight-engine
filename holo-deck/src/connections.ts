@@ -179,7 +179,7 @@ export function startConnections() {
   }, 5000);
 
   // boot one-shots
-  getJSON("/engine/voice").then(() => {});
+  // (P12: /engine/voice removed — engine has no /voice route; it 404'd every boot)
   getJSON("/engine/capabilities").then(() => {});
 
   // P9b: voice registry 30s → read-only mirror of moonlight :9880/voices
