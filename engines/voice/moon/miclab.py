@@ -199,8 +199,43 @@ class MicLab:
         self.seconds = 4
         self.epochs = 120           # e cycles 60/120/240/300
         self.input_buf = None       # None = not typing; str = typing a path
+        self.sub = None             # None=root | record | train | diagnose | tune
+        self.cycles_target = 0      # record wizard: takes wanted
+        self.cycles_done = 0
+        self.cycles_bad = 0
+        self.cycles = []            # per-cycle dicts {take, gate, score, ok}
         self.take = self._next_take()
         self._countdown = 0
+
+    def _pool_count(self):
+        """wavs in the real training pool for the selected word."""
+        d = os.path.join(WAKEDATA, {"moonlight": "moonlight_pos",
+                                    "zero_two": "zerotwo_pos"}[self.word])
+        try:
+            return len([f for f in os.listdir(d) if f.endswith(".wav")])
+        except OSError:
+            return 0
+
+    def _ready_count(self):
+        """scored-good takes waiting in miclab/<word>/ for promotion."""
+        d = os.path.join(MICLAB_DIR, self.word)
+        tgt = "moonlight_best" if self.word == "moonlight" else "zero_two_best"
+        n = 0
+        try:
+            for f in os.listdir(d):
+                if not f.endswith(".wav"):
+                    continue
+                try:
+                    with open(os.path.join(d, f[:-4] + ".score.json")) as sf:
+                        s = json.load(sf)
+                    if (s.get("gate_max", 0) > GOOD_GATE
+                            and s.get(tgt, 0) > GOOD_WORD):
+                        n += 1
+                except (OSError, ValueError):
+                    pass
+        except OSError:
+            pass
+        return n
 
     # ── persistence ───────────────────────────────────────────────────
     @staticmethod
@@ -230,7 +265,11 @@ class MicLab:
                 self.input_buf += chr(ch)
                 self.lines[1] = self.input_buf
             return True
-        if ch == 27:                       # ESC
+        if ch == 27:                       # ESC: close submode, else close lab
+            if self.sub is not None:
+                self.sub = None
+                self._root_menu()
+                return True
             if self.mode == "tuning" and self.worker:
                 self.notify("autotune runs to completion — wait")
                 return True
@@ -242,29 +281,228 @@ class MicLab:
             self.worker = None
         if self.worker:                    # genuinely busy — ignore keys
             return True
+        if self.sub == "record":
+            return self._key_record(ch)
+        if self.sub == "train":
+            return self._key_train(ch)
+        if self.sub == "diagnose":
+            return self._key_diagnose(ch)
+        if self.sub == "tune":
+            return self._key_tune(ch)
+        # ROOT: open submenus (four verbs)
         if ch in (ord("r"), ord("R")):
-            self._start_record()
+            self.sub = "record"; self._menu_record()
         elif ch in (ord("t"), ord("T")):
-            self._start_autotune()
+            self.sub = "tune"; self._menu_tune()
         elif ch in (ord("d"), ord("D")):
-            self._start_diagnose()
+            self.sub = "diagnose"; self._menu_diagnose()
+        elif ch in (ord("g"), ord("G")) or ch in (ord("i"), ord("I")):
+            self.sub = "train"; self._menu_train()
+        return True
+
+    # ── menus ─────────────────────────────────────────────────────────
+    def _root_menu(self):
+        self.mode = "menu"
+        self.lines = []
+        return True
+
+    def _menu_record(self):
+        self.mode = "menu"
+        self.lines = [
+            "RECORD — say the word, she grades each take",
+            "",
+            f" w  word: {self.word}          s  length: {self.seconds}s",
+            f" 1..9  takes wanted: {self.cycles_target or 'not set'}",
+            " g  GO — start cycles",
+            "",
+            " each take auto-scored: ✓ keep / ✗ bad (deleted, retaken)",
+            " ESC back",
+        ]
+        return True
+
+    def _menu_train(self):
+        n = self._pool_count()
+        self.mode = "menu"
+        self.lines = [
+            "TRAIN — build the dataset, then train the wake models",
+            "",
+            f" i  import audio files (type a path)",
+            f" r  record takes now (cycle wizard for {self.word})",
+            f" pool: {self.word}_pos has {n} wavs · "
+            f"good takes ready: {self._ready_count()}",
+            f" e  epochs: {self.epochs}          w  train word: {self.word}",
+            " g  GO — promote good takes + retrain",
+            "",
+            " promote happens here at train time — no separate key",
+            " ESC back",
+        ]
+        return True
+
+    def _menu_diagnose(self):
+        self.mode = "menu"
+        self.lines = [
+            "DIAGNOSE — is the chain alive, can she hear the words?",
+            "",
+            " v  verify wake for BOTH words (scores latest takes)",
+            " m  mic + device info",
+            " l  live chain (gate · vad · rms · skipped)",
+            " ESC back",
+        ]
+        return True
+
+    def _menu_tune(self):
+        g = _gains()
+        self.mode = "menu"
+        self.lines = [
+            "AUTOTUNE — walk gains until ambient sits in the healthy band",
+            "",
+            f" current: boost {g['boost']} capture {g['capture']}",
+            f" ambient band {AMBIENT_LO}–{AMBIENT_HI}",
+            " g  start (ladder walk, ~2.5s per step)      ESC back",
+        ]
+        return True
+
+    # ── submode key handlers ──────────────────────────────────────────
+    def _key_record(self, ch):
+        if ch in (ord("w"), ord("W")):
+            self.word = ("zero_two" if self.word == "moonlight"
+                         else "moonlight")
+            self.take = self._next_take()
+            self._menu_record()
         elif ch in (ord("s"), ord("S")):
             self.seconds = 4 if self.seconds >= 10 else self.seconds + 2
-        elif ch in (ord("w"), ord("W")):
-            self.word = "zero_two" if self.word == "moonlight" else "moonlight"
+            self._menu_record()
+        elif ord("1") <= ch <= ord("9"):
+            self.cycles_target = ch - ord("0")
+            self._menu_record()
+        elif ch in (ord("g"), ord("G")):
+            if not self.cycles_target:
+                self.notify("set takes first: press 1..9")
+            else:
+                self._run_cycles()
+        elif ch in (ord("x"), ord("X")):
+            self.cycles_target = 0      # running loop checks this and stops
+            self.notify("record cycles aborted")
+        return True
+
+    def _key_train(self, ch):
+        if ch in (ord("w"), ord("W")):
+            self.word = ("zero_two" if self.word == "moonlight"
+                         else "moonlight")
             self.take = self._next_take()
-        elif ch in (ord("p"), ord("P")):
-            self._promote()
+            self._menu_train()
+        elif ch in (ord("e"), ord("E")):
+            e = self.epochs               # 60 → 120 → 240 → 300 → 60
+            self.epochs = (60 if e >= 300 else 300 if e >= 240 else e * 2)
+            self._menu_train()
         elif ch in (ord("i"), ord("I")):
             # type a path; empty + Enter = the fixed drop folder
             self.input_buf = ""
             self.lines = ["import path (Enter=go · empty=drop folder · "
                           "Esc=cancel):", ""]
-        elif ch in (ord("e"), ord("E")):
-            e = self.epochs               # 60 → 120 → 240 → 300 → 60
-            self.epochs = (60 if e >= 300 else 300 if e >= 240 else e * 2)
+        elif ch in (ord("r"), ord("R")):
+            self.sub = "record"
+            self._menu_record()
+            self.lines.insert(0, "record cycles — then ESC back to TRAIN (i)")
         elif ch in (ord("g"), ord("G")):
-            self._start_retrain()
+            self._train_flow()
+        return True
+
+    def _key_diagnose(self, ch):
+        if ch in (ord("v"), ord("V")):
+            self._verify_wakes()
+        elif ch in (ord("m"), ord("M")):
+            self._mic_info()
+        elif ch in (ord("l"), ord("L")):
+            self._start_diagnose()
+        return True
+
+    def _key_tune(self, ch):
+        if ch in (ord("g"), ord("G")):
+            self._start_autotune()
+        return True
+
+    # ── record wizard: N scored cycles, bad ones auto-deleted ────────
+    def _run_cycles(self):
+        self.mode = "record"
+        word, secs = self.word, self.seconds
+        self.cycles_done = 0
+        self.cycles_bad = 0
+        self.cycles = []
+
+        def run():
+            while (self.cycles_done < self.cycles_target
+                   and self.cycles_target > 0):
+                left = self.cycles_target - self.cycles_done
+                self.lines = [
+                    f"RECORD CYCLES  word={word} {secs}s",
+                    f"cycle {self.cycles_done + self.cycles_bad + 1}"
+                    f"/{self.cycles_target}   good {self.cycles_done}"
+                    f"   left {left}",
+                    "", "3..", ""]
+                for i in range(3, 0, -1):      # 3-2-1 countdown
+                    self._countdown = i
+                    self.lines[-2] = str(i)
+                    time.sleep(1.0)
+                self._countdown = 0
+                take = self._next_take()
+                d = os.path.join(MICLAB_DIR, word)
+                os.makedirs(d, exist_ok=True)
+                path = os.path.join(d, f"{word}_{take:03d}.wav")
+                self.lines[-2] = (f"● REC say \""
+                                  f"{word.replace('_', ' ')}\" ({secs}s)")
+                rc = _record_wav(path, secs)
+                res = (_score_wav(path)
+                       if rc == 0 and os.path.isfile(path) else None)
+                key = "moonlight_best" if word == "moonlight" \
+                    else "zero_two_best"
+                gate = res.get("gate_max", 0) if res else 0.0
+                wsc = res.get(key, 0) if res else 0.0
+                good = gate > GOOD_GATE and wsc > GOOD_WORD
+                if res:
+                    try:
+                        with open(path[:-4] + ".score.json", "w") as sf:
+                            json.dump({**res, "word": word, "cycle": True},
+                                      sf)
+                    except Exception:
+                        pass
+                if good:
+                    self.cycles_done += 1
+                    verdict = "✓ keep"
+                else:
+                    self.cycles_bad += 1
+                    try:
+                        os.remove(path)        # bad take: deleted, retaken
+                    except OSError:
+                        pass
+                    verdict = "✗ bad — re-record"
+                self.cycles.append({"take": take, "gate": gate,
+                                    "score": wsc, "ok": good})
+                acc = (self.cycles_done
+                       / max(1, self.cycles_done + self.cycles_bad))
+                hist = [f"  {c['take']:03d}  "
+                        f"gate {c['gate']:.2f} word {c['score']:.2f}  "
+                        f"{'✓ keep' if c['ok'] else '✗ bad'}"
+                        for c in self.cycles[-8:]]
+                self.lines = [
+                    f"RECORD CYCLES  word={word} {secs}s",
+                    f"good {self.cycles_done}/{self.cycles_target}   "
+                    f"bad {self.cycles_bad}   accuracy {acc:.0%}   "
+                    f"left {max(0, self.cycles_target - self.cycles_done)}",
+                    ""] + hist
+                if self.cycles_target == 0:    # x pressed mid-cycle
+                    self.notify("record cycles aborted")
+                    return
+            self.lines = [
+                f"FINISHED: {self.cycles_done}/{self.cycles_target} good "
+                f"takes ({self.cycles_bad} bad retaken)"] + self.lines[3:]
+            self.lines.append("")
+            self.lines.append("i → TRAIN → g promotes these + trains")
+            self.mode = "done"
+            self.notify(f"recorded {self.cycles_done}/{self.cycles_target} "
+                        f"takes for {word}")
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
         return True
 
     # ── actions ───────────────────────────────────────────────────────
@@ -437,53 +675,151 @@ class MicLab:
                 pass
         return best
 
-    # ── training loop (p promote · g retrain) ─────────────────────────
-    def _promote(self):
-        """Copy miclab takes into the *real* training pools that
-        retrain_both_v3.py reads (moonlight_pos / zerotwo_pos).
+    # (old _promote removed — promotion now lives in _train_flow)
 
-        GATED (2026-09-02): a take is promoted only if its sidecar
-        <take>.score.json proves it — gate_max > 0.52 (real speech, not
-        silence/line-hum) and the TARGET word's score > 0.5. Takes without
-        a sidecar (scored before this existed) are left behind: re-record
-        them to grade them. Non-matching takes would poison the pool with
-        near-miss audio, which is exactly what retraining must NOT learn.
-        """
-        src_word = {"moonlight": "moonlight_pos",
-                    "zero_two": "zerotwo_pos"}[self.word]
-        src = os.path.join(MICLAB_DIR, self.word)
-        dst = os.path.join(WAKEDATA, src_word)
+    # ── train flow: promote good takes, then retrain ─────────────────
+    def _train_flow(self):
+        import shutil
+        d = os.path.join(MICLAB_DIR, self.word)
+        dst = os.path.join(WAKEDATA, {"moonlight": "moonlight_pos",
+                                      "zero_two": "zerotwo_pos"}[self.word])
         os.makedirs(dst, exist_ok=True)
-        n = 0
-        skipped = 0
+        n = skipped = 0
+        tgt = "moonlight_best" if self.word == "moonlight" \
+            else "zero_two_best"
         try:
-            for f in sorted(os.listdir(src)):
+            for f in sorted(os.listdir(d)):
                 if not f.endswith(".wav"):
                     continue
-                sc_path = os.path.join(src, f[:-4] + ".score.json")
                 try:
-                    with open(sc_path) as sf:
-                        sc = json.load(sf)
-                    target = ("moonlight_best" if src_word == "moonlight_pos"
-                              else "zero_two_best")
-                    if not (sc.get("gate_max", 0) > GOOD_GATE
-                            and sc.get(target, 0) > GOOD_WORD):
-                        skipped += 1
-                        continue
+                    with open(os.path.join(d, f[:-4] + ".score.json")) as sf:
+                        s = json.load(sf)
                 except (OSError, ValueError):
                     skipped += 1
                     continue
-                import shutil
-                shutil.copy2(os.path.join(src, f),
-                             os.path.join(dst, f))
-                n += 1
+                if (s.get("gate_max", 0) > GOOD_GATE
+                        and s.get(tgt, 0) > GOOD_WORD):
+                    shutil.copy2(os.path.join(d, f), os.path.join(dst, f))
+                    n += 1
+                else:
+                    skipped += 1
         except OSError as e:
-            self.notify(f"promote failed: {e}")
+            self.notify(f"train: pool read failed: {e}")
             return
-        msg = f"promoted {n} takes → {src_word}/"
-        if skipped:
-            msg += f"  ({skipped} skipped: low score / unscored)"
-        self.notify(msg)
+        self.mode = "tuning"
+        self._start_retrain()
+        self.lines = ([f"train: promoted {n} good takes → "
+                       f"{os.path.basename(dst)}/ ({skipped} skipped)",
+                       ""] + self.lines)
+
+    # ── diagnose: verify BOTH wake words from their latest takes ─────
+    def _verify_wakes(self):
+        self.mode = "diagnose"
+        self.lines = ["verifying wake words from latest takes…"]
+
+        def run():
+            stats = _get(ENGINE + "/debug/wake") or {}
+            wake = stats.get("wake") or {}
+            gate = stats.get("vad_gate") or {}
+            rows = [f"chain: gate {'online' if stats else 'DEAD'}"
+                    f"{' prob ' + format(gate.get('prob', 0), '.2f') if stats else ''}",
+                    f"models loaded: {', '.join(wake.get('models_loaded', []) or []) or '?'}",
+                    f"live last_scores: {wake.get('last_scores') or '-'}",
+                    ""]
+            for word in ("moonlight", "zero_two"):
+                d = os.path.join(MICLAB_DIR, word)
+                tgt = "moonlight_best" if word == "moonlight" \
+                    else "zero_two_best"
+                takes = sorted(
+                    (f for f in os.listdir(d) if f.endswith(".wav")),
+                    reverse=True)[:3] if os.path.isdir(d) else []
+                if not takes:
+                    rows.append(f"{word:10s} no takes recorded "
+                                 f"→ record some (r → 1..9 → g)")
+                    continue
+                scores = []
+                for f in takes:
+                    res = _score_wav(os.path.join(d, f))
+                    scores.append((res or {}).get(tgt, 0.0))
+                mean = sum(scores) / len(scores)
+                ok = mean > GOOD_WORD
+                verdict = "✓ would wake" if ok else "✗ wouldn't wake"
+                rows.append(
+                    f"{word:10s} last {len(takes)} takes: "
+                    f"word scores {'/'.join(f'{s:.2f}' for s in scores)} "
+                    f"mean {mean:.2f} → {verdict}")
+            rows.append("")
+            # advice
+            means = {}
+            for word in ("moonlight", "zero_two"):
+                d = os.path.join(MICLAB_DIR, word)
+                tgt = ("moonlight_best" if word == "moonlight"
+                       else "zero_two_best")
+                sc = []
+                if os.path.isdir(d):
+                    for f in os.listdir(d):
+                        if f.endswith(".wav"):
+                            res = _score_wav(os.path.join(d, f))
+                            if res:
+                                sc.append(res.get(tgt, 0.0))
+                means[word] = (sum(sc) / len(sc)) if sc else None
+            bad = [w for w, m in means.items() if m is not None
+                   and m <= GOOD_WORD]
+            missing = [w for w, m in means.items() if m is None]
+            if not stats:
+                rows.append("ADVICE: engine dead — start the voice loop first")
+            elif bad:
+                rows.append(f"ADVICE: {', '.join(bad)} fails — retrain it: "
+                             f"i → (import or record data) → g")
+            elif missing:
+                rows.append(f"ADVICE: {', '.join(missing)} untested — record "
+                             f"3+ takes, then verify again")
+            else:
+                rows.append("ADVICE: chain healthy for both words")
+            self.lines = rows
+            self.mode = "done"
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
+        return True
+
+    # ── diagnose: mic + device info ──────────────────────────────────
+    def _mic_info(self):
+        self.mode = "diagnose"
+        self.lines = ["mic + device info…"]
+
+        def run():
+            stats = _get(ENGINE + "/debug/wake") or {}
+            cap = stats.get("capture") or {}
+            g = _gains()
+            rows = ["MIC + DEVICE"]
+            try:
+                hw = subprocess.run(["arecord", "-l"], capture_output=True,
+                                    text=True, timeout=5).stdout
+                rows += ["  " + l for l in hw.splitlines()
+                         if "card" in l][:3]
+            except Exception:
+                rows.append("  arecord unavailable")
+            rows += [
+                f"  capture dev: {cap.get('device') or 'default'}  "
+                f"rate {cap.get('native_rate') or '?'}",
+                f"  rms now: {cap.get('rms', 0):.4f}",
+                f"  ALSA: boost {g['boost']} capture {g['capture']}",
+                f"  mic_age_s: "
+                f"{(stats.get('vad_gate') or {}).get('mic_age_s', '?')}",
+            ]
+            try:
+                src = subprocess.run(["pactl", "get-default-source"],
+                                     capture_output=True, text=True,
+                                     timeout=3).stdout.strip()
+                if src:
+                    rows.append(f"  PA source: {src}")
+            except Exception:
+                pass
+            self.lines = rows
+            self.mode = "done"
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
+        return True
 
     # ── import (i): user's own clips, any format ffmpeg reads ────────
     def _start_import(self, src_path=None):
