@@ -1409,6 +1409,22 @@ def _miclab():
     return _MICLAB["lab"]
 
 
+def _miclab_reload():
+    """Hot-reload the miclab engine (2026-09-02): x on the F4 page re-imports
+    engines/voice/moon/miclab.py and rebuilds the singleton, so engine fixes
+    land in a RUNNING voice UI with no relaunch."""
+    global _MicLabEngine
+    try:
+        import importlib
+        import engines.voice.moon.miclab as _m
+        importlib.reload(_m)
+        _MicLabEngine = _m.MicLab
+        _MICLAB["lab"] = None
+        _ack("miclab engine reloaded")
+    except Exception as e:
+        _ack(f"miclab reload failed: {e}")
+
+
 def make_miclab_panel():
     """The F4 page: record → score → diagnose → autotune → promote → retrain."""
     lab = _miclab()
@@ -1430,6 +1446,9 @@ def make_miclab_panel():
             "g  retrain wake models (retrain_both_v3)",
         ]
     lines = Text()
+    # inline ack (promote/retrain/reload notices) — visible ON the F4 page
+    if UI_STATE.get("ack") and (time.time() - UI_STATE.get("ack_ts", 0) < 6.0):
+        lines.append(f"● {UI_STATE['ack']}\n", style=f"bold {C_HEALTHY}")
     for ln in lab.lines[-14:]:
         style = "white"
         if "✓" in ln or "PASS" in ln:
@@ -1441,7 +1460,7 @@ def make_miclab_panel():
         lines.append(ln + "\n", style=style)
     hint = Text()
     hint.append(" r record · d diagnose · t autotune · w word · s secs · "
-                "p promote · g retrain", style=C_DIM)
+                "p promote · g retrain · x reload", style=C_DIM)
     if lab.mode == "record" and lab._countdown:
         lines.append(f"\n  ● in {lab._countdown}…\n", style=f"bold {C_WAITING}")
     body = Group(lines, hint)
@@ -1457,6 +1476,10 @@ def _miclab_key(ch):
         return
     if ch == "\x1b":
         UI_STATE["page"] = 0
+        RENDER_NOW.set()
+        return
+    if ch == "x":
+        _miclab_reload()
         RENDER_NOW.set()
         return
     if ch in ("r", "d", "t", "w", "s", "p", "g"):
