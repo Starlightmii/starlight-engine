@@ -24,7 +24,9 @@ import urllib.request
 import shutil
 import threading
 from datetime import datetime
+import collections
 from collections import deque
+import re
 import termios
 import tty
 
@@ -59,6 +61,8 @@ C_WAITING = "#FDE047"    # yellow
 C_DIM = "#6B7280"        # gray
 C_ACCENT = "#67E8F9"     # cyan
 C_BG = "#1E1B2E"         # dark bg (for borders)
+C_MUTED = "#A1A1AA"      # secondary text (zinc-400)
+C_TRACK = "#3F3F46"      # unfilled bar track (zinc-700)
 
 console = Console()
 
@@ -613,20 +617,22 @@ def _input_thread():
                             break
                         os.read(fd, 1)
                     continue
-                # bare ESC (no continuation) — palette close, or leave miclab
+                # bare ESC (no continuation) — hand to the active page;
+                # miclab owns it (back-stack: input→menu→lab→F1, 2026-09-03)
                 if UI_STATE["mode"] == "palette":
                     UI_STATE["mode"] = "dash"
                     RENDER_NOW.set()
                     continue
-                if UI_STATE["page"] == 3:
-                    UI_STATE["page"] = 0       # ESC leaves mic lab
+                if UI_STATE["page"] == 3 and _miclab() is not None:
+                    _miclab_key("\x1b")    # engine decides: back one level
                     RENDER_NOW.set()
                     continue
                 _drain_escape(fd)
                 continue
-            # miclab page (F4): r/d/t/w/s/p/g act on the lab, ESC leaves
-            if UI_STATE["page"] == 3:
+            # miclab page (F4): r/d/t/w/s/p/g act on the lab, ESC = back stack
+            if UI_STATE["page"] == 3 and _miclab() is not None:
                 if ch in ("\r", "\n"):
+                    _miclab_key("\r")      # Enter submits path input
                     continue
                 _miclab_key(ch)
                 continue
@@ -1450,34 +1456,245 @@ def make_miclab_panel():
             "",
             "new here? t once, then r a few takes, then i → g.",
         ]
-    lines = Text()
     # inline ack (promote/retrain/reload notices) — visible ON the F4 page
+    ack = ""
     if UI_STATE.get("ack") and (time.time() - UI_STATE.get("ack_ts", 0) < 6.0):
-        lines.append(f"● {UI_STATE['ack']}\n", style=f"bold {C_HEALTHY}")
-    for ln in lab.lines[-20:]:
-        style = "white"
-        if "✓" in ln or "PASS" in ln:
-            style = C_HEALTHY
-        elif "✗" in ln or "BROKEN" in ln or "FAILED" in ln:
-            style = C_FAILED
-        elif "↓ hot" in ln or "↑ low" in ln:
-            style = C_WAITING
-        lines.append(ln + "\n", style=style)
-    hint = Text()
-    hint.append(" r record · i train · d diagnose · t autotune · "
-                "esc back · x reload", style=C_DIM)
-    if lab.mode == "record" and lab._countdown:
-        lines.append(f"\n  ● in {lab._countdown}…\n", style=f"bold {C_WAITING}")
-    body = Group(lines, hint)
-    border = C_ACCENT if lab.worker and lab.worker.is_alive() else C_MOONLIGHT
-    return Panel(body, title="[bold]MIC LAB[/]", border_style=border,
-                 box=box.ROUNDED)
+        ack = UI_STATE["ack"]
+
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(ratio=3)               # section body
+    grid.add_column(ratio=1)               # live meters rail
+    grid.add_row(_lab_body(lab, ack), _lab_rail(lab))
+
+    title, border = _lab_chrome(lab)
+    hint = _lab_hints(lab)
+    body = Group(grid, Text(""), Align.center(hint))
+    return Panel(body, title=title, border_style=border, box=box.ROUNDED,
+                 padding=(0, 1))
+
+
+def _lab_chrome(lab):
+    """Breadcrumb title + state border. Orientation, not decoration."""
+    dot, dstyle = "○", C_MOONLIGHT
+    if lab.worker and lab.worker.is_alive():
+        dot, dstyle = "●", C_ACCENT
+    elif lab.lines and any(("✗" in l or "FAILED" in l) for l in lab.lines[-3:]):
+        dot, dstyle = "●", C_FAILED
+    t = Text()
+    t.append(" MIC LAB", style="bold #FAFAFA")
+    where = _lab_where(lab)
+    if where != "MIC LAB":
+        t.append(" ▸ ", style=C_DIM)
+        t.append(where, style=f"bold {C_ACCENT}")
+    t.append("  ●  ", style=C_DIM)
+    if lab.sub is None and lab.input_buf is None:
+        t.append("esc F1", style=C_DIM)
+    else:
+        t.append("esc back", style=C_DIM)
+    return t, dstyle
+
+
+def _lab_where(lab):
+    if lab.input_buf is not None:
+        return "path input"
+    return {None: "MIC LAB", "record": "RECORD", "train": "TRAIN",
+            "diagnose": "DIAGNOSE", "tune": "AUTOTUNE"}.get(lab.sub, "MIC LAB")
+
+
+_SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧"
+
+
+def _lab_body(lab, ack):
+    """Left column: menus as key-tables, input as prompt, busy as wizard."""
+    out = []
+    if ack:
+        out.append(Text(f"● {ack}", style=f"bold {C_HEALTHY}"))
+    if lab.input_buf is not None:
+        # path-entry prompt with blinking block cursor (12fps toggle)
+        cur = "█" if int(time.time() * 2) % 2 else " "
+        row = Text()
+        row.append(" path ▸ ", style=C_DIM)
+        row.append(lab.input_buf, style="bold #FAFAFA")
+        row.append(cur, style=f"bold {C_ACCENT}")
+        out.append(row)
+        for ln in lab.lines[-6:]:
+            out.append(Text(ln, style=C_MUTED))
+    elif lab.worker and lab.worker.is_alive():
+        # busy: wizard progress + spinning status + tail log
+        if getattr(lab, "cycles", None) is not None and lab.cycles_target:
+            done, bad = lab.cycles_done, lab.cycles_bad
+            total = done + bad
+            seg = 12
+            fill = round(seg * min(1.0, done / max(1, lab.cycles_target)))
+            bar = Text()
+            bar.append("━" * fill, style=C_HEALTHY)
+            bar.append("╸", style=C_HEALTHY if fill else C_TRACK)
+            bar.append("─" * (seg - fill), style=C_TRACK)
+            out.append(Text(f" take {min(done + 1, lab.cycles_target)}"
+                            f"/{lab.cycles_target}   ", style=C_MUTED)
+                       .append(bar))
+            out.append(Text(
+                f" good {done} · bad {bad} · accuracy "
+                f"{done / max(1, total):.0%}", style=C_DIM))
+        sp = _SPIN[int(time.time() * 8) % len(_SPIN)]
+        if lab._countdown:
+            out.append(Text(f" {sp} in {lab._countdown}…",
+                            style=f"bold {C_WAITING}"))
+        else:
+            out.append(Text(f" {sp} working…", style=f"bold {C_ACCENT}"))
+        for ln in lab.lines[-8:]:
+            out.append(_lab_line(ln))
+    else:
+        # menu mode: engine copy, keys pulled into a bold key column
+        rows = []
+        key_re = re.compile(r"^(\s{0,2})([a-z0-9])\s{2,}(.*)$")
+        for ln in lab.lines[-18:]:
+            m = key_re.match(ln)
+            if m:
+                row = Text()
+                row.append(f" {m.group(2)} ", style=f"bold {C_ACCENT}")
+                row.append(" " * (2 - len(m.group(2))))
+                row.append(m.group(3), style=C_MUTED)
+                rows.append(row)
+            elif ln.strip():
+                rows.append(_lab_line(ln, indent=" "))
+            else:
+                rows.append(Text(""))
+        out.extend(rows)
+    return Group(*out)
+
+
+def _lab_line(ln, indent=" "):
+    """One engine log line, colored by verdict glyphs."""
+    style = C_MUTED
+    if "✓" in ln or "PASS" in ln or "FINISHED" in ln:
+        style = C_HEALTHY
+    elif "✗" in ln or "BROKEN" in ln or "FAILED" in ln:
+        style = C_FAILED
+    elif "↓ hot" in ln or "↑ low" in ln:
+        style = C_WAITING
+    elif ln.startswith("  ") and ("gate" in ln or "word" in ln):
+        style = C_DIM
+    return Text(f"{indent}{ln}", style=style)
+
+
+def _lab_spark(hist, width=22):
+    """Tiny braille waveform (no rich.sparkline in the venv's rich)."""
+    if not hist:
+        return Text(" " * width, style=C_DIM)
+    data = list(hist)[-width:]
+    if len(data) < width:
+        data = [0.0] * (width - len(data)) + data
+    levels = " ⡀⡄⡆⡇"      # 4 quantization steps per column
+    out = Text()
+    for v in data:
+        idx = min(3, int(v * 4))
+        out.append(levels[idx], style=C_ACCENT)
+    return out
+
+
+def _lab_rail(lab):
+    """Right column: room-noise sparkline, wake-score bars, pool stats."""
+    global _LAB_RMS_HIST
+    try:
+        rms, vad, lasr, wake = get_mic_rms()
+        _LAB_RMS_HIST.append(max(0.0, min(1.0, rms * 4)))
+    except Exception:
+        rms, wake = 0.0, {}
+    cards = []
+    # room noise
+    sp = _lab_spark(_LAB_RMS_HIST)
+    band = Text()
+    band.append(" band ", style=C_DIM)
+    try:
+        from engines.voice.moon.miclab import AMBIENT_LO, AMBIENT_HI
+        ok = rms > 0 and (AMBIENT_LO <= rms <= AMBIENT_HI)
+        band.append(f"{AMBIENT_LO:.2f}–{AMBIENT_HI:.2f} ",
+                    style="bold #FAFAFA")
+        band.append("✓" if ok else "·", style=C_HEALTHY if ok else C_DIM)
+    except Exception:
+        band.append(f"{rms:.2f}", style="bold #FAFAFA")
+    cards.append(Panel(Group(Text(" live", style=C_DIM), sp, band),
+                       title="mic", title_align="left",
+                       border_style=C_DIM, box=box.SIMPLE))
+    # wake scores (live, from the running loop — not takes)
+    rows = Text()
+    sc = (wake or {}).get("scores") or {}
+    th = (wake or {}).get("threshold") or {}
+    if sc:
+        for w in ("moonlight", "zero_two"):
+            v = float(sc.get(w) or 0)
+            t_ = float(th.get(w, 0.3))
+            seg = 8
+            fill = round(seg * min(1.0, v / max(t_, 0.01)))
+            style = C_HEALTHY if v >= t_ else C_WAITING
+            rows.append(f"{w[:9]:<9}", style=C_MUTED)
+            rows.append("█" * fill, style=style)
+            rows.append("·" * (seg - fill), style=C_TRACK)
+            rows.append(f" {v:.2f}\n", style="bold #FAFAFA")
+    else:
+        rows.append(" no wake events yet", style=C_DIM)
+    cards.append(Panel(rows, title="wake scores", title_align="left",
+                       border_style=C_DIM, box=box.SIMPLE))
+    # dataset pool
+    try:
+        n, ready = lab._pool_count(), lab._ready_count()
+        ptxt = Text()
+        ptxt.append(f"{lab.word}", style="bold #FAFAFA")
+        ptxt.append(f"_pos  {n} trained\n", style=C_MUTED)
+        ptxt.append(f"{ready} ready to add",
+                    style=C_HEALTHY if ready else C_DIM)
+    except Exception:
+        ptxt = Text(" pool: n/a", style=C_DIM)
+    cards.append(Panel(ptxt, title="dataset", title_align="left",
+                       border_style=C_DIM, box=box.SIMPLE))
+    return Group(*cards)
+
+
+def _lab_hints(lab):
+    """Context-sensitive key hints — only keys valid right now."""
+    t = Text()
+    def k(name, label, last=False):
+        t.append(name, style="bold #FAFAFA")
+        t.append(" " + label + ("  │  " if not last else ""), style=C_DIM)
+    if lab.input_buf is not None:
+        k("enter", "run")
+        k("esc", "cancel to menu", last=True)
+    elif lab.worker and lab.worker.is_alive():
+        k("x", "stop after this take")
+        k("esc", "back", last=True)
+    elif lab.sub is None:
+        k("r", "record")
+        k("i", "train")
+        k("d", "diagnose")
+        k("t", "autotune")
+        k("x", "reload engine")
+        k("esc", "F1", last=True)
+    else:
+        k("esc", "back")
+        k("x", "back")
+        k("g", "go", last=True)
+    return t
+
+
+_LAB_RMS_HIST = collections.deque(maxlen=48)
 
 
 def _miclab_key(ch):
-    """Route dash keys to miclab while page 4 is active. ESC leaves the page."""
+    """Route dash keys to miclab while page 4 is active. ESC = back stack."""
     lab = _miclab()
     if lab is None:
+        return
+    if ch == "\x1b":
+        # ESC = back stack — checked FIRST: the input-mode branch below
+        # swallows control chars, and ESC must always mean "go back".
+        # At lab root (no submenu, no input) ESC leaves to F1; anywhere
+        # else the engine steps back one level. (2026-09-03)
+        if lab.sub is None and lab.input_buf is None and lab.mode == "menu":
+            UI_STATE["page"] = 0     # already at lab root → leave to F1
+        else:
+            lab.key(27)              # engine steps back: input→menu→root
+        RENDER_NOW.set()
         return
     if lab.input_buf is not None:
         # path-entry mode: feed every printable key + Enter/Backspace
@@ -1488,10 +1705,6 @@ def _miclab_key(ch):
         elif ch >= " " or ord(ch) > 127:
             for c in ch:
                 lab.key(ord(c))
-        RENDER_NOW.set()
-        return
-    if ch == "\x1b":
-        UI_STATE["page"] = 0
         RENDER_NOW.set()
         return
     if ch == "x":
@@ -1605,9 +1818,13 @@ def build_dashboard():
     return layout
 
 
-def main():
+def main(page=None):
     """Run the login gate → intro → live dashboard (pages + palette + chat)."""
     console.clear()
+    if page:                      # pty-test entry: skip login + intro
+        LOGIN["ok"] = True
+        LOGIN["phase"] = "dash"
+        UI_STATE["page"] = PAGES.index(page) if page in PAGES else 0
 
     # Check voice loop is running (info only — UI works either way)
     if not is_active("starlight-voice-loop"):
@@ -1644,4 +1861,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    _ap = argparse.ArgumentParser()
+    _ap.add_argument("--page", choices=None, default=None,
+                     help="start on a page, skipping login (test helper)")
+    _args, _ = _ap.parse_known_args()
+    main(page=_args.page)
