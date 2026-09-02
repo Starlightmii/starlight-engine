@@ -1439,17 +1439,12 @@ def make_miclab_panel():
         lab.lines = [
             "why can't she hear you? find out here.",
             "",
-            "r  record a take (countdown, then say the word)",
-            "i  import your own clips → takes (any audio format)",
-            "   type a path (file/folder) or Enter for the drop folder:",
-            f"   {_MICLAB_IMPORT}",
-            "d  diagnose the live chain (gate · wake · gains)",
-            "t  autotune mic gains into the healthy band",
-            "w  switch wake word (moonlight ⇄ zero_two)",
-            "s  take length (4/6/8/10 s)",
-            "p  promote takes into the training pool",
-            "e  retrain epochs (60/120/240/300)",
-            "g  retrain wake models (retrain_both_v3)",
+            "r  RECORD — guided takes with per-cycle QA",
+            "i  TRAIN — import or record a dataset, then train",
+            "d  DIAGNOSE — verify both words · mic info · advice",
+            "t  AUTOTUNE — walk gains until she hears you",
+            "",
+            "ESC inside a section goes back · ESC again closes Mic Lab",
         ]
     lines = Text()
     # inline ack (promote/retrain/reload notices) — visible ON the F4 page
@@ -1465,9 +1460,8 @@ def make_miclab_panel():
             style = C_WAITING
         lines.append(ln + "\n", style=style)
     hint = Text()
-    hint.append(" r record · i import · d diagnose · t autotune · w word · "
-                "s secs · p promote · e epochs · g retrain · x reload",
-                style=C_DIM)
+    hint.append(" r record · i train · d diagnose · t autotune · "
+                "esc back · x reload", style=C_DIM)
     if lab.mode == "record" and lab._countdown:
         lines.append(f"\n  ● in {lab._countdown}…\n", style=f"bold {C_WAITING}")
     body = Group(lines, hint)
@@ -1497,10 +1491,14 @@ def _miclab_key(ch):
         RENDER_NOW.set()
         return
     if ch == "x":
-        _miclab_reload()
+        if lab.sub is None and lab.input_buf is None:
+            _miclab_reload()      # reload only makes sense at root
+        else:
+            lab.key(ord("x"))     # inside a section: abort/back
         RENDER_NOW.set()
         return
-    if ch in ("r", "d", "t", "w", "s", "p", "g", "i", "e"):
+    if ch in ("r", "d", "t", "i", "g", "v", "m", "l", "e", "w", "s", "p",
+              "1", "2", "3", "4", "5", "6", "7", "8", "9"):
         lab.key(ord(ch))
         RENDER_NOW.set()
 
