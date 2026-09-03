@@ -3,9 +3,15 @@
 Contributors: pages never touch HTTP directly. Every engine surface goes
 through this class so transport changes stay one-file.
 
-Engine HTTP API lives on 127.0.0.1:8760 (see engines/voice/realtime_voice.py
-and jarvis_tui.py usage): /debug/wake, /events, /last_result, /tts/playing,
-/mic/record, ...
+Live endpoints (engines/voice/main.py DebugHandler :8760):
+    GET  /health        → {status, running}            stage: pipeline up
+    GET  /stats         → {capture, aec, vad, wake, command_buffer,
+                          semantic_vad, live_asr, verifier, barge_in,
+                          post_wake, last_wake_persona, worker_speaking}
+    GET  /mic           → {current, inputs, levels{rms,peak}}
+    GET  /events        → {events[{event,timestamp,data}], count}
+    GET  /tts/playing   → {tts_playing}
+    POST /chat          → type-to-talk {text, persona, speak, wait}
 """
 from __future__ import annotations
 
@@ -17,51 +23,62 @@ BASE = "http://127.0.0.1:8760"
 TIMEOUT = 2.0
 
 
+class EngineOffline(Exception):
+    """Engine :8760 unreachable — pages must degrade, never crash."""
+
+
+def _get(path: str) -> dict:
+    try:
+        with urllib.request.urlopen(f"{BASE}{path}", timeout=TIMEOUT) as r:
+            return json.loads(r.read().decode())
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise EngineOffline(str(e)) from e
+
+
+def _post(path: str, body: dict) -> dict:
+    req = urllib.request.Request(
+        f"{BASE}{path}", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return json.loads(r.read().decode())
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise EngineOffline(str(e)) from e
+
+
 class EngineClient:
-    """Thin async-friendly wrapper; polling (no websockets) keeps deps nil."""
+    """Typed accessors over the engine's debug HTTP surface."""
 
     def __init__(self, base: str = BASE) -> None:
         self.base = base
 
-    # -- sync core (called from worker threads / set_interval) ---------
-    def get(self, path: str) -> dict | None:
-        try:
-            with urllib.request.urlopen(self.base + path, timeout=TIMEOUT) as r:
-                return json.loads(r.read().decode("utf-8", "ignore"))
-        except (urllib.error.URLError, OSError, ValueError):
-            return None
+    def health(self) -> dict:
+        return _get("/health")
 
-    def post(self, path: str, payload: dict | None = None) -> dict | None:
-        data = json.dumps(payload or {}).encode()
-        req = urllib.request.Request(
-            self.base + path, data=data,
-            headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                return json.loads(r.read().decode("utf-8", "ignore"))
-        except (urllib.error.URLError, OSError, ValueError):
-            return None
+    def stats(self) -> dict:
+        return _get("/stats")
 
-    # -- engine surfaces ----------------------------------------------
-    def wake_debug(self) -> dict | None:
-        return self.get("/debug/wake")
+    def mic(self) -> dict:
+        return _get("/mic")
 
-    def last_result(self) -> dict | None:
-        return self.get("/last_result")
+    def events(self, n: int = 50) -> dict:
+        return _get(f"/events")
 
     def tts_playing(self) -> bool:
-        d = self.get("/tts/playing")
-        return bool(d and d.get("playing"))
+        return bool(_get("/tts/playing").get("tts_playing"))
 
-    def events(self) -> list:
-        d = self.get("/events")
-        return (d or {}).get("events", [])
-
-    def mic_record(self, seconds: float) -> dict | None:
-        return self.post("/mic/record", {"seconds": seconds})
-
-    def speak(self, text: str) -> dict | None:
-        return self.post("/tts/say", {"text": text})
+    def chat(self, text: str, persona: str = "moonlight",
+             speak: bool = True, wait: bool = True) -> dict:
+        return _post("/chat", {"text": text, "persona": persona,
+                               "speak": speak, "wait": wait})
 
 
 ENGINE = EngineClient()
+
+
+def safe(fn, default):
+    """Call an engine accessor; offline/errors → `default` (UI degrades)."""
+    try:
+        return fn()
+    except EngineOffline:
+        return default

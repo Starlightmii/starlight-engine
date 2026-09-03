@@ -1,4 +1,9 @@
-"""F2 Chat & personas — transcript pane + persona switch (v1 parity)."""
+"""F2 Chat & personas — transcript pane over the engine event log (v1 parity).
+
+Data: GET /events → engine ring buffer (ChatText, VoiceLoopComplete,
+VoiceLoopError …). Enter sends via POST /chat (speak in background).
+/persona switches the outbound persona; /mute stops outbound audio.
+"""
 from __future__ import annotations
 
 from textual.app import ComposeResult
@@ -6,8 +11,30 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Input, Static
 
-from ..engine import ENGINE
+from ..engine import ENGINE, EngineOffline
 from ..theme import STATUS_GLYPH
+
+EVENT_COLOR = {
+    "VoiceLoopComplete": "green",
+    "VoiceLoopError": "red",
+    "ChatText": "cyan",
+}
+
+
+def _fmt(ev: dict) -> str:
+    name = ev.get("event", "?")
+    data = ev.get("data") or {}
+    color = EVENT_COLOR.get(name, "dim")
+    if name == "VoiceLoopComplete":
+        body = (data.get("response") or data.get("transcript") or "")[:70]
+        lat = data.get("latency") or 0
+        return f"[{color}]▸ reply[/] {body} [dim]({lat*1000:.0f}ms)[/]"
+    if name == "VoiceLoopError":
+        return f"[red]✗ error[/] {(data.get('error') or '')[:70]}"
+    if name == "ChatText":
+        return f"[cyan]▸ you[/] {(data.get('text') or '')[:70]}"
+    bits = " ".join(f"{k}={v}" for k, v in list(data.items())[:2])
+    return f"[dim]· {name}[/] {bits[:60]}"
 
 
 class ChatPage(Widget):
@@ -22,17 +49,22 @@ class ChatPage(Widget):
                         id="chat-input")
 
     def on_mount(self) -> None:
-        self.set_interval(0.7, self._poll)
         self._seen = 0
+        self._persona = "moonlight"
+        self._muted = False
+        self.set_interval(0.7, self._poll)
 
     def _poll(self) -> None:
         log = self.query_one("#chat-log", VerticalScroll)
-        events = ENGINE.events()
-        new = events[self._seen:]
+        try:
+            payload = ENGINE.events()
+        except EngineOffline:
+            return
+        events = payload.get("events", [])
+        new = events[self._seen:] if self._seen <= len(events) else events
         self._seen = len(events)
         for ev in new[-8:]:
-            line = Static(str(ev), classes="chat-ev")
-            log.mount(line)
+            log.mount(Static(_fmt(ev), classes="chat-ev"))
         if new:
             log.scroll_end(animate=False)
 
@@ -41,5 +73,25 @@ class ChatPage(Widget):
             return
         text = event.value.strip()
         event.input.value = ""
-        if text:
-            ENGINE.speak(text)
+        if not text:
+            return
+        log = self.query_one("#chat-log", VerticalScroll)
+        if text.startswith("/persona "):
+            want = text.split(None, 1)[1].strip().lower()
+            self._persona = want if want in ("moonlight", "zero_two") \
+                else "moonlight"
+            log.mount(Static(f"{STATUS_GLYPH['ok']} persona → "
+                             f"{self._persona}", classes="chat-ev"))
+            return
+        if text == "/mute":
+            self._muted = not self._muted
+            state = "muted" if self._muted else "voice on"
+            glyph = STATUS_GLYPH["warn"] if self._muted else STATUS_GLYPH["ok"]
+            log.mount(Static(f"{glyph} {state}", classes="chat-ev"))
+            return
+        try:
+            ENGINE.chat(text, persona=self._persona, speak=not self._muted,
+                        wait=False)
+        except EngineOffline:
+            log.mount(Static(f"{STATUS_GLYPH['err']} send failed — engine "
+                             f"offline", classes="chat-ev"))
