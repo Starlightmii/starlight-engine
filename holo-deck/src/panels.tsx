@@ -39,7 +39,10 @@ export function TopBar() {
     <div style={{ display: "flex", alignItems: "center", gap: 14, width: "100%", maxWidth: "100%", flexWrap: "wrap", pointerEvents: "auto" }}>
       <div className="panel" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: "0 0 auto" }}>
         <span className="head-font" style={{ fontSize: 18, letterSpacing: "0.16em", color, transition: "color 0.8s" }}>
-          {persona === "zero_two" ? "ZERO TWO" : "MOONLIGHT"}
+          MOONLIGHT
+        </span>
+        <span className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.1em" }}>
+          {persona === "zero_two" ? "ZERO TWO ONLINE" : "MOONLIGHT ONLINE"}
         </span>
         <span className="mono" style={{ fontSize: 9, color: "var(--text-dim)" }}>"{wakePhrase}"</span>
         <span className="mono" style={{ fontSize: 8, color, letterSpacing: "0.14em", opacity: 0.8, border: "1px solid var(--glass-border)", borderRadius: 3, padding: "1px 6px" }}>
