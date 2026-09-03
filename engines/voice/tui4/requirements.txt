@@ -1,0 +1,8 @@
+# Starlight voice engine — UI requirements
+# Install into /opt/starlight-venvs/moonlight-v2:
+#   /opt/starlight-venvs/moonlight-v2/bin/python3 -m pip install -r engines/voice/tui4/requirements.txt
+#
+# Pinned exactly (2026-09-03): Textual's API churns between minors;
+# upgrade deliberately, in dedicated commits, after running the tests.
+textual==0.89.1
+textual-dev==1.7.0
