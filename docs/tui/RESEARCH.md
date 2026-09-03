@@ -76,6 +76,30 @@ Sources fetched and vendored in `docs/tui/`.
   experts find the ceiling."
 - Contextual intelligence: keybindings/status/help change with focus and state.
 
+## Framework choice for contributors (2026-09-03, GitHub API 2026-07/09)
+
+| Framework | Stars | Forks | Contributors | License | Lang |
+|---|---|---|---|---|---|
+| **Textual** | 37.1k | **1,327** | ~192 | MIT | Python |
+| Ratatui | 22.5k | 762 | ~295 | MIT | Rust |
+| Bubble Tea | 44.8k | 1,308 | ~163 | MIT | Go |
+| Ink | 39.8k | 1,045 | — | MIT | TS |
+
+**Chosen: Textual.** Reasons, from the 2026 deep-dives (youngju.dev matrix:
+"Python → Textual … internal tools, fast prototype, least boilerplate";
+teliaz.com verdict: "prototype quickly in Python or need browser and
+terminal from the same codebase — Textual is unmatched"):
+- Starlight is Python; the language-ecosystem rule maps Python → Textual.
+- CSS engine: styling lives in .tcss files — looks are maintained without
+  touching Python logic; web-flavored contributors ramp fastest.
+- Widget tree + message passing = React-like component model, the model
+  most new contributors already know.
+- Only framework with `textual serve` — same app in browser via WASM;
+  contributors can screenshot/devtools without a terminal setup.
+- Trade-offs accepted: Python overhead at very high refresh rates
+  (irrelevant at dashboard meter rates), faster API churn than Ratatui
+  (mitigate: pin the version in pyproject + document it for contributors).
+
 ## Audit of voice_tui F4 (post-fix)
 
 | Spec rule | Status |
