@@ -22,6 +22,9 @@ from .pages.dash import DashPage
 from .pages.chat import ChatPage
 from .pages.workers import WorkersPage
 from .pages.miclab import MicLabPage
+from .pages.settings import SettingsPage
+from .pages.doctor import DoctorPage
+from .palette import Palette
 from .theme import STATUS_GLYPH
 
 APP_TITLE = "STARLIGHT"
@@ -49,6 +52,7 @@ class HelpOverlay(Screen):
         rows = [
             ("F1 / 1", "Dashboard"), ("F2 / 2", "Chat & personas"),
             ("F3 / 3", "Workers"), ("F4 / 4", "Mic Lab"),
+            ("F5 / 5", "Settings"), ("F6 / 6", "Doctor"),
             ("Enter", "Send / activate"), ("Esc", "Back one level"),
             ("ctrl+p", "Command palette"), ("?", "This help"),
             ("ctrl+q", "Quit"),
@@ -96,6 +100,9 @@ class StarlightApp(App):
         Binding("f2,2", "page('chat')", "Chat", show=False),
         Binding("f3,3", "page('workers')", "Workers", show=False),
         Binding("f4,4", "page('miclab')", "Mic Lab", show=False),
+        Binding("f5,5", "page('settings')", "Settings", show=False),
+        Binding("f6,6", "page('doctor')", "Doctor", show=False),
+        Binding("ctrl+p", "palette", "Commands", show=False),
         Binding("question_mark", "help", "Help"),
         Binding("ctrl+q", "quit", "Quit"),
     ]
@@ -114,11 +121,14 @@ class StarlightApp(App):
             yield ChatPage(id="page-chat")
             yield WorkersPage(id="page-workers")
             yield MicLabPage(id="page-miclab")
+            yield SettingsPage(id="page-settings")
+            yield DoctorPage(id="page-doctor")
         yield Footer()
 
     def on_mount(self) -> None:
         self.theme = "textual-dark"
-        for pid in ("page-chat", "page-workers", "page-miclab"):
+        for pid in ("page-chat", "page-workers", "page-miclab",
+                    "page-settings", "page-doctor"):
             self.query_one(f"#{pid}").display = False
         if not self._no_login:
             self.push_screen(LoginGate())
@@ -128,7 +138,12 @@ class StarlightApp(App):
         self.set_interval(1.0, self._tick)
 
     def _tick(self) -> None:
-        clock = self.query_one("#tb-clock", Label)
+        # modal screens (palette/help) replace the DOM — the topbar is not
+        # queryable then; skip instead of crashing the pump (tui4 flake #2)
+        try:
+            clock = self.query_one("#tb-clock", Label)
+        except Exception:
+            return
         clock.update(time.strftime("%H:%M:%S"))
         # health glyph pair per §R3.4 (color + symbol, never color alone)
         health = self.query_one("#tb-health", Label)
@@ -137,7 +152,8 @@ class StarlightApp(App):
     # ── actions ─────────────────────────────────────────────────────
     def action_page(self, name: str) -> None:
         ids = {"dash": "page-dash", "chat": "page-chat",
-               "workers": "page-workers", "miclab": "page-miclab"}
+               "workers": "page-workers", "miclab": "page-miclab",
+               "settings": "page-settings", "doctor": "page-doctor"}
         # order matters: focus must move BEFORE the old page hides —
         # a display:none widget holding focus crashes the 0.89 renderer
         page = self.query_one(f"#{ids[name]}")
@@ -151,12 +167,20 @@ class StarlightApp(App):
     def action_help(self) -> None:
         self.push_screen(HelpOverlay())
 
+    def action_palette(self) -> None:
+        self.push_screen(Palette(self))
+
+    def action_command_palette(self) -> None:
+        # Textual ships a built-in palette on ctrl+p — ours wins.
+        self.action_palette()
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(prog="starlight tui4")
     ap.add_argument("--no-login", action="store_true")
     ap.add_argument("--page", default="dash",
-                    choices=("dash", "chat", "workers", "miclab"))
+                    choices=("dash", "chat", "workers", "miclab",
+                             "settings", "doctor"))
     args, _ = ap.parse_known_args()
     StarlightApp(no_login=args.no_login, page=args.page).run()
 
