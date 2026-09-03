@@ -1707,16 +1707,16 @@ def _miclab_key(ch):
                 lab.key(ord(c))
         RENDER_NOW.set()
         return
-    if ch == "x":
+    if ch.lower() == "x":   # commands are case-insensitive (Mono §2.2);
         if lab.sub is None and lab.input_buf is None:
             _miclab_reload()      # reload only makes sense at root
         else:
             lab.key(ord("x"))     # inside a section: abort/back
         RENDER_NOW.set()
         return
-    if ch in ("r", "d", "t", "i", "g", "v", "m", "l", "e", "w", "s", "p",
-              "1", "2", "3", "4", "5", "6", "7", "8", "9"):
-        lab.key(ord(ch))
+    if ch.lower() in ("r", "d", "t", "i", "g", "v", "m", "l", "e", "w", "s",
+                      "p", "1", "2", "3", "4", "5", "6", "7", "8", "9"):
+        lab.key(ord(ch.lower()))
         RENDER_NOW.set()
 
 
