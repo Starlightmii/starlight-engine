@@ -24,6 +24,8 @@ interface GNode {
   id: number; type: "core" | "hub" | "memory" | "agent" | "task" | "signal" | "wiki";
   label: string; importance: number; activity: number; phase: number;
   cluster: "core" | "memory" | "agents" | "tasks" | "signals";
+  /** P13-C: persona roots carry their own v1 hues (moon violet / zt pink). */
+  rgb?: [number, number, number];
   x: number; y: number; z: number;
 }
 /** P13-B2: vault page node from /engine/memory/graph (id = "Wiki/<region>/<title>"). */
@@ -39,6 +41,8 @@ interface Graph {
   edgeByPair: Map<string, number>;
   memNodeIds: number[];
   real: boolean;
+  /** P13-C: the two persona sphere anchors — the graph roots ARE the universes. */
+  roots: { moon: number; zt: number };
 }
 
 const CLUSTER_RGB: Record<GNode["cluster"], [number, number, number]> = {
@@ -78,13 +82,30 @@ function buildGraph(kind: "fake" | "real", realData?: {
   const nodes: GNode[] = [];
   const edges: GEdge[] = [];
   const push = (n: Omit<GNode, "id">) => { nodes.push({ ...n, id: nodes.length }); return nodes.length - 1; };
-  push({ type: "core", label: "CORE", importance: 1, activity: 1, phase: 0, cluster: "core", x: 0, y: 0, z: 0 });
+  // P13-C: THE GRAPH LIVES ON THE SPHERES — two persona roots anchored at the
+  // universe positions (moonlight left, zero two right; the scene's twin
+  // binary at ±3.6 scaled into graph space). The old lone CORE node floated
+  // unrelated to the field; now MEMORY + wiki hang from her (the vault IS her
+  // mind) and the machinery clusters (agents/tasks/signals) hang from her twin.
+  const MOON_RGB: [number, number, number] = [196, 181, 253]; // v1 #C4B5FD
+  const ZT_RGB: [number, number, number] = [244, 114, 182];   // v1 #F472B6
+  const ROOT_X = 7.2;
+  push({ type: "core", label: "MOONLIGHT", importance: 1, activity: 1, phase: 0, cluster: "core", rgb: MOON_RGB, x: -ROOT_X, y: 0, z: 0 });
+  push({ type: "core", label: "ZERO TWO", importance: 1, activity: 1, phase: 0.5, cluster: "core", rgb: ZT_RGB, x: ROOT_X, y: 0, z: 0 });
+  const roots = { moon: 0, zt: 1 };
+  // the sphere bridge — the shared heartbeat between the two universes
+  edges.push({ a: 0, b: 1, w: 0.85, active: true });
+  const HUB_OWNER: Record<keyof typeof HUB_DIR, "moon" | "zt"> = {
+    memory: "moon", agents: "zt", tasks: "zt", signals: "zt",
+  };
   const hubs = {} as Graph["hubs"];
   (Object.keys(HUB_DIR) as Array<keyof typeof HUB_DIR>).forEach((c) => {
     const [dx, dy, dz] = HUB_DIR[c];
-    const id = push({ type: "hub", label: c.toUpperCase(), importance: 0.9, activity: 0.7, phase: 0.5, cluster: c, x: dx * HUB_DIST, y: dy * HUB_DIST, z: dz * HUB_DIST });
+    const root = HUB_OWNER[c] === "moon" ? roots.moon : roots.zt;
+    const ox = nodes[root].x, oy = nodes[root].y;
+    const id = push({ type: "hub", label: c.toUpperCase(), importance: 0.9, activity: 0.7, phase: 0.5, cluster: c, x: ox + dx * HUB_DIST, y: oy + dy * HUB_DIST, z: dz * HUB_DIST });
     hubs[c] = id;
-    edges.push({ a: 0, b: id, w: 0.9, active: true });
+    edges.push({ a: root, b: id, w: 0.9, active: true });
   });
   const used = new Set<string>();
   const pk = (a: number, b: number) => (a < b ? `${a}_${b}` : `${b}_${a}`);
@@ -189,7 +210,7 @@ function buildGraph(kind: "fake" | "real", realData?: {
   }
   const edgeByPair = new Map<string, number>();
   edges.forEach((e, i) => edgeByPair.set(pk(e.a, e.b), i));
-  return { nodes, edges, hubs, edgeByPair, memNodeIds, real: kind === "real" };
+  return { nodes, edges, hubs, edgeByPair, memNodeIds, real: kind === "real", roots };
 }
 
 // ── read-only source fetchers (null-safe; mock synthesizes) ─────────────────
@@ -362,7 +383,7 @@ export default function MindGraph() {
         pos[i * 3] = n.x; pos[i * 3 + 1] = n.y; pos[i * 3 + 2] = n.z;
         size[i] = n.type === "core" ? 26 : n.type === "hub" ? 14 : n.type === "wiki" ? 5 + n.importance * 7 : 4.5 + n.importance * 6;
         heat[i] = n.activity; phase[i] = n.phase;
-        const c = CLUSTER_RGB[n.cluster];
+        const c = n.rgb ?? CLUSTER_RGB[n.cluster];
         color[i * 3] = c[0] / 255; color[i * 3 + 1] = c[1] / 255; color[i * 3 + 2] = c[2] / 255;
       });
       const epos = new Float32Array(E * 6), ew = new Float32Array(E * 2), eact = new Float32Array(E * 2), ecol = new Float32Array(E * 6);
@@ -437,9 +458,19 @@ export default function MindGraph() {
       flowPts.frustumCulled = false;
       scene.add(flowPts);
 
-      agentsSpoke = gr.edgeByPair.get(`0_${gr.hubs.agents}`) ?? -1;
+      agentsSpoke = gr.edgeByPair.get(`${gr.roots.zt}_${gr.hubs.agents}`) ?? -1;
 
-      // labels: hubs + agents always; P13-B2: top wiki pages (deg ≥ 12)
+      // labels: P13-C persona roots first, then hubs + agents + top wiki
+      const rootLabels: Array<[number, string, string]> = [
+        [gr.roots.moon, "MOONLIGHT", "rgb(196,181,253)"],
+        [gr.roots.zt, "ZERO TWO", "rgb(244,114,182)"],
+      ];
+      rootLabels.forEach(([id, text, col]) => {
+        const el = mkLabel(col);
+        el.textContent = text;
+        el.style.font = "10px 'Share Tech Mono',monospace";
+        labels.push({ el, id });
+      });
       (Object.keys(gr.hubs) as Array<keyof typeof gr.hubs>).forEach((c) => {
         const el = mkLabel(`rgb(${CLUSTER_RGB[c].join(",")})`);
         el.textContent = c.toUpperCase();
@@ -578,7 +609,7 @@ export default function MindGraph() {
           const winner = mems[0];
           const pathEdges: number[] = [];
           const seg = (a: number, b: number) => g!.edgeByPair.get(a < b ? `${a}_${b}` : `${b}_${a}`);
-          const e1 = seg(winner, g.hubs.memory); const e2 = seg(g.hubs.memory, 0);
+          const e1 = seg(winner, g.hubs.memory); const e2 = seg(g.hubs.memory, g.roots.moon);
           if (e1 !== undefined) pathEdges.push(e1);
           if (e2 !== undefined) pathEdges.push(e2);
           recall = { t: 0, candidates: mems, winner, pathEdges };

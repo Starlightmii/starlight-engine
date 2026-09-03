@@ -580,9 +580,12 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       su.contract += (tu.contract - su.contract) * k;
       su.dim += (tu.dim - su.dim) * k;
 
-      // GLOBAL fade (P8a contract — graph takes the stage)
+      // GLOBAL fade (P8a contract — graph takes the stage). P13-C: eased to
+      // 0.62 — the spheres are the graph's roots now (mindgraph anchors MEMORY
+      // to moonlight, machinery to zero two); fading them to ghosts orphaned
+      // the graph. Keep them present as the substrate under the graph.
       const gv = st.graphView;
-      const globalK = gv === "GLOBAL" ? 1 : gv === "WARP" ? 0.55 : 0;
+      const globalK = gv === "GLOBAL" ? 0.62 : gv === "WARP" ? 0.55 : 0;
       globalFade += (globalK - globalFade) * Math.min(1, dt * 3.2);
 
       // ── P8f: TIER — drawRange trims visible dots; TEXT hides the universes
