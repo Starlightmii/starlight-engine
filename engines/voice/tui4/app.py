@@ -1,0 +1,159 @@
+"""StarlightApp — shell: topbar, page tabs, footer, login gate, help overlay.
+
+Mono standard mapping:
+  §1.3 three-region layout → topbar / content pages / footer key strip
+  §1.4 footer shows keys for the CURRENT context, always visible
+  §2.2 case-insensitive commands; Esc = back; ? = help; q = quit
+  §8.3 disabled = dim, never hidden
+  §R3.4 semantic colors + paired status symbols
+"""
+from __future__ import annotations
+
+import argparse
+import time
+
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal
+from textual.screen import Screen
+from textual.widgets import Footer, Header, Input, Label, Static
+
+from .pages.dash import DashPage
+from .pages.chat import ChatPage
+from .pages.workers import WorkersPage
+from .pages.miclab import MicLabPage
+from .theme import STATUS_GLYPH
+
+APP_TITLE = "STARLIGHT"
+# Ported from v1 (voice_tui.py LOGIN_PASSWORD) so both UIs gate identically.
+LOGIN_PASSWORD = "starlight"
+
+
+class TopBar(Horizontal):
+    """§1.3 Region A — identity + live state, one row, never moves."""
+
+    def compose(self) -> ComposeResult:
+        yield Label(f"{APP_TITLE} VOICE", id="tb-title")
+        yield Label("", id="tb-persona")
+        yield Label("", id="tb-stage")
+        yield Label("", id="tb-health")
+        yield Label("", id="tb-clock")
+
+
+class HelpOverlay(Screen):
+    """`?` full-help overlay (Mono progressive-disclosure tier 2)."""
+
+    BINDINGS = [("escape", "dismiss", "Close"), ("?", "dismiss", "Close")]
+
+    def compose(self) -> ComposeResult:
+        rows = [
+            ("F1 / 1", "Dashboard"), ("F2 / 2", "Chat & personas"),
+            ("F3 / 3", "Workers"), ("F4 / 4", "Mic Lab"),
+            ("Enter", "Send / activate"), ("Esc", "Back one level"),
+            ("ctrl+p", "Command palette"), ("?", "This help"),
+            ("ctrl+q", "Quit"),
+        ]
+        yield Static("[b]KEYS[/b]\n\n" + "\n".join(
+            f"  [b]{k}[/b]  {v}" for k, v in rows), id="help-body")
+
+    CSS = """
+    HelpOverlay { align: center middle; background: $surface 60%; }
+    #help-body { width: 52; padding: 1 2; border: round $accent;
+                 background: $surface; }
+    """
+
+
+class LoginGate(Screen):
+    """Password gate — ported from v1; `--no-login` skips (dev only)."""
+
+    def compose(self) -> ComposeResult:
+        yield Static(f"{APP_TITLE} · access", id="login-title")
+        yield Input(placeholder="passphrase", password=True, id="login-pass")
+        yield Label("", id="login-msg")
+
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.value == LOGIN_PASSWORD:
+            self.dismiss()
+        else:
+            self.query_one("#login-msg", Label).update("✗ nope")
+
+    CSS = """
+    LoginGate { align: center middle; }
+    #login-title { margin-bottom: 1; text-style: bold; }
+    #login-pass { width: 34; }
+    #login-msg { color: $error; }
+    """
+
+
+class StarlightApp(App):
+    TITLE = f"{APP_TITLE} voice · tui4"
+    CSS_PATH = "theme.tcss"
+    # §2.2: both F-key and common key for every page action.
+    BINDINGS = [
+        Binding("f1,1", "page('dash')", "Dash", show=False),
+        Binding("f2,2", "page('chat')", "Chat", show=False),
+        Binding("f3,3", "page('workers')", "Workers", show=False),
+        Binding("f4,4", "page('miclab')", "Mic Lab", show=False),
+        Binding("question_mark", "help", "Help"),
+        Binding("ctrl+q", "quit", "Quit"),
+    ]
+
+    def __init__(self, no_login: bool = False) -> None:
+        super().__init__()
+        self._no_login = no_login
+        self._t0 = time.time()
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=False)
+        yield TopBar()
+        with Horizontal(id="pages"):
+            yield DashPage(id="page-dash")
+            yield ChatPage(id="page-chat")
+            yield WorkersPage(id="page-workers")
+            yield MicLabPage(id="page-miclab")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.theme = "textual-dark"
+        for pid in ("page-chat", "page-workers", "page-miclab"):
+            self.query_one(f"#{pid}").display = False
+        if not self._no_login:
+            self.push_screen(LoginGate())
+        self.set_interval(1.0, self._tick)
+
+    def _tick(self) -> None:
+        clock = self.query_one("#tb-clock", Label)
+        clock.update(time.strftime("%H:%M:%S"))
+        # health glyph pair per §R3.4 (color + symbol, never color alone)
+        health = self.query_one("#tb-health", Label)
+        health.update(f"{STATUS_GLYPH['ok']} live")
+
+    # ── actions ─────────────────────────────────────────────────────
+    def action_page(self, name: str) -> None:
+        ids = {"dash": "page-dash", "chat": "page-chat",
+               "workers": "page-workers", "miclab": "page-miclab"}
+        # order matters: focus must move BEFORE the old page hides —
+        # a display:none widget holding focus crashes the 0.89 renderer
+        page = self.query_one(f"#{ids[name]}")
+        page.display = True
+        inputs = [w for w in page.query(Input)]
+        (inputs[0] if inputs else page).focus()
+        for key, wid in ids.items():
+            if key != name:
+                self.query_one(f"#{wid}").display = False
+
+    def action_help(self) -> None:
+        self.push_screen(HelpOverlay())
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="starlight tui4")
+    ap.add_argument("--no-login", action="store_true")
+    args, _ = ap.parse_known_args()
+    StarlightApp(no_login=args.no_login).run()
+
+
+if __name__ == "__main__":
+    main()

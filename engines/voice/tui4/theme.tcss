@@ -1,0 +1,47 @@
+/* tui4 theme — Mono standard §R3.4 "Default" palette, semantic roles only.
+ * Status colors are ALWAYS paired with symbols in widgets (see theme.py).
+ * Contributor rule: never hardcode a color in Python; style here by id/class.
+ */
+
+TopBar {
+    height: 1;
+    background: $surface;
+    padding: 0 1;
+}
+#tb-title { text-style: bold; color: $accent; margin-right: 2; }
+#tb-persona, #tb-stage { margin-right: 2; color: $text-muted; }
+#tb-health { color: $success; }
+#tb-clock { color: $text-muted; }
+
+#pages { height: 1fr; }
+
+/* ── dashboard ─────────────────────────────────────────────── */
+#dash-cards { height: auto; padding: 1; }
+#dash-cards > MeterCard {
+    width: 1fr;
+    border: round $primary;
+    background: $surface;
+    padding: 0 1;
+    margin-right: 1;
+}
+#dash-pipeline { height: 1; padding: 0 2; }
+#pipe-row { color: $text-muted; }
+#speak-bar { height: 3; padding: 0 2; }
+#speak-input { width: 1fr; }
+
+/* ── chat ──────────────────────────────────────────────────── */
+#chat-log { height: 1fr; padding: 0 1; }
+.chat-ev { color: $text; margin: 0; }
+#chat-bar { height: 3; padding: 0 1; }
+#chat-input { width: 1fr; }
+
+/* ── workers ───────────────────────────────────────────────── */
+#workers-list { padding: 1 2; }
+.worker-row { height: 1; }
+
+/* ── mic lab ───────────────────────────────────────────────── */
+#mlab-body { width: 1fr; padding: 1 2; }
+#mlab-rail { width: 22; padding: 1 1; background: $surface; }
+#mlab-hints { height: 1; background: $surface; color: $text-muted; padding: 0 1; }
+
+/* ── help overlay (defined in app.py HelpOverlay) ─────────── */
