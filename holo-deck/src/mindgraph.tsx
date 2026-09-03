@@ -600,10 +600,10 @@ export default function MindGraph() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       if (e.key === "g" || e.key === "G") {
-        if (viewRef.current === "PERSONA" && warpT < 0) { warpDir = 1; warpT = 0; setViewBoth("WARP"); }
-        else if (viewRef.current === "GLOBAL" && warpT < 0) { warpDir = -1; warpT = 0; setViewBoth("WARP"); }
+        if (viewRef.current === "PERSONA" && warpT < 0) { warpDir = 1; warpT = 0; setViewBoth("WARP"); useHolo.setState({ warpCaption: "ENTERING GLOBAL" }); }
+        else if (viewRef.current === "GLOBAL" && warpT < 0) { warpDir = -1; warpT = 0; setViewBoth("WARP"); useHolo.setState({ warpCaption: "RETURNING TO CORE" }); }
       } else if (e.key === "Escape" && viewRef.current === "GLOBAL" && warpT < 0) {
-        warpDir = -1; warpT = 0; setViewBoth("WARP");
+        warpDir = -1; warpT = 0; setViewBoth("WARP"); useHolo.setState({ warpCaption: "RETURNING TO CORE" });
       } else if ((e.key === "m" || e.key === "M") && viewRef.current === "GLOBAL" && g && !recall) {
         // synthetic recall demo (offline-safe)
         const mems = g.memNodeIds.slice(0, 4);
@@ -696,7 +696,7 @@ export default function MindGraph() {
         const dur = warpDir === 1 ? 1.45 : 1.2;
         const k = Math.min(1, warpT / dur);
         warpK = warpDir === 1 ? k * k * (3 - 2 * k) : 1 - k;
-        if (warpT >= dur) { warpT = -1; setViewBoth(warpDir === 1 ? "GLOBAL" : "PERSONA"); syncPointer(); }
+        if (warpT >= dur) { warpT = -1; setViewBoth(warpDir === 1 ? "GLOBAL" : "PERSONA"); useHolo.setState({ warpCaption: "" }); syncPointer(); }
       } else if (viewRef.current === "GLOBAL") warpK = 1;
 
       // persona dim: graph hidden in PERSONA view

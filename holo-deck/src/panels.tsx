@@ -18,6 +18,8 @@ export function TopBar() {
   const wakePhrase = useHolo((s) => s.wakePhrase);
   const lifeState = useHolo((s) => s.lifeState);
   const view = useHolo((s) => s.view);
+  const graphView = useHolo((s) => s.graphView);
+  const warpCaption = useHolo((s) => s.warpCaption);
   const online = useHolo((s) => s.online);
   const sseOpen = useHolo((s) => s.sseOpen);
   const reconnectIn = useHolo((s) => s.reconnectIn);
@@ -50,7 +52,7 @@ export function TopBar() {
         </span>
       </div>
       <span className="mono panel" style={{ fontSize: 9, padding: "3px 8px", color: "var(--cyan, #7DD3FC)" }}>
-        MODE {view.toUpperCase()}
+        MODE {graphView === "GLOBAL" || (graphView === "WARP" && warpCaption === "ENTERING GLOBAL") ? "GLOBAL" : view.toUpperCase()}
       </span>
       <span
         className="mono panel"
@@ -402,9 +404,9 @@ export function SideTelemetry() {
 // ─── P8e §2.11: WARP CAPTIONS (video-style) ────────────────────────────────
 export function WarpCaption() {
   const graphView = useHolo((s) => s.graphView);
-  const persona = useHolo((s) => s.persona);
-  if (graphView !== "WARP") return null;
-  const caption = persona === "zero_two" ? "ENTERING ZERO TWO" : "ENTERING GLOBAL";
+  const warpCaption = useHolo((s) => s.warpCaption);
+  if (graphView !== "WARP" || !warpCaption) return null;
+  const caption = warpCaption;
   return (
     <div className="head-font" style={{
       position: "absolute", top: "42%", left: 0, right: 0, textAlign: "center",

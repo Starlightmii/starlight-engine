@@ -327,6 +327,9 @@ interface HoloState {
   /** P8a: mind-graph view (shared — the sphere scene fades when GLOBAL) */
   graphView: "PERSONA" | "WARP" | "GLOBAL";
   setGraphView: (v: "PERSONA" | "WARP" | "GLOBAL") => void;
+  /** P14-T7: active warp caption ("ENTERING GLOBAL" / "RETURNING TO CORE" /
+   * "ENTERING MOONLIGHT" / "ENTERING ZERO TWO"); "" when not warping. */
+  warpCaption: string;
   /** P8f: quality tier (F cycles; auto-degrades on low fps) */
   tier: "FULL" | "MED" | "LOW" | "TEXT";
   setTier: (t: "FULL" | "MED" | "LOW" | "TEXT") => void;
@@ -527,6 +530,7 @@ export const useHolo = create<HoloState>((set, get) => ({
   showWave: true,
   showCaption: true,
   graphView: "PERSONA",
+  warpCaption: "",
 
   ingestEvent: (name, data, ts, demo) => {
     const now = ts ?? Date.now() / 1000;

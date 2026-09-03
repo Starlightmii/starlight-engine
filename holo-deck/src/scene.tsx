@@ -493,7 +493,13 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     let lastClick = 0;
     const onClick = () => {
       const now = performance.now();
-      if (now - lastClick < 320) { useHolo.getState().togglePersona(); lastClick = 0; return; }
+      if (now - lastClick < 320) {
+        const incoming = useHolo.getState().persona === "moonlight" ? "zero_two" : "moonlight";
+        useHolo.getState().togglePersona();
+        useHolo.setState({ warpCaption: incoming === "zero_two" ? "ENTERING ZERO TWO" : "ENTERING MOONLIGHT" });
+        window.setTimeout(() => { if (useHolo.getState().graphView !== "WARP") useHolo.setState({ warpCaption: "" }); }, 1500);
+        lastClick = 0; return;
+      }
       lastClick = now;
       // click ripple in whichever universe is nearest (x sign)
       const uni = universes.find((u) => u.key === (hitPoint.x >= 0 ? "zero_two" : "moonlight"));
@@ -534,6 +540,8 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
           // lateral swipe → switch the ACTIVE persona universe
           const next = useHolo.getState().persona === "moonlight" ? "zero_two" : "moonlight";
           useHolo.getState().togglePersona();
+          useHolo.setState({ warpCaption: next === "zero_two" ? "ENTERING ZERO TWO" : "ENTERING MOONLIGHT" });
+          window.setTimeout(() => { if (useHolo.getState().graphView !== "WARP") useHolo.setState({ warpCaption: "" }); }, 1500);
           useHolo.getState().pushActivity("system", `gesture warp → ${next}`);
           break;
         }
