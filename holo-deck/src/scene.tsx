@@ -187,7 +187,9 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       };
       for (let i = 0; i < N_PER; i++) {
         phase[i] = Math.random();
-        size[i] = 1.7 + Math.random() * 2.2;
+        // P13: v1's exact size roll (2.2..4.8) — the fat disks ARE the old
+        // look's crisp limb arcs; 1.7..3.9 thinned them to a washed smear.
+        size[i] = 2.2 + Math.random() * 2.6;
         const ck = CLUSTER_KEYS[Math.floor(seeds[i] * CLUSTER_KEYS.length) % CLUSTER_KEYS.length];
         cluster[i] = CLUSTER_KEYS.indexOf(ck);
         const c = CLUSTER_HUES[ck];

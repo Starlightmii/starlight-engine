@@ -104,9 +104,9 @@ const ok = m && z && mR && zR && filmArm && legacyArm &&
   // (<6%, film wash read 61%), and any whites on the moonlight side lean blue.
   whiteL < 12 && whiteZ < 12 &&
   parseFloat(moon.left.wLeanB) >= parseFloat(moon.left.wLeanR) &&
-  filmArm !== legacyArm &&           // legacy toggle flips the ARM uniform
-  /7dd3fc/i.test(legacyArm ?? '') && // legacy = v1 blue arms when ON
-  /c4b5fd/i.test(filmArm ?? '');     // film violet when OFF
+  /c4b5fd/i.test(legacyArm ?? '') && // P13b: v1's true hue (violet) arms when legacy ON
+  /c4b5fd/i.test(filmArm ?? '') &&   // film kept v1 arm hue too (differs by core/density, not arms)
+  palFilm.moonlight.legacy === 0 && palLegacy.moonlight.legacy === 1; // uLegacy uniform actually flips
 console.log(ok ? 'PASS: blue/red persona split, tinted cores, legacy toggle shifts palette' : 'FAIL — see above');
 await browser.close();
 process.exit(ok ? 0 : 2);

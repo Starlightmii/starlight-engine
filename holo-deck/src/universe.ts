@@ -14,10 +14,10 @@
 import * as THREE from "three";
 
 export const UNIVERSE_COLORS = {
-  // P13: OLD LOOK RESTORED — the original P1 Living Field palette.
-  // Moonlight = the ambient blue of her ring (#7DD3FC); Zero Two = red of love (#F87171).
-  moonlight: new THREE.Color("#7DD3FC"),
-  zero_two: new THREE.Color("#F87171"),
+  // P13b: v1's ACTUAL hues (git efc9326) — soft violet + pink, the palette the
+  // user remembers. #7DD3FC/#F87171 were a P1 remix, not the v1 look.
+  moonlight: new THREE.Color("#C4B5FD"),
+  zero_two: new THREE.Color("#F472B6"),
 } as const;
 
 // P13: cores now persona-TINTED (soft hi), not white-hot — the film v3 wash
