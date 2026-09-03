@@ -56,7 +56,7 @@ const HUB_DIR: Record<Exclude<GNode["cluster"], "core">, [number, number, number
   memory: [0.72, 0.30, 0.44], agents: [-0.66, 0.24, -0.52],
   tasks: [0.48, -0.34, -0.62], signals: [-0.52, -0.30, 0.58],
 };
-const HUB_DIST = 27;
+const HUB_DIST = 8.5; // P13-D: scene-space scale (was 27 in the old orbit-cam space)
 
 const LORE: Record<"memory" | "agents" | "tasks" | "signals", string[]> = {
   // P8c §6.2 lore catalog (real nodes; read-only sources override when live)
@@ -89,7 +89,7 @@ function buildGraph(kind: "fake" | "real", realData?: {
   // mind) and the machinery clusters (agents/tasks/signals) hang from her twin.
   const MOON_RGB: [number, number, number] = [196, 181, 253]; // v1 #C4B5FD
   const ZT_RGB: [number, number, number] = [244, 114, 182];   // v1 #F472B6
-  const ROOT_X = 7.2;
+  const ROOT_X = 3.6; // == scene UNIVERSE_OFFSET — roots sit IN the spheres
   push({ type: "core", label: "MOONLIGHT", importance: 1, activity: 1, phase: 0, cluster: "core", rgb: MOON_RGB, x: -ROOT_X, y: 0, z: 0 });
   push({ type: "core", label: "ZERO TWO", importance: 1, activity: 1, phase: 0.5, cluster: "core", rgb: ZT_RGB, x: ROOT_X, y: 0, z: 0 });
   const roots = { moon: 0, zt: 1 };
@@ -176,23 +176,23 @@ function buildGraph(kind: "fake" | "real", realData?: {
       pages: wikiNodeIds.size, links: wikiEdgeCount, real: true,
     };
     realData.memories.slice(0, 26).forEach((m, i) => {
-      const p = place(hubs.memory, i, realData.memories.length, 8.5);
+      const p = place(hubs.memory, i, realData.memories.length, 2.68);
       const id = push({ type: "memory", label: m.title.slice(0, 22), importance: 0.9 - i * 0.03, activity: 0.8 - i * 0.03, phase: (i * 0.61) % 1, cluster: "memory", ...p });
       memNodeIds.push(id);
       addEdge(id, hubs.memory, 0.5, i < 3);
     });
     realData.agents.forEach((a, i) => {
-      const p = place(hubs.agents, i, realData.agents.length, 6.5);
+      const p = place(hubs.agents, i, realData.agents.length, 2.05);
       const id = push({ type: "agent", label: a.label, importance: a.up ? 0.85 : 0.35, activity: a.up ? 0.7 : 0.08, phase: (i * 0.73) % 1, cluster: "agents", ...p });
       addEdge(id, hubs.agents, a.up ? 0.7 : 0.2, a.up);
     });
     realData.turns.slice(0, 12).forEach((t, i) => {
-      const p = place(hubs.tasks, i, realData.turns.length, 7.5);
+      const p = place(hubs.tasks, i, realData.turns.length, 2.36);
       const id = push({ type: "task", label: t.snippet.slice(0, 22), importance: 0.85 - i * 0.05, activity: 0.7 - i * 0.05, phase: (i * 0.39) % 1, cluster: "tasks", ...p });
       addEdge(id, hubs.tasks, 0.4, i === 0);
     });
     realData.signals.forEach((sg, i) => {
-      const p = place(hubs.signals, i, realData.signals.length, 5.5);
+      const p = place(hubs.signals, i, realData.signals.length, 1.73);
       const id = push({ type: "signal", label: sg.label, importance: 0.6, activity: sg.norm, phase: (i * 0.51) % 1, cluster: "signals", ...p });
       addEdge(id, hubs.signals, 0.4, sg.norm > 0.5);
     });
@@ -200,7 +200,7 @@ function buildGraph(kind: "fake" | "real", realData?: {
     // fake (offline / engine data unavailable)
     (Object.keys(LORE) as Array<keyof typeof LORE>).forEach((c) => {
       LORE[c].forEach((label, i) => {
-        const p = place(hubs[c], i, LORE[c].length, 8);
+        const p = place(hubs[c], i, LORE[c].length, 2.52);
         const type = c === "memory" ? "memory" : c === "agents" ? "agent" : c === "tasks" ? "task" : "signal";
         const id = push({ type, label, importance: 0.3 + Math.random() * 0.6, activity: Math.random() * 0.6, phase: Math.random(), cluster: c, ...p });
         if (c === "memory") memNodeIds.push(id);
@@ -381,7 +381,9 @@ export default function MindGraph() {
       const phase = new Float32Array(N), color = new Float32Array(N * 3);
       gr.nodes.forEach((n, i) => {
         pos[i * 3] = n.x; pos[i * 3 + 1] = n.y; pos[i * 3 + 2] = n.z;
-        size[i] = n.type === "core" ? 26 : n.type === "hub" ? 14 : n.type === "wiki" ? 5 + n.importance * 7 : 4.5 + n.importance * 6;
+        // P13-D: scaled 0.315 (scene cam 21.7 vs old orbit cam 74 — gl_PointSize
+        // divides by -mv.z, so closer camera = 3.4x bigger sprites without this)
+        size[i] = n.type === "core" ? 8.2 : n.type === "hub" ? 4.4 : n.type === "wiki" ? 1.6 + n.importance * 2.2 : 1.4 + n.importance * 1.9;
         heat[i] = n.activity; phase[i] = n.phase;
         const c = n.rgb ?? CLUSTER_RGB[n.cluster];
         color[i * 3] = c[0] / 255; color[i * 3 + 1] = c[1] / 255; color[i * 3 + 2] = c[2] / 255;
@@ -441,7 +443,7 @@ export default function MindGraph() {
         for (let k = 0; k < 3; k++) {
           flowState.push({ edge: i, t: Math.random(), speed: 0.25 + Math.random() * 0.5, dir: Math.random() < 0.5 ? 1 : -1 });
           fcol[fi * 3] = c[0] / 255; fcol[fi * 3 + 1] = c[1] / 255; fcol[fi * 3 + 2] = c[2] / 255;
-          fsz[fi] = 2.2; fi++;
+          fsz[fi] = 0.7; fi++; // P13-D scene-scale
         }
       }
       flowPos = new THREE.BufferAttribute(fpos, 3);
@@ -757,15 +759,24 @@ export default function MindGraph() {
         flowPos.needsUpdate = true;
       }
 
-      // camera: warp pull-back + GLOBAL orbit controls
-      const dist = 46 + (cam.dist - 46) * warpK;
-      const idleTh = cam.theta + (viewRef.current === "GLOBAL" ? t * 0.02 : 0);
-      camera.position.set(
-        dist * Math.sin(cam.phi) * Math.sin(idleTh),
-        dist * Math.cos(cam.phi),
-        dist * Math.sin(cam.phi) * Math.cos(idleTh),
-      );
-      camera.lookAt(0, 0, 0);
+      // camera: warp pull-back; P13-D GLOBAL — MIRROR THE SCENE CAMERA so the
+      // graph lives in the SAME world space as the twin spheres (roots sit
+      // pixel-on the universes; the old orbit cam floated the graph 120px off).
+      const sceneCam = (window as unknown as Record<string, () => { x: number; y: number; z: number; fov: number } | undefined>).__holoSceneCam?.();
+      if (viewRef.current === "GLOBAL" && warpK > 0.98 && sceneCam) {
+        camera.position.set(sceneCam.x, sceneCam.y, sceneCam.z);
+        if (Math.abs(camera.fov - sceneCam.fov) > 0.01) { camera.fov = sceneCam.fov; camera.updateProjectionMatrix(); }
+        camera.lookAt(0, 0, 0);
+      } else {
+        const dist = 46 + (cam.dist - 46) * warpK;
+        const idleTh = cam.theta + (viewRef.current === "GLOBAL" ? t * 0.02 : 0);
+        camera.position.set(
+          dist * Math.sin(cam.phi) * Math.sin(idleTh),
+          dist * Math.cos(cam.phi),
+          dist * Math.sin(cam.phi) * Math.cos(idleTh),
+        );
+        camera.lookAt(0, 0, 0);
+      }
 
       // labels @10Hz
       labelTick += dtMs;

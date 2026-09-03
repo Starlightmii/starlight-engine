@@ -268,6 +268,14 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         },
       ]));
 
+    // P13-D: live camera bridge — the mind graph polls this every frame so its
+    // GLOBAL camera can MATCH the sphere scene camera exactly (shared world
+    // space → graph roots sit pixel-on the two universe spheres).
+    (window as unknown as Record<string, unknown>).__holoSceneCam = () => ({
+      x: camera.position.x, y: camera.position.y, z: camera.position.z,
+      fov: camera.fov,
+    });
+
     // ── P8 v2: BACKGROUND STARFIELD — depth + layering (film-HUD trick) ────
     // 1400 far stars, tiny + dim, both hues: makes the two galaxies feel
     // like they float in a real void instead of on a black rectangle.
