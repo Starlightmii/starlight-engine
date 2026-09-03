@@ -808,6 +808,11 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       // core glows follow the binary orbit positions
       coreGlows[0].position.x = universes[0].group.position.x;
       coreGlows[1].position.x = universes[1].group.position.x;
+      // P13-D: LEGACY hides the film's core-glow sprites — v1 had none, and at
+      // legacy sphere scale (0.62) a 2.6+ unit additive sprite washes the whole
+      // sphere into white light with no texture (user report).
+      coreGlows[0].visible = !st.legacyLook;
+      coreGlows[1].visible = !st.legacyLook;
 
       // camera: zoom + breathing + global pull-back (never dizzy)
       const camZ = 17 * zoom * (1 + su.dim * 0.1) * (1 + globalFade * 0.5)
