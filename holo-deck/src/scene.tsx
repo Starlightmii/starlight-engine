@@ -330,6 +330,9 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     const bridgeGeo = new THREE.BufferGeometry();
     const bridgePos = new Float32Array(BRIDGE_N * 6);
     const bridgeAlpha = new Float32Array(BRIDGE_N * 2);
+    // P13-D5: stable pair indices + per-frame live-position rebuild
+    const bridgePairA = new Int32Array(BRIDGE_N);
+    const bridgePairB = new Int32Array(BRIDGE_N);
     bridgeGeo.setAttribute("position", new THREE.BufferAttribute(bridgePos, 3));
     bridgeGeo.setAttribute("aAlpha", new THREE.BufferAttribute(bridgeAlpha, 1));
     const bridgeMat = new THREE.ShaderMaterial({
@@ -352,22 +355,38 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         // pick pseudo-paired dots across universes (stable seeds)
         const ia = Math.floor(((i * 2654435761) % 100000) / 100000 * N_PER);
         const ib = Math.floor((((i + 7) * 40503) % 99991) / 99991 * N_PER);
-        const A = universes[0].points.geometry.getAttribute("aPos0") as THREE.BufferAttribute;
-        const B = universes[1].points.geometry.getAttribute("aPos0") as THREE.BufferAttribute;
-        const ax = (A.array as Float32Array)[ia * 3] * UNIVERSE_SCALE + UNIVERSE_OFFSET.moonlight;
-        const ay = (A.array as Float32Array)[ia * 3 + 1] * UNIVERSE_SCALE;
-        const az = (A.array as Float32Array)[ia * 3 + 2] * UNIVERSE_SCALE;
-        const bx = (B.array as Float32Array)[ib * 3] * UNIVERSE_SCALE + UNIVERSE_OFFSET.zero_two;
-        const by = (B.array as Float32Array)[ib * 3 + 1] * UNIVERSE_SCALE;
-        const bz = (B.array as Float32Array)[ib * 3 + 2] * UNIVERSE_SCALE;
-        bridgePos[bi * 6] = ax; bridgePos[bi * 6 + 1] = ay; bridgePos[bi * 6 + 2] = az;
-        bridgePos[bi * 6 + 3] = bx; bridgePos[bi * 6 + 4] = by; bridgePos[bi * 6 + 5] = bz;
+        bridgePairA[bi] = ia;
+        bridgePairB[bi] = ib;
         const a = 0.25 + 0.35 * ((i * 0.618) % 1);
         bridgeAlpha[bi * 2] = a; bridgeAlpha[bi * 2 + 1] = a;
         bi++;
       }
+      updateBridge();
+    };
+    // P13-D5: bridge endpoints must track the LIVE sphere transform — the
+    // visible universes breathe (uScale swing) and sway on the binary orbit
+    // (group.position.x ±0.5). The old static build baked endpoints at film
+    // scale (aPos*3.4+offset) while legacy spheres render at 0.62 effective
+    // — the whole bridge floated in empty space, "lines not connected to the
+    // circles" (user report). 90 lines rebuilt per frame is trivial.
+    const updateBridge = () => {
+      const A = universes[0].points.geometry.getAttribute("aPos0") as THREE.BufferAttribute;
+      const B = universes[1].points.geometry.getAttribute("aPos0") as THREE.BufferAttribute;
+      const sA = universes[0].uniforms.uScale.value as number;
+      const sB = universes[1].uniforms.uScale.value as number;
+      const xA = universes[0].group.position.x;
+      const xB = universes[1].group.position.x;
+      for (let bi = 0; bi < BRIDGE_N; bi++) {
+        const ia = bridgePairA[bi], ib = bridgePairB[bi];
+        const arrA = A.array as Float32Array, arrB = B.array as Float32Array;
+        bridgePos[bi * 6] = arrA[ia * 3] * sA + xA;
+        bridgePos[bi * 6 + 1] = arrA[ia * 3 + 1] * sA;
+        bridgePos[bi * 6 + 2] = arrA[ia * 3 + 2] * sA;
+        bridgePos[bi * 6 + 3] = arrB[ib * 3] * sB + xB;
+        bridgePos[bi * 6 + 4] = arrB[ib * 3 + 1] * sB;
+        bridgePos[bi * 6 + 5] = arrB[ib * 3 + 2] * sB;
+      }
       (bridgeGeo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
-      (bridgeGeo.getAttribute("aAlpha") as THREE.BufferAttribute).needsUpdate = true;
     };
     rebuildBridge();
 
@@ -704,6 +723,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       binaryAngle += dt * 0.05;
       universes[0].group.position.x = UNIVERSE_OFFSET.moonlight + Math.sin(binaryAngle) * 0.5;
       universes[1].group.position.x = UNIVERSE_OFFSET.zero_two + Math.sin(binaryAngle + Math.PI) * 0.5;
+      updateBridge(); // P13-D5: bridge tracks the swaying, breathing spheres
 
       // wake flash / verify / reject on the ACTIVE persona's universe
       // THE DREAM - WAKE: flash + spin-up surge on her universe
