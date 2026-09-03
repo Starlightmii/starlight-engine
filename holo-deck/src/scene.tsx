@@ -877,7 +877,13 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       // P13: LEGACY eases back to the v1 vantage (y=2.6 vs film's high y=0.55*camZ)
       const camYTgt = st.legacyLook ? 2.6 : camZ * 0.55;
       camY += (camYTgt - camY) * Math.min(1, dt * 2.5);
-      camera.position.set(panX, camY + panY, camZ);
+      // P14-T8 §19: idle drift — extremely slow orbit of the vantage
+      // (full cycle ~3.5 min; ±0.9 x / ±0.35 y). Never dizzying. Speaking
+      // breath (camZ ±0.25) rides on top via the camZ line above.
+      const driftT = t * 0.03;
+      const driftX = Math.sin(driftT) * 0.9;
+      const driftY = Math.cos(driftT * 0.7) * 0.35;
+      camera.position.set(panX + driftX, camY + panY + driftY, camZ);
       camera.lookAt(panX, panY, 0);
 
       renderer.render(scene, camera);
