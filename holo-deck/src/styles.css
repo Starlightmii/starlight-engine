@@ -34,13 +34,29 @@ body { overflow: hidden; }
 .hud-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 
 .panel {
+  position: relative;
   background: var(--panel);
   border: 1px solid var(--glass-border);
-  border-radius: 6px;
+  border-radius: 0;
   padding: 8px 12px;
   backdrop-filter: blur(6px);
   min-width: 150px;
 }
+/* P14-T9 §2: corner-bracket glass shards — 1px mint L-corners (TL + BR).
+   Kill-switch: set the ::before/::after border-widths to 0 to revert to
+   clean glass in one edit. */
+.panel::before,
+.panel::after {
+  content: "";
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-style: solid;
+  border-color: rgba(196, 181, 253, 0.55);
+  pointer-events: none;
+}
+.panel::before { top: -1px; left: -1px; border-top-width: 1px; border-left-width: 1px; }
+.panel::after { bottom: -1px; right: -1px; border-bottom-width: 1px; border-right-width: 1px; }
 .panel-title {
   font-size: 10px;
   letter-spacing: 0.24em;
