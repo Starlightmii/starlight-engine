@@ -462,6 +462,8 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     // ── interactions (P7 preserved, both universes) ──────────────────────
     let drag: { x: number; y: number } | null = null;
     let zoom = 1;
+    let panX = 0; // P14-T4: shift+drag pan (eased target, reset by click-empty)
+    let panY = 0; // (separate from camY — the tick eases camY back to its target)
     let spinVel = 0.4;
     let hovering = false;
     const mouse2 = new THREE.Vector2(999, 999);
@@ -483,6 +485,13 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     const onUp = () => { drag = null; };
     const onDrag = (e: MouseEvent) => {
       if (!drag) return;
+      if (e.shiftKey) {
+        // P14-T4: shift+drag = pan (clamped; eased into camera by the tick)
+        panX = THREE.MathUtils.clamp(panX + (e.clientX - drag.x) * 0.012, -6, 6);
+        panY = THREE.MathUtils.clamp(panY - (e.clientY - drag.y) * 0.012, -4, 4);
+        drag = { x: e.clientX, y: e.clientY };
+        return;
+      }
       spinVel = THREE.MathUtils.clamp(spinVel + (e.clientX - drag.x) * 0.02, -6, 6);
       drag = { x: e.clientX, y: e.clientY };
     };
@@ -848,8 +857,8 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       // P13: LEGACY eases back to the v1 vantage (y=2.6 vs film's high y=0.55*camZ)
       const camYTgt = st.legacyLook ? 2.6 : camZ * 0.55;
       camY += (camYTgt - camY) * Math.min(1, dt * 2.5);
-      camera.position.set(0, camY, camZ);
-      camera.lookAt(0, 0, 0);
+      camera.position.set(panX, camY + panY, camZ);
+      camera.lookAt(panX, panY, 0);
 
       renderer.render(scene, camera);
     };

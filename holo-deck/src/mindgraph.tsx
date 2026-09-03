@@ -851,7 +851,10 @@ export default function MindGraph() {
   };
 
   return (
-    <div ref={mountRef} style={{ position: "absolute", inset: 0 }}>
+    <div ref={mountRef} style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
+      {/* P14-T4: wrapper is PE:none — it sits above the sphere canvas and used
+          to swallow every mouse event in PERSONA view (spin/pan/ripple dead).
+          The graph canvas opts back in (auto) only in WARP/GLOBAL below. */}
       {view === "GLOBAL" && (
         <input
           className="mono"
