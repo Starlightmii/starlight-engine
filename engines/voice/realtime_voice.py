@@ -625,16 +625,18 @@ def handle_cli(action, *args):
         else:
             print(f"  ✗ Invalid: {sub}. Use: on | off")
     elif action == "ui":
-        # Launch terminal dashboard — v1 ORIGINAL (the first beautiful UI,
-        # 09372c1: purple STARLIGHT VOICE LIVE, pipeline chips, mic/wake
-        # meters) per Starlight's request 2026-08-30; v2/tui3 as fallbacks.
+        # Launch terminal dashboard — tui4 (Textual, Mono-standard) is the
+        # default since P7 2026-09-03; v1/v2/tui3 as fallbacks.
         try:
-            from engines.voice.voice_tui import main as tui_main
+            from engines.voice.tui4.app import main as tui_main
         except Exception:
             try:
-                from engines.voice.voice_tui_v2 import main as tui_main
+                from engines.voice.voice_tui import main as tui_main
             except Exception:
-                from engines.voice.tui3 import main as tui_main
+                try:
+                    from engines.voice.voice_tui_v2 import main as tui_main
+                except Exception:
+                    from engines.voice.tui3 import main as tui_main
         tui_main()
     elif action == "ui2":
         # The v2 dashboard (LIVE ASR / PERF / MEMORY / AGENTS panels)
