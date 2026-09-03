@@ -158,6 +158,9 @@ class StarlightApp(App):
         # a display:none widget holding focus crashes the 0.89 renderer
         page = self.query_one(f"#{ids[name]}")
         page.display = True
+        # §10.1 Standard tier (150–300ms): quick fade on the incoming page
+        page.styles.opacity = 0.0
+        page.styles.animate("opacity", 1.0, duration=0.18)
         inputs = [w for w in page.query(Input)]
         (inputs[0] if inputs else page).focus()
         for key, wid in ids.items():

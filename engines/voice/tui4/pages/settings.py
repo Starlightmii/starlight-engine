@@ -57,8 +57,16 @@ def _mode() -> str:
         return "both"
 
 
-def actions() -> list[tuple[str, str, str, str, str]]:
+_CACHE: tuple[float, list] | None = None
+CACHE_TTL = 2.0  # s — palette per-keystroke reads cached registry
+
+
+def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
     """(section, label, current value, kind, action key) — values are REAL."""
+    global _CACHE
+    import time as _t
+    if not force and _CACHE and _t.time() - _CACHE[0] < CACHE_TTL:
+        return _CACHE[1]
     cfg = _get("/config") or {}
     wake = (cfg.get("wake") or {})
     thr = (wake.get("threshold") or {})
@@ -71,7 +79,7 @@ def actions() -> list[tuple[str, str, str, str, str]]:
     except Exception:
         stats = {}
     mic_lbl = (stats.get("capture") or {}).get("device_label", "analog")
-    return [
+    rows = [
         ("VOICE", "Wake words", "on" if wm <= 0.5 else "off", "toggle", "wake"),
         ("VOICE", "Wake sensitivity",
          "high" if wm <= 0.22 else ("normal" if wm <= 0.3 else "off"),
@@ -107,11 +115,14 @@ def actions() -> list[tuple[str, str, str, str, str]]:
         ("TEST", "Speak test (qiqi)", "→", "action", "speak_test"),
         ("UI", "Refresh interval", "1000ms", "cycle", "refresh"),
     ]
+    _CACHE = (_t.time(), rows)
+    return rows
 
 
 def run(key: str) -> str:
     """Execute a registry action → ack line (v1 do_palette_action parity)."""
-    items = {k: (val, kind) for _sec, _lbl, val, kind, k in actions()}
+    items = {k: (val, kind)
+             for _sec, _lbl, val, kind, k in actions(force=True)}
     item = items.get(key)
     if not item:
         return f"✗ unknown action {key}"
