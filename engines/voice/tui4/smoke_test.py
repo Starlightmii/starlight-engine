@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import sys
 
+sys.path.insert(0, ".")
+
 
 def main() -> int:
     from engines.voice.tui4.app import StarlightApp

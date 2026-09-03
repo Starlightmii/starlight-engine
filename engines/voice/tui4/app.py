@@ -25,6 +25,7 @@ from .pages.miclab import MicLabPage
 from .pages.settings import SettingsPage
 from .pages.doctor import DoctorPage
 from .palette import Palette
+from . import theme
 from .theme import STATUS_GLYPH
 
 APP_TITLE = "STARLIGHT"
@@ -36,7 +37,8 @@ class TopBar(Horizontal):
     """§1.3 Region A — identity + live state, one row, never moves."""
 
     def compose(self) -> ComposeResult:
-        yield Label(f"{APP_TITLE} VOICE", id="tb-title")
+        yield Label(f"🌙 [{theme.MOONLIGHT} bold]{APP_TITLE}"
+                    f"[/{theme.MOONLIGHT} bold] VOICE", id="tb-title")
         yield Label("", id="tb-persona")
         yield Label("", id="tb-stage")
         yield Label("", id="tb-health")
@@ -137,6 +139,8 @@ class StarlightApp(App):
         self.call_after_refresh(self.action_page, self._page)
         self.set_interval(1.0, self._tick)
 
+    PAGES = ("dash", "chat", "workers", "miclab", "settings", "doctor")
+
     def _tick(self) -> None:
         # modal screens (palette/help) replace the DOM — the topbar is not
         # queryable then; skip instead of crashing the pump (tui4 flake #2)
@@ -145,6 +149,16 @@ class StarlightApp(App):
         except Exception:
             return
         clock.update(time.strftime("%H:%M:%S"))
+        # v1 page tabs: bright = active page, dim = rest
+        active_id = getattr(self.screen, "_active_page_id", None)
+        parts = []
+        for pg in self.PAGES:
+            if pg == active_id:
+                parts.append(f"[{theme.MOONLIGHT} bold]◆ {pg}"
+                             f"[/{theme.MOONLIGHT} bold]")
+            else:
+                parts.append(f"[{theme.DIM}]◇ {pg}[/{theme.DIM}]")
+        self.query_one("#tb-persona", Label).update("  ".join(parts))
         # health glyph pair per §R3.4 (color + symbol, never color alone)
         health = self.query_one("#tb-health", Label)
         health.update(f"{STATUS_GLYPH['ok']} live")
@@ -158,6 +172,8 @@ class StarlightApp(App):
         # a display:none widget holding focus crashes the 0.89 renderer
         page = self.query_one(f"#{ids[name]}")
         page.display = True
+        # v1 look: page tabs in topbar track the active page
+        self.screen._active_page_id = name
         # §10.1 Standard tier (150–300ms): quick fade on the incoming page
         page.styles.opacity = 0.0
         page.styles.animate("opacity", 1.0, duration=0.18)

@@ -1,7 +1,7 @@
 """tui4 live check — real pages against the real machine (no mocks).
 
-Verifies: dash renders engine-offline degrade; workers reads real systemd
-units; chat page mounts. Engine :8760 is intentionally NOT started.
+Verifies: dash polls the real engine :8760 (pipeline chips, listen panel,
+event feed all populate); workers reads real systemd units; chat page mounts.
 """
 import asyncio
 import sys
@@ -11,7 +11,8 @@ sys.path.insert(0, ".")
 
 def main() -> int:
     from engines.voice.tui4.app import StarlightApp
-    from engines.voice.tui4.pages.dash import DashPage, MeterCard
+    from engines.voice.tui4.pages.dash import DashPage, EventFeed
+    from engines.voice.tui4.pages.dash import ListenPanel
     from textual.widgets import Static
 
     async def run() -> list:
@@ -25,15 +26,27 @@ def main() -> int:
                     fails.append(name)
 
             await pilot.pause()
-            app.query_one("#page-dash", DashPage)._poll()  # deterministic tick
+            dash = app.query_one("#page-dash", DashPage)
+            dash._poll()  # deterministic tick against real engine
             await pilot.pause()
 
-            # dashboard polled at least once (offline or live — either counts,
-            # cards must show a detail string, not the initial "—")
-            cards = [app.query_one(f"#{c}", MeterCard)
-                     for c in ("card-mic", "card-vad", "card-wake",
-                               "card-asr", "card-tts")]
-            check("dash polled cards", any(c.detail != "—" for c in cards))
+            # pipeline chips row populated (not the offline placeholder)
+            pipe = str(app.query_one("#pipe-row", Static).renderable)
+            check("pipeline chips rendered",
+                  "MIC" in pipe and "SPEAK" in pipe)
+            check("chips show engine live (● not ○)",
+                  "● MIC" in pipe)
+
+            # listen panel has state + meta + wake bars
+            body = app.query_one("#listen-panel", ListenPanel)._render_body
+            check("listen panel state line", "LISTENING" in body
+                  or "SPEAKING" in body or "HEARING" in body)
+            check("wake bars present", "moonlight" in body
+                  and "zero_two" in body)
+
+            # event feed actually updated (v1 regression: computed, not set)
+            feed = str(app.query_one("#event-feed", EventFeed).renderable)
+            check("event feed populated", len(feed.strip()) > 0)
 
             # workers page: refresh against real systemd
             app.action_page("workers")
@@ -43,26 +56,21 @@ def main() -> int:
             check("workers rows rendered", rendered)
             row0 = str(rows[1].renderable)
             check("voice loop row shows state",
-                  "starlight-voice-loop" in row0 and ("inactive" in row0
-                                                      or "active" in row0))
+                  "starlight-voice-loop" in row0 and
+                  ("active" in row0 or "running" in row0))
 
-            # chat page: poll interval runs without engine
+            # chat page mounts with input focusable
             app.action_page("chat")
             await pilot.pause()
-            await pilot.pause()
-            check("chat log present",
-                  app.query_one("#chat-line0", Static) is not None)
+            check("chat page focused",
+                  app.focused is not None and
+                  app.focused.id in ("chat-input", "page-chat"))
+
             return fails
 
-    from textual.widgets import Static  # noqa: F401 (query typing)
-    sys.modules.setdefault("__main__", sys.modules[__name__])
-    import asyncio
-    fails = asyncio.get_event_loop().run_until_complete(run())
-    if fails:
-        print(f"\n{len(fails)} FAILED")
-        return 1
-    print("\nALL PASS")
-    return 0
+    fails = asyncio.run(run())
+    print(f"\n{'ALL PASS' if not fails else 'FAILURES: ' + str(fails)}")
+    return 1 if fails else 0
 
 
 if __name__ == "__main__":
