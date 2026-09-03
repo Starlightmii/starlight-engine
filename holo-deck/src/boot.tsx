@@ -6,11 +6,11 @@ import { useEffect, useState } from "react";
 import { useHolo } from "./store";
 
 const LINES = [
-  "HOLO-DECK v0.1 · read-only engine client",
-  "initializing renderer … dpr cap 1.5",
-  "binding SSE /engine/events …",
-  "polling /health /resources /debug/wake /timeline …",
-  "persona field armed · moonlight #C4B5FD",
+  "STARLIGHT OS v0.4",
+  "wake cores… OK",
+  "voice cores… OK",
+  "biometric gate… ARMED",
+  "gesture bus… STANDBY",
 ];
 
 export default function Boot({ onDone }: { onDone: () => void }) {
@@ -29,7 +29,11 @@ export default function Boot({ onDone }: { onDone: () => void }) {
   }, [step, onDone]);
 
   return (
-    <div className="boot" style={{ opacity: fading ? 0 : 1, pointerEvents: fading ? "none" : undefined }}>
+    <div
+      className="boot"
+      onClick={() => { setStep(LINES.length); setFading(true); onDone(); }}
+      style={{ opacity: fading ? 0 : 1, pointerEvents: fading ? "none" : "auto", cursor: "pointer" }}
+    >
       <div className="mono" style={{ fontSize: 10, color: "var(--moonlight)", letterSpacing: "0.32em", marginBottom: 16 }}>
         HOLO-DECK
       </div>
