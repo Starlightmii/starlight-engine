@@ -462,8 +462,11 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
     // ── interactions (P7 preserved, both universes) ──────────────────────
     let drag: { x: number; y: number } | null = null;
     let zoom = 1;
+    let zoomCur = 1; // P14-T5: eased zoom target (wheel + reset flow through this)
     let panX = 0; // P14-T4: shift+drag pan (eased target, reset by click-empty)
     let panY = 0; // (separate from camY — the tick eases camY back to its target)
+    let dragMoved = false; // P14-T5: true once a drag exceeded a few px — the
+    // trailing synthetic click after a drag must NOT count as click-empty.
     let spinVel = 0.4;
     let hovering = false;
     const mouse2 = new THREE.Vector2(999, 999);
@@ -481,7 +484,7 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       hovering = raycaster.ray.intersectPlane(hoverPlane, hitPoint) !== null
         && Math.abs(hitPoint.x) < 9 && Math.abs(hitPoint.y) < 5;
     };
-    const onDown = (e: MouseEvent) => { drag = { x: e.clientX, y: e.clientY }; };
+    const onDown = (e: MouseEvent) => { drag = { x: e.clientX, y: e.clientY }; dragMoved = false; };
     const onUp = () => { drag = null; };
     const onDrag = (e: MouseEvent) => {
       if (!drag) return;
@@ -490,10 +493,13 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         panX = THREE.MathUtils.clamp(panX + (e.clientX - drag.x) * 0.012, -6, 6);
         panY = THREE.MathUtils.clamp(panY - (e.clientY - drag.y) * 0.012, -4, 4);
         drag = { x: e.clientX, y: e.clientY };
+        dragMoved = true;
         return;
       }
-      spinVel = THREE.MathUtils.clamp(spinVel + (e.clientX - drag.x) * 0.02, -6, 6);
+      const dx = e.clientX - drag.x;
+      spinVel = THREE.MathUtils.clamp(spinVel + dx * 0.02, -6, 6);
       drag = { x: e.clientX, y: e.clientY };
+      if (Math.abs(dx) > 3) dragMoved = true;
     };
     const onWheel = (e: WheelEvent) => {
       zoom = THREE.MathUtils.clamp(zoom + e.deltaY * 0.0009, 0.55, 2.4);
@@ -510,6 +516,17 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         lastClick = 0; return;
       }
       lastClick = now;
+      // P14-T5: click on empty space (outside the hover gate) = eased return
+      // to core — reset the pan/zoom targets; the tick's eases do the motion.
+      // A click that ends a drag (trailing synthetic click) is not a command.
+      if (!hovering && !dragMoved) {
+        panX = 0;
+        panY = 0;
+        zoom = 1;
+        camY = 2.6; // camYTgt lerps from here next frames
+        return;
+      }
+      dragMoved = false;
       // click ripple in whichever universe is nearest (x sign)
       const uni = universes.find((u) => u.key === (hitPoint.x >= 0 ? "zero_two" : "moonlight"));
       if (uni) {
@@ -852,7 +869,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       coreGlows[1].visible = !st.legacyLook;
 
       // camera: zoom + breathing + global pull-back (never dizzy)
-      const camZ = 17 * zoom * (1 + su.dim * 0.1) * (1 + globalFade * 0.5)
+      // P14-T5: zoom is eased (zoomCur lerps to the wheel target) so the
+      // click-empty reset glides home instead of snapping.
+      zoomCur += (zoom - zoomCur) * Math.min(1, dt * 3.5);
+      const camZ = 17 * zoomCur * (1 + su.dim * 0.1) * (1 + globalFade * 0.5)
         + (st.speaking ? Math.sin(t * 0.9) * 0.25 : 0);
       // P13: LEGACY eases back to the v1 vantage (y=2.6 vs film's high y=0.55*camZ)
       const camYTgt = st.legacyLook ? 2.6 : camZ * 0.55;
