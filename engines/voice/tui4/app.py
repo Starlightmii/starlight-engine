@@ -100,9 +100,10 @@ class StarlightApp(App):
         Binding("ctrl+q", "quit", "Quit"),
     ]
 
-    def __init__(self, no_login: bool = False) -> None:
+    def __init__(self, no_login: bool = False, page: str = "dash") -> None:
         super().__init__()
         self._no_login = no_login
+        self._page = page
         self._t0 = time.time()
 
     def compose(self) -> ComposeResult:
@@ -121,6 +122,9 @@ class StarlightApp(App):
             self.query_one(f"#{pid}").display = False
         if not self._no_login:
             self.push_screen(LoginGate())
+        # defer: pages aren't mounted yet inside on_mount — show/hide now
+        # silently no-ops layout (dash rendered nothing, #1 pty-test find)
+        self.call_after_refresh(self.action_page, self._page)
         self.set_interval(1.0, self._tick)
 
     def _tick(self) -> None:
@@ -151,8 +155,10 @@ class StarlightApp(App):
 def main() -> None:
     ap = argparse.ArgumentParser(prog="starlight tui4")
     ap.add_argument("--no-login", action="store_true")
+    ap.add_argument("--page", default="dash",
+                    choices=("dash", "chat", "workers", "miclab"))
     args, _ = ap.parse_known_args()
-    StarlightApp(no_login=args.no_login).run()
+    StarlightApp(no_login=args.no_login, page=args.page).run()
 
 
 if __name__ == "__main__":

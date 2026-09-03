@@ -38,6 +38,11 @@ class MicLabPage(Widget):
         ("w", "lab_key('w')", "Wake"),
         ("s", "lab_key('s')", "Score"),
         ("p", "lab_key('p')", "Profile"),
+        # path-input characters (digits/punct otherwise bubble to app
+        # bindings = page-switch mid-typing). Page bindings shadow app ones.
+        *[(d, "lab_key('" + d + "')", "") for d in "0123456789"],
+        *[(c, "lab_key('" + c + "')", "")
+          for c in ("dot", "underscore", "minus", "slash")],
     ]
 
     def compose(self) -> ComposeResult:
@@ -85,7 +90,10 @@ class MicLabPage(Widget):
             self.lab.key(ord("x"))         # inside a section: abort/back
         self._render()
 
+    _KEYCHAR = {"dot": ".", "underscore": "_", "minus": "-", "slash": "/"}
+
     def action_lab_key(self, ch: str) -> None:
+        ch = self._KEYCHAR.get(ch, ch)
         if self.lab.input_buf is not None:
             for c in ch:
                 self.lab.key(ord(c))       # path input: exact chars
@@ -98,6 +106,22 @@ class MicLabPage(Widget):
         if not hasattr(self, "lab"):
             return
         lab = self.lab
+        if lab.mode == "menu" and not lab.lines:
+            # engine gives empty lines at root; inject v1's intro copy
+            lab.lines = [
+                "teach her to wake when YOU say the word.",
+                "pick a section — ESC always goes back:",
+                "",
+                "r  RECORD — she counts down, you speak, she grades",
+                "   every take ✓/✗ and re-asks the bad ones",
+                "i  TRAIN — give her recordings (import files or",
+                "   record new), then she practices (trains) on them",
+                "d  DIAGNOSE — she's ignoring you? find out why:",
+                "   checks mic, speech-gate and both word models",
+                "t  AUTOTUNE — fixes mic loudness automatically",
+                "",
+                "new here? t once, then r a few takes, then i → g.",
+            ]
         title = {"record": "RECORD WIZARD", "tuning": "AUTOTUNE",
                  "diagnose": "DIAGNOSE", "done": "DONE"}.get(
                      lab.mode, "MIC LAB · " + lab.word)
