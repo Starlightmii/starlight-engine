@@ -14,10 +14,16 @@ page.on("console", (m) => {
 });
 
 await page.goto("http://127.0.0.1:5177/?mock=1", { waitUntil: "load", timeout: 30000 }).catch(() => {});
-// boot lines render at 170ms cadence — the SSE line is #3 → ~510ms + settle
-await page.waitForTimeout(1100);
-const bootSeen = await page.evaluate(() =>
-  [...document.querySelectorAll(".boot .mono div")].some((d) => d.textContent?.includes("SSE")));
+// boot lines render at 170ms cadence — P14-T6 reordered the set and renamed
+// the engine-truth tail ("ENGINE LINK ESTABLISHED", not "SSE"). Poll for the
+// engine line or any P14 OS line instead of a fixed 1100ms substring guess.
+let bootSeen = false;
+for (let i = 0; i < 12 && !bootSeen; i++) {
+  bootSeen = await page.evaluate(() =>
+    [...document.querySelectorAll(".boot .mono div")].some((d) =>
+      /ENGINE LINK ESTABLISHED|POLLING MODE|ENGINE OFFLINE|STARLIGHT OS/.test(d.textContent ?? "")));
+  if (!bootSeen) await page.waitForTimeout(250);
+}
 await page.waitForTimeout(6500); // boot (1.5s) + settle
 
 const deck = await page.evaluate(() => {

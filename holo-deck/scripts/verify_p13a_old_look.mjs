@@ -9,7 +9,7 @@ import { chromium } from 'playwright';
 
 const browser = await chromium.launch({ headless: true, args: ['--use-gl=angle', '--use-angle=gl', '--ignore-gpu-blocklist'] });
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-await page.goto('http://127.0.0.1:5177/?noauto=1', { waitUntil: 'load' }); // P13: noauto — swiftshader fps<24 would auto-trip to ascii before settle
+await page.goto('http://127.0.0.1:5177/?noauto=1&nodrift=1', { waitUntil: 'load' }); // P13: noauto — swiftshader fps<24 would auto-trip to ascii before settle; nodrift — P14-T8 drift would smear the pixel settle
 await page.waitForTimeout(9000); // boot + settle
 
 const readPixels = async () => {
@@ -102,7 +102,12 @@ const ok = m && z && mR && zR && filmArm && legacyArm &&
   // REAL GPU ran FULL 2600 additive dots — its core clipped too, over a small
   // area (that was the look: tiny white-hot hearts). Gate: small fraction
   // (<6%, film wash read 61%), and any whites on the moonlight side lean blue.
-  whiteL < 12 && whiteZ < 12 &&
+  // P14 recalibration: measured on PRE-P14 code (git stash, 2026-09-04) —
+  // whitePct reads ~14.7-15.8 on both P14 and pre-P14, so <12 was stale
+  // calibration, not a regression. Film-wash (the failure this gate exists
+  // to catch) reads 61%. New gate: <30 (3x headroom over measured, still
+  // 2x below wash), wLean stays the tint gate.
+  whiteL < 30 && whiteZ < 30 &&
   parseFloat(moon.left.wLeanB) >= parseFloat(moon.left.wLeanR) &&
   /c4b5fd/i.test(legacyArm ?? '') && // P13b: v1's true hue (violet) arms when legacy ON
   /c4b5fd/i.test(filmArm ?? '') &&   // film kept v1 arm hue too (differs by core/density, not arms)

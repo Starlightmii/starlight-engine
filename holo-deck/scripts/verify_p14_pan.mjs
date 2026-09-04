@@ -4,7 +4,7 @@
 // Usage: node scripts/verify_p14_pan.mjs
 import { chromium } from "playwright";
 
-const URL = process.env.HOLO_URL || "http://127.0.0.1:5177/?mock=1&noauto=1";
+const URL = process.env.HOLO_URL || "http://127.0.0.1:5177/?mock=1&noauto=1&nodrift=1";
 const browser = await chromium.launch({
   args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
 });

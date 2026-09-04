@@ -1013,7 +1013,10 @@ export function startMock() {
   };
 
   // vitals + wake + services
+  // P14: mock-pause now freezes ALL mock writers (setVitals/setWake/setServices
+  // ran outside the push gate and overwrote scripted drives mid-verify).
   window.setInterval(() => {
+    if (!live()) return;
     useHolo.getState().setVitals({
       gpuUtil: pinGpu === null ? 35 + Math.random() * 30 : Number(pinGpu),
       gpuTemp: 52 + Math.random() * 8,
@@ -1022,6 +1025,7 @@ export function startMock() {
     });
   }, 1000);
   window.setInterval(() => {
+    if (!live()) return; // P14: freeze under mock-pause (see vitals note)
     const base = Math.random();
     useHolo.getState().setWake({
       rms: Math.random() * 0.2,
@@ -1034,6 +1038,7 @@ export function startMock() {
     });
   }, 200);
   window.setInterval(() => {
+    if (!live()) return; // P14: freeze under mock-pause (see vitals note)
     useHolo
       .getState()
       .setServices({

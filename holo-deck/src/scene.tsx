@@ -19,6 +19,10 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { useHolo, STATE_UNIFORMS, mouthLive } from "./store";
 
+// P14-T8: ?nodrift=1 pins the camera — pixel/anchor verifiers need a
+// deterministic vantage (production always drifts; this is test-only).
+const NO_DRIFT = new URLSearchParams(window.location.search).has("nodrift");
+
 // P12: WebGL capability probe — Firefox on some systems blocklists WebGL2
 // (AllowWebgl2:false) or WebGL entirely; THREE.WebGLRenderer then THROWS,
 // which unmounts the whole app. Probe once, lazily; result cached.
@@ -880,9 +884,10 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       // P14-T8 §19: idle drift — extremely slow orbit of the vantage
       // (full cycle ~3.5 min; ±0.9 x / ±0.35 y). Never dizzying. Speaking
       // breath (camZ ±0.25) rides on top via the camZ line above.
+      // ?nodrift=1 pins the camera for pixel/anchor verifiers (test-only).
       const driftT = t * 0.03;
-      const driftX = Math.sin(driftT) * 0.9;
-      const driftY = Math.cos(driftT * 0.7) * 0.35;
+      const driftX = NO_DRIFT ? 0 : Math.sin(driftT) * 0.9;
+      const driftY = NO_DRIFT ? 0 : Math.cos(driftT * 0.7) * 0.35;
       camera.position.set(panX + driftX, camY + panY + driftY, camZ);
       camera.lookAt(panX, panY, 0);
 
