@@ -24,6 +24,9 @@ const fail = (m) => { console.error("FAIL: " + m); ok = false; };
 // fresh load — boot starts automatically; lines must match the doc set
 await page.goto(URL, { waitUntil: "domcontentloaded", timeout: 30000 });
 const bootText = () => page.evaluate(() => document.querySelector(".boot")?.textContent ?? "");
+// wait for the boot component to mount BEFORE the fixed cadence wait —
+// cold vite transform can delay the mount past our window (wall lesson).
+await page.waitForFunction(() => !!document.querySelector(".boot"), null, { timeout: 15000 });
 await page.waitForTimeout(1800); // 5 lines × 170ms + render headroom
 const t1 = await bootText();
 console.log("boot text:", JSON.stringify(t1.slice(0, 160)));
