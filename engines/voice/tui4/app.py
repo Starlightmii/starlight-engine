@@ -94,7 +94,7 @@ class LoginGate(Screen):
 
 
 class StarlightApp(App):
-    TITLE = f"{APP_TITLE} · tui4"
+    TITLE = APP_TITLE
     CSS_PATH = "theme.tcss"
     # §2.2: both F-key and common key for every page action.
     BINDINGS = [

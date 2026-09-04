@@ -17,7 +17,11 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..", ".."); // repo root (packages/cli/bin/../../..)
-const PY = process.env.STARLIGHT_PYTHON || "python3";
+// tui4/cockpit/staros need textual — the moonlight venv has it; plain
+// python3 doesn't (v1 curses days are over). STARLIGHT_PYTHON overrides.
+const VENV_PY = "/opt/starlight-venvs/moonlight-v2/bin/python";
+const PY = process.env.STARLIGHT_PYTHON
+  || (existsSync(VENV_PY) ? VENV_PY : "python3");
 
 const CYAN = "\x1b[36m", DIM = "\x1b[2m", RST = "\x1b[0m", MAG = "\x1b[35m";
 
@@ -106,12 +110,12 @@ async function up() {
 const [, , cmd, ...rest] = process.argv;
 
 switch (cmd) {
-  case undefined:
   case "help":
   case "--help":
   case "-h":
     banner();
     console.log(`
+  ${CYAN}starlight${RST}            the voice dashboard (tui4) — this IS the app
   ${CYAN}starlight up${RST}          engine + HUD together (one process group)
   ${CYAN}starlight hud${RST}         HUD only — vite dev server on :5199
   ${CYAN}starlight ui${RST}          voice dashboard — tui4 (Mono standard; ui tui3 = legacy)
@@ -125,6 +129,13 @@ switch (cmd) {
                         (start/stop/restart/logs/fix/watch/mic/chat/tts-say/
                          llm-chat/test/diagnose/…)
 `);
+    break;
+  case undefined:
+    // bare `starlight` — straight into the dashboard (tui4)
+    process.exit(await new Promise((res) => {
+      const p = py(["cli/switchboard.py", "ui", ...rest]);
+      p.on("exit", (c) => res(c ?? 1));
+    }));
     break;
   case "up":
     await up();
