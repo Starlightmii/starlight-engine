@@ -49,10 +49,17 @@ class ChatPage(Widget):
                         id="chat-input")
 
     def on_mount(self) -> None:
-        self._seen = 0
+        from .. import cadence
+        self._last_id = 0
         self._persona = "moonlight"
         self._muted = False
-        self.set_interval(0.7, self._poll)
+        self._timer = self.set_interval(cadence.MS / 1000, self._poll)
+
+    def reschedule(self, period_s: float) -> None:
+        """P8.3: rebuild the poll timer at the new UI cadence."""
+        if getattr(self, "_timer", None) is not None:
+            self._timer.stop()
+        self._timer = self.set_interval(period_s, self._poll)
 
     def _poll(self) -> None:
         log = self.query_one("#chat-log", VerticalScroll)
@@ -61,11 +68,18 @@ class ChatPage(Widget):
         except EngineOffline:
             return
         events = payload.get("events", [])
-        new = events[self._seen:] if self._seen <= len(events) else events
-        self._seen = len(events)
-        for ev in new[-8:]:
+        # P8.7: id-based dedupe (dash EventFeed parity) — count slicing
+        # double-renders or skips lines across engine restart / ring wrap.
+        fresh = []
+        for ev in events:
+            eid = ev.get("id", 0)
+            if eid and eid <= self._last_id:
+                continue
+            self._last_id = max(self._last_id, eid)
+            fresh.append(ev)
+        for ev in fresh[-8:]:
             log.mount(Static(_fmt(ev), classes="chat-ev"))
-        if new:
+        if fresh:
             log.scroll_end(animate=False)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:

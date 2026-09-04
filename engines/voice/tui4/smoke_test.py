@@ -112,12 +112,13 @@ def main() -> int:
             check("settings rows render registry",
                   "SETTINGS" in body and "Wake sensitivity" in body)
             await pilot.press("f6")
-            # doctor runs ~9 probes in a worker thread — poll-wait instead
-            # of a fixed sleep (fixed 3.2s flaked when /stats got heavier)
+            # doctor runs ~9 probes in a worker thread — poll-wait for the
+            # TERMINAL marker ("r re-run" only appears in the final update);
+            # waiting on " …" gone raced partial sweeps (P8 fix, flaked 2/5)
             for _ in range(50):
                 await _aio.sleep(0.2)
                 dbody = str(app.query_one("#page-doctor").renderable or "")
-                if "voice engine :8760" in dbody and " …" not in dbody:
+                if "r re-run" in dbody:
                     break
             check("F6 → doctor page", app.query_one("#page-doctor").display)
             dbody = str(app.query_one("#page-doctor").renderable or "")

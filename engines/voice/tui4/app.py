@@ -17,6 +17,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.screen import Screen
 from textual.widgets import Footer, Header, Input, Label, Static
+from textual import work
 
 from .pages.dash import DashPage
 from .pages.chat import ChatPage
@@ -26,6 +27,7 @@ from .pages.settings import SettingsPage
 from .pages.doctor import DoctorPage
 from .palette import Palette
 from . import theme
+from .engine import ENGINE, safe
 from .theme import STATUS_GLYPH, STARLIGHT_THEME
 
 APP_TITLE = "STARLIGHT"
@@ -114,6 +116,7 @@ class StarlightApp(App):
         self._no_login = no_login
         self._page = page
         self._t0 = time.time()
+        self._last_health: bool | None = None  # None = unknown/probing
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -141,6 +144,14 @@ class StarlightApp(App):
         # silently no-ops layout (dash rendered nothing, #1 pty-test find)
         self.call_after_refresh(self.action_page, self._page)
         self.set_interval(1.0, self._tick)
+        self.set_interval(5.0, self._health_poll)  # cheap; renders in _tick
+
+    @work(thread=True, exclusive=True)
+    def _health_poll(self) -> None:
+        # P8.1: topbar glyph reflects REAL engine state (§R3.4) — the old
+        # hardcoded "◉ live" lied offline. Thread worker: the 2s-timeout
+        # HTTP probe must never block the UI loop. Renders via _tick.
+        self._last_health = safe(ENGINE.health, None) is not None
 
     PAGES = ("dash", "chat", "workers", "miclab", "settings", "doctor")
 
@@ -163,8 +174,14 @@ class StarlightApp(App):
                 parts.append(f"[{theme.DIM}]◇ {pg}[/{theme.DIM}]")
         self.query_one("#tb-persona", Label).update("  ".join(parts))
         # health glyph pair per §R3.4 (color + symbol, never color alone)
+        # P8.1: real state — ◉ live / ▲ … / ✗ offline (was hardcoded "live")
         health = self.query_one("#tb-health", Label)
-        health.update(f"{STATUS_GLYPH['ok']} live")
+        if self._last_health is True:
+            health.update(f"{STATUS_GLYPH['ok']} live")
+        elif self._last_health is None:
+            health.update(f"{STATUS_GLYPH['warn']} …")
+        else:
+            health.update(f"{STATUS_GLYPH['err']} offline")
 
     # ── actions ─────────────────────────────────────────────────────
     def action_page(self, name: str) -> None:

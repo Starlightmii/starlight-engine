@@ -22,8 +22,9 @@ from . import fuzzy
 from .theme import STATUS_GLYPH
 from .pages.settings import actions
 
-NAV = [("dash", "Go dash"), ("chat", "Go chat"), ("miclab", "Go mic lab"),
-       ("settings", "Go settings"), ("doctor", "Go doctor")]
+NAV = [("dash", "Go dash"), ("chat", "Go chat"), ("workers", "Go workers"),
+       ("miclab", "Go mic lab"), ("settings", "Go settings"),
+       ("doctor", "Go doctor")]
 
 
 class Palette(ModalScreen[None]):
@@ -86,7 +87,7 @@ class Palette(ModalScreen[None]):
 
             def doit() -> None:
                 from .pages import settings as S
-                ack = S.run(key)  # blocking POST/systemctl — worker thread
+                ack = S.run(key, app=app)  # blocking POST/systemctl — worker
                 app.call_from_thread(
                     app.query_one("#tb-stage").update, ack[:60])
 

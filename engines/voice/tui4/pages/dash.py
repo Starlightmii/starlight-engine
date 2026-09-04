@@ -20,7 +20,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
 from textual.widgets import Input, RichLog, Sparkline, Static
 
-from ..engine import ENGINE, EngineOffline, safe
+from ..engine import ENGINE, KNOWN_PORTS, EngineOffline, safe
 from .. import theme
 
 ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
@@ -172,7 +172,14 @@ class DashPage(Widget):
                             id="speak-input")
 
     def on_mount(self) -> None:
-        self.set_interval(0.5, self._poll)
+        from .. import cadence
+        self._timer = self.set_interval(cadence.MS / 1000, self._poll)
+
+    def reschedule(self, period_s: float) -> None:
+        """P8.3: rebuild the poll timer at the new UI cadence."""
+        if getattr(self, "_timer", None) is not None:
+            self._timer.stop()
+        self._timer = self.set_interval(period_s, self._poll)
 
     def _update_sysrow(self, stats: dict, running: bool) -> None:
         """All-parameters strip: ports, GPU, LLM mode, TTS, uptime (P4)."""
@@ -181,7 +188,7 @@ class DashPage(Widget):
         dots = "  ".join(
             f"{theme.STATUS_GLYPH['ok'] if ports.get(p) else theme.STATUS_GLYPH['idle']}"
             f" [{theme.MUTED}]:{p}[/{theme.MUTED}]"
-            for p in (8771, 8765, 9880, 9881, 8081, 20128))
+            for p in KNOWN_PORTS)
         gpu = stats.get("gpu") or {}
         gu = gpu.get("util_pct")
         vu, vt = gpu.get("vram_used_gb"), gpu.get("vram_total_gb")

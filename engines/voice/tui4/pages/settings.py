@@ -17,6 +17,11 @@ from textual.widgets import Static
 
 from ..engine import ENGINE
 from ..theme import STATUS_GLYPH
+from .. import cadence
+
+
+def _cadence_ms() -> int:
+    return cadence.MS
 
 REFRESH_MS = [250, 500, 1000, 2000]
 PRESETS = {"high": ("normal", 0.30, 0.15),
@@ -113,14 +118,17 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("TEST", "Fire wake · moonlight", "→", "action", "test_moon"),
         ("TEST", "Fire wake · zero_two", "→", "action", "test_zt"),
         ("TEST", "Speak test (qiqi)", "→", "action", "speak_test"),
-        ("UI", "Refresh interval", "1000ms", "cycle", "refresh"),
+        ("UI", "Refresh interval", f"{_cadence_ms()}ms", "cycle", "refresh"),
     ]
     _CACHE = (_t.time(), rows)
     return rows
 
 
-def run(key: str) -> str:
-    """Execute a registry action → ack line (v1 do_palette_action parity)."""
+def run(key: str, app=None) -> str:
+    """Execute a registry action → ack line (v1 do_palette_action parity).
+
+    `app` optional: only the refresh action needs it (cadence reschedule).
+    """
     items = {k: (val, kind)
              for _sec, _lbl, val, kind, k in actions(force=True)}
     item = items.get(key)
@@ -214,7 +222,11 @@ def run(key: str) -> str:
                              "speak": True, "wait": False})
         return "qiqi speaking — listen" if ok else "✗ engine offline"
     if key == "refresh":
-        return "refresh cycle ✓"
+        from .. import cadence
+        cadence.MS = cadence.next_ms(cadence.MS)
+        if app is not None:
+            cadence.after_run(key, app)
+        return f"ui refresh → {cadence.MS}ms ✓"
     return f"✗ unhandled {key}"
 
 
@@ -264,7 +276,7 @@ class SettingsPage(Static):
     @work(thread=True, exclusive=True)
     def _do_action(self, key: str) -> None:
         from . import settings
-        ack = settings.run(key)  # blocking POST/systemctl — worker thread
+        ack = settings.run(key, app=self.app)  # blocking POST/systemctl — worker thread
         self.app.call_from_thread(
             self.app.query_one("#tb-stage").update, ack[:60])
         self.refresh_rows()

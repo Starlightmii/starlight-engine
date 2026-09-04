@@ -729,8 +729,15 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
         // P13: legacy keeps cores TINTED, not clipped-neutral — film density
         // (12k additive dots) saturates past 255,255,255 at galaxy centers
         // when opacity runs hot. Legacy dials it down; film owns the blowout.
-        const legacyDim = 1; // P13: legacy uses v1's full opacity (0.9*cnf 0.5) — dimming was double-counted
-        u.uniforms.uOpacity.value = 0.9 * legacyDim * (u.key === st.persona ? 1 : 0.72);
+        // P14-T5b: v1's twin-sphere opacity hierarchy was INVERTED — cnfBoost
+        // halved only the ACTIVE sphere (0.45 rest) while the passive idled
+        // at 0.648, so the persona you spoke to was the dimmest thing in the
+        // room and the wake flash doubled it (+100% pump). Measured face-
+        // saturation of the fat v1 dots sits between 0.648 (limb arcs only,
+        // 0.13% frame whites) and 0.9 (solid white balls, 1.3%): active now
+        // rests just under it (texture survives), passive drops below, and
+        // the flash surges to the old 0.9 peak (+38%, no pump-flicker).
+        u.uniforms.uOpacity.value = u.key === st.persona ? 0.62 : 0.48;
         // P13: LEGACY restores the v1 twin-sphere geometry — small dense
         // spheres (scale 0.62), not the film's sprawling galaxies.
         const legacyScale = st.legacyLook ? 0.62 / UNIVERSE_SCALE : 1;
@@ -777,8 +784,12 @@ export function HoloScene({ side = "full" }: { side?: "full" | "left" | "right" 
       if (rejectT > 0) rejectT -= dt;
       {
         const u = universes.find((x) => x.key === st.persona)!;
-        const cnfBoost = 0.5 + (flashT > 0 ? 0.5 : 0);
-        u.uniforms.uOpacity.value *= cnfBoost;
+        // P14-T5b (lighting fix): wake flash ADDS on top of rest — it must
+        // never gate resting brightness. Rest 0.62 × boost 1.45 = 0.899 ≈
+        // v1's 0.9 peak: the flash hits the old max without the v1
+        // half-rest/half-flash pump. 1.3 cap guards downstream multiplies.
+        const cnfBoost = flashT > 0 ? 1 + 0.45 * (flashT / 0.45) : 1;
+        u.uniforms.uOpacity.value = Math.min(1.3, u.uniforms.uOpacity.value * cnfBoost);
         if (verifyT > 0) {
           u.uniforms.uPersona.value.lerp(new THREE.Color("#34D399"), Math.min(0.85, verifyT / 0.8));
         } else if (rejectT > 0) {

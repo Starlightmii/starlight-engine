@@ -14,6 +14,7 @@ from textual.widgets import Static
 
 from ..engine import ENGINE, EngineOffline
 from ..theme import STATUS_GLYPH
+from textual import work
 
 # name · systemd unit (user) · what it is · user-startable
 SERVICES = [
@@ -64,14 +65,23 @@ class WorkersPage(Widget):
             row.update(f"{glyph} [b]{name}[/b]  [dim]{unit} · {_desc} "
                        f"[{out}][/dim]")
 
+    @work(thread=True, exclusive=True)
     def action_toggle_voice(self) -> None:
+        # P8.6: was a sync systemctl (timeout=15) on the UI thread — start
+        # froze the whole app. Worker thread + ack in topbar (§settings).
         import subprocess
         unit = next(u for n, u, _d, t in SERVICES if t)
         cur = subprocess.run(["systemctl", "--user", "is-active", unit],
                              capture_output=True, text=True).stdout.strip()
         verb = "stop" if cur == "active" else "start"
-        subprocess.run(["systemctl", "--user", verb, unit], timeout=15)
-        self.action_refresh()
+        subprocess.run(["systemctl", "--user", verb, unit],
+                       capture_output=True, timeout=15)
+        app = self.app
+        app.call_from_thread(self.action_refresh)
+        app.call_from_thread(
+            app.query_one("#tb-stage").update, f"voice loop {verb} ✓")
+        # settle pass: row may still read activating right after the job
+        app.call_from_thread(self.set_timer, 1.5, self.action_refresh)
 
     def _engine_probe(self) -> str:
         try:
