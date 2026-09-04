@@ -144,7 +144,14 @@ export function VoicePanel() {
   const vad = useHolo((s) => s.vadState);
   const spectrum = useHolo((s) => s.spectrum);
   const persona = useHolo((s) => s.persona);
+  // P14-UX: in GLOBAL the mind graph is the content and SideTelemetry owns
+  // the left column (COGNITIVE / HARDWARE readouts) — the sphere-view voice
+  // stack (Voice/Wake/Spectrum/Emotion) rendered ON TOP of it (text-on-text
+  // collision at x≈16-230, measured). Yield the column instead of stacking.
+  const graphView = useHolo((s) => s.graphView);
   const spike = wake.spike > 0 && Date.now() - wake.spike < 400;
+
+  if (graphView !== "PERSONA") return null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10, width: 210, pointerEvents: "auto" }}>

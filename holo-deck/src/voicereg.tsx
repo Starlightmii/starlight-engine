@@ -16,7 +16,10 @@ export function VoiceRegistryPanel() {
 
   return (
     <div style={{
-      position: "fixed", right: 16, top: 92, width: 262, maxHeight: "72vh",
+      // P14-UX: bottom-left, clear of the right-column perf stack (R over
+      // Performance/Latency panels overlapped 210x76 — measured). 262px wide
+      // fits beside the transcript panel (starts x=210) without covering it.
+      position: "fixed", left: 16, bottom: 120, width: 262, maxHeight: "60vh",
       display: "flex", flexDirection: "column", pointerEvents: "auto", zIndex: 30,
     }} className="panel">
       <div className="panel-title" style={{ display: "flex", justifyContent: "space-between" }}>
