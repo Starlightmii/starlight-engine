@@ -2135,11 +2135,16 @@ def show_usage():
     voice mode both     Local primary + Cloud OmniRouter fallback{_mark("both")}
     voice mode omni     Cloud OmniRouter only (smart, zero VRAM){_mark("omni")}
     voice gpu on        Load all GPU models (ASR+TTS+LLM)
-    voice gpu off       Unload all GPU models (free ~5GB VRAM)
-    voice ui            Launch beautiful live terminal dashboard
-    voice test-wake     Fire synthetic wake events (test both personas)
+    voice gpu off        Unload all GPU models (free ~5GB VRAM)
+    voice                Interactive voice menu (no-arg → submenu)
+    voice ui             Live terminal dashboard — tui4 (Mono standard)
+    voice test-wake      Fire synthetic wake events (test both personas)
     cockpit [persona]   MOONLIGHT OS — living moon UI (v2); 'cockpit classic' for v1
                         (v1: ASCII/WAVE/HOLO/CONSTRUCT modes, Ctrl+P palette)
+    os [persona]        STARLIGHT OS — unified control deck (service board,
+                        toggles, GPU gauges, command line)
+    core [persona]      Visual Core — realtime braille scenes
+    mic                 Mic submenu: list/switch inputs, live levels
 
   ── INTERACTIVE ─────────────────────────────────────────────────
     chat                💬 Text box: interactive chat REPL (type to talk)
@@ -2307,17 +2312,29 @@ def main():
         import os
         # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from engines.voice.realtime_voice import handle_cli as voice_cli
-        action = sys.argv[2] if len(sys.argv) > 2 else "status"
-        args = sys.argv[3:]
-        voice_cli(action, *args)
+        from engines.voice.realtime_voice import (handle_cli as voice_cli,
+                                                  voice_menu)
+        # no subcommand → interactive voice menu (user prefers menu-style)
+        action = sys.argv[2] if len(sys.argv) > 2 else "menu"
+        if action == "menu":
+            voice_menu()
+        else:
+            voice_cli(action, *sys.argv[3:])
     elif cmd == "ui":
-        # Starlight Voice TUI v2 (spec docs/TUI_SPEC.md)
+        # Starlight Voice TUI — tui4 is the default since P7 2026-09-03.
+        # `starlight ui [page]` / `starlight ui tui3` for the legacy board.
         import os
         # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from engines.voice.realtime_voice import handle_cli as voice_cli
-        voice_cli("ui")
+        arg = sys.argv[2] if len(sys.argv) > 2 else ""
+        if arg == "tui3":
+            from engines.voice.tui3 import main as tui_main
+            tui_main()
+        else:
+            from engines.voice.tui4.app import main as tui_main
+            import sys as _sys
+            _sys.argv = [_sys.argv[0]] + (["--page", arg] if arg else [])
+            tui_main()
     elif cmd == "core":
         # Starlight Visual Core — realtime visual engine (braille scenes)
         # starlight core [moonlight|zero_two]

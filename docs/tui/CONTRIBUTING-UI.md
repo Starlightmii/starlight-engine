@@ -1,10 +1,12 @@
 # Contributing to the Starlight Voice TUI (`tui4`)
 
-The default terminal UI for `starlight voice ui` is **tui4** — a Textual
-rewrite of the v1 dashboard, built to the Monospace TUI Design Standard
+The default terminal UI is **tui4** — a Textual rewrite of the v1 dashboard,
+built to the Monospace TUI Design Standard
 (`docs/tui/monospace-tui-design-standard.md`). v1 (`voice_tui.py`) remains
 as a fallback; the flip lives in `engines/voice/realtime_voice.py` (`ui`
-branch).
+branch). Launch surfaces: `starlight ui [dash|chat|workers|miclab|settings|
+doctor]` (top-level), `starlight voice ui`, and `starlight voice` (no args
+→ interactive voice menu).
 
 ## Architecture map
 

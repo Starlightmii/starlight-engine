@@ -578,6 +578,58 @@ def voice_status():
     return "\n".join(lines)
 
 
+def voice_help():
+    """Print voice-action help (shared by `voice help` + unknown action)."""
+    print(f"  Usage: starlight voice <start|stop|status|mode|gpu|tts|asr|wake|ui|test-wake>")
+    print(f"  Actions:")
+    print(f"    start    Start background voice loop (always listening)")
+    print(f"    stop     Stop voice loop")
+    print(f"    status   Show full pipeline status")
+    print(f"    mode     Set/get LLM mode (both|local|omni)")
+    print(f"    gpu      Load/unload GPU models (on|off)")
+    print(f"    tts      Enable/disable TTS (on|off)")
+    print(f"    asr      Enable/disable ASR (on|off)")
+    print(f"    wake     Enable/disable wake detection (on|off)")
+    print(f"    ui       Launch live terminal dashboard (tui4, Mono standard)")
+    print(f"    menu     Interactive voice menu (also: bare `starlight voice`)")
+
+
+def voice_menu():
+    """Interactive voice submenu — bare `starlight voice` (menu-style cmds)."""
+    actions = {
+        "1": ("Start loop", "start"), "2": ("Stop loop", "stop"),
+        "3": ("Status", "status"), "4": ("LLM mode", "mode"),
+        "5": ("TTS on/off", "tts"), "6": ("ASR on/off", "asr"),
+        "7": ("Wake on/off", "wake"), "8": ("Dashboard (tui4)", "ui"),
+    }
+    while True:
+        try:
+            on = subprocess.run(
+                ["systemctl", "--user", "is-active", "starlight-voice-loop"],
+                capture_output=True, text=True).stdout.strip() == "active"
+        except Exception:
+            on = False
+        state = "running" if on else "stopped"
+        print(f"\n  🌙 VOICE — loop: {state}")
+        print("    1) Start loop            5) TTS on/off")
+        print("    2) Stop loop             6) ASR on/off")
+        print("    3) Status                7) Wake on/off")
+        print("    4) LLM mode              8) Dashboard (tui4)")
+        print("    q) Back")
+        try:
+            ch = input("  > ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if ch == "8":
+            handle_cli("ui")  # blocking TUI; menu resumes after it exits
+        elif ch in actions:
+            handle_cli(actions[ch][1])
+        elif ch in ("q", "quit", "exit", ""):
+            break
+        else:
+            print("  ? 1-8 or q")
+
+
 def handle_cli(action, *args):
     """Handle CLI: starlight voice <action> [args]."""
     if action == "start":
@@ -714,18 +766,10 @@ def handle_cli(action, *args):
             print("  ✓ Wake detection enabled")
         else:
             print(f"  Usage: starlight voice wake <on|off>")
+    elif action in ("help", "menu"):
+        voice_help()
     else:
-        print(f"  Usage: starlight voice <start|stop|status|mode|gpu|tts|asr|wake|ui|test-wake>")
-        print(f"  Actions:")
-        print(f"    start    Start background voice loop (always listening)")
-        print(f"    stop     Stop voice loop")
-        print(f"    status   Show full pipeline status")
-        print(f"    mode     Set/get LLM mode (both|local|omni)")
-        print(f"    gpu      Load/unload GPU models (on|off)")
-        print(f"    tts      Enable/disable TTS (on|off)")
-        print(f"    asr      Enable/disable ASR (on|off)")
-        print(f"    wake     Enable/disable wake detection (on|off)")
-        print(f"    ui       Launch beautiful live terminal dashboard")
+        voice_help()
 
 
 if __name__ == "__main__":
