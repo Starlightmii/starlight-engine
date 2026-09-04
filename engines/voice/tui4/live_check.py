@@ -22,8 +22,9 @@ def main() -> int:
         async with app.run_test(size=(120, 40)) as pilot:
             fails = []
 
-            def check(name, cond):
-                print(("PASS " if cond else "FAIL ") + name)
+            def check(name, cond, note=""):
+                print(("PASS " if cond else "FAIL ") + name
+                      + (f" — {note}" if note and not cond else ""))
                 if not cond:
                     fails.append(name)
 
@@ -60,7 +61,8 @@ def main() -> int:
             # listen panel has state + meta + wake bars
             body = app.query_one("#listen-panel", ListenPanel)._render_body
             check("listen panel state line", "LISTENING" in body
-                  or "SPEAKING" in body or "HEARING" in body)
+                  or "SPEAKING" in body or "HEARING" in body,
+                  f"body[:90]={body[:90]!r}")
             check("wake bars present", "moonlight" in body
                   and "zero_two" in body)
 
