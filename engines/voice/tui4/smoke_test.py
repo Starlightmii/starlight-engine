@@ -77,7 +77,13 @@ def main() -> int:
             check("settings rows render registry",
                   "SETTINGS" in body and "Wake sensitivity" in body)
             await pilot.press("f6")
-            await _aio.sleep(3.2)  # doctor does ~9 probes in its worker (~3s)
+            # doctor runs ~9 probes in a worker thread — poll-wait instead
+            # of a fixed sleep (fixed 3.2s flaked when /stats got heavier)
+            for _ in range(50):
+                await _aio.sleep(0.2)
+                dbody = str(app.query_one("#page-doctor").renderable or "")
+                if "voice engine :8760" in dbody and " …" not in dbody:
+                    break
             check("F6 → doctor page", app.query_one("#page-doctor").display)
             dbody = str(app.query_one("#page-doctor").renderable or "")
             check("doctor rows render checks",

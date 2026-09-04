@@ -126,6 +126,7 @@ class VoicePipeline:
     def __init__(self):
         import time as _t0
         self._t0 = _t0.time()  # tui4 uptime_s
+        self._tui4_cache: dict = {}  # sysrow telemetry cache (2s TTL)
         self.capture = AudioCapture(
             target_rate=CONFIG["audio"]["target_rate"],
             chunk_ms=CONFIG["audio"]["chunk_ms"],
@@ -932,6 +933,12 @@ class VoicePipeline:
         }
 
     def _tui4_stats(self) -> dict:
+        # 2s cache — nvidia-smi + 6 socket probes don't belong on every
+        # 0.5s UI poll (P4: keep /stats cheap; sysrow is 2s-fresh by design)
+        import time as _now
+        if (self._tui4_cache.get("ts", 0) + 2.0 > _now.time()
+                and "ports" in self._tui4_cache):
+            return {k: v for k, v in self._tui4_cache.items() if k != "ts"}
         out: dict = {}
         try:
             from realtime_voice import get_mode
@@ -971,7 +978,9 @@ class VoicePipeline:
                 }
         except Exception:
             pass
-        return out
+        out["ts"] = _now.time()
+        self._tui4_cache = out
+        return {k: v for k, v in out.items() if k != "ts"}
 
 
 # ── HTTP Debug Server ──────────────────────────────────
