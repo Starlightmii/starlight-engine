@@ -124,6 +124,8 @@ def log_event(name: str, data: dict):
 # ── Pipeline ────────────────────────────────────────────
 class VoicePipeline:
     def __init__(self):
+        import time as _t0
+        self._t0 = _t0.time()  # tui4 uptime_s
         self.capture = AudioCapture(
             target_rate=CONFIG["audio"]["target_rate"],
             chunk_ms=CONFIG["audio"]["chunk_ms"],
@@ -924,7 +926,52 @@ class VoicePipeline:
             "post_wake": self.post_wake,
             "last_wake_persona": self.last_wake_persona,
             "worker_speaking": WORKER_SPEAKING,
+            # tui4 sysrow (P4): LLM mode, service ports, GPU, uptime.
+            # Best-effort — never let telemetry break the pipeline.
+            **self._tui4_stats(),
         }
+
+    def _tui4_stats(self) -> dict:
+        out: dict = {}
+        try:
+            from realtime_voice import get_mode
+            out["llm_mode"] = get_mode()
+        except Exception:
+            pass
+        try:
+            import time as _t
+            out["uptime_s"] = _t.time() - self._t0
+        except Exception:
+            pass
+        try:
+            import socket as _s
+            ports = {}
+            for p in (8771, 8765, 9880, 9881, 8081, 20128):
+                try:
+                    with _s.create_connection(("127.0.0.1", p), timeout=0.4):
+                        ports[str(p)] = True
+                except OSError:
+                    ports[str(p)] = False
+            out["ports"] = ports
+        except Exception:
+            pass
+        try:
+            import subprocess as _sp
+            r = _sp.run(
+                ["nvidia-smi", "--query-gpu="
+                 "memory.used,memory.total,utilization.gpu",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                u, tot, util = r.stdout.strip().split(",")
+                out["gpu"] = {
+                    "vram_used_gb": int(u) / 1024,
+                    "vram_total_gb": int(tot) / 1024,
+                    "util_pct": int(util),
+                }
+        except Exception:
+            pass
+        return out
 
 
 # ── HTTP Debug Server ──────────────────────────────────

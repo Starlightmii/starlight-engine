@@ -30,12 +30,22 @@ def main() -> int:
             dash._poll()  # deterministic tick against real engine
             await pilot.pause()
 
-            # pipeline chips row populated (not the offline placeholder)
-            pipe = str(app.query_one("#pipe-row", Static).renderable)
-            check("pipeline chips rendered",
-                  "MIC" in pipe and "SPEAK" in pipe)
+            # pipeline chips: 7 real widgets, engine live marks the first
+            chips = list(app.query("PipeChip"))
+            check("pipeline chips rendered", len(chips) == 7
+                  and all("MIC" == c._label or c._label for c in chips))
+            mic = app.query_one("#chip-mic")
             check("chips show engine live (● not ○)",
-                  "● MIC" in pipe)
+                  mic.has_class("-active")
+                  and str(mic.renderable).startswith("●"))
+
+            # sysrow: all-parameters strip populated with real telemetry
+            sysrow = str(app.query_one("#sysrow").renderable)
+            check("sysrow telemetry", ":8765" in sysrow and "GPU" in sysrow)
+
+            # sparkline mounted with real RMS data
+            check("rms sparkline has data",
+                  len(app.query_one("#rms-spark").data) > 0)
 
             # listen panel has state + meta + wake bars
             body = app.query_one("#listen-panel", ListenPanel)._render_body
@@ -45,8 +55,8 @@ def main() -> int:
                   and "zero_two" in body)
 
             # event feed actually updated (v1 regression: computed, not set)
-            feed = str(app.query_one("#event-feed", EventFeed).renderable)
-            check("event feed populated", len(feed.strip()) > 0)
+            feed = app.query_one("#event-feed", EventFeed)
+            check("event feed populated", len(feed.lines) > 0)
 
             # workers page: refresh against real systemd
             app.action_page("workers")

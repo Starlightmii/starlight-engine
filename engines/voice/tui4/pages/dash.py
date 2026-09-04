@@ -18,7 +18,7 @@ from collections import deque
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
-from textual.widgets import Input, Static
+from textual.widgets import Input, RichLog, Sparkline, Static
 
 from ..engine import ENGINE, EngineOffline, safe
 from .. import theme
@@ -33,13 +33,33 @@ EVENT_ICON = {"WakeDetected": "🔔", "SpeakerVerified": "🔐",
               "WakeTimeout": "💤", "BargeIn": "✋",
               "TTSSentencePlayed": "🎵"}
 WAKE_MODELS = ("moonlight", "zero_two")
+STAGES = ("MIC", "WAKE", "VERIFY", "ASR", "LLM", "TTS", "SPEAK")
 
 
-def _chip(label: str, active: bool) -> str:
-    """Pipeline stage chip — v1: filled when live, dim when dead."""
-    color = theme.MOONLIGHT if active else theme.DIM
-    mark = "●" if active else "○"
-    return f"[{color}]{mark} {label}[/{color}]"
+class PipeChip(Static):
+    """One pipeline stage — real widget so TCSS transitions can animate it.
+
+    v1 look: `● LABEL` when live, `○ LABEL` when dead. Color is owned by
+    theme.tcss classes (.-active / .-dead), NOT Python markup — that's what
+    makes the 200 ms color glide possible (RESEARCH §1.3).
+    """
+
+    DEFAULT_CSS = """
+    PipeChip { color: $text-disabled; transition: color 200ms out_cubic; }
+    PipeChip.-active { color: $primary; text-style: bold; }
+    """
+
+    def __init__(self, label: str, **kw) -> None:
+        super().__init__(f"○ {label}", **kw)
+        self._label = label
+
+    def set_active(self, active: bool) -> None:
+        mark = "●" if active else "○"
+        self.update(f"{mark} {self._label}")
+        self.set_class(active, "-active")
+        self._last = active
+
+    _last = False
 
 
 def _stage_ok(stage: str, stats: dict, mode: str, tts: bool) -> bool:
@@ -81,36 +101,50 @@ class ListenPanel(Widget):
         return self._render_body
 
 
-class EventFeed(Static):
-    """v1's event bus with icons, newest first."""
+class EventFeed(RichLog):
+    """v1's event bus with icons → RichLog scrollback (RESEARCH §2.4).
 
-    def feed_lines(self, evs: list[dict]) -> str:
-        self.update(self._fmt_feed(evs))
-        return ""
+    Chronological (oldest top, newest bottom, tail kept in view via
+    scroll_end) — replaces v1's newest-first Static block for true history.
+    """
 
-    def _fmt_feed(self, evs: list[dict]) -> str:
-        if not evs:
-            return f"[{theme.DIM}]  (waiting for events…)[/{theme.DIM}]"
-        out = [f"  [{theme.DIM}]BUS[/] [{theme.MUTED}]{len(evs)} recent"
-               f"[/{theme.MUTED}]"]
-        for e in reversed(evs[-9:]):
-            name = e.get("event", "?")
-            icon = EVENT_ICON.get(name, "·")
-            data = e.get("data") or {}
-            summary = ""
-            for k in ("persona", "text", "error", "misses",
-                      "confidence", "device"):
-                if k in data:
-                    summary = f"{k}={str(data[k])[:22]}"
-                    break
-            col = (theme.FAILED if name in ("VoiceLoopError", "ASRHealthMiss")
-                   else theme.HEALTHY if name in ("TTSFinished",
-                                                  "VoiceLoopComplete")
-                   else theme.MUTED)
-            # age: newest last in evs; walking reversed so index 0 = newest
-            out.append(f"  {icon} [{col}]{name:<18}[/{col}] "
-                       f"[{theme.DIM}]{summary}[/{theme.DIM}]")
-        return "\n".join(out)
+    def __init__(self, **kw) -> None:
+        super().__init__(markup=True, highlight=False, wrap=False,
+                         max_lines=400, **kw)
+
+    can_focus = False  # scrollback feed is view-only; Tab must reach speak bar
+
+    def feed_lines(self, evs: list[dict]) -> None:
+        # dedupe: events carry monotonically increasing ids in the bus
+        for e in evs:
+            eid = e.get("id", 0)
+            if eid and eid <= self._last_id:
+                continue
+            self._last_id = max(self._last_id, eid)
+            self._write_event(e)
+
+    _last_id = 0
+
+    def _write_event(self, e: dict) -> None:
+        from rich.text import Text
+        name = e.get("event", "?")
+        icon = EVENT_ICON.get(name, "·")
+        data = e.get("data") or {}
+        summary = ""
+        for k in ("persona", "text", "error", "misses",
+                  "confidence", "device"):
+            if k in data:
+                summary = f"{k}={str(data[k])[:22]}"
+                break
+        col = (theme.FAILED if name in ("VoiceLoopError", "ASRHealthMiss")
+               else theme.HEALTHY if name in ("TTSFinished",
+                                              "VoiceLoopComplete")
+               else theme.MUTED)
+        line = Text()
+        line.append(f"  {icon} ", style=theme.DIM)
+        line.append(f"{name:<18}", style=col)
+        line.append(f" {summary}", style=theme.DIM)
+        self.write(line)
 
 
 class DashPage(Widget):
@@ -123,16 +157,51 @@ class DashPage(Widget):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dash-grid"):
-            yield Static("", id="pipe-row")
+            with Horizontal(id="pipe-row"):
+                for s in STAGES:
+                    yield PipeChip(s, id=f"chip-{s.lower()}")
+                yield Static("", id="pipe-persona")
+            yield Static("", id="sysrow")
             with Horizontal(id="dash-panels"):
                 yield ListenPanel(id="listen-panel")
-                yield EventFeed("", id="event-feed")
+                yield EventFeed(id="event-feed")
+            yield Sparkline([], id="rms-spark", min_color=theme.WAITING,
+                            max_color=theme.ACCENT)
             with Horizontal(id="speak-bar"):
                 yield Input(placeholder="type to talk · enter sends",
                             id="speak-input")
 
     def on_mount(self) -> None:
         self.set_interval(0.5, self._poll)
+
+    def _update_sysrow(self, stats: dict, running: bool) -> None:
+        """All-parameters strip: ports, GPU, LLM mode, TTS, uptime (P4)."""
+        import os
+        ports = stats.get("ports") or {}
+        dots = "  ".join(
+            f"{theme.STATUS_GLYPH['ok'] if ports.get(p) else theme.STATUS_GLYPH['idle']}"
+            f" [{theme.MUTED}]:{p}[/{theme.MUTED}]"
+            for p in (8771, 8765, 9880, 9881, 8081, 20128))
+        gpu = stats.get("gpu") or {}
+        gu = gpu.get("util_pct")
+        vu, vt = gpu.get("vram_used_gb"), gpu.get("vram_total_gb")
+        if gu is not None and vu is not None:
+            gpu_seg = (f"[{theme.MUTED}]GPU[/] [{theme.ACCENT}]{gu:.0f}%"
+                       f"[/{theme.ACCENT}] [{theme.MUTED}]{vu:.1f}/{vt:.1f}GB"
+                       f"[/{theme.MUTED}]")
+        else:
+            gpu_seg = f"[{theme.DIM}]GPU —[/{theme.DIM}]"
+        mode = stats.get("llm_mode") or os.environ.get(
+            "STARLIGHT_VOICE_MODE", "both")
+        ver = (stats.get("verifier") or {}).get("enabled")
+        up = stats.get("uptime_s")
+        up_seg = (f"{int(up)//3600}h{int(up)%3600//60:02d}m"
+                  if isinstance(up, (int, float)) else "—")
+        self.query_one("#sysrow", Static).update(
+            f"  {dots}  ·  {gpu_seg}  ·  [{theme.MUTED}]LLM "
+            f"{mode}[/] · [{theme.MUTED}]verify "
+            f"{'on' if ver else 'off'}[/] · [{theme.MUTED}]up "
+            f"{up_seg}[/{theme.MUTED}]")
 
     def _poll(self) -> None:
         stats = safe(ENGINE.stats, None)
@@ -148,11 +217,13 @@ class DashPage(Widget):
                 f"  systemctl --user start starlight-voice-loop\n\n"
                 f"[{theme.DIM}]or open[/] [b]6 Doctor[/] [{theme.DIM}]to "
                 f"diagnose[/{theme.DIM}]")
-            self.query_one("#pipe-row", Static).update(
-                f"[{theme.DIM}]" + "  ·  ".join(
-                    _chip(s, False) for s in
-                    ("MIC", "WAKE", "VERIFY", "ASR", "LLM", "TTS", "SPEAK"))
-                + f"[/{theme.DIM}]")
+            for s in STAGES:
+                self.query_one(f"#chip-{s.lower()}", PipeChip).set_active(False)
+            self.query_one("#pipe-persona", Static).update(
+                f"[{theme.DIM}]· persona — [/{theme.DIM}]")
+            self.query_one("#sysrow", Static).update(
+                f"[{theme.DIM}]  {theme.STATUS_GLYPH['err']} ports & GPU "
+                f"unavailable — engine offline[/{theme.DIM}]")
             return
 
         mode = (stats.get("llm_mode")
@@ -171,16 +242,24 @@ class DashPage(Widget):
         # ── pipeline chips (v1 flow) ────────────────────────────────
         llm_label = "LLM " + {"local": "LOCAL", "omni": "OMNI",
                               "both": "BOTH"}.get(mode, "BOTH")
-        stages = [("MIC", True), ("WAKE", bool(wake)),
-                  ("VERIFY", _stage_ok("VERIFY", stats, mode, tts)),
-                  ("ASR", bool(asr.get("active") or asr.get("last_partial"))),
-                  (llm_label, _stage_ok("LLM", stats, mode, tts)),
-                  ("TTS", _stage_ok("TTS", stats, mode, tts)),
-                  ("SPEAK", _stage_ok("SPEAK", stats, mode, tts))]
-        pipe = "  ".join(_chip(lbl, ok) for lbl, ok in stages)
+        stages = [("mic", True), ("wake", bool(wake)),
+                  ("verify", _stage_ok("VERIFY", stats, mode, tts)),
+                  ("asr", bool(asr.get("active") or asr.get("last_partial"))),
+                  ("llm", _stage_ok("LLM", stats, mode, tts)),
+                  ("tts", _stage_ok("TTS", stats, mode, tts)),
+                  ("speak", _stage_ok("SPEAK", stats, mode, tts))]
+        for sid, ok in stages:
+            chip = self.query_one(f"#chip-{sid}", PipeChip)
+            if sid == "llm":
+                chip._label = f"LLM {llm_label.split()[1]}"
+                chip.update(("● " if ok else "○ ") + chip._label)
+                chip.set_class(ok, "-active")
+                chip._last = ok
+            else:
+                chip.set_active(ok)
         persona = stats.get("last_wake_persona") or "—"
-        self.query_one("#pipe-row", Static).update(
-            f"  {pipe}  [{theme.DIM}]·[/] [{theme.ACCENT}]persona "
+        self.query_one("#pipe-persona", Static).update(
+            f"  [{theme.DIM}]·[/] [{theme.ACCENT}]persona "
             f"{persona}[/{theme.ACCENT}]")
 
         # ── listening state machine (v1 ring) ───────────────────────
@@ -218,16 +297,16 @@ class DashPage(Widget):
                              + f" [{c}]{sc:.2f}[/{c}]"
                              f" [{theme.DIM}]/ {th:.2f}[/{theme.DIM}]")
 
+        # Sparkline widget (RESEARCH §2.5): real min/avg/max summary, colored;
+        # replaces v1's hand-drawn ▁▂▃ block wave
+        self.query_one("#rms-spark", Sparkline).data = list(self._rms_hist)
+
         partial = (asr.get("last_partial") or "").strip()
         asr_line = ""
         if partial:
             asr_line = (f"\n  🎙 [{theme.ACCENT} italic]{partial[:44]}"
                         f"[/{theme.ACCENT} italic]")
 
-        # v1 sparkline: last 24 RMS samples as block wave
-        blocks = "▁▂▃▄▅▆▇█"
-        spark = "".join(blocks[min(7, int(v / max(ambient, 1e-6) * 7))]
-                        for v in self._rms_hist)
         dev = cap.get("device_label") or f"dev {cap.get('device', '?')}"
         ver = (stats.get("verifier") or {}).get("enabled")
         ver = "on" if ver else "off"
@@ -239,12 +318,12 @@ class DashPage(Widget):
             "  " + theme.bar(rms_norm, 26, rms_col)
             + f"  [{theme.MUTED}]{rms:.3f}  vad {rms_vad:.2f}"
             f"[/{theme.MUTED}]",
-            f"  [{theme.DIM}]{spark}[/{theme.DIM}]",
             "",
             *wake_rows,
             asr_line,
         ])
         self.query_one("#listen-panel", ListenPanel).set_body(body)
+        self._update_sysrow(stats, running)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "speak-input":
@@ -255,11 +334,14 @@ class DashPage(Widget):
             return
         try:
             ENGINE.chat(text, speak=True, wait=False)
-            self.query_one("#event-feed", EventFeed).update(
-                f"  💬 [{theme.HEALTHY}]sent to qiqi[/{theme.HEALTHY}] "
-                f"[{theme.DIM}]— she's answering…[/{theme.DIM}]")
+            from rich.text import Text
+            t = Text("  💬 ", style=theme.DIM)
+            t.append("sent to qiqi", style=theme.HEALTHY)
+            t.append(" — she's answering…", style=theme.DIM)
+            self.query_one("#event-feed", EventFeed).write(t)
         except EngineOffline:
-            self.query_one("#event-feed", EventFeed).update(
-                f"  [{theme.STATUS_GLYPH['err']}] send failed — "
-                f"engine offline")
+            from rich.text import Text
+            t = Text("  ✗ ", style=theme.FAILED)
+            t.append("send failed — engine offline", style=theme.FAILED)
+            self.query_one("#event-feed", EventFeed).write(t)
 
