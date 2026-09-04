@@ -26,7 +26,7 @@ from .pages.settings import SettingsPage
 from .pages.doctor import DoctorPage
 from .palette import Palette
 from . import theme
-from .theme import STATUS_GLYPH
+from .theme import STATUS_GLYPH, STARLIGHT_THEME
 
 APP_TITLE = "STARLIGHT"
 # Ported from v1 (voice_tui.py LOGIN_PASSWORD) so both UIs gate identically.
@@ -38,7 +38,7 @@ class TopBar(Horizontal):
 
     def compose(self) -> ComposeResult:
         yield Label(f"🌙 [{theme.MOONLIGHT} bold]{APP_TITLE}"
-                    f"[/{theme.MOONLIGHT} bold] VOICE", id="tb-title")
+                    f"[/{theme.MOONLIGHT} bold]", id="tb-title")
         yield Label("", id="tb-persona")
         yield Label("", id="tb-stage")
         yield Label("", id="tb-health")
@@ -94,7 +94,7 @@ class LoginGate(Screen):
 
 
 class StarlightApp(App):
-    TITLE = f"{APP_TITLE} voice · tui4"
+    TITLE = f"{APP_TITLE} · tui4"
     CSS_PATH = "theme.tcss"
     # §2.2: both F-key and common key for every page action.
     BINDINGS = [
@@ -128,7 +128,10 @@ class StarlightApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.theme = "textual-dark"
+        # RESEARCH §3.1: real Theme object — TCSS $primary/$accent/$success
+        # resolve from tui4.theme (single palette source), not textual-dark.
+        self.register_theme(STARLIGHT_THEME)
+        self.theme = "starlight"
         for pid in ("page-chat", "page-workers", "page-miclab",
                     "page-settings", "page-doctor"):
             self.query_one(f"#{pid}").display = False

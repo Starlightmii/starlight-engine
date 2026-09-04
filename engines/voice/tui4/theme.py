@@ -5,6 +5,8 @@ build_palette so tui4 inherits the dashboard Starlight approved.
 """
 from __future__ import annotations
 
+from textual.theme import Theme as TextualTheme
+
 # v1 palette — purple moonlight brand, pink zero_two, cyan accent
 MOONLIGHT = "#C4B5FD"   # purple — brand, primary state
 ZERO_TWO = "#F472B6"    # pink — persona 2, verify stage
@@ -30,3 +32,20 @@ def bar(frac: float, width: int, color: str, track: str = TRACK) -> str:
     filled = max(int(width * frac), 1) if frac > 0 else 0
     return (f"[{color}]" + "█" * filled + f"[/{color}]"
             + f"[{track}]" + "░" * (width - filled) + f"[/{track}]")
+
+
+# ── Textual 0.89 Theme object (RESEARCH §3.1) ────────────────────────
+# Single source of truth: $primary/$accent/$success… in TCSS resolve here.
+STARLIGHT_THEME = TextualTheme(
+    name="starlight",
+    primary=MOONLIGHT,
+    secondary=ZERO_TWO,
+    accent=ACCENT,
+    warning=WAITING,
+    error=FAILED,
+    success=HEALTHY,
+    background=BG,
+    surface="#26233A",
+    panel="#2A2740",
+    dark=True,
+)
