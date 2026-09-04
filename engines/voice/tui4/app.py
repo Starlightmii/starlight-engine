@@ -171,20 +171,25 @@ class StarlightApp(App):
         ids = {"dash": "page-dash", "chat": "page-chat",
                "workers": "page-workers", "miclab": "page-miclab",
                "settings": "page-settings", "doctor": "page-doctor"}
-        # order matters: focus must move BEFORE the old page hides —
-        # a display:none widget holding focus crashes the 0.89 renderer
-        page = self.query_one(f"#{ids[name]}")
+        # pages live on the DEFAULT screen (stack[0]) — action_page can fire
+        # while a modal (login gate) is active, and App.query_one would then
+        # search only the modal's DOM and crash (P6 gated-boot find)
+        home = self.screen_stack[0]
+        page = home.query_one(f"#{ids[name]}")
         page.display = True
-        # v1 look: page tabs in topbar track the active page
-        self.screen._active_page_id = name
+        # v1 look: page tabs in topbar track the active page (stack[0]:
+        # survives modal push/pop, unlike self.screen)
+        home._active_page_id = name
         # §10.1 Standard tier (150–300ms): quick fade on the incoming page
         page.styles.opacity = 0.0
         page.styles.animate("opacity", 1.0, duration=0.18)
+        # focus must move BEFORE the old page hides — a display:none widget
+        # holding focus crashes the 0.89 renderer
         inputs = [w for w in page.query(Input)]
         (inputs[0] if inputs else page).focus()
         for key, wid in ids.items():
             if key != name:
-                self.query_one(f"#{wid}").display = False
+                home.query_one(f"#{wid}").display = False
 
     def action_help(self) -> None:
         self.push_screen(HelpOverlay())
