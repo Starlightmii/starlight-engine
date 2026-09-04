@@ -6,6 +6,8 @@ event feed all populate); workers reads real systemd units; chat page mounts.
 import asyncio
 import sys
 
+_sleep = asyncio.sleep
+
 sys.path.insert(0, ".")
 
 
@@ -27,8 +29,16 @@ def main() -> int:
 
             await pilot.pause()
             dash = app.query_one("#page-dash", DashPage)
-            dash._poll()  # deterministic tick against real engine
-            await pilot.pause()
+            # poll until the state machine has settled (service may still be
+            # initializing right after a restart — startup race flake)
+            for _ in range(15):
+                dash._poll()
+                await pilot.pause()
+                body = app.query_one("#listen-panel", ListenPanel)._render_body
+                if any(s in body for s in ("LISTENING", "SPEAKING",
+                                           "HEARING", "RECORDING")):
+                    break
+                await _sleep(0.4)
 
             # pipeline chips: 7 real widgets, engine live marks the first
             chips = list(app.query("PipeChip"))
