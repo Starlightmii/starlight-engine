@@ -332,16 +332,26 @@ class DashPage(Widget):
         event.input.value = ""
         if not text:
             return
+        from rich.text import Text
+        feed = self.query_one("#event-feed", EventFeed)
+        if text == "/mute":  # docstring promise: /mute toggles outbound audio
+            self._muted = not getattr(self, "_muted", False)
+            state = "muted — outbound TTS silenced" if self._muted \
+                else "voice on"
+            g = theme.STATUS_GLYPH["warn" if self._muted else "ok"]
+            feed.write(Text(f"  {g} ", style=theme.DIM)
+                       .append(state, style=theme.DIM))
+            return
         try:
-            ENGINE.chat(text, speak=True, wait=False)
-            from rich.text import Text
+            ENGINE.chat(text, speak=not getattr(self, "_muted", False),
+                        wait=False)
             t = Text("  💬 ", style=theme.DIM)
             t.append("sent to qiqi", style=theme.HEALTHY)
             t.append(" — she's answering…", style=theme.DIM)
-            self.query_one("#event-feed", EventFeed).write(t)
+            feed.write(t)
         except EngineOffline:
             from rich.text import Text
             t = Text("  ✗ ", style=theme.FAILED)
             t.append("send failed — engine offline", style=theme.FAILED)
-            self.query_one("#event-feed", EventFeed).write(t)
+            feed.write(t)
 
