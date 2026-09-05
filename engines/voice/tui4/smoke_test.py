@@ -42,7 +42,7 @@ def main() -> int:
             check("chat hidden", not app.query_one("#page-chat").display)
             check("topbar present", app.query_one(TopBar) is not None
                   and app.query_one(TabStrip) is not None)
-            check("footer present", app.query_one("Footer") is not None)
+            check("footer gone (AGI §0)", len(app.query("Footer")) == 0)
 
             # ── P6: new dash surface renders offline (engine-independent) ──
             _sys = str(app.query_one("#sysrow").renderable)

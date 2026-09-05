@@ -21,7 +21,9 @@ from textual.widget import Widget
 from textual.widgets import Input, RichLog, Sparkline, Static
 
 from ..engine import ENGINE, KNOWN_PORTS, EngineOffline, safe
+from ..core import BrailleCore
 from .. import theme
+from ..persona import PERSONA
 from .chat import new_events
 
 ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
@@ -159,18 +161,28 @@ class DashPage(Widget):
         self._rms_hist: deque = deque(maxlen=24)
 
     def compose(self) -> ComposeResult:
+        from ..core import BrailleCore
         with Vertical(id="dash-grid"):
-            yield Static(theme.astra_banner(96), id="astra-head")
+            yield Static(" ✦ · ˚  " + theme.astra_wordmark() + "  ✦ · ˚",
+                         id="astra-head")
             with Horizontal(id="pipe-row"):
                 for s in STAGES:
                     yield PipeChip(s, id=f"chip-{s.lower()}")
                 yield Static("", id="pipe-persona")
+            # ── living core (AGI §2) + right-column panels (§3) ─────
+            with Horizontal(id="core-row"):
+                with Vertical(id="core-left"):
+                    yield BrailleCore(id="living-core")
+                    yield Static("", id="core-caption")
+                with Vertical(id="core-right"):
+                    yield Static("", id="pn-cognitive", classes="pn")
+                    yield Static("", id="pn-hardware", classes="pn")
+                    yield Static("", id="pn-biometric", classes="pn")
+                    yield Sparkline([], id="rms-spark",
+                                    min_color=theme.WAITING,
+                                    max_color=theme.ACCENT)
+            yield EventFeed(id="event-feed")
             yield Static("", id="sysrow")
-            with Horizontal(id="dash-panels"):
-                yield ListenPanel(id="listen-panel")
-                yield EventFeed(id="event-feed")
-            yield Sparkline([], id="rms-spark", min_color=theme.WAITING,
-                            max_color=theme.ACCENT)
             with Horizontal(id="speak-bar"):
                 yield Input(placeholder="type to talk · enter sends",
                             id="speak-input")
@@ -223,12 +235,18 @@ class DashPage(Widget):
         self.query_one("#event-feed", EventFeed).feed_lines(evs)
 
         if stats is None:
-            self.query_one("#listen-panel", ListenPanel).set_body(
-                f"[{theme.STATUS_GLYPH['err']}] engine offline (:8760)\n\n"
-                f"[{theme.DIM}]start it:[/{theme.DIM}]\n"
-                f"  systemctl --user start starlight-voice-loop\n\n"
-                f"[{theme.DIM}]or open[/] [b]6 Doctor[/] [{theme.DIM}]to "
-                f"diagnose[/{theme.DIM}]")
+            # ── OFFLINE: core idles dim, panels show the stale truth ──
+            try:
+                core = self.query_one("#living-core", BrailleCore)
+                core.feed("offline")
+                cap = self.query_one("#core-caption", Static)
+                from ..persona import PERSONA
+                cap.update(f"  [{PERSONA.colors().dim} italic]"
+                           f"{PERSONA.colors().caption} — offline"
+                           f"[/{PERSONA.colors().dim} italic]")
+            except Exception:
+                pass
+            self._render_panels(None)
             for s in STAGES:
                 self.query_one(f"#chip-{s.lower()}", PipeChip).set_active(False)
             self.query_one("#pipe-persona", Static).update(
@@ -277,17 +295,29 @@ class DashPage(Widget):
             f"  [{theme.DIM}]·[/] [{theme.ACCENT}]persona "
             f"{persona}[/{theme.ACCENT}]")
 
-        # ── listening state machine (v1 ring) ───────────────────────
+        # ── listening state machine (v1 ring) → core state (AGI §2) ──
         if stats.get("worker_speaking"):
             state, col = f"WORKER {stats['worker_speaking']}", theme.ACCENT
+            core_state = "speaking"
         elif bi.get("is_playing"):
             state, col = "SPEAKING", theme.HEALTHY
+            core_state = "speaking"
         elif cb.get("recording") and (cb.get("buffer_samples", 0) > 8000):
             state, col = "RECORDING", theme.ZERO_TWO
+            core_state = "listening"
         elif float(vad.get("confidence", 0) or 0) > 0.5:
             state, col = "HEARING YOU", theme.WAITING
+            core_state = "listening"
+        elif asr.get("active") or asr.get("last_partial"):
+            state, col = "TRANSCRIBING", theme.ACCENT
+            core_state = "thinking"
         else:
             state, col = "LISTENING", theme.MOONLIGHT
+            core_state = "idle"
+        try:
+            self.query_one("#living-core", BrailleCore).feed(core_state)
+        except Exception:
+            pass
         ring = ARCS[min(3, len(self._rms_hist) % 4)]
 
         # ── RMS bar (ambient-scaled, v1 semantics) ──────────────────
@@ -325,20 +355,99 @@ class DashPage(Widget):
         dev = cap.get("device_label") or f"dev {cap.get('device', '?')}"
         ver = (stats.get("verifier") or {}).get("enabled")
         ver = "on" if ver else "off"
-        body = "\n".join([
-            f"  [{col} bold]{ring} {state}[/{col} bold]",
-            f"  [{theme.DIM}]mic {dev} · wake {wake.get('mode', '?')}"
-            f" · verify {ver}[/{theme.DIM}]",
-            "",
-            "  " + theme.bar(rms_norm, 26, rms_col)
-            + f"  [{theme.MUTED}]{rms:.3f}  vad {rms_vad:.2f}"
-            f"[/{theme.MUTED}]",
-            "",
-            *wake_rows,
-            asr_line,
-        ])
-        self.query_one("#listen-panel", ListenPanel).set_body(body)
+        p = PERSONA.colors()
+        cap = self.query_one("#core-caption", Static)
+        cap.update(f"  [{p.dim} italic]{p.caption}[/{p.dim} italic]")
+        self._render_panels(stats, state)
         self._update_sysrow(stats, running)
+
+    # ── right column panels (AGI §3) ────────────────────────────────
+    def _render_panels(self, stats: dict | None,
+                       state: str = "—") -> None:
+        """Cognitive / hardware / biometric — the machine's own readout
+        of itself. Offline (stats=None) renders dim placeholders, never
+        invented numbers."""
+        app = self.app
+        D, M = theme.DIM, theme.MUTED
+        cognitive = self.query_one("#pn-cognitive", Static)
+        hardware = self.query_one("#pn-hardware", Static)
+        biometric = self.query_one("#pn-biometric", Static)
+
+        if stats is None:
+            dim_line = f"  [{D}]— no telemetry[/{D}]"
+            cognitive.update(f"  [{M} bold]COGNITIVE[/{M} bold]\n"
+                             f"{dim_line}\n{dim_line}")
+            hardware.update(f"  [{M} bold]HARDWARE[/{M} bold]\n"
+                            f"{dim_line}\n{dim_line}")
+            biometric.update(f"  [{M} bold]BIOMETRIC[/{M} bold]\n"
+                             f"{dim_line}\n{dim_line}")
+            return
+
+        # COGNITIVE — what the pipeline is doing right now
+        wake = stats.get("wake") or {}
+        scores = wake.get("last_scores") or {}
+        thr = wake.get("threshold") or {}
+        asr = stats.get("live_asr") or {}
+        partial = (asr.get("last_partial") or "").strip()
+        persona = stats.get("last_wake_persona") or "—"
+        cognitive.update("\n".join([
+            f"  [{M} bold]COGNITIVE[/{M} bold]",
+            f"  [{theme.ACCENT}]{state}[/{theme.ACCENT}]"
+            f" [{D}]· persona {persona}[/{D}]",
+            f"  [{D}]wake moonlight {scores.get('moonlight', 0):.2f}"
+            f"/{thr.get('moonlight', 0.3):.2f} · zero_two "
+            f"{scores.get('zero_two', 0):.2f}"
+            f"/{thr.get('zero_two', 0.3):.2f}[/{D}]",
+            f"  🎙 [{theme.ACCENT} italic]{(partial[:40] or '—')}"
+            f"[/{theme.ACCENT} italic]",
+        ]))
+
+        # HARDWARE — ports + host sample (nvidia-smi, /proc)
+        ports = stats.get("ports") or {}
+        port_bits = "  ".join(
+            f"{theme.STATUS_GLYPH['ok'] if v else theme.STATUS_GLYPH['err']}"
+            f" {k}" for k, v in list(ports.items())[:4]) or f"[{D}]—[/{D}]"
+        g = stats.get("gpu") or {}
+        vram = getattr(app, "_last_vram_used_mb", None)
+        vtot = getattr(app, "_last_vram_total_mb", None)
+        if vram is not None and vtot:
+            vs = f"vram {vram / 1024:.1f}/{vtot / 1024:.0f}G"
+        elif g.get("vram_total_gb"):
+            vs = (f"vram {g.get('vram_used_gb', 0):.1f}/"
+                  f"{g.get('vram_total_gb', 0):.0f}G")
+        else:
+            vs = "vram —"
+        gpu_u = getattr(app, "_last_gpu_util", None)
+        gpu_t = getattr(app, "_last_gpu_temp", None)
+        gs = (f"gpu {gpu_u}% {gpu_t}c"
+              if gpu_u is not None and gpu_t is not None else "gpu —")
+        cpu = getattr(app, "_last_cpu_pct", None)
+        ram = getattr(app, "_last_ram_pct", None)
+        lat = getattr(app, "_last_latency_ms", None)
+        hardware.update("\n".join([
+            f"  [{M} bold]HARDWARE[/{M} bold]",
+            f"  {port_bits}",
+            f"  [{D}]{vs} · {gs}[/{D}]",
+            f"  [{D}]cpu {cpu if cpu is not None else '—'}% · "
+            f"ram {ram if ram is not None else '—'}% · "
+            f"lat {lat if lat is not None else '—'}ms[/{D}]",
+        ]))
+
+        # BIOMETRIC — the room: mic energy, VAD, verifier
+        cap_d = stats.get("capture") or {}
+        vad = stats.get("vad") or {}
+        rms = float(cap_d.get("rms", 0.0) or 0.0)
+        rms_norm = min(rms / max(max(self._rms_hist) or 1.0, 1e-6), 1.0)
+        rms_col = (theme.FAILED if rms_norm > 0.85
+                   else theme.HEALTHY if rms_norm > 0.25 else theme.WAITING)
+        ver = "on" if (stats.get("verifier") or {}).get("enabled") else "off"
+        biometric.update("\n".join([
+            f"  [{M} bold]BIOMETRIC[/{M} bold]",
+            "  " + theme.bar(rms_norm, 20, rms_col)
+            + f"  [{M}]{rms:.3f}[/{M}]",
+            f"  [{D}]vad {float(vad.get('confidence', 0) or 0):.2f}"
+            f" · verify {ver}[/{D}]",
+        ]))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "speak-input":

@@ -28,6 +28,7 @@ from .pages.doctor import DoctorPage
 from .pages.memory import MemoryPage  # noqa: F401  (B2, F7 page)
 from .palette import Palette
 from . import theme
+from .persona import PERSONA
 from .theme import STATUS_GLYPH, STARLIGHT_THEME, ALL_THEMES
 from .engine import ENGINE, safe
 
@@ -148,11 +149,13 @@ class TopBar(Horizontal):
                 segs.append(f"[{theme.DIM}]vram — gpu —[/{theme.DIM}]")
         left.update("  ".join(segs))
         # ── right flank: persona · alert/info · uptime · clock ──
+        # AGI §1: persona name uses live blended color during crossfades
         right = self.query_one("#hb-right", Label)
         p = str(stats.get("persona") or "")
         segs_r = []
         if p:
-            segs_r.append(f"[{theme.FLUX}]☾ {p}[/{theme.FLUX}]")
+            pc = PERSONA.colors()
+            segs_r.append(f"[{pc.accent}]☾ {p}[/{pc.accent}]")
         if app._tts_alive():
             segs_r.append(f"[{theme.SOLAR} bold]◉ speaking"
                           f"[/{theme.SOLAR} bold]")
@@ -172,8 +175,9 @@ class TabStrip(Horizontal):
     """
 
     SPIN = ("◆", "◈", "◇", "✦")
-    _ticker = ("type to talk on dash", "ctrl+p commands", "? help",
-               "r re-runs doctor", "f7 what she remembers")
+    _ticker = ("tab persona · ? help", "ctrl+p commands",
+               "1–7 pages · ? keys", "r re-runs doctor",
+               "f7 what she remembers")
 
     def compose(self) -> ComposeResult:
         yield Label("", id="ts-tabs")
@@ -278,6 +282,8 @@ class StarlightApp(App):
     TITLE = APP_TITLE
     CSS_PATH = "theme.tcss"
     # §2.2: both F-key and common key for every page action.
+    # AGI §0: the footer is GONE — keys are invisible until asked (?),
+    # so every binding is show=False. Tab swaps persona (AGI §1).
     BINDINGS = [
         Binding("f1,1", "page('dash')", "Dash", show=False),
         Binding("f2,2", "page('chat')", "Chat", show=False),
@@ -287,8 +293,10 @@ class StarlightApp(App):
         Binding("f6,6", "page('doctor')", "Doctor", show=False),
         Binding("f7,7", "page('memory')", "Memory", show=False),
         Binding("ctrl+p", "palette", "Commands", show=False),
-        Binding("question_mark", "help", "Help"),
-        Binding("ctrl+q", "quit", "Quit"),
+        Binding("slash", "palette", "Commands", show=False),
+        Binding("tab", "persona", "Persona", show=False),
+        Binding("question_mark", "help", "Help", show=False),
+        Binding("ctrl+q", "quit", "Quit", show=False),
     ]
 
     def __init__(self, no_login: bool = False, page: str = "dash") -> None:
@@ -315,7 +323,6 @@ class StarlightApp(App):
             yield SettingsPage(id="page-settings")
             yield DoctorPage(id="page-doctor")
             yield MemoryPage(id="page-memory")
-        yield Footer()
 
     def on_mount(self) -> None:
         # RESEARCH §3.1: real Theme object — TCSS $primary/$accent/$success
@@ -327,6 +334,8 @@ class StarlightApp(App):
         for pid in ("page-chat", "page-workers", "page-miclab",
                     "page-settings", "page-doctor", "page-memory"):
             self.query_one(f"#{pid}").display = False
+        PERSONA.load_saved()
+        PERSONA.subscribe(self._on_persona)
         if not self._no_login:
             self.push_screen(LoginGate())
         # defer: pages aren't mounted yet inside on_mount — show/hide now
@@ -449,12 +458,12 @@ class StarlightApp(App):
         home = self.screen_stack[0]
         page = home.query_one(f"#{ids[name]}")
         page.display = True
-        # v1 look: page tabs in topbar track the active page (stack[0]:
-        # survives modal push/pop, unlike self.screen)
-        home._active_page_id = name
-        # §10.1 Standard tier (150–300ms): quick fade on the incoming page
+        # AGI §5: 150ms warp — quick fade on the incoming page (0.89's
+        # animator can't blend Transform objects, so scale is set instantly
+        # and opacity carries the motion feel)
         page.styles.opacity = 0.0
-        page.styles.animate("opacity", 1.0, duration=0.18)
+        page.styles.transform = "scale(0.965)"
+        page.styles.animate("opacity", 1.0, duration=0.15)
         # focus must move BEFORE the old page hides — a display:none widget
         # holding focus crashes the 0.89 renderer
         inputs = [w for w in page.query(Input)]
@@ -462,8 +471,24 @@ class StarlightApp(App):
         for key, wid in ids.items():
             if key != name:
                 home.query_one(f"#{wid}").display = False
+        # AGI §2: the living core runs only while F1 is on screen
+        try:
+            core = home.query_one("#living-core")
+            (core.resume if name == "dash" else core.halt)()
+        except Exception:
+            pass
+
+    def action_persona(self) -> None:
+        other = PERSONA.toggle()
+        self.flash(f"persona → {other}")
+
+    def _on_persona(self, persona) -> None:
+        """Crossfade hook — TopBar/TabStrip re-render on the next tick."""
+        pass
 
     def action_help(self) -> None:
+        # AGI §0: `?` opens the key reference as a MODAL overlay — the
+        # running app keeps living underneath it.
         self.push_screen(HelpOverlay())
 
     def action_palette(self) -> None:

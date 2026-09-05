@@ -95,9 +95,12 @@ try:
     # spills the previous frame's repaint into the stream, which can false-
     # trip the "pick a section" ghost clause under load (flake seen 3×).
     f5 = settle(fd, drain(fd, 1.5))
-    tail = last_frame(f5, keep=6500)
+    # keep must cover a full F1 frame incl. the braille core repaint
+    # (sphere + escape sequences) AND the topbar/panel rows above it
+    tail = last_frame(f5, keep=14000)
     _moon = "🌙" in tail
-    _dash = "dash" in tail or "F1" in tail
+    _dash = ("dash" in tail or "F1" in tail
+             or "BIOMETRIC" in tail)  # F1 right-column panel (AGI §3)
     # judge ghost on the FINAL frame only: the shimmer wordmark is
     # repainted every tick, so content after the LAST wordmark is the
     # newest frame slice — pre-ESC spill lives before it.
