@@ -151,8 +151,12 @@ export default function App() {
       }
     }, 1000);
 
-    const onFrame = () => { frames++; requestAnimationFrame(onFrame); };
-    const raf = requestAnimationFrame(onFrame);
+    let raf = 0;
+    const onFrame = () => {
+      if (!document.hidden) frames++;
+      raf = requestAnimationFrame(onFrame);
+    };
+    raf = requestAnimationFrame(onFrame);
 
     return () => {
       window.removeEventListener("keydown", onKey);
@@ -172,7 +176,7 @@ export default function App() {
   const showAscii = view === "ascii" || view === "both";
 
   return (
-    <div style={{ position: "relative", width: "100%", height: "100%" }}>
+    <main className="deck-shell" aria-label="Holo-deck system monitor">
       {/* center stage */}
       <div style={{ position: "absolute", inset: 0 }}>
         {showSphere && (
@@ -209,16 +213,16 @@ export default function App() {
 
       {/* HUD vision layout (H hides all chrome) */}
       {uiVisible && (
-        <div className="hud">
+        <div className="hud" aria-label="System telemetry">
           <TopBar />
-          <div className="hud-row" style={{ flex: 1, alignItems: "flex-start" }}>
-            <VoicePanel />
-            <div style={{ flex: 1 }} />
-            <PerfPanel />
+          <div className="hud-row hud-main">
+            <div className="hud-voice"><VoicePanel /></div>
+            <div className="hud-spacer" />
+            <div className="hud-performance"><PerfPanel /></div>
           </div>
           <BottomPanel />
-          <div className="hud-row" style={{ justifyContent: "center" }}>
-            <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.22em" }}>
+          <div className="hud-row hud-shortcuts">
+            <div className="mono">
               V SPHERE · A ASCII · B BOTH · G MIND · C GESTURE · 1-4 SHAPE · F {useHolo.getState().tier} · O OPTIONS · ? HELP · H HIDE
             </div>
           </div>
@@ -255,6 +259,6 @@ export default function App() {
 
       {/* scanlines + vignette */}
       <div className="fx-overlay" />
-    </div>
+    </main>
   );
 }

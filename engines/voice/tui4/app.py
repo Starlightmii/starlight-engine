@@ -17,7 +17,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.screen import Screen
-from textual.widgets import Footer, Header, Input, Label, Static
+from textual.widgets import Input, Label, Static
 from textual import work
 
 from .pages.dash import DashPage
@@ -221,6 +221,23 @@ class TabStrip(Horizontal):
             f"[/{theme.DIM}]")
 
 
+class ContextBar(Static):
+    """Stable, page-aware keyboard affordances at the bottom edge."""
+
+    HINTS = {
+        "dash": "1–7 pages   Tab persona   ? help   Ctrl+P commands",
+        "chat": "Enter send   / commands   Esc dashboard   ? help",
+        "workers": "R refresh   S start/stop voice   Esc dashboard",
+        "miclab": "Arrows adjust   R reset   Esc dashboard   ? help",
+        "settings": "↑↓ select   Enter toggle   Tab cycle   R reload",
+        "doctor": "R re-run checks   Esc dashboard   ? help",
+        "memory": "R refresh   Esc dashboard   ? help",
+    }
+
+    def show_page(self, page: str) -> None:
+        self.update(f"[b]{page.upper()}[/b]  ·  {self.HINTS.get(page, self.HINTS['dash'])}")
+
+
 class HelpOverlay(Screen):
     """`?` full-help overlay (Mono progressive-disclosure tier 2)."""
 
@@ -310,6 +327,7 @@ class StarlightApp(App):
         Binding("slash", "palette", "Commands", show=False),
         Binding("tab", "persona", "Persona", show=False),
         Binding("question_mark", "help", "Help", show=False),
+        Binding("escape", "page('dash')", "Dashboard", show=False),
         Binding("ctrl+q", "quit", "Quit", show=False),
     ]
 
@@ -337,6 +355,7 @@ class StarlightApp(App):
             yield SettingsPage(id="page-settings")
             yield DoctorPage(id="page-doctor")
             yield MemoryPage(id="page-memory")
+        yield ContextBar(id="context-bar")
 
     def on_mount(self) -> None:
         # RESEARCH §3.1: real Theme object — TCSS $primary/$accent/$success
@@ -355,6 +374,7 @@ class StarlightApp(App):
         # defer: pages aren't mounted yet inside on_mount — show/hide now
         # silently no-ops layout (dash rendered nothing, #1 pty-test find)
         self.call_after_refresh(self.action_page, self._page)
+        self._set_size_mode()
         # P15: TUI4_FROZEN=1 (snapshot gate) skips every repeating timer —
         # clock, health poll, name shimmer — so golden SVGs are stable.
         # The _freeze walk in test_snapshots.py is the second line of
@@ -362,6 +382,15 @@ class StarlightApp(App):
         if os.environ.get("TUI4_FROZEN") == "1":
             return
         self.set_interval(1.0, self._tick)
+
+    def on_resize(self, _event=None) -> None:
+        self._set_size_mode()
+
+    def _set_size_mode(self) -> None:
+        """Apply coarse layout bands; TCSS owns the actual presentation."""
+        width, height = self.size
+        self.set_class(width < 92, "narrow")
+        self.set_class(width < 68 or height < 20, "compact")
         self.set_interval(5.0, self._health_poll)  # cheap; renders in _tick
 
     @work(thread=True, exclusive=True)
@@ -491,6 +520,7 @@ class StarlightApp(App):
         for key, wid in ids.items():
             if key != name:
                 home.query_one(f"#{wid}").display = False
+        home.query_one("#context-bar", ContextBar).show_page(name)
         # AGI §2: the living core runs only while F1 is on screen
         try:
             core = home.query_one("#living-core")

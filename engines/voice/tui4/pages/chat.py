@@ -65,7 +65,9 @@ class ChatPage(Widget):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="chat-log"):
-            yield Static(f"{STATUS_GLYPH['idle']} session start", id="chat-line0")
+            yield Static(
+                f"{STATUS_GLYPH['idle']} No messages yet — type below or use /help",
+                id="chat-state", classes="chat-ev")
         with Horizontal(id="chat-bar"):
             yield Input(placeholder="speak · /help · /persona · /mute",
                         id="chat-input")
@@ -75,6 +77,7 @@ class ChatPage(Widget):
         self._last_id = 0
         self._persona = "moonlight"
         self._muted = False
+        self._offline_shown = False
         self._timer = self.set_interval(cadence.MS / 1000, self._poll)
 
     def reschedule(self, period_s: float) -> None:
@@ -88,12 +91,21 @@ class ChatPage(Widget):
         try:
             payload = ENGINE.events()
         except EngineOffline:
+            if not self._offline_shown:
+                self._offline_shown = True
+                log.mount(Static(
+                    f"{STATUS_GLYPH['err']} Engine offline — messages cannot be sent",
+                    classes="chat-ev"))
             return
+        self._offline_shown = False
         events = payload.get("events", [])
         # P8.7: id-based dedupe (dash EventFeed parity) — count slicing
         # double-rendered or skipped lines across engine restart / wrap.
         fresh, self._last_id = new_events(events, self._last_id)
         for ev in fresh[-8:]:
+            state = self.query("#chat-state")
+            if state:
+                state.first().remove()
             log.mount(Static(_fmt(ev), classes="chat-ev"))
         if fresh:
             log.scroll_end(animate=False)

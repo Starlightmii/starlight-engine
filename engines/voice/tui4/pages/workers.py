@@ -44,15 +44,18 @@ class WorkersPage(Widget):
                 yield Static(
                     f"{STATUS_GLYPH['idle']} [b]{name}[/b]  [dim]{unit} · "
                     f"{desc}[/dim]", classes="worker-row", id=f"w-{idx}")
-        yield Static("r refresh · s toggle voice loop", id="workers-hint")
+        yield Static("Checking services…", id="workers-hint")
 
     def on_mount(self) -> None:
         self.action_refresh()
 
+    @work(thread=True, exclusive=True)
     def action_refresh(self) -> None:
         import subprocess
+        self.app.call_from_thread(
+            self.query_one("#workers-hint", Static).update, "Checking services…")
+        results = []
         for idx, (name, unit, _desc, _togglable) in enumerate(SERVICES):
-            row = self.query_one(f"#w-{idx}", Static)
             try:
                 out = subprocess.run(
                     ["systemctl", "--user", "is-active", unit],
@@ -62,8 +65,15 @@ class WorkersPage(Widget):
             glyph = (STATUS_GLYPH["ok"] if out == "active"
                      else STATUS_GLYPH["err"] if out in ("failed", "inactive")
                      else STATUS_GLYPH["warn"])
-            row.update(f"{glyph} [b]{name}[/b]  [dim]{unit} · {_desc} "
-                       f"[{out}][/dim]")
+            results.append((idx, f"{glyph} [b]{name}[/b]  [dim]{unit} · {_desc} "
+                                 f"[{out}][/dim]"))
+        for idx, text in results:
+            self.app.call_from_thread(self.query_one(f"#w-{idx}", Static).update,
+                                      text)
+        active = sum("[active]" in text for _idx, text in results)
+        self.app.call_from_thread(
+            self.query_one("#workers-hint", Static).update,
+            f"{active}/{len(SERVICES)} active · R refresh · S toggle voice loop")
 
     @work(thread=True, exclusive=True)
     def action_toggle_voice(self) -> None:

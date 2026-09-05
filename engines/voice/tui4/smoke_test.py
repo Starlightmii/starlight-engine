@@ -7,8 +7,11 @@ moonlight venv python.
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
-sys.path.insert(0, ".")
+# Make direct execution independent of the caller's working directory.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT))
 
 
 def main() -> int:

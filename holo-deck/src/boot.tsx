@@ -31,7 +31,11 @@ export default function Boot({ onDone }: { onDone: () => void }) {
   return (
     <div
       className="boot"
+      role="button"
+      tabIndex={0}
+      aria-label="Skip boot sequence"
       onClick={() => { setStep(LINES.length); setFading(true); onDone(); }}
+      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setStep(LINES.length); setFading(true); onDone(); } }}
       style={{ opacity: fading ? 0 : 1, pointerEvents: fading ? "none" : "auto", cursor: "pointer" }}
     >
       <div className="mono" style={{ fontSize: 10, color: "var(--moonlight)", letterSpacing: "0.32em", marginBottom: 16 }}>

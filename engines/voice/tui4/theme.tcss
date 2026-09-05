@@ -28,6 +28,23 @@ TabStrip {
 
 #pages { height: 1fr; }
 
+/* Persistent, contextual key strip: discoverable without opening help. */
+#context-bar {
+    height: 1;
+    padding: 0 1;
+    background: $surface;
+    color: $text-muted;
+    text-align: center;
+}
+
+/* Responsive bands keep signal ahead of ornament on small terminals. */
+StarlightApp.narrow #ts-ticker { display: none; }
+StarlightApp.narrow #core-right { width: 34; }
+StarlightApp.compact #hb-left,
+StarlightApp.compact #hb-right { display: none; }
+StarlightApp.compact TopBar { align: center middle; }
+StarlightApp.compact #context-bar { text-align: left; }
+
 /* ── dashboard — v1 moonlight deep-purple look ─────────────── */
 #dash-grid { height: 1fr; padding: 0 1; }
 
@@ -66,14 +83,16 @@ TabStrip {
 #speak-input { width: 1fr; border: round #67E8F9; background: #1E1B2E 70%; }
 
 /* ── chat ──────────────────────────────────────────────────── */
-#chat-log { height: 1fr; padding: 0 1; }
+#chat-log { height: 1fr; padding: 1 2; }
 .chat-ev { color: $text; margin: 0; }
 #chat-bar { height: 3; padding: 0 1; }
 #chat-input { width: 1fr; }
+#chat-state { color: $text-muted; text-style: italic; }
 
 /* ── workers ───────────────────────────────────────────────── */
 #workers-list { padding: 1 2; }
 .worker-row { height: 1; }
+#workers-hint { height: 1; padding: 0 2; color: $text-muted; }
 
 /* ── mic lab ───────────────────────────────────────────────── */
 #mlab-body { width: 1fr; padding: 1 2; }

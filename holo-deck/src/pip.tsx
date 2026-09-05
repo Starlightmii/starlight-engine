@@ -72,7 +72,7 @@ export function WebcamPip() {
   };
 
   return (
-    <div style={{ position: "absolute", right: 14, bottom: 14, zIndex: 30, pointerEvents: "auto", maxWidth: "calc(100vw - 28px)" }}>
+    <div className="gesture-dock">
       {/* GESTURE panel */}
       <div className="panel mono" style={{ marginBottom: 8, minWidth: 0, width: 170, maxWidth: "calc(100vw - 28px)", textAlign: "left" }}>
         <div className="panel-title">Gesture Conductor</div>
@@ -85,7 +85,7 @@ export function WebcamPip() {
         <div style={{ fontSize: 12, color: "var(--moonlight)", marginTop: 2, letterSpacing: "0.1em" }}>
           {state.gesture}{state.conf > 0 ? ` ${(state.conf * 100) | 0}%` : ""}
         </div>
-        <button className="mono" onClick={toggle}
+        <button className="mono" onClick={toggle} aria-pressed={open} aria-label={open ? "Stop gesture conductor" : "Start gesture conductor"}
           style={{
             marginTop: 6, width: "100%", cursor: "pointer", fontSize: 9,
             padding: "3px 0", letterSpacing: "0.14em", borderRadius: 3,

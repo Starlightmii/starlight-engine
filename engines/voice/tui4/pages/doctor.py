@@ -178,7 +178,7 @@ class DoctorPage(Static):
     can_focus = True
 
     def __init__(self, **kw) -> None:
-        super().__init__("", **kw)
+        super().__init__("[b]DOCTOR[/b]\n\n  ◌ Waiting to run diagnostics…", **kw)
 
     def on_show(self) -> None:
         # P15: TUI4_FROZEN=1 (snapshot gate) skips the live sweep — its
@@ -215,7 +215,7 @@ class DoctorPage(Static):
 
     def on_key(self, event) -> None:
         if event.key == "r":
-            self.update("checking…")
+            self.update("[b]DOCTOR[/b]\n\n  ◌ Starting diagnostics…")
             self.recheck()
             event.prevent_default()
         elif event.key == "escape":

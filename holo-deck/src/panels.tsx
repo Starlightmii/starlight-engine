@@ -38,15 +38,15 @@ export function TopBar() {
   };
 
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 14, width: "100%", maxWidth: "100%", flexWrap: "wrap", pointerEvents: "auto" }}>
-      <div className="panel" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: "0 0 auto" }}>
-        <span className="head-font" style={{ fontSize: 18, letterSpacing: "0.16em", color, transition: "color 0.8s" }}>
+    <header className="topbar">
+      <div className="panel persona-card">
+        <span className="head-font persona-name" style={{ color }}>
           MOONLIGHT
         </span>
         <span className="mono" style={{ fontSize: 9, color: "var(--text-dim)", letterSpacing: "0.1em" }}>
           {persona === "zero_two" ? "ZERO TWO ONLINE" : "MOONLIGHT ONLINE"}
         </span>
-        <span className="mono" style={{ fontSize: 9, color: "var(--text-dim)" }}>"{wakePhrase}"</span>
+        <span className="mono wake-phrase">“{wakePhrase}”</span>
         <span className="mono" style={{ fontSize: 8, color, letterSpacing: "0.14em", opacity: 0.8, border: "1px solid var(--glass-border)", borderRadius: 3, padding: "1px 6px" }}>
           {dominantEmotion(useHolo.getState().emotion)}
         </span>
@@ -80,9 +80,9 @@ export function TopBar() {
       >
         {sseOpen ? "● LIVE" : demoMode ? `◐ DEMO · retry ${reconnectIn}s` : `○ OFFLINE · retry ${reconnectIn}s`}
       </span>
-      <div style={{ flex: 1, minWidth: 0 }} />
-      <span className="mono" style={{ fontSize: 12, color: "var(--text-dim)" }}>{clock}</span>
-    </div>
+      <div className="topbar-spacer" />
+      <span className="mono deck-clock">{clock}</span>
+    </header>
   );
 }
 
@@ -314,8 +314,8 @@ export function BottomPanel() {
   const color = useHolo((s) => s.personaColor);
 
   return (
-    <div className="panel" style={{ pointerEvents: "auto", width: "100%", maxWidth: 860, alignSelf: "center" }}>
-      <div className="panel-title">Transcript · Activity</div>
+    <section className="panel activity-panel" aria-labelledby="activity-title">
+      <div className="panel-title" id="activity-title">Transcript · Activity</div>
       <div style={{ display: "flex", flexDirection: "column", gap: 2, maxHeight: 120, overflow: "hidden" }}>
         {partial ? (
           <Line kind="you" text={partial} live />
@@ -329,7 +329,7 @@ export function BottomPanel() {
           <Line kind="system" text={useHolo.getState().online ? "awaiting voice…" : "observer mode — waiting for engine"} />
         )}
       </div>
-    </div>
+    </section>
   );
 }
 

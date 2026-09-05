@@ -249,18 +249,32 @@ class SettingsPage(Static):
     can_focus = True
 
     def __init__(self, **kw) -> None:
-        super().__init__("", **kw)
+        super().__init__("[b]SETTINGS[/b]\n\n  ◌ Loading live configuration…", **kw)
         self._sel = 0
 
     def on_show(self) -> None:
         self.refresh_rows()
 
     def refresh_rows(self) -> None:
+        self.update("[b]SETTINGS[/b]\n\n  ◌ Loading live configuration…")
         self._reload()
 
     @work(thread=True, exclusive=True)
     def _reload(self) -> None:
-        rows = actions()  # blocking /config + systemctl — worker thread
+        try:
+            rows = actions(force=True)  # blocking /config + systemctl — worker thread
+        except Exception as exc:
+            self.app.call_from_thread(
+                self.update,
+                f"[b]SETTINGS[/b]\n\n  ✗ Could not load settings ({type(exc).__name__})"
+                "\n\n  Press R to retry · Esc for dashboard")
+            return
+        if not rows:
+            self.app.call_from_thread(
+                self.update,
+                "[b]SETTINGS[/b]\n\n  — No settings available"
+                "\n\n  Press R to retry · Esc for dashboard")
+            return
         out = ["[b]SETTINGS[/b] — enter toggle · tab cycle · r reload", ""]
         sec = None
         for i, (s, lbl, val, kind, _key) in enumerate(rows):
