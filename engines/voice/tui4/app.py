@@ -124,16 +124,28 @@ class TopBar(Horizontal):
                          theme.SOLAR if ram < 88 else theme.ASTRA_ROSE)
                 segs.append(f"[{r_col}]ram {ram}%[/{r_col}]")
             g = stats.get("gpu") or {}
-            if g.get("vram_total_gb"):
+            util = getattr(app, "_last_gpu_util", None)
+            mu = getattr(app, "_last_vram_used_mb", None)
+            mt = getattr(app, "_last_vram_total_mb", None)
+            temp = getattr(app, "_last_gpu_temp", None)
+            if util is None and g.get("vram_total_gb"):
+                # nvidia-smi absent — engine stats payload as fallback
                 util = g.get("util_pct", 0) or 0
-                g_col = (theme.QUANTA if util < 40 else
-                         theme.SOLAR if util < 75 else theme.ASTRA_ROSE)
-                vram = (f" ·{g.get('vram_used_gb', 0):.1f}/"
-                        f"{g['vram_total_gb']:.0f}G"
-                        if app.size.width >= 130 else "")
-                segs.append(f"[{g_col}]gpu {util}%{vram}[/{g_col}]")
+                mu = int(g.get("vram_used_gb", 0) * 1024)
+                mt = int(g["vram_total_gb"] * 1024)
+            if util is not None and mt:
+                fill = 100 * (mu or 0) // max(mt, 1)
+                v_col = (theme.QUANTA if fill < 70 else
+                         theme.SOLAR if fill < 88 else theme.ASTRA_ROSE)
+                segs.append(f"[{v_col}]vram {(mu or 0)/1024:.1f}/"
+                            f"{mt/1024:.0f}G[/{v_col}]")
+                t_s = f" {temp}c" if temp is not None else ""
+                g_col = (theme.QUANTA if util < 40 and (temp or 0) < 75
+                         else theme.SOLAR if util < 75 and (temp or 0) < 85
+                         else theme.ASTRA_ROSE)
+                segs.append(f"[{g_col}]gpu {util}%{t_s}[/{g_col}]")
             elif live:
-                segs.append(f"[{theme.DIM}]gpu —[/{theme.DIM}]")
+                segs.append(f"[{theme.DIM}]vram — gpu —[/{theme.DIM}]")
         left.update("  ".join(segs))
         # ── right flank: persona · alert/info · uptime · clock ──
         right = self.query_one("#hb-right", Label)
@@ -368,6 +380,24 @@ class StarlightApp(App):
                     100 * (1 - mem["MemAvailable"] / mem["MemTotal"]))
         except Exception:
             pass
+        # GPU/VRAM straight from nvidia-smi — authoritative even when the
+        # voice engine is down (the stats-payload path is only a fallback).
+        try:
+            import subprocess
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,"
+                 "memory.total,temperature.gpu",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=4).stdout.strip()
+            if out:
+                u, mu, mt, tp = [int(float(x)) for x in
+                                 out.splitlines()[0].split(",")]
+                self._last_gpu_util = u
+                self._last_gpu_temp = tp
+                self._last_vram_used_mb = mu
+                self._last_vram_total_mb = mt
+        except Exception:
+            pass  # no dGPU / no driver — render falls back to engine stats
 
     def _tts_alive(self) -> bool:
         """Speaking verdict off the cached /stats (no HTTP in _tick)."""
