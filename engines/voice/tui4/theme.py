@@ -132,18 +132,26 @@ ALL_THEMES = (STARLIGHT_THEME, ASTRA_THEME, NORD_THEME,
 # per-letter wordmark gradient cycle
 ASTRA_CYCLE = (NOVA, PULSE, FLUX, ION)
 ASTRA_OFFSET = 0  # shimmer phase — TopBar advances it each tick
+ASTRA_SPARK = 0   # comet position — letter index under the spark, -1 = off
 
 
-def astra_wordmark(word: str = "STARLIGHT", offset: int = 0) -> str:
+def astra_wordmark(word: str = "STARLIGHT", offset: int = 0,
+                   spark: int = -1) -> str:
     """Per-letter gradient wordmark — 'S T A R L I G H T' in cycling vivid.
 
     offset shifts the color cycle, so rotating it per tick makes the
-    gradient travel through the name (shimmer).
+    gradient travel through the name (shimmer). spark puts a reversed
+    bright comet on one letter — TopBar sweeps it across the word.
     """
     n = len(ASTRA_CYCLE)
-    return " ".join(
-        f"[{ASTRA_CYCLE[(i + offset) % n]}]{ch}[/{ASTRA_CYCLE[(i + offset) % n]}]"
-        for i, ch in enumerate(word))
+    out = []
+    for i, ch in enumerate(word):
+        col = ASTRA_CYCLE[(i + offset) % n]
+        if i == spark:
+            out.append(f"[bold reverse]{ch}[/bold reverse]")
+        else:
+            out.append(f"[{col}]{ch}[/{col}]")
+    return " ".join(out)
 
 
 def astra_rule(width: int, glyph: str = "◆", cap: str = "✦") -> str:

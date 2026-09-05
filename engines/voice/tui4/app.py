@@ -59,17 +59,35 @@ class TopBar(Horizontal):
         yield Label("", id="hb-name")
         yield Label("", id="hb-right")
 
+    def on_mount(self) -> None:
+        # 4Hz animation pump for the name (shimmer + comet spark). Flank
+        # chips re-render from cache each beat — cheap, idempotent.
+        self.set_interval(0.25, self._anim)
+
+    def _anim(self) -> None:
+        try:
+            self.render_from(self.app)
+        except Exception:
+            pass
+
     def render_from(self, app) -> None:
         try:
             left = self.query_one("#hb-left", Label)
         except Exception:
             return  # modal screen replaced the DOM (tui4 flake #2)
-        # ── center: shimmering wordmark ──
-        theme.ASTRA_OFFSET = (getattr(theme, "ASTRA_OFFSET", 0) + 1) \
+        # ── center: shimmering wordmark + comet spark ──
+        # gradient phase advances every beat; the spark sweeps the
+        # letters then rests 3 beats before the next pass
+        theme.ASTRA_OFFSET = (theme.ASTRA_OFFSET + 1) \
             % len(theme.ASTRA_CYCLE)
+        n_letters = len("STARLIGHT")
+        seq = getattr(self, "_spark_i", 0)
+        spark = seq if seq < n_letters else -1
+        self._spark_i = (seq + 1) % (n_letters + 3)
         self.query_one("#hb-name", Label).update(
-            "🌙 " + theme.astra_wordmark(offset=theme.ASTRA_OFFSET))
-        # ── left flank: engine · asr · tts · latency · gpu · llm ──
+            "🌙 " + theme.astra_wordmark(offset=theme.ASTRA_OFFSET,
+                                         spark=spark))
+        # ── left flank: engine · asr · tts · latency · cpu · ram · gpu ──
         stats = app._last_stats or {}
         live = app._last_health is True
         ports = stats.get("ports") or {}
@@ -86,17 +104,36 @@ class TopBar(Horizontal):
         else:
             lat_s, lat_col = f"lat {lat}ms", theme.ASTRA_ROSE
         segs = [
-            f"{theme.STATUS_GLYPH['ok'] if live else theme.STATUS_GLYPH['err']} engine",
+            f"{theme.STATUS_GLYPH['ok'] if live else theme.STATUS_GLYPH['err']} eng",
             f"{theme.STATUS_GLYPH['ok'] if asr_up else theme.STATUS_GLYPH['idle']} asr",
             f"[{tts_col}]◉ tts[/{tts_col}]",
             f"[{lat_col}]{lat_s}[/{lat_col}]",
         ]
-        g = stats.get("gpu") or {}
-        if g.get("vram_total_gb"):
-            segs.append(f"gpu {g.get('util_pct', 0)}%")
-        if stats.get("llm_mode") and app.size.width >= 110:
-            segs.append(f"[{theme.ION}]llm {stats['llm_mode']}"
-                        f"[/{theme.ION}]")
+        # host states (vivid tiering — emerald ok, amber warm, rose hot):
+        # cpu/ram sampled from /proc in the poll worker; gpu rides the
+        # engine stats payload. Hidden below 100 cols so the name wins.
+        if app.size.width >= 100:
+            cpu = getattr(app, "_last_cpu_pct", None)
+            if cpu is not None:
+                c_col = (theme.QUANTA if cpu < 60 else
+                         theme.SOLAR if cpu < 85 else theme.ASTRA_ROSE)
+                segs.append(f"[{c_col}]cpu {cpu}%[/{c_col}]")
+            ram = getattr(app, "_last_ram_pct", None)
+            if ram is not None:
+                r_col = (theme.QUANTA if ram < 70 else
+                         theme.SOLAR if ram < 88 else theme.ASTRA_ROSE)
+                segs.append(f"[{r_col}]ram {ram}%[/{r_col}]")
+            g = stats.get("gpu") or {}
+            if g.get("vram_total_gb"):
+                util = g.get("util_pct", 0) or 0
+                g_col = (theme.QUANTA if util < 40 else
+                         theme.SOLAR if util < 75 else theme.ASTRA_ROSE)
+                vram = (f" ·{g.get('vram_used_gb', 0):.1f}/"
+                        f"{g['vram_total_gb']:.0f}G"
+                        if app.size.width >= 130 else "")
+                segs.append(f"[{g_col}]gpu {util}%{vram}[/{g_col}]")
+            elif live:
+                segs.append(f"[{theme.DIM}]gpu —[/{theme.DIM}]")
         left.update("  ".join(segs))
         # ── right flank: persona · alert/info · uptime · clock ──
         right = self.query_one("#hb-right", Label)
@@ -301,6 +338,36 @@ class StarlightApp(App):
         stats = safe(ENGINE.stats, None)
         if stats is not None:
             self._last_stats = stats
+        self._sample_host()
+
+    def _sample_host(self) -> None:
+        """Host CPU/RAM from /proc (thread-worker only — never the UI
+        loop). Cheap text reads; GPU rides the engine's stats payload."""
+        try:
+            with open("/proc/stat") as f:
+                parts = f.readline().split()[1:]
+            vals = [int(x) for x in parts]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            prev = getattr(self, "_cpu_prev", None)
+            if prev:
+                d_t, d_i = total - prev[1], idle - prev[0]
+                if d_t > 0:
+                    self._last_cpu_pct = round(100 * (1 - d_i / d_t))
+            self._cpu_prev = (idle, total)
+            mem = {}
+            with open("/proc/meminfo") as f:
+                for ln in f:
+                    if ln.startswith(("MemTotal:", "MemAvailable:")):
+                        k, v = ln.split(":", 1)
+                        mem[k] = int(v.strip().split()[0])
+                        if len(mem) == 2:
+                            break
+            if "MemTotal" in mem and "MemAvailable" in mem:
+                self._last_ram_pct = round(
+                    100 * (1 - mem["MemAvailable"] / mem["MemTotal"]))
+        except Exception:
+            pass
 
     def _tts_alive(self) -> bool:
         """Speaking verdict off the cached /stats (no HTTP in _tick)."""
