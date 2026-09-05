@@ -240,7 +240,9 @@ class DashPage(Widget):
                 core = self.query_one("#living-core", BrailleCore)
                 core.feed("offline")
                 cap = self.query_one("#core-caption", Static)
-                from ..persona import PERSONA
+                # PERSONA comes from the module-level import (line 26);
+                # a function-local import here would shadow it for the
+                # whole method and crash the online branch below.
                 cap.update(f"  [{PERSONA.colors().dim} italic]"
                            f"{PERSONA.colors().caption} — offline"
                            f"[/{PERSONA.colors().dim} italic]")
