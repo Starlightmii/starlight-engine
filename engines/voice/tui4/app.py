@@ -42,7 +42,8 @@ class TopBar(Horizontal):
         yield Label(f"🌙 [{theme.MOONLIGHT} bold]{APP_TITLE}"
                     f"[/{theme.MOONLIGHT} bold]", id="tb-title")
         yield Label("", id="tb-persona")
-        yield Label("", id="tb-stage")
+        yield Label("", id="tb-speak")
+        yield Label("", id="tb-gpu")
         yield Label("", id="tb-health")
         yield Label("", id="tb-clock")
 
@@ -117,6 +118,12 @@ class StarlightApp(App):
         self._page = page
         self._t0 = time.time()
         self._last_health: bool | None = None  # None = unknown/probing
+        # topbar chip state (live /stats telemetry, worker-fetched only)
+        self._last_stats: dict | None = None
+        self._last_latency_ms: int | None = None
+        self._speak_msg: str = ""  # transient acks surfacing in the topbar
+        self._tts_ts = 0.0
+        self._tts_state = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -151,7 +158,34 @@ class StarlightApp(App):
         # P8.1: topbar glyph reflects REAL engine state (§R3.4) — the old
         # hardcoded "◉ live" lied offline. Thread worker: the 2s-timeout
         # HTTP probe must never block the UI loop. Renders via _tick.
-        self._last_health = safe(ENGINE.health, None) is not None
+        t0 = time.perf_counter()
+        payload = safe(ENGINE.health, None)
+        self._last_health = payload is not None
+        if payload is not None:
+            self._last_latency_ms = int((time.perf_counter() - t0) * 1000)
+        # chips ride the same 5s poll (dash's 2s sysrow refresh also feeds
+        # them when mounted — freshest source wins, worker-writes only)
+        stats = safe(ENGINE.stats, None)
+        if stats is not None:
+            self._last_stats = stats
+
+    def _tts_alive(self) -> bool:
+        """Speaking verdict off the cached /stats (no HTTP in _tick)."""
+        if time.time() - self._tts_ts > 2.0:
+            self._tts_ts = time.time()
+            self._tts_state = bool((self._last_stats or {})
+                                   .get("worker_speaking"))
+        return self._tts_state
+
+    def flash(self, msg: str) -> None:
+        """Transient topbar ack — shows in the speak chip slot (dim), fades
+        after 6s. Replaces the old #tb-stage label the modal screens wrote."""
+        self._speak_msg = msg
+
+        def _clear() -> None:
+            if self._speak_msg == msg:
+                self._speak_msg = ""
+        self.set_timer(6.0, _clear)
 
     PAGES = ("dash", "chat", "workers", "miclab", "settings", "doctor")
 
@@ -163,21 +197,51 @@ class StarlightApp(App):
         except Exception:
             return
         clock.update(time.strftime("%H:%M:%S"))
-        # v1 page tabs: bright = active page, dim = rest
+        # v1 page tabs: bright = active page, dim = rest. Narrow terminals
+        # drop inactive tabs (§1.6 compact band) — title/health stay.
         active_id = getattr(self.screen, "_active_page_id", None)
         parts = []
+        shown = 0
+        cols = self.size.width
         for pg in self.PAGES:
             if pg == active_id:
                 parts.append(f"[{theme.MOONLIGHT} bold]◆ {pg}"
                              f"[/{theme.MOONLIGHT} bold]")
-            else:
+            elif cols >= 100 or shown < 2:
                 parts.append(f"[{theme.DIM}]◇ {pg}[/{theme.DIM}]")
+                shown += 1
         self.query_one("#tb-persona", Label).update("  ".join(parts))
+        # speaking badge: badge-or-nothing (§R3.4 — presence, not color)
+        speak = self.query_one("#tb-speak", Label)
+        if self._tts_alive():
+            speak.update(f"[{theme.ACCENT}]◉ speaking[/{theme.ACCENT}]")
+        elif self._speak_msg:
+            speak.update(f"[{theme.DIM}]{self._speak_msg}[/{theme.DIM}]")
+        else:
+            speak.update("")
+        # GPU chip: real /stats telemetry (2s-fresh server-side). Blank
+        # offline; util goes accent-colored only above the quiet threshold.
+        gpu = self.query_one("#tb-gpu", Label)
+        stats = self._last_stats or {}
+        g = stats.get("gpu") or {}
+        if g.get("vram_total_gb"):
+            util = g.get("util_pct") or 0
+            mem = (f"{g.get('vram_used_gb'):.1f}/{g['vram_total_gb']:.0f}G")
+            if util >= 40:
+                gpu.update(f"gpu [{theme.ACCENT}]{util}%[/{theme.ACCENT}]"
+                           f" · {mem}")
+            else:
+                gpu.update(f"gpu {util}% · {mem}")
+        else:
+            gpu.update("")
         # health glyph pair per §R3.4 (color + symbol, never color alone)
-        # P8.1: real state — ◉ live / ▲ … / ✗ offline (was hardcoded "live")
+        # P8.1: real state — ◉ live / ▲ … / ✗ offline + client-side probe
+        # latency, so 'live' also says how live.
         health = self.query_one("#tb-health", Label)
+        lat = self._last_latency_ms
+        lat_s = f" {lat:.0f}ms" if lat is not None else ""
         if self._last_health is True:
-            health.update(f"{STATUS_GLYPH['ok']} live")
+            health.update(f"{STATUS_GLYPH['ok']} live{lat_s}")
         elif self._last_health is None:
             health.update(f"{STATUS_GLYPH['warn']} …")
         else:
