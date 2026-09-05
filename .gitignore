@@ -58,3 +58,4 @@ data/logs/*
 engines/tts/training/exp/*/checkpoint-*/
 engines/tts/training/exp/*/tensorboard/
 engines/tts/training/exp/*/train.log
+snapshot_report.html
