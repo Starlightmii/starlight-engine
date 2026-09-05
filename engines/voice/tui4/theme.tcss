@@ -8,12 +8,23 @@ TopBar {
     background: $surface;
     padding: 0 1;
 }
-#tb-title { text-style: bold; color: $accent; margin-right: 2; }
-#tb-persona { margin-right: 2; color: $text-muted; }
-#tb-speak { margin-right: 2; color: $text-muted; }
-#tb-gpu { margin-right: 2; color: $text-muted; text-style: italic; }
-#tb-health { color: $success; margin-right: 2; }
-#tb-clock { color: $text-muted; }
+#tb-title { text-style: bold; color: $accent; }
+
+/* ── status strip: time · pages · system · latency · gpu · face ·
+   alert · ticker (astra restructure — live data left the masthead) ── */
+StatusStrip {
+    height: 1;
+    background: $surface 60%;
+    padding: 0 1;
+}
+#ss-clock { color: $text-muted; margin-right: 2; }
+#ss-pages { margin-right: 2; }
+#ss-sys { margin-right: 2; }
+#ss-lat { margin-right: 2; }
+#ss-gpu { margin-right: 2; }
+#ss-face { margin-right: 2; }
+#ss-alert { margin-right: 2; }
+#ss-ticker { color: $text-muted; }
 
 #pages { height: 1fr; }
 

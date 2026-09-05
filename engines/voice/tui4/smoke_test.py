@@ -143,8 +143,9 @@ def main() -> int:
 
             # ── P8: audit fixes ────────────────────────────────────────
             # P8.1 health: glyph pair is real, not hardcoded "live"
-            from engines.voice.tui4.app import TopBar
-            tb = app.query_one(TopBar)
+            # (astra restructure: health/latency live in StatusStrip now)
+            from engines.voice.tui4.app import StatusStrip
+            tb = app.query_one(StatusStrip)
             if app._last_health is None:
                 # deterministic: don't race the 5s poll interval — force one
                 # probe now (thread worker; tiny wait for it to land)
@@ -154,12 +155,15 @@ def main() -> int:
                     if app._last_health is not None:
                         break
                 await pilot.pause()
-            h = str(tb.query_one("#tb-health").renderable)
-            # any of the three states is a REAL reading; the "…" probe
-            # state is transient (worker done, _tick render pending)
+            h = str(tb.query_one("#ss-lat").renderable)
+            # latency chip is a REAL reading: "lat Nms" when the probe
+            # succeeded, "lat —" when it didn't ("…" transient pre-render)
             check("topbar health glyph real",
-                  ("live" in h or "offline" in h or "…" in h)
-                  and app._last_health is not None,
+                  "lat" in h and app._last_health is not None,
+                  f"got {h!r}, state={app._last_health!r}")
+            check("latency chip matches probe state",
+                  (("ms" in h) if app._last_health is True
+                   else ("—" in h or "…" in h)),
                   f"got {h!r}, state={app._last_health!r}")
             check("health state cached",
                   isinstance(app._last_health, bool))
