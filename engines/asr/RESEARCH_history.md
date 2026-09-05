@@ -38,7 +38,10 @@ in-file comment archaeology. Every fix below is real and traced.
   (drains partials; `{"type":"end"}` → waits final), `engines/voice/asr_watchdog.py`
   (:8766 health only), `engines/core/engine.py` (:8766 status), `cli/switchboard.py`,
   `packages/hud/server.mjs` (`/asr` proxy → :8765), `engines/asr/client.py`,
-  `engines/asr/parakeet_stt_tui.py`, `user_scripts/starlight_stt_terminal.py`.
+  `engines/asr/parakeet_stt_tui.py`, `engines/asr/live_stt_terminal.py`
+  (repo copy of `user_scripts/starlight_stt_terminal.py` — same tool, now
+  tracked; captures via the `pipewire` ALSA device so it shares the mic
+  with capture_daemon instead of failing busy on `sysdefault:CARD=PCH`).
 - Repo conventions: local `master` → `git push origin master:main`; model
   weights gitignored; **scoped `git add` only** (tui4 WIP is untracked — never
   `git add -A`, never stash).
