@@ -100,3 +100,50 @@ bar — the plan's gates are the acceptance criteria.
   write). Verify once on the live instance; keep the WAV path if not.
 - GPU integration test: streaming final text must equal offline
   `transcribe()` text on `ref_full.wav` (WER sanity gate).
+
+## Deployment status (2026-09-06, commit 60d0b9a)
+
+**Live on parakeet-asr.service, ASR_STREAMING=on default.** Both open
+verifications above resolved: ndarray input accepted (temp-WAV write gone;
+NeMo `transcription.py` L201/L505-519 path), GPU integration gate green
+(streamed final == offline final on 12.24s utterance, `test_streaming.py`
+13/13 + GPU gate).
+
+Measured (fixed bench client, real-time pacing; `bench_results_baseline2.json`
+vs `bench_results_streaming2.json`, same server binary):
+
+| metric | legacy | streaming |
+|---|---|---|
+| 8s utt end→final | 0.51–7.76s (varies w/ partial backlog) | **0.24s** |
+| 2s utt end→final | 1.17s | 0.19s |
+| first partial | 1.0–2.5s | **0.8s** |
+| partial cadence | erratic (0.6–6.8s gaps, O(n²) collapse) | ~1.2s steady |
+| transcripts | identical | identical |
+| RSS / VRAM | — | flat soak; +50MiB; NRestarts=0 |
+
+All hard gates met (final_latency 0.24s < 2.0s, rtf < 0.25, first partial
+0.8s < 1.5s, no 2s-utt regression, VRAM/RSS/soak green).
+
+### Lessons (bench + legacy-path bugs found during rollout)
+
+1. **Bench client pacing**: original client fed audio at ~1.5× real time
+   (sleep(0.2) + 0.05s poll per 0.2s chunk) — wall-minus-duration measured
+   the *client*, not the server; a 12.31s "final latency" was pacing artifact.
+   v2 paces chunks at exact t0+0.2i capture timestamps and measures
+   end→final separately. Trust no latency number from a client that isn't
+   itself paced at 1.0×.
+2. **Legacy-path UnboundLocalError**: wiring streaming in dropped
+   `transcribing` from `maybe_partial()`'s `nonlocal` — legacy mode crashed
+   on first partial. Unit tests only covered the session class, not the
+   WS handler; `test_server_ws.py` (9/9, both modes, FakeModel — no GPU
+   load) now guards exactly this. `ASR_STREAMING=off` flip during baseline
+   capture is what caught it — flip every feature flag you add, on the
+   live service, before calling it done.
+3. **Keep-alive prober on :8765 (OPEN)**: ~1 hit / 2 min of
+   `InvalidUpgrade: Connection: keep-alive` (15/30min observed; 513/7d
+   historical). Source unidentified — 5s `ss` polling missed it, guardian
+   and moonlight scripts cleared, `core/watchdog.py` L36 has the wrong-port
+   health URL (:8765 instead of :8766) but that unit is inactive. Cosmetic
+   log noise only; zero functional impact. Next step if it bothers:
+   `websockets` trace logging or `tcpdump -i lo port 8765` for one cycle.
+

@@ -28,7 +28,7 @@ STARLIGHT ENGINE (:8771) — moonlight-platform.service
 | Service | Port | Systemd Unit | Status |
 |---|---|---|---|
 | Engine (core) | :8771 | moonlight-platform.service | ✅ always |
-| ASR (Nemotron) | :8765 | nemotron-asr.service | ✅ always resident |
+| ASR (Parakeet-Unified) | :8765/:8766 | parakeet-asr.service | ✅ always resident |
 | TTS Quality (GPT-SoVITS) | :9880 | moonlight-tts.service | ✅ both voices FP16 |
 | TTS Fast (Kokoro CPU) | :9881 | kokoro-tts | ✅ always (0 VRAM) |
 | LLM Router (OmniRouter) | :20128 | omniroute.service | ✅ cloud proxy |
@@ -63,17 +63,25 @@ STARLIGHT ENGINE (:8771) — moonlight-platform.service
 - Cosine sim, threshold 0.55 (self-test 0.9845, live 0.86)
 - Latency ~420-620ms. Reject → play "I don't recognize you"
 
-## 🎧 Stage 4 — Streaming ASR (GPU, ~1550MB)
+## 🎧 Stage 4 — Streaming ASR (GPU, ~1320MB)
 
-- NVIDIA Nemotron 3.5 ASR Streaming 0.6B (FP16, cuda:0), hi-IN + en-US (Hinglish)
-- WS ws://127.0.0.1:8765/ws, ASRPartial every ~200ms, VAD silence → {"type":"end"}
-- Server: ~/.hermes/scripts/nemotron_websocket_server.py; venv "Data Storage/MOONLIGHT V2/.venv"
-- Wrapper /tmp/start_asr.sh with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-- Admin: /admin/unload (sleeping), /admin/load (ready), /health
-- Language cascade: auto → hi → en
+- Parakeet-Unified EN 0.6B (FP16, cuda:0), en-US — Tier A streaming
+  (2026-09-06, commit 60d0b9a): sliding-window partials, full-buffer final
+- WS ws://127.0.0.1:8765/ws, PCM16 mono 16k chunks → `{"partial":...}` /
+  `{"final":...}`; VAD silence → `{"type":"end"}` → final in **<0.3s**
+- Server: engines/asr/parakeet_asr_server.py (systemd parakeet-asr.service);
+  venv "Data Storage/MOONLIGHT V2/.venv"
+- Admin HTTP :8766 — `/health`, `/admin/state`, `/admin/load|unload|abort`
+- `ASR_STREAMING=on` default; `off` = legacy full-buffer path (tested both)
+- **Measured (real-time-paced bench, 2026-09-06):** first partial 0.8s,
+  partial cadence ~1.2s steady, end→final 0.24s on 8s utterance
+  (legacy 0.51–7.76s). Transcripts identical to offline. RSS flat, VRAM
+  +50MiB, 0 restarts.
 - **CRITICAL CONSTRAINT:** ASR stays resident ALWAYS. Never unload during conversation — unload+reload causes CUDA inference hang (weights load, next forward pass hangs forever).
-- Watchdog: no ASRPartial within 5s of speech → abort + restart nemotron-asr.service; health ping every 10s, 3 misses → restart
-- Latency ~2.45s streaming. Streaming only — partials flow live.
+- Watchdog: no ASRPartial within 5s of speech → abort + restart parakeet-asr.service; health ping every 10s, 3 misses → restart
+- Regression gates: `engines/asr/test_streaming.py` (13/13 session logic),
+  `engines/asr/test_server_ws.py` (9/9 both modes, FakeModel, no GPU needed),
+  `bench_asr.py` (latency, real-time pacing)
 
 ## 🧠 Stage 5 — LLM (Cloud, 0 VRAM)
 
@@ -120,7 +128,7 @@ Every stage publishes to async Event Bus; clients subscribe WS :8771 or SSE. Com
 | Wake word | ~5ms | ~5ms | <10ms |
 | Ack playback | ~200ms | ~200ms | <300ms |
 | Speaker verify | ~1s | ~1s | <1s |
-| ASR streaming | ~2.5s | ~2.5s | <3s |
+| ASR streaming | ~0.8s first partial / 0.24s final | ~0.8s / ~0.25s | first partial <1.5s, end→final <1s |
 | LLM TTFT | ~2s | ~2s | <2s |
 | LLM first sentence | ~4s | ~4s | <5s |
 | TTS sentence 1 | ~1s | ~0.5s | <1s |
@@ -134,7 +142,7 @@ Every stage publishes to async Event Bus; clients subscribe WS :8771 or SSE. Com
 
 | Component | VRAM | Status |
 |---|---|---|
-| ASR Nemotron 0.6B (FP16) | 1550MB | ALWAYS RESIDENT |
+| ASR Parakeet 0.6B (FP16) | 1322MB | ALWAYS RESIDENT |
 | GPT-SoVITS Qiqi (FP16) | 1375MB | ALWAYS RESIDENT |
 | GPT-SoVITS Mi (FP16) | 1258MB | ALWAYS RESIDENT |
 | Kokoro-82M (CPU) | 0MB | ALWAYS (CPU) |
