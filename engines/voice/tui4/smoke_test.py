@@ -12,7 +12,7 @@ sys.path.insert(0, ".")
 
 
 def main() -> int:
-    from engines.voice.tui4.app import StarlightApp
+    from engines.voice.tui4.app import StarlightApp, TopBar, TabStrip
 
     async def run() -> list:
         import asyncio as _aio
@@ -40,7 +40,8 @@ def main() -> int:
             # boot: dash visible, others hidden
             check("boots to dash", app.query_one("#page-dash").display)
             check("chat hidden", not app.query_one("#page-chat").display)
-            check("topbar present", app.query_one("#tb-title") is not None)
+            check("topbar present", app.query_one(TopBar) is not None
+                  and app.query_one(TabStrip) is not None)
             check("footer present", app.query_one("Footer") is not None)
 
             # ── P6: new dash surface renders offline (engine-independent) ──
@@ -143,9 +144,9 @@ def main() -> int:
 
             # ── P8: audit fixes ────────────────────────────────────────
             # P8.1 health: glyph pair is real, not hardcoded "live"
-            # (astra restructure: health/latency live in StatusStrip now)
-            from engines.voice.tui4.app import StatusStrip
-            tb = app.query_one(StatusStrip)
+            # (astra two-row rework: latency lives in the TopBar left
+            # flank now, tabs in TabStrip)
+            tb = app.query_one(TopBar)
             if app._last_health is None:
                 # deterministic: don't race the 5s poll interval — force one
                 # probe now (thread worker; tiny wait for it to land)
@@ -155,7 +156,7 @@ def main() -> int:
                     if app._last_health is not None:
                         break
                 await pilot.pause()
-            h = str(tb.query_one("#ss-lat").renderable)
+            h = str(tb.query_one("#hb-left").renderable)
             # latency chip is a REAL reading: "lat Nms" when the probe
             # succeeded, "lat —" when it didn't ("…" transient pre-render)
             check("topbar health glyph real",

@@ -131,12 +131,18 @@ ALL_THEMES = (STARLIGHT_THEME, ASTRA_THEME, NORD_THEME,
 
 # per-letter wordmark gradient cycle
 ASTRA_CYCLE = (NOVA, PULSE, FLUX, ION)
+ASTRA_OFFSET = 0  # shimmer phase — TopBar advances it each tick
 
 
-def astra_wordmark(word: str = "STARLIGHT") -> str:
-    """Per-letter gradient wordmark — 'S T A R L I G H T' in cycling vivid."""
+def astra_wordmark(word: str = "STARLIGHT", offset: int = 0) -> str:
+    """Per-letter gradient wordmark — 'S T A R L I G H T' in cycling vivid.
+
+    offset shifts the color cycle, so rotating it per tick makes the
+    gradient travel through the name (shimmer).
+    """
+    n = len(ASTRA_CYCLE)
     return " ".join(
-        f"[{ASTRA_CYCLE[i % len(ASTRA_CYCLE)]}]{ch}[/{ASTRA_CYCLE[i % len(ASTRA_CYCLE)]}]"
+        f"[{ASTRA_CYCLE[(i + offset) % n]}]{ch}[/{ASTRA_CYCLE[(i + offset) % n]}]"
         for i, ch in enumerate(word))
 
 

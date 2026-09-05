@@ -47,124 +47,111 @@ def fmt_uptime(s: float) -> str:
 
 
 class TopBar(Horizontal):
-    """§1.3 Region A — identity only: the name, one row, never moves.
+    """Astra hero row (row 1): system states flank the animated centered
+    name; clock, uptime, persona and alert/info close the right flank.
 
-    Everything live (time, system states, pipeline latency, alert/info,
-    ticker) lives in StatusStrip just below — the name never competes.
+    HTTP only in the app's 5s worker poll; render_from is UI-thread off
+    cache. The name shimmers — its gradient rotates one step per tick.
     """
 
     def compose(self) -> ComposeResult:
-        yield Label(f"🌙 {theme.astra_wordmark()}", id="tb-title")
-
-
-class StatusStrip(Horizontal):
-    """Astra status row under the masthead: time · system states · pipeline
-    latency · GPU · persona · alert/info slot · rolling ticker.
-
-    Same discipline as TopBar was: HTTP only in the app's 5s worker poll,
-    render from cache in _strip_tick (1s, UI-thread only).
-    """
-
-    def compose(self) -> ComposeResult:
-        yield Label("", id="ss-clock")
-        yield Label("", id="ss-pages")
-        yield Label("", id="ss-sys")
-        yield Label("", id="ss-lat")
-        yield Label("", id="ss-gpu")
-        yield Label("", id="ss-face")
-        yield Label("", id="ss-alert")
-        yield Label("", id="ss-ticker")
-
-    # rolling options for the ticker (rightmost slot) — rotated each tick
-    _ticker = ("f1–f7 pages", "ctrl+p commands", "? help",
-               "type to talk on dash", "r re-runs doctor")
+        yield Label("", id="hb-left")
+        yield Label("", id="hb-name")
+        yield Label("", id="hb-right")
 
     def render_from(self, app) -> None:
-        """UI-thread render off app's cached poll state. Never HTTP."""
         try:
-            clock = self.query_one("#ss-clock", Label)
+            left = self.query_one("#hb-left", Label)
         except Exception:
             return  # modal screen replaced the DOM (tui4 flake #2)
-        now = time.localtime()
-        clock.update(time.strftime("%H:%M:%S", now)
-                     + (f" · up {fmt_uptime(time.time() - app._t0)}"
-                        if app._t0 else ""))
+        # ── center: shimmering wordmark ──
+        theme.ASTRA_OFFSET = (getattr(theme, "ASTRA_OFFSET", 0) + 1) \
+            % len(theme.ASTRA_CYCLE)
+        self.query_one("#hb-name", Label).update(
+            "🌙 " + theme.astra_wordmark(offset=theme.ASTRA_OFFSET))
+        # ── left flank: engine · asr · tts · latency · gpu · llm ──
         stats = app._last_stats or {}
-        # page tabs moved down from the masthead (§1.6 narrow band kept:
-        # <100 cols shows only the first two inactive tabs)
-        pages = self.query_one("#ss-pages", Label)
-        active_id = getattr(app.screen, "_active_page_id", None)
-        parts = []
-        shown = 0
-        for pg in app.PAGES:
-            if pg == active_id:
-                parts.append(f"[{theme.NOVA} bold]◆ {pg}[/{theme.NOVA} bold]")
-            elif app.size.width >= 100 or shown < 2:
-                parts.append(f"[{theme.DIM}]◇ {pg}[/{theme.DIM}]")
-                shown += 1
-        pages.update("  ".join(parts))
-        # system states: engine · gpu · llm mode · mic — one compact row
-        sys = self.query_one("#ss-sys", Label)
         live = app._last_health is True
-        llm = stats.get("llm_mode")
         ports = stats.get("ports") or {}
         asr_up = ports.get("8765")
         tts_up = ports.get("9880") or ports.get("9890")
         tts_col = theme.SOLAR if tts_up else theme.DIM
-        sys.update(
-            f"{theme.STATUS_GLYPH['ok'] if live else theme.STATUS_GLYPH['err']} "
-            f"engine"
-            f"  {theme.STATUS_GLYPH['ok'] if asr_up else theme.STATUS_GLYPH['idle']} asr"
-            f"  [{tts_col}]◉ tts[/{tts_col}]"
-            + (f"  [{theme.ION}]llm {llm}[/{theme.ION}]" if llm else ""))
-        # pipeline latency: health-probe RTT as the liveness proxy (the
-        # engine's /health is the hop every voice turn crosses)
-        lat = self.query_one("#ss-lat", Label)
-        ms = app._last_latency_ms
-        if ms is None:
-            lat.update(f"[{theme.DIM}]lat —[/{theme.DIM}]")
-        elif ms < 120:
-            lat.update(f"[{theme.QUANTA}]lat {ms}ms[/{theme.QUANTA}]")
-        elif ms < 400:
-            lat.update(f"[{theme.SOLAR}]lat {ms}ms[/{theme.SOLAR}]")
+        lat = app._last_latency_ms
+        if lat is None:
+            lat_s, lat_col = "lat —", theme.DIM
+        elif lat < 120:
+            lat_s, lat_col = f"lat {lat}ms", theme.QUANTA
+        elif lat < 400:
+            lat_s, lat_col = f"lat {lat}ms", theme.SOLAR
         else:
-            lat.update(f"[{theme.ASTRA_ROSE}]lat {ms}ms[/{theme.ASTRA_ROSE}]")
-        # gpu chip (vivid: accent above 40% util)
+            lat_s, lat_col = f"lat {lat}ms", theme.ASTRA_ROSE
+        segs = [
+            f"{theme.STATUS_GLYPH['ok'] if live else theme.STATUS_GLYPH['err']} engine",
+            f"{theme.STATUS_GLYPH['ok'] if asr_up else theme.STATUS_GLYPH['idle']} asr",
+            f"[{tts_col}]◉ tts[/{tts_col}]",
+            f"[{lat_col}]{lat_s}[/{lat_col}]",
+        ]
         g = stats.get("gpu") or {}
-        gpu = self.query_one("#ss-gpu", Label)
         if g.get("vram_total_gb"):
-            util = g.get("util_pct") or 0
-            col = theme.SOLAR if util >= 40 else theme.DIM
-            gpu.update(f"[{col}]gpu {util}% · "
-                       f"{g.get('vram_used_gb', 0):.1f}/"
-                       f"{g['vram_total_gb']:.0f}G[/{col}]")
-        else:
-            gpu.update(f"[{theme.DIM}]gpu —[/{theme.DIM}]")
-        # persona face
-        face = self.query_one("#ss-face", Label)
+            segs.append(f"gpu {g.get('util_pct', 0)}%")
+        if stats.get("llm_mode") and app.size.width >= 110:
+            segs.append(f"[{theme.ION}]llm {stats['llm_mode']}"
+                        f"[/{theme.ION}]")
+        left.update("  ".join(segs))
+        # ── right flank: persona · alert/info · uptime · clock ──
+        right = self.query_one("#hb-right", Label)
         p = str(stats.get("persona") or "")
-        face.update(f"[{theme.FLUX}]☾ {p}[/{theme.FLUX}]" if p else "")
-        # alert/info slot: speaking > flash ack > blank
-        alert = self.query_one("#ss-alert", Label)
+        segs_r = []
+        if p:
+            segs_r.append(f"[{theme.FLUX}]☾ {p}[/{theme.FLUX}]")
         if app._tts_alive():
-            alert.update(f"[{theme.SOLAR}]◉ speaking[/{theme.SOLAR}]")
+            segs_r.append(f"[{theme.SOLAR} bold]◉ speaking"
+                          f"[/{theme.SOLAR} bold]")
         elif app._speak_msg:
-            alert.update(f"[{theme.DIM}]{app._speak_msg}[/{theme.DIM}]")
-        else:
-            alert.update("")
-        # rolling ticker: rotates one step per second
-        tick = self.query_one("#ss-ticker", Label)
-        if ticker_on():
-            self._idx = (getattr(self, "_idx", -1) + 1) % len(self._ticker)
-            tick.update(f"[{theme.DIM}]· {self._ticker[self._idx]}"
-                        f"[/{theme.DIM}]")
-        else:
-            tick.update("")
+            segs_r.append(f"[{theme.DIM}]{app._speak_msg}[/{theme.DIM}]")
+        segs_r.append(f"[{theme.DIM}]up {fmt_uptime(time.time() - app._t0)}"
+                      f"[/{theme.DIM}]" if app._t0 else "up —")
+        segs_r.append(time.strftime("%H:%M:%S"))
+        right.update("  ".join(segs_r))
 
 
-def ticker_on() -> bool:
-    """Ticker rolls except on narrow terminals (<100 cols)."""
-    return True
+class TabStrip(Horizontal):
+    """Row 2 — fantasy fn-key tab rail + rolling hints ticker.
+
+    Active tab glows amber with a spinning glyph (◆◈◇✦ rotating per
+    tick); inactive tabs sit dim in ⟨F-key⟩ rune brackets.
+    """
+
+    SPIN = ("◆", "◈", "◇", "✦")
+    _ticker = ("type to talk on dash", "ctrl+p commands", "? help",
+               "r re-runs doctor", "f7 what she remembers")
+
+    def compose(self) -> ComposeResult:
+        yield Label("", id="ts-tabs")
+        yield Label("", id="ts-ticker")
+
+    def render_from(self, app) -> None:
+        try:
+            tabs = self.query_one("#ts-tabs", Label)
+        except Exception:
+            return
+        self._i = getattr(self, "_i", -1) + 1
+        active = getattr(app.screen, "_active_page_id", None)
+        fkey = dict(zip(app.PAGES,
+                        ("F1", "F2", "F3", "F4", "F5", "F6", "F7")))
+        spin = self.SPIN[self._i % len(self.SPIN)]
+        parts = []
+        for pg in app.PAGES:
+            k = fkey[pg]
+            if pg == active:
+                parts.append(f"[{theme.SOLAR} bold]{spin} ⟨{k}·{pg}⟩"
+                             f"[/{theme.SOLAR} bold]")
+            elif app.size.width >= 92 or len(parts) < 2:
+                parts.append(f"[{theme.DIM}]⟨{k}⟩ {pg}[/{theme.DIM}]")
+        tabs.update("  ".join(parts))
+        self.query_one("#ts-ticker", Label).update(
+            f"[{theme.DIM}]· {self._ticker[self._i % len(self._ticker)]}"
+            f"[/{theme.DIM}]")
 
 
 class HelpOverlay(Screen):
@@ -269,9 +256,8 @@ class StarlightApp(App):
         self._tts_state = False
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=False)
         yield TopBar()
-        yield StatusStrip()
+        yield TabStrip()
         with Horizontal(id="pages"):
             yield DashPage(id="page-dash")
             yield ChatPage(id="page-chat")
@@ -338,12 +324,21 @@ class StarlightApp(App):
              "doctor", "memory")
 
     def _tick(self) -> None:
-        # StatusStrip carries time/sys/latency/gpu/persona/alert/ticker.
-        # Modal screens (palette/help) replace the DOM — the strip is not
-        # queryable then; skip instead of crashing the pump (tui4 flake #2)
-        strip = self.query(StatusStrip)
-        if strip:
-            strip.first().render_from(self)
+        # TopBar + TabStrip carry states/tabs/ticker; modal screens
+        # (palette/help) restore (tui4 flake #2) — skip then.
+        # _PT_DEBUG: swallow-to-file so pty flakes print their cause
+        # instead of vanishing into the except.
+        try:
+            strip = self.query(TopBar)
+            if strip:
+                strip.first().render_from(self)
+            strip = self.query(TabStrip)
+            if strip:
+                strip.first().render_from(self)
+        except Exception as e:
+            import os as _os, time as _t
+            with open("/tmp/tui4_tick_err.log", "a") as f:
+                f.write(f"{_t.strftime('%H:%M:%S')} {type(e).__name__}: {e}\n")
 
     # ── actions ─────────────────────────────────────────────────────
     def action_page(self, name: str) -> None:

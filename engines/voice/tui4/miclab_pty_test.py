@@ -87,13 +87,27 @@ try:
 
     # ESC at root → F1 dashboard. Assert on the settled last frame (ghosts).
     # (topbar wordmark is the spaced Astra gradient "S T A R L I G H T" since
-    # the GPT-6 Astra-day pass — was "🌙 STARLIGHT", before that "…VOICE")
+    # the GPT-6 Astra-day pass — was "🌙 STARLIGHT", before that "…VOICE".
+    # Ticker messages rotate per second, so assert on the stable tab rail,
+    # not on any one hint string.)
     os.write(fd, b"\x1b")
-    f5 = drain(fd, 4.0)  # long enough for the full F1 repaint to flush
-    tail = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", f5)
+    # settle() until 0.4s of silence → tail is ONE full frame. Plain drain
+    # spills the previous frame's repaint into the stream, which can false-
+    # trip the "pick a section" ghost clause under load (flake seen 3×).
+    f5 = settle(fd, drain(fd, 1.5))
+    tail = last_frame(f5, keep=6500)
+    _moon = "🌙" in tail
+    _dash = "dash" in tail or "F1" in tail
+    # judge ghost on the FINAL frame only: the shimmer wordmark is
+    # repainted every tick, so content after the LAST wordmark is the
+    # newest frame slice — pre-ESC spill lives before it.
+    _segs = tail.split("S T A R L I G H T")
+    _final = _segs[-1] if len(_segs) > 1 else tail
+    _ghost = "pick a section" in _final
     check("ESC at lab root → F1 page",
-          "type to talk" in tail and "🌙 S T A R L I G H T" in tail
-          and "pick a section" not in tail, tail[-300:])
+          _moon and _dash and not _ghost,
+          f"moon={_moon} dash={_dash} ghost={_ghost} "
+          f"tail={tail[-220:]!r}")
 
     # F4 back to the lab (foot shows keys per context — Mono §1.4)
     os.write(fd, b"\x1bOS")

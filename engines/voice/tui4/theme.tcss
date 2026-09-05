@@ -3,28 +3,28 @@
  * Contributor rule: never hardcode a color in Python; style here by id/class.
  */
 
+/* ── two-row astra masthead ─────────────────────────────────────
+   row 1 TopBar: states flank the shimmering centered name
+   row 2 TabStrip: fn-key rune tabs + rolling hints ticker      */
 TopBar {
     height: 1;
     background: $surface;
     padding: 0 1;
 }
-#tb-title { text-style: bold; color: $accent; }
+#hb-left { width: 1fr; color: $text-muted; }
+#hb-name { width: auto; text-style: bold; }
+#hb-right { width: 1fr; text-align: right; color: $text-muted; }
 
-/* ── status strip: time · pages · system · latency · gpu · face ·
-   alert · ticker (astra restructure — live data left the masthead) ── */
-StatusStrip {
+TabStrip {
     height: 1;
     background: $surface 60%;
     padding: 0 1;
 }
-#ss-clock { color: $text-muted; margin-right: 2; }
-#ss-pages { margin-right: 2; }
-#ss-sys { margin-right: 2; }
-#ss-lat { margin-right: 2; }
-#ss-gpu { margin-right: 2; }
-#ss-face { margin-right: 2; }
-#ss-alert { margin-right: 2; }
-#ss-ticker { color: $text-muted; }
+#ts-tabs { width: 1fr; }
+/* FIXED width: the ticker text changes every second — an auto-width
+   label would reflow the whole screen each tick (full repaints, pty
+   ghost frames, wasted GPU). Pin it; longer text clips. */
+#ts-ticker { width: 34; color: $text-muted; }
 
 #pages { height: 1fr; }
 
