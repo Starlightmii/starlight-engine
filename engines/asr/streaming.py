@@ -42,6 +42,14 @@ class StreamingSession:
         self.buf.extend(pcm_bytes)
 
     # ── partials ─────────────────────────────────────────────────────────────
+    def pending(self):
+        """True if partial() would run the transcriber now (due-check only)."""
+        if len(self.buf) < max(self.min_bytes, 1600):
+            return False
+        if self._last_partial_text is None:
+            return True
+        return len(self.buf) - self._last_partial_at >= self.cadence_bytes
+
     def partial(self):
         """Transcribe the tail window if due; None when nothing to send."""
         if len(self.buf) < self.min_bytes:
@@ -72,6 +80,8 @@ class StreamingSession:
         AND that partial covered the whole buffer (no dropped head)."""
         if not self.buf:
             return ""
+        if len(self.buf) < 1600:
+            return ""  # < 50 ms: empty-final guard, same as legacy server path
         if (self._last_partial_text is not None
                 and self._last_partial_at == len(self.buf)
                 and self._last_partial_covered_full):

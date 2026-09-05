@@ -36,6 +36,9 @@ for name in ["nemo", "pytorch_lightning", "lhotse", "omegaconf", "hydra"]:
 
 MODEL_PATH = "/opt/starlight-venvs/models/parakeet-unified-en-0.6b/parakeet-unified-en-0.6b.nemo"
 SAMPLE_RATE = 16000
+# STREAMING (2026-09-05): Tier A sliding-window partials + full-buffer final.
+# See engines/asr/RESEARCH_streaming.md + streaming.py. Off = legacy path.
+STREAMING_ENABLED = os.environ.get("ASR_STREAMING", "on") != "off"
 
 ADMIN_STATE = "loaded"
 BOOT_TIME = time.time()
@@ -121,6 +124,18 @@ def _get_text(result):
 
 def transcribe_audio(pcm_bytes, lang=None):
     """PCM16 LE bytes → text. Parakeet Unified is English-only."""
+    if STREAMING_ENABLED:
+        # ndarray input path — no temp WAV, no per-call Lhotse dataloader.
+        # Cuts the ~1.2s fixed per-call overhead (2026-09-05).
+        if len(pcm_bytes) % 2:
+            pcm_bytes = pcm_bytes[:-1]
+        audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if audio.size == 0:
+            return ""
+        with MODEL_LOCK:
+            result = MODEL.transcribe([audio], batch_size=1, num_workers=0)
+        return _get_text(result)
+    # Legacy fallback path (ASR_STREAMING=off):
     # Guard (2026-09-01): a client sending an odd-length binary frame (or a
     # non-multiple-of-2 accumulation) crashed every partial with
     # "buffer size must be a multiple of element size". Trim to even.
@@ -206,8 +221,41 @@ async def handle_websocket(websocket):
     last_partial = ""
     last_partial_len = 0
     last_chunk_time = 0.0
+    # STREAMING (2026-09-05): Tier A session — sliding-window partials,
+    # full-buffer final, reuse when tail unchanged. See streaming.py.
+    session = None
+    if STREAMING_ENABLED:
+        import streaming as _st
+        session = _st.StreamingSession(
+            transcriber=_st.make_nemo_transcriber(lambda: MODEL),
+            sample_rate=SAMPLE_RATE, window_s=10.0,
+            min_partial_s=0.5, cadence_s=1.2,
+        )
+
+    async def streaming_partial():
+        """Non-blocking: dispatch transcriber to executor; send if changed."""
+        nonlocal transcribing
+        if transcribing or session is None:
+            return
+        if not session.pending():
+            return
+        transcribing = True
+        loop = asyncio.get_event_loop()
+        try:
+            text = await loop.run_in_executor(None, session.partial)
+        except Exception as e:
+            print(f"[WS] Partial error: {e}", flush=True)
+            return
+        finally:
+            transcribing = False
+        if text is not None:
+            print(f"[WS] Partial: {text!r}", flush=True)
+            await websocket.send(json.dumps({"partial": text}))
 
     async def maybe_partial():
+        if session is not None:
+            await streaming_partial()
+            return
         nonlocal transcribing, last_partial, last_partial_len
         if transcribing:
             return
@@ -241,6 +289,8 @@ async def handle_websocket(websocket):
                 continue
             if isinstance(message, bytes):
                 pcm_buffer.extend(message)
+                if session is not None:
+                    session.feed(message)
                 now = time.monotonic()
                 if now - last_chunk_time >= 0.2:
                     last_chunk_time = now
@@ -250,7 +300,14 @@ async def handle_websocket(websocket):
                     data = json.loads(message)
                     if data.get("type") == "end":
                         await maybe_partial()
-                        if len(pcm_buffer) < 1600:
+                        if session is not None:
+                            # Tier A final: full-buffer (or reuse when tail
+                            # unchanged since the last partial).
+                            text = await asyncio.get_event_loop().run_in_executor(None, session.finish)
+                            print(f"[WS] Final: {text!r}", flush=True)
+                            await websocket.send(json.dumps({"final": text}))
+                            session.reset()
+                        elif len(pcm_buffer) < 1600:
                             await websocket.send(json.dumps({"final": ""}))
                         else:
                             snapshot = bytes(pcm_buffer)
@@ -275,6 +332,7 @@ async def main():
     threading.Thread(target=http_server_thread, daemon=True).start()
 
     print(f"[WS] Listening on ws://127.0.0.1:{WS_PORT}/ws", flush=True)
+    print(f"[ASR] mode: streaming={'on' if STREAMING_ENABLED else 'off'} (ASR_STREAMING env)", flush=True)
     async with websockets.serve(
         handle_websocket, "127.0.0.1", WS_PORT,
         ping_interval=20, ping_timeout=20,

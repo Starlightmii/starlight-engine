@@ -1,0 +1,47 @@
+[
+  {
+    "file": "spoken_2.wav",
+    "audio_s": 2.05,
+    "partials": 1,
+    "first_partial_s": 1.002,
+    "last_partial_s": 1.002,
+    "partial_gaps_s": [],
+    "feed_rate": 1.077,
+    "end_to_final_s": -46261.035,
+    "final_latency_s": 0.23,
+    "final_text": "The quick brown fox jumps over the lazy"
+  },
+  {
+    "file": "spoken_4.wav",
+    "audio_s": 4.03,
+    "partials": 3,
+    "first_partial_s": 0.802,
+    "last_partial_s": 3.606,
+    "partial_gaps_s": [
+      1.6,
+      1.204
+    ],
+    "feed_rate": 1.043,
+    "end_to_final_s": -46263.133,
+    "final_latency_s": 0.44,
+    "final_text": "The quick brown fox jumps over the lazy dog near the riverbank at dawn."
+  },
+  {
+    "file": "spoken_8.wav",
+    "audio_s": 8.0,
+    "partials": 6,
+    "first_partial_s": 0.801,
+    "last_partial_s": 7.401,
+    "partial_gaps_s": [
+      1.2,
+      1.4,
+      1.199,
+      1.802,
+      0.998
+    ],
+    "feed_rate": 1.001,
+    "end_to_final_s": -46267.788,
+    "final_latency_s": 0.08,
+    "final_text": "A quick brown fox jumps over the lazy dog near the riverbank at dawn, testing speech recognition latency and accuracy"
+  }
+]

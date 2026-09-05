@@ -1,12 +1,31 @@
 #!/usr/bin/env python3
-"""ASR latency benchmark — streams WAVs over ws://127.0.0.1:8765/ws.
+"""ASR latency benchmark — streams WAVs over ws://127.0.0.1:8765/ws at REAL-TIME pace.
+
+2026-09-05 v2: original pacing (sleep 0.2 + 0.05s drain poll per 0.2s chunk)
+fed audio at ~1.5x real time, so wall−dur measured the client, not the server.
+Now each chunk is sent at exactly t0 + 0.2*i (real-time capture pace), drains
+are non-blocking, and end_to_final_s = wall − t_end_audio is the user-felt
+"stopped speaking → final text" latency.
+
 Usage: python3 bench_asr.py [--ws ws://127.0.0.1:8765/ws] [--dir /home/starlight/tmp/asrbench]
-Prints per-file: partial count, first-partial latency, last-partial latency,
-final latency, wall total, RTF = final_latency / audio_seconds. Writes JSON
-next to itself as bench_results_<tag>.json (--tag)."""
+Writes bench_results_<tag>.json next to itself.
+"""
 import argparse, asyncio, json, time, wave
 from pathlib import Path
 import websockets
+
+CH_S = 0.2  # chunk duration fed per iteration
+
+
+async def _drain(ws, partials, t0, timeout=0.005):
+    try:
+        while True:
+            d = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+            if "partial" in d:
+                partials.append((time.perf_counter() - t0, d["partial"]))
+    except asyncio.TimeoutError:
+        pass
+
 
 async def run_one(ws_url, wav: Path):
     with wave.open(str(wav), "rb") as w:
@@ -17,32 +36,40 @@ async def run_one(ws_url, wav: Path):
     t0 = time.perf_counter()
     partials = []
     async with websockets.connect(ws_url, max_size=2**24) as ws:
-        CH = 3200  # 200 ms frames
-        for i in range(0, len(pcm), CH):
-            await ws.send(pcm[i:i+CH])
-            await asyncio.sleep(0.2)
-            try:
-                while True:
-                    d = json.loads(await asyncio.wait_for(ws.recv(), timeout=0.05))
-                    if "partial" in d:
-                        partials.append((time.perf_counter() - t0, d["partial"]))
-            except asyncio.TimeoutError:
-                pass
+        CH = int(CH_S * sr) * 2  # bytes per chunk
+        n = (len(pcm) + CH - 1) // CH
+        for i in range(n):
+            target = t0 + (i + 1) * CH_S  # when this chunk finishes capturing
+            while True:
+                delay = target - time.perf_counter()
+                if delay <= 0:
+                    break
+                await asyncio.sleep(min(delay, 0.05))
+            await ws.send(pcm[i * CH:(i + 1) * CH])
+            await _drain(ws, partials, t0)
         t_end_audio = time.perf_counter() - t0
         await ws.send(json.dumps({"type": "end"}))
         while True:
             d = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+            if "partial" in d:  # in-flight partial crossing the end marker
+                partials.append((time.perf_counter() - t0, d["partial"]))
+                continue
             if "final" in d:
                 final = d["final"]; break
     wall = time.perf_counter() - t0
     first_p = partials[0][0] if partials else None
     last_p = partials[-1][0] if partials else None
-    return {"file": wav.name, "audio_s": round(dur,2), "partials": len(partials),
-            "first_partial_s": round(first_p,3) if first_p else None,
-            "last_partial_s": round(last_p,3) if last_p else None,
-            "audio_plus_x_s": round(t_end_audio - dur, 2),
-            "final_latency_s": round(wall - dur, 2), "rtf_final": round((wall - dur)/dur, 3),
+    # partial cadence during continuous speech (ignores the <0.5s startup partial)
+    gaps = [round(b[0] - a[0], 3) for a, b in zip(partials, partials[1:])]
+    return {"file": wav.name, "audio_s": round(dur, 2), "partials": len(partials),
+            "first_partial_s": round(first_p, 3) if first_p else None,
+            "last_partial_s": round(last_p, 3) if last_p else None,
+            "partial_gaps_s": gaps,
+            "feed_rate": round(t_end_audio / dur, 3),
+            "end_to_final_s": round(wall - t_end_audio, 3),
+            "final_latency_s": round(wall - dur, 2),
             "final_text": final[:120]}
+
 
 async def main():
     ap = argparse.ArgumentParser()
