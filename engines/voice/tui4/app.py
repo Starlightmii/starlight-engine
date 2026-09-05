@@ -25,14 +25,25 @@ from .pages.workers import WorkersPage
 from .pages.miclab import MicLabPage
 from .pages.settings import SettingsPage
 from .pages.doctor import DoctorPage
+from .pages.memory import MemoryPage  # noqa: F401  (B2, F7 page)
 from .palette import Palette
 from . import theme
+from .theme import STATUS_GLYPH, STARLIGHT_THEME, ALL_THEMES
 from .engine import ENGINE, safe
-from .theme import STATUS_GLYPH, STARLIGHT_THEME
 
 APP_TITLE = "STARLIGHT"
 # Ported from v1 (voice_tui.py LOGIN_PASSWORD) so both UIs gate identically.
 LOGIN_PASSWORD = "starlight"
+
+
+def fmt_uptime(s: float) -> str:
+    """3h12m / 45m / 12s — topbar uptime, engine-session wall time."""
+    s = int(s)
+    if s >= 3600:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    if s >= 60:
+        return f"{s // 60}m"
+    return f"{s}s"
 
 
 class TopBar(Horizontal):
@@ -43,6 +54,7 @@ class TopBar(Horizontal):
                     f"[/{theme.MOONLIGHT} bold]", id="tb-title")
         yield Label("", id="tb-persona")
         yield Label("", id="tb-speak")
+        yield Label("", id="tb-face")
         yield Label("", id="tb-gpu")
         yield Label("", id="tb-health")
         yield Label("", id="tb-clock")
@@ -58,6 +70,7 @@ class HelpOverlay(Screen):
             ("F1 / 1", "Dashboard"), ("F2 / 2", "Chat & personas"),
             ("F3 / 3", "Workers"), ("F4 / 4", "Mic Lab"),
             ("F5 / 5", "Settings"), ("F6 / 6", "Doctor"),
+            ("F7 / 7", "Memory & timeline"),
             ("Enter", "Send / activate"), ("Esc", "Back one level"),
             ("ctrl+p", "Command palette"), ("?", "This help"),
             ("ctrl+q", "Quit"),
@@ -107,6 +120,7 @@ class StarlightApp(App):
         Binding("f4,4", "page('miclab')", "Mic Lab", show=False),
         Binding("f5,5", "page('settings')", "Settings", show=False),
         Binding("f6,6", "page('doctor')", "Doctor", show=False),
+        Binding("f7,7", "page('memory')", "Memory", show=False),
         Binding("ctrl+p", "palette", "Commands", show=False),
         Binding("question_mark", "help", "Help"),
         Binding("ctrl+q", "quit", "Quit"),
@@ -135,15 +149,18 @@ class StarlightApp(App):
             yield MicLabPage(id="page-miclab")
             yield SettingsPage(id="page-settings")
             yield DoctorPage(id="page-doctor")
+            yield MemoryPage(id="page-memory")
         yield Footer()
 
     def on_mount(self) -> None:
         # RESEARCH §3.1: real Theme object — TCSS $primary/$accent/$success
         # resolve from tui4.theme (single palette source), not textual-dark.
         self.register_theme(STARLIGHT_THEME)
+        for _t in ALL_THEMES:
+            self.register_theme(_t)  # B6: alternates, cycle via settings
         self.theme = "starlight"
         for pid in ("page-chat", "page-workers", "page-miclab",
-                    "page-settings", "page-doctor"):
+                    "page-settings", "page-doctor", "page-memory"):
             self.query_one(f"#{pid}").display = False
         if not self._no_login:
             self.push_screen(LoginGate())
@@ -187,7 +204,8 @@ class StarlightApp(App):
                 self._speak_msg = ""
         self.set_timer(6.0, _clear)
 
-    PAGES = ("dash", "chat", "workers", "miclab", "settings", "doctor")
+    PAGES = ("dash", "chat", "workers", "miclab", "settings",
+             "doctor", "memory")
 
     def _tick(self) -> None:
         # modal screens (palette/help) replace the DOM — the topbar is not
@@ -196,7 +214,9 @@ class StarlightApp(App):
             clock = self.query_one("#tb-clock", Label)
         except Exception:
             return
-        clock.update(time.strftime("%H:%M:%S"))
+        clock.update(time.strftime("%H:%M:%S")
+                     + (f" · up {fmt_uptime(time.time() - self._t0)}"
+                        if self._t0 else ""))
         # v1 page tabs: bright = active page, dim = rest. Narrow terminals
         # drop inactive tabs (§1.6 compact band) — title/health stay.
         active_id = getattr(self.screen, "_active_page_id", None)
@@ -211,6 +231,7 @@ class StarlightApp(App):
                 parts.append(f"[{theme.DIM}]◇ {pg}[/{theme.DIM}]")
                 shown += 1
         self.query_one("#tb-persona", Label).update("  ".join(parts))
+        stats = self._last_stats or {}  # cached /stats, worker-refreshed
         # speaking badge: badge-or-nothing (§R3.4 — presence, not color)
         speak = self.query_one("#tb-speak", Label)
         if self._tts_alive():
@@ -219,10 +240,15 @@ class StarlightApp(App):
             speak.update(f"[{theme.DIM}]{self._speak_msg}[/{theme.DIM}]")
         else:
             speak.update("")
+        # persona chip: which face she's wearing (last woken persona, from
+        # /stats.persona). Blank offline.
+        face = self.query_one("#tb-face", Label)
+        p = str(stats.get("persona") or "") if stats else ""
+        face.update(f"[{theme.MOONLIGHT}]☾ {p}[/{theme.MOONLIGHT}]"
+                    if p else "")
         # GPU chip: real /stats telemetry (2s-fresh server-side). Blank
         # offline; util goes accent-colored only above the quiet threshold.
         gpu = self.query_one("#tb-gpu", Label)
-        stats = self._last_stats or {}
         g = stats.get("gpu") or {}
         if g.get("vram_total_gb"):
             util = g.get("util_pct") or 0
@@ -251,7 +277,8 @@ class StarlightApp(App):
     def action_page(self, name: str) -> None:
         ids = {"dash": "page-dash", "chat": "page-chat",
                "workers": "page-workers", "miclab": "page-miclab",
-               "settings": "page-settings", "doctor": "page-doctor"}
+               "settings": "page-settings", "doctor": "page-doctor",
+               "memory": "page-memory"}
         # pages live on the DEFAULT screen (stack[0]) — action_page can fire
         # while a modal (login gate) is active, and App.query_one would then
         # search only the modal's DOM and crash (P6 gated-boot find)
@@ -288,7 +315,7 @@ def main() -> None:
     ap.add_argument("--no-login", action="store_true")
     ap.add_argument("--page", default="dash",
                     choices=("dash", "chat", "workers", "miclab",
-                             "settings", "doctor"))
+                             "settings", "doctor", "memory"))
     args, _ = ap.parse_known_args()
     StarlightApp(no_login=args.no_login, page=args.page).run()
 

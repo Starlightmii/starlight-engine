@@ -19,6 +19,7 @@ import urllib.request
 from textual import work
 from textual.widgets import Static
 
+from .. import theme
 from ..theme import STATUS_GLYPH
 
 OK, WARN, FAIL = STATUS_GLYPH["ok"], "▲", STATUS_GLYPH["err"]
@@ -117,6 +118,54 @@ CHECKS: list[tuple[str, object]] = [
 ]
 
 
+def telemetry() -> str:
+    """B3: /stats ports + /sysmon alerts + /heartbeat — engine's own view.
+
+    String, not widgets: joins the progressive Static render (fast, and
+    the page never crashes if the engine is mid-restart).
+    """
+    from ..engine import ENGINE, safe
+    lines: list[str] = []
+    stats = safe(ENGINE.stats, None)
+    if stats:
+        ports = stats.get("ports") or {}
+        if ports:
+            cells = "  ".join(
+                f"[{theme.HEALTHY}]{p}[/{theme.HEALTHY}]" if up
+                else f"[{theme.FAILED}]{p}[/{theme.FAILED}]"
+                for p, up in sorted(ports.items(), key=lambda kv: int(kv[0])))
+            lines.append(f"  [b]ports[/b]  {cells}")
+        gpu = stats.get("gpu") or {}
+        if gpu.get("vram_total_gb"):
+            lines.append(
+                f"  [b]gpu[/b]    {gpu.get('util_pct', 0)}% util · "
+                f"{gpu.get('vram_used_gb', 0):.1f}/"
+                f"{gpu['vram_total_gb']:.0f}G VRAM")
+        if stats.get("llm_mode"):
+            lines.append(f"  [b]llm[/b]    {stats['llm_mode']}")
+    mon = safe(ENGINE.sysmon, None)
+    if mon and mon.get("alerts"):
+        for a in mon["alerts"][-6:]:
+            lvl = str(a.get("level", "?"))
+            col = (theme.FAILED if lvl.lower() in ("crit", "error", "fail")
+                   else theme.WAITING)
+            lines.append(f"  [{col}]▲[/{col}] [{theme.DIM}]{lvl:<5}"
+                         f"[/{theme.DIM}] {a.get('message', '')}")
+    hb = safe(ENGINE.heartbeat, None)
+    if hb is not None:
+        if hb.get("enabled"):
+            beat = str(hb.get("last_state") or hb.get("state") or "alive")
+            lines.append(f"  [b]heart[/b]  [{theme.MOONLIGHT}]♥ {beat}"
+                         f"[/{theme.MOONLIGHT}]")
+        else:
+            lines.append(f"  [b]heart[/b]  [{theme.DIM}]— disabled"
+                         f"[/{theme.DIM}]")
+    if not lines:
+        return (f"  [{theme.DIM}]engine offline — no telemetry"
+                f"[/{theme.DIM}]")
+    return "\n".join(lines)
+
+
 def checks() -> list[tuple[str, str, str]]:
     """(status glyph, name, detail) — every value from the live machine."""
     return [(fn(), name, detail)  # type: ignore[misc]
@@ -155,7 +204,9 @@ class DoctorPage(Static):
                 + (f"{bad} fail, {warn} warn" if bad or warn
                    else "all clear") + "\n\n")
         body = "\n".join(f"  {g}  {n_:<24} {d}" for g, n_, d in rows)
+        # B3: engine telemetry (ports/gpu/alerts/heartbeat) after sweep
         self.app.call_from_thread(self.update, head + body
+                                  + "\n\n" + telemetry()
                                   + "\n\n  r re-run · esc back")
 
     def on_key(self, event) -> None:

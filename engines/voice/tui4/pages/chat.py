@@ -12,6 +12,7 @@ from textual.widget import Widget
 from textual.widgets import Input, Static
 
 from ..engine import ENGINE, EngineOffline
+from .. import theme
 from ..theme import STATUS_GLYPH
 
 EVENT_COLOR = {
@@ -66,7 +67,7 @@ class ChatPage(Widget):
         with VerticalScroll(id="chat-log"):
             yield Static(f"{STATUS_GLYPH['idle']} session start", id="chat-line0")
         with Horizontal(id="chat-bar"):
-            yield Input(placeholder="speak · /persona <name> · /mute",
+            yield Input(placeholder="speak · /help · /persona · /mute",
                         id="chat-input")
 
     def on_mount(self) -> None:
@@ -105,18 +106,55 @@ class ChatPage(Widget):
         if not text:
             return
         log = self.query_one("#chat-log", VerticalScroll)
-        if text.startswith("/persona "):
-            want = text.split(None, 1)[1].strip().lower()
-            self._persona = want if want in ("moonlight", "zero_two") \
-                else "moonlight"
-            log.mount(Static(f"{STATUS_GLYPH['ok']} persona → "
-                             f"{self._persona}", classes="chat-ev"))
+        # ── B5: slash commands (local logic; engine commands POST /chat) ──
+        if text == "/help":
+            log.mount(Static(
+                "[b]commands[/b]\n"
+                f"  [{theme.DIM}]/help[/]    this list\n"
+                f"  [{theme.DIM}]/persona[/] show · /persona <moonlight|"
+                "zero_two> set\n"
+                f"  [{theme.DIM}]/mute[/]     toggle outbound audio\n"
+                f"  [{theme.DIM}]/memory[/]   what she remembers (live)\n"
+                f"  [{theme.DIM}]/clear[/]    clear transcript",
+                classes="chat-ev"))
+            return
+        if text == "/persona" or text.startswith("/persona "):
+            want = text[9:].strip().lower()
+            if want in ("moonlight", "zero_two"):
+                self._persona = want
+                ack = f"{STATUS_GLYPH['ok']} persona → {want}"
+            elif not want:
+                ack = (f"{STATUS_GLYPH['idle']} persona is "
+                       f"{self._persona}")
+            else:
+                ack = (f"{STATUS_GLYPH['warn']} unknown persona "
+                       f"{want!r} — moonlight | zero_two")
+            log.mount(Static(ack, classes="chat-ev"))
             return
         if text == "/mute":
             self._muted = not self._muted
             state = "muted" if self._muted else "voice on"
             glyph = STATUS_GLYPH["warn"] if self._muted else STATUS_GLYPH["ok"]
             log.mount(Static(f"{glyph} {state}", classes="chat-ev"))
+            return
+        if text == "/memory":
+            # live /memory read (same 2s-timeout HTTP as the poll path)
+            try:
+                mem = ENGINE.memory() or {}
+                keys = [(k, v) for k, v in mem.items()
+                        if not isinstance(v, (dict, list))]
+                body = "  ".join(f"{k}={v}" for k, v in keys[:8]) \
+                    or "(empty)"
+                log.mount(Static(f"{STATUS_GLYPH['ok']} memory — {body}",
+                                 classes="chat-ev"))
+            except EngineOffline:
+                log.mount(Static(f"{STATUS_GLYPH['err']} memory — engine "
+                                 f"offline", classes="chat-ev"))
+            return
+        if text == "/clear":
+            log.remove_children()
+            log.mount(Static(f"{STATUS_GLYPH['idle']} transcript cleared",
+                             classes="chat-ev"))
             return
         try:
             ENGINE.chat(text, persona=self._persona, speak=not self._muted,

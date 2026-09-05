@@ -118,6 +118,7 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("TEST", "Fire wake · moonlight", "→", "action", "test_moon"),
         ("TEST", "Fire wake · zero_two", "→", "action", "test_zt"),
         ("TEST", "Speak test (qiqi)", "→", "action", "speak_test"),
+        ("TEST", "Replay last wake (replay)", "→", "action", "wake_replay"),
         ("UI", "Refresh interval", f"{_cadence_ms()}ms", "cycle", "refresh"),
     ]
     _CACHE = (_t.time(), rows)
@@ -221,6 +222,18 @@ def run(key: str, app=None) -> str:
         ok = _post("/chat", {"text": "say hello", "persona": "moonlight",
                              "speak": True, "wait": False})
         return "qiqi speaking — listen" if ok else "✗ engine offline"
+    if key == "wake_replay":
+        ok = _get("/debug/wake")
+        return ("last wake replayed" if ok else "✗ engine offline")
+    if key == "ui_theme":
+        from ..theme import ALL_THEMES
+        cur = getattr(app, "theme", "starlight") if app else "starlight"
+        names = [t.name for t in ALL_THEMES]
+        nxt = names[(names.index(cur) + 1) % len(names)] \
+            if cur in names else names[0]
+        if app is not None:  # reactive → UI thread (run() is a worker)
+            app.call_from_thread(setattr, app, "theme", nxt)
+        return f"ui theme → {nxt} ✓"
     if key == "refresh":
         from .. import cadence
         cadence.MS = cadence.next_ms(cadence.MS)
@@ -277,8 +290,7 @@ class SettingsPage(Static):
     def _do_action(self, key: str) -> None:
         from . import settings
         ack = settings.run(key, app=self.app)  # blocking POST/systemctl — worker thread
-        self.app.call_from_thread(
-            self.app.query_one("#tb-stage").update, ack[:60])
+        self.app.call_from_thread(self.app.flash, ack[:60])
         self.refresh_rows()
 
     def on_key(self, event) -> None:

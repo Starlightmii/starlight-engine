@@ -8,7 +8,7 @@ Entries come from two sources:
   NAV      — app pages (switches page directly via app.action_page)
   REGISTRY — pages/settings.actions() labels; dispatched via settings.run()
              in an app-level worker thread (blocking POSTs/systemctl),
-             ack lands in the topbar #tb-stage like the F5 screen does.
+             ack lands in the topbar speak chip (app.flash) like F5 does.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .pages.settings import actions
 
 NAV = [("dash", "Go dash"), ("chat", "Go chat"), ("workers", "Go workers"),
        ("miclab", "Go mic lab"), ("settings", "Go settings"),
-       ("doctor", "Go doctor")]
+       ("doctor", "Go doctor"), ("memory", "Go memory")]
 
 
 class Palette(ModalScreen[None]):
@@ -88,8 +88,7 @@ class Palette(ModalScreen[None]):
             def doit() -> None:
                 from .pages import settings as S
                 ack = S.run(key, app=app)  # blocking POST/systemctl — worker
-                app.call_from_thread(
-                    app.query_one("#tb-stage").update, ack[:60])
+                app.call_from_thread(app.flash, ack[:60])
 
             app.run_worker(doit, thread=True, exclusive=True, group="pal")
             return

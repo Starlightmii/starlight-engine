@@ -946,6 +946,10 @@ class VoicePipeline:
         except Exception:
             pass
         try:
+            out["persona"] = self.last_wake_persona or "moonlight"
+        except Exception:
+            pass
+        try:
             import time as _t
             out["uptime_s"] = _t.time() - self._t0
         except Exception:

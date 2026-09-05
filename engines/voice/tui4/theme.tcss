@@ -9,8 +9,10 @@ TopBar {
     padding: 0 1;
 }
 #tb-title { text-style: bold; color: $accent; margin-right: 2; }
-#tb-persona, #tb-stage { margin-right: 2; color: $text-muted; }
-#tb-health { color: $success; }
+#tb-persona { margin-right: 2; color: $text-muted; }
+#tb-speak { margin-right: 2; color: $text-muted; }
+#tb-gpu { margin-right: 2; color: $text-muted; text-style: italic; }
+#tb-health { color: $success; margin-right: 2; }
 #tb-clock { color: $text-muted; }
 
 #pages { height: 1fr; }

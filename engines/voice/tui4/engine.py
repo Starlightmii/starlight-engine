@@ -73,6 +73,31 @@ class EngineClient:
     def tts_playing(self) -> bool:
         return bool(_get("/tts/playing").get("tts_playing"))
 
+    # ── self / introspection surface (B1) ────────────────────────────
+    def whoami(self) -> dict:
+        return _get("/whoami")
+
+    def memory(self) -> dict:
+        return _get("/memory")
+
+    def skills(self) -> dict:
+        return _get("/skills")
+
+    def tools(self) -> dict:
+        return _get("/tools")
+
+    def agents(self) -> dict:
+        return _get("/agents")
+
+    def timeline(self) -> dict:
+        return _get("/timeline")
+
+    def heartbeat(self) -> dict:
+        return _get("/heartbeat")
+
+    def sysmon(self) -> dict:
+        return _get("/sysmon")
+
     def chat(self, text: str, persona: str = "moonlight",
              speak: bool = True, wait: bool = True) -> dict:
         return _post("/chat", {"text": text, "persona": persona,

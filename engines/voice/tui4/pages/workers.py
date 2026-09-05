@@ -78,8 +78,7 @@ class WorkersPage(Widget):
                        capture_output=True, timeout=15)
         app = self.app
         app.call_from_thread(self.action_refresh)
-        app.call_from_thread(
-            app.query_one("#tb-stage").update, f"voice loop {verb} ✓")
+        app.call_from_thread(app.flash, f"voice loop {verb} ✓")
         # settle pass: row may still read activating right after the job
         app.call_from_thread(self.set_timer, 1.5, self.action_refresh)
 
