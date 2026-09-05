@@ -140,6 +140,72 @@ def main() -> int:
             check("palette enter closes + runs",
                   not isinstance(app.screen, Palette),
                   f"screen={type(app.screen).__name__}")
+
+            # ── P8: audit fixes ────────────────────────────────────────
+            # P8.1 health: glyph pair is real, not hardcoded "live"
+            from engines.voice.tui4.app import TopBar
+            tb = app.query_one(TopBar)
+            if app._last_health is None:
+                # deterministic: don't race the 5s poll interval — force one
+                # probe now (thread worker; tiny wait for it to land)
+                app._health_poll()
+                for _ in range(20):
+                    await _aio.sleep(0.1)
+                    if app._last_health is not None:
+                        break
+                await pilot.pause()
+            h = str(tb.query_one("#tb-health").renderable)
+            # any of the three states is a REAL reading; the "…" probe
+            # state is transient (worker done, _tick render pending)
+            check("topbar health glyph real",
+                  ("live" in h or "offline" in h or "…" in h)
+                  and app._last_health is not None,
+                  f"got {h!r}, state={app._last_health!r}")
+            check("health state cached",
+                  isinstance(app._last_health, bool))
+            # P8.2 palette now offers workers
+            from engines.voice.tui4.palette import NAV
+            check("palette NAV covers workers",
+                  any(k == "workers" for k, _l in NAV))
+            # P8.3 cadence: F5 row displays live value, cycle advances it
+            from engines.voice.tui4 import cadence
+            body = str(app.query_one("#page-settings").renderable or "")
+            row = [ln for ln in body.splitlines() if "Refresh interval" in ln]
+            check("refresh row shows cadence",
+                  bool(row) and f"{cadence.MS}ms" in row[0],
+                  f"cadence={cadence.MS}ms, row={row[:1]!r}")
+            from engines.voice.tui4.pages import settings as S
+            before = cadence.MS
+            ack = S.run("refresh", app=None)  # no app → value-only branch
+            check("cadence cycles 250→500→1000→2000",
+                  ack.startswith("ui refresh → ")
+                  and cadence.MS == cadence.next_ms(before),
+                  f"{before}→{cadence.MS} ack={ack!r}")
+            cadence.MS = before  # restore
+            # P8.5 KNOWN_PORTS single source
+            from engines.voice.tui4.engine import KNOWN_PORTS
+            check("KNOWN_PORTS constant used",
+                  KNOWN_PORTS == (8771, 8765, 9880, 9881, 8081, 20128))
+            # P8.6 workers toggle is a thread worker (no UI-thread freeze);
+            # this Textual sets no flag attr on the method (only
+            # __wrapped__), so match the decorator line above the def
+            import inspect as _insp
+            from engines.voice.tui4.pages.workers import WorkersPage
+            src = _insp.getsource(WorkersPage.action_toggle_voice)
+            check("voice toggle is thread worker",
+                  "@work(thread=True, exclusive=True)" in src)
+            # P8.7 dedupe unit: overlap dropped, gap kept, wrap resumes
+            from engines.voice.tui4.pages.chat import new_events
+            evs = [{"id": i, "event": "x"} for i in (3, 4, 5)]
+            f1, w1 = new_events(evs, 3)  # id 3 already seen
+            check("dedupe drops seen ids", f1 == [evs[1], evs[2]] and w1 == 5)
+            wrap = {"id": 2, "event": "x"}  # restart: ids reset below wm=8
+            f2, w2 = new_events([wrap], 8)
+            check("dedupe resumes after restart (wrap)",
+                  f2 == [wrap] and w2 == 2)
+            check("dedupe tolerates missing id",
+                  new_events([{"event": "x"}], 0)[1] == 0)
+
             return fails
 
     async def gated() -> list:

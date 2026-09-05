@@ -22,6 +22,7 @@ from textual.widgets import Input, RichLog, Sparkline, Static
 
 from ..engine import ENGINE, KNOWN_PORTS, EngineOffline, safe
 from .. import theme
+from .chat import new_events
 
 ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
 EVENT_ICON = {"WakeDetected": "🔔", "SpeakerVerified": "🔐",
@@ -115,12 +116,9 @@ class EventFeed(RichLog):
     can_focus = False  # scrollback feed is view-only; Tab must reach speak bar
 
     def feed_lines(self, evs: list[dict]) -> None:
-        # dedupe: events carry monotonically increasing ids in the bus
-        for e in evs:
-            eid = e.get("id", 0)
-            if eid and eid <= self._last_id:
-                continue
-            self._last_id = max(self._last_id, eid)
+        # P8.7: shared id-dedupe (restart-safe) with chat — one code path
+        fresh, self._last_id = new_events(evs, self._last_id)
+        for e in fresh:
             self._write_event(e)
 
     _last_id = 0

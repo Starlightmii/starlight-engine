@@ -37,6 +37,27 @@ def _fmt(ev: dict) -> str:
     return f"[dim]· {name}[/] {bits[:60]}"
 
 
+def new_events(events: list, last_id: int) -> tuple[list, int]:
+    """P8.7: id-based dedupe (dash EventFeed parity).
+
+    Count-slicing (old `events[seen:]`) double-rendered or skipped lines
+    across engine restart / ring-buffer wrap. Events carry a monotonic
+    `id`; drop anything ≤ watermark, return fresh tail + new watermark.
+    """
+    fresh = []
+    hi = last_id
+    ids = [ev.get("id", 0) for ev in events]
+    live = [i for i in ids if i]
+    if live and max(live) < hi:
+        hi = 0  # engine restarted — ring ids reset, start over
+    for ev, eid in zip(events, ids):
+        if eid and eid <= hi:
+            continue
+        hi = max(hi, eid)
+        fresh.append(ev)
+    return fresh, hi
+
+
 class ChatPage(Widget):
     can_focus = True
     """Transcript of engine events + direct speak. Keys: Enter sends."""
@@ -69,14 +90,8 @@ class ChatPage(Widget):
             return
         events = payload.get("events", [])
         # P8.7: id-based dedupe (dash EventFeed parity) — count slicing
-        # double-renders or skips lines across engine restart / ring wrap.
-        fresh = []
-        for ev in events:
-            eid = ev.get("id", 0)
-            if eid and eid <= self._last_id:
-                continue
-            self._last_id = max(self._last_id, eid)
-            fresh.append(ev)
+        # double-rendered or skipped lines across engine restart / wrap.
+        fresh, self._last_id = new_events(events, self._last_id)
         for ev in fresh[-8:]:
             log.mount(Static(_fmt(ev), classes="chat-ev"))
         if fresh:
