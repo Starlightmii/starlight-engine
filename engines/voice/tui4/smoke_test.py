@@ -214,6 +214,35 @@ def main() -> int:
             check("dedupe tolerates missing id",
                   new_events([{"event": "x"}], 0)[1] == 0)
 
+            # ── P16: context bar + esc-to-dash regressions ─────────────
+            from engines.voice.tui4.app import ContextBar
+
+            await pilot.press("1")  # anchor: dash (earlier tests left focus elsewhere)
+            await pilot.pause()
+            cb = app.query_one("#context-bar", ContextBar)
+            # hint text is page-aware (not one static string)
+            cb.show_page("chat")
+            await pilot.pause()
+            h_chat = str(cb.renderable)
+            cb.show_page("settings")
+            await pilot.pause()
+            h_set = str(cb.renderable)
+            check("context bar is page-aware",
+                  "Enter send" in h_chat and "Enter toggle" in h_set
+                  and h_chat != h_set)
+            # Esc always returns to dash from any sub-page.
+            # (Navigate via action_page: after "1" the dash speak-bar takes
+            # focus and a plain digit would type into it, not navigate.)
+            for want in ("miclab", "settings", "doctor", "memory"):
+                app.action_page(want)
+                await pilot.pause()
+                check(f"{want} visible before esc",
+                      app.query_one(f"#page-{want}").display)
+                await pilot.press("escape")
+                await pilot.pause()
+                check(f"esc returns to dash from {want}",
+                      app.query_one("#page-dash").display)
+
             return fails
 
     async def gated() -> list:

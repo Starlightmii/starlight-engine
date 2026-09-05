@@ -225,7 +225,8 @@ class ContextBar(Static):
     """Stable, page-aware keyboard affordances at the bottom edge."""
 
     HINTS = {
-        "dash": "1–7 pages   Tab persona   ? help   Ctrl+P commands",
+        # dash: speak-bar input holds focus → digits type, F-keys navigate
+        "dash": "F1–F7 pages   Tab persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "R refresh   S start/stop voice   Esc dashboard",
         "miclab": "Arrows adjust   R reset   Esc dashboard   ? help",
