@@ -201,10 +201,13 @@ class DashPage(Widget):
         """All-parameters strip: ports, GPU, LLM mode, TTS, uptime (P4)."""
         import os
         ports = stats.get("ports") or {}
+        # JSON keys arrive as strings ("8765") — look up both spellings,
+        # else every dot renders dead while the panels show them alive.
+        dot = lambda p: bool(ports.get(p, ports.get(str(p), False)))
         dots = "  ".join(
-            f"{theme.STATUS_GLYPH['ok'] if ports.get(p) else theme.STATUS_GLYPH['idle']}"
-            f" [{theme.ION if ports.get(p) else theme.DIM}]:{p}"
-            f"[/{theme.ION if ports.get(p) else theme.DIM}]"
+            f"{theme.STATUS_GLYPH['ok'] if dot(p) else theme.STATUS_GLYPH['idle']}"
+            f" [{theme.ION if dot(p) else theme.DIM}]:{p}"
+            f"[/{theme.ION if dot(p) else theme.DIM}]"
             for p in KNOWN_PORTS)
         gpu = stats.get("gpu") or {}
         gu = gpu.get("util_pct")
@@ -392,6 +395,10 @@ class DashPage(Widget):
         asr = stats.get("live_asr") or {}
         partial = (asr.get("last_partial") or "").strip()
         persona = stats.get("last_wake_persona") or "—"
+        fp, fl = asr.get("first_partial_ms"), asr.get("finish_latency_ms")
+        asr_lat = (f"asr first {fp:.0f}ms · final {fl:.0f}ms"
+                   if fp is not None and fl is not None
+                   else f"asr partials {asr.get('partial_count', 0)}")
         cognitive.update("\n".join([
             f"  [{M} bold]COGNITIVE[/{M} bold]",
             f"  [{theme.ACCENT}]{state}[/{theme.ACCENT}]"
@@ -402,6 +409,7 @@ class DashPage(Widget):
             f"/{thr.get('zero_two', 0.3):.2f}[/{D}]",
             f"  🎙 [{theme.ACCENT} italic]{(partial[:40] or '—')}"
             f"[/{theme.ACCENT} italic]",
+            f"  [{D}]{asr_lat}[/{D}]",
         ]))
 
         # HARDWARE — ports + host sample (nvidia-smi, /proc)
@@ -443,12 +451,16 @@ class DashPage(Widget):
         rms_col = (theme.FAILED if rms_norm > 0.85
                    else theme.HEALTHY if rms_norm > 0.25 else theme.WAITING)
         ver = "on" if (stats.get("verifier") or {}).get("enabled") else "off"
+        vad_c = float(vad.get("confidence", 0) or 0)
+        vad_gly, vad_col = (("*", theme.HEALTHY) if vad.get("is_speaking")
+                            else ("·", theme.DIM))
         biometric.update("\n".join([
             f"  [{M} bold]BIOMETRIC[/{M} bold]",
             "  " + theme.bar(rms_norm, 20, rms_col)
             + f"  [{M}]{rms:.3f}[/{M}]",
-            f"  [{D}]vad {float(vad.get('confidence', 0) or 0):.2f}"
-            f" · verify {ver}[/{D}]",
+            f"  [{D}]vad {vad_c:.2f} [{vad_col}]{vad_gly} "
+            f"{'speaking' if vad.get('is_speaking') else 'idle'}"
+            f"[/{vad_col}] · verify {ver}[/{D}]",
         ]))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:

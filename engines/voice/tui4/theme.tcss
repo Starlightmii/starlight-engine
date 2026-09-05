@@ -51,7 +51,8 @@ StarlightApp.compact #context-bar { text-align: left; }
 /* ── astra layer (GPT-6 Astra day): cosmic header + vivid pipeline ── */
 #astra-head { text-style: bold; margin-bottom: 0; }
 #pipe-row { height: 1; padding: 0 1; margin-bottom: 1; }
-#pipe-row PipeChip { margin-right: 2; }
+#pipe-row PipeChip { width: auto; margin-right: 2; }
+#pipe-persona { width: 1fr; }
 #sysrow {
     height: 1;
     padding: 0 1;
