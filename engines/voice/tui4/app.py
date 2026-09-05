@@ -50,8 +50,7 @@ class TopBar(Horizontal):
     """§1.3 Region A — identity + live state, one row, never moves."""
 
     def compose(self) -> ComposeResult:
-        yield Label(f"🌙 [{theme.MOONLIGHT} bold]{APP_TITLE}"
-                    f"[/{theme.MOONLIGHT} bold]", id="tb-title")
+        yield Label(f"🌙 {theme.astra_wordmark()}", id="tb-title")
         yield Label("", id="tb-persona")
         yield Label("", id="tb-speak")
         yield Label("", id="tb-face")
@@ -66,17 +65,39 @@ class HelpOverlay(Screen):
     BINDINGS = [("escape", "dismiss", "Close"), ("?", "dismiss", "Close")]
 
     def compose(self) -> ComposeResult:
-        rows = [
-            ("F1 / 1", "Dashboard"), ("F2 / 2", "Chat & personas"),
-            ("F3 / 3", "Workers"), ("F4 / 4", "Mic Lab"),
-            ("F5 / 5", "Settings"), ("F6 / 6", "Doctor"),
-            ("F7 / 7", "Memory & timeline"),
-            ("Enter", "Send / activate"), ("Esc", "Back one level"),
-            ("ctrl+p", "Command palette"), ("?", "This help"),
-            ("ctrl+q", "Quit"),
+        groups = [
+            ("PAGES", [
+                ("F1 / 1", "Dashboard"), ("F2 / 2", "Chat & personas"),
+                ("F3 / 3", "Workers"), ("F4 / 4", "Mic Lab"),
+                ("F5 / 5", "Settings"), ("F6 / 6", "Doctor"),
+                ("F7 / 7", "Memory & timeline"),
+            ]),
+            ("GENERAL", [
+                ("Enter", "Send / activate"), ("Esc", "Back one level"),
+                ("ctrl+p", "Command palette"), ("?", "This help"),
+                ("ctrl+q", "Quit"),
+            ]),
         ]
-        yield Static("[b]KEYS[/b]\n\n" + "\n".join(
-            f"  [b]{k}[/b]  {v}" for k, v in rows), id="help-body")
+        out = ["[b]KEYS[/b]\n"]
+        for title, rows in groups:
+            out.append(f"\n[dim]{title}[/dim]")
+            out.extend(f"  [b]{k}[/b]  {v}" for k, v in rows)
+        # live snapshot line — context under the keys, not a wall of text
+        app = self.app
+        st = getattr(app, "_last_stats", None) or {}
+        health = getattr(app, "_last_health", None)
+        glyph = (STATUS_GLYPH["ok"] if health is True
+                 else STATUS_GLYPH["err"] if health is False
+                 else STATUS_GLYPH["warn"])
+        word = ("live" if health is True
+                else "offline" if health is False else "probing")
+        g = st.get("gpu") or {}
+        vram = (f" · gpu {g.get('vram_used_gb', 0):.1f}/"
+                f"{g.get('vram_total_gb', 0):.0f}G"
+                if g.get("vram_total_gb") else "")
+        out.append(f"\n[dim]engine {glyph} {word} · up "
+                    f"{fmt_uptime(time.time() - app._t0)}{vram}[/dim]")
+        yield Static("\n".join(out), id="help-body")
 
     CSS = """
     HelpOverlay { align: center middle; background: $surface 60%; }
@@ -317,6 +338,9 @@ def main() -> None:
                     choices=("dash", "chat", "workers", "miclab",
                              "settings", "doctor", "memory"))
     args, _ = ap.parse_known_args()
+    print("\n".join(theme.astra_banner(56).splitlines()))
+    print(f"  [{theme.DIM}]gpt-6 astra day build · f1–f7 · ctrl+p commands"
+          f"[/{theme.DIM}]\n")
     StarlightApp(no_login=args.no_login, page=args.page).run()
 
 

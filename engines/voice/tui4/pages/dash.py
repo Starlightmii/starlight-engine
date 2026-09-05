@@ -48,6 +48,7 @@ class PipeChip(Static):
     DEFAULT_CSS = """
     PipeChip { color: $text-disabled; transition: color 200ms out_cubic; }
     PipeChip.-active { color: $primary; text-style: bold; }
+    PipeChip.-speaking { color: #FBBF24; text-style: bold; }
     """
 
     def __init__(self, label: str, **kw) -> None:
@@ -59,6 +60,10 @@ class PipeChip(Static):
         self.update(f"{mark} {self._label}")
         self.set_class(active, "-active")
         self._last = active
+
+    def set_speaking(self, speaking: bool) -> None:
+        """Astra layer: the SPEAK chip pulses amber while TTS is live."""
+        self.set_class(speaking, "-speaking")
 
     _last = False
 
@@ -155,6 +160,7 @@ class DashPage(Widget):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dash-grid"):
+            yield Static(theme.astra_banner(96), id="astra-head")
             with Horizontal(id="pipe-row"):
                 for s in STAGES:
                     yield PipeChip(s, id=f"chip-{s.lower()}")
@@ -185,7 +191,8 @@ class DashPage(Widget):
         ports = stats.get("ports") or {}
         dots = "  ".join(
             f"{theme.STATUS_GLYPH['ok'] if ports.get(p) else theme.STATUS_GLYPH['idle']}"
-            f" [{theme.MUTED}]:{p}[/{theme.MUTED}]"
+            f" [{theme.ION if ports.get(p) else theme.DIM}]:{p}"
+            f"[/{theme.ION if ports.get(p) else theme.DIM}]"
             for p in KNOWN_PORTS)
         gpu = stats.get("gpu") or {}
         gu = gpu.get("util_pct")
@@ -262,6 +269,9 @@ class DashPage(Widget):
                 chip._last = ok
             else:
                 chip.set_active(ok)
+        # Astra layer: SPEAK chip runs amber while she's actually talking
+        self.query_one("#chip-speak", PipeChip).set_speaking(
+            bool(stats.get("worker_speaking")) or tts)
         persona = stats.get("last_wake_persona") or "—"
         self.query_one("#pipe-persona", Static).update(
             f"  [{theme.DIM}]·[/] [{theme.ACCENT}]persona "

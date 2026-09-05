@@ -86,12 +86,13 @@ try:
           "pick a section" in f4 and "MIC LAB" in f4, f4[-300:])
 
     # ESC at root → F1 dashboard. Assert on the settled last frame (ghosts).
-    # (topbar is "🌙 STARLIGHT" since the help-rebrand — was "STARLIGHT VOICE")
+    # (topbar wordmark is the spaced Astra gradient "S T A R L I G H T" since
+    # the GPT-6 Astra-day pass — was "🌙 STARLIGHT", before that "…VOICE")
     os.write(fd, b"\x1b")
     f5 = drain(fd, 4.0)  # long enough for the full F1 repaint to flush
     tail = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", f5)
     check("ESC at lab root → F1 page",
-          "type to talk" in tail and "🌙 STARLIGHT" in tail
+          "type to talk" in tail and "🌙 S T A R L I G H T" in tail
           and "pick a section" not in tail, tail[-300:])
 
     # F4 back to the lab (foot shows keys per context — Mono §1.4)

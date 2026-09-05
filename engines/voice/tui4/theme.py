@@ -97,3 +97,61 @@ GRAPHITE_THEME = TextualTheme(
 
 ALL_THEMES = (STARLIGHT_THEME, NORD_THEME, ROSE_DAWN_THEME, GRAPHITE_THEME)
 
+
+# ── B8: ASTRA — vivid cosmic layer (GPT-6 Astra day: star/quantum motifs) ──
+# Vivid saturated accents on deep space; the "astra" theme is a real registered
+# palette, the rest are markup helpers any theme can use.
+NOVA = "#A78BFA"         # violet-400 — primary starlight
+PULSE = "#22D3EE"        # cyan-400   — signal/energy
+FLUX = "#F472B6"         # pink-400   — persona/voice
+ION = "#818CF8"          # indigo-400 — compute/LLM
+QUANTA = "#34D399"       # emerald-400 — success/live
+SOLAR = "#FBBF24"        # amber-400  — TTS/speaking
+ASTRA_ROSE = "#FB7185"   # rose-400   — errors
+ASTRA_BG = "#0B0518"     # deep space violet-black
+ASTRA_SURFACE = "#150A2E"
+ASTRA_PANEL = "#1B0F3B"
+ASTRA_TRACK = "#2E1F52"  # rule/track tone
+
+ASTRA_THEME = TextualTheme(
+    name="astra",
+    primary=NOVA,
+    secondary=ION,
+    accent=PULSE,
+    warning=SOLAR,
+    error=ASTRA_ROSE,
+    success=QUANTA,
+    background=ASTRA_BG,
+    surface=ASTRA_SURFACE,
+    panel=ASTRA_PANEL,
+    dark=True,
+)
+ALL_THEMES = (STARLIGHT_THEME, ASTRA_THEME, NORD_THEME,
+              ROSE_DAWN_THEME, GRAPHITE_THEME)
+
+# per-letter wordmark gradient cycle
+ASTRA_CYCLE = (NOVA, PULSE, FLUX, ION)
+
+
+def astra_wordmark(word: str = "STARLIGHT") -> str:
+    """Per-letter gradient wordmark — 'S T A R L I G H T' in cycling vivid."""
+    return " ".join(
+        f"[{ASTRA_CYCLE[i % len(ASTRA_CYCLE)]}]{ch}[/{ASTRA_CYCLE[i % len(ASTRA_CYCLE)]}]"
+        for i, ch in enumerate(word))
+
+
+def astra_rule(width: int, glyph: str = "◆", cap: str = "✦") -> str:
+    """◆────✦────◆ horizontal rule in the ASTRA_TRACK tone."""
+    w = max(24, min(width - 2, 110))
+    half = max(3, (w - 3) // 2)
+    return (f"[{ASTRA_TRACK}]{glyph}{'─' * half}{cap}{'─' * half}"
+            f"{glyph}[/{ASTRA_TRACK}]")
+
+
+def astra_banner(width: int) -> str:
+    """3-row dash header: rule / gradient wordmark with spark motes / rule."""
+    stars = f"[{DIM}]✦ · ˚[/{DIM}]"
+    return (astra_rule(width) + "\n "
+            + stars + "  " + astra_wordmark() + "  " + stars
+            + "\n" + astra_rule(width))
+
