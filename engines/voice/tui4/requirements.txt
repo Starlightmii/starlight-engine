@@ -6,3 +6,6 @@
 # upgrade deliberately, in dedicated commits, after running the tests.
 textual==0.89.1
 textual-dev==1.7.0
+# P15 (2026-09-06): snapshot golden gate — needs pytest >= 8.
+pytest==8.4.2
+pytest-textual-snapshot==1.1.0

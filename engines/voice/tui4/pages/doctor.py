@@ -181,6 +181,10 @@ class DoctorPage(Static):
         super().__init__("", **kw)
 
     def on_show(self) -> None:
+        # P15: TUI4_FROZEN=1 (snapshot gate) skips the live sweep — its
+        # progressive "checking i/n" render is timing-dependent by design.
+        if os.environ.get("TUI4_FROZEN") == "1":
+            return
         self.recheck()
 
     @work(thread=True, exclusive=True)

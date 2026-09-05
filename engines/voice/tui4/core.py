@@ -18,6 +18,7 @@ page. All math is per-frame int/float on a ~700-point budget.
 from __future__ import annotations
 
 import math
+import os
 import time
 
 from rich.segment import Segment
@@ -97,6 +98,11 @@ class BrailleCore(Widget):
             self._state = state
 
     def resume(self) -> None:
+        # P15: frozen mode (snapshot gate) never animates — dash's
+        # page-show calls resume() explicitly, bypassing the on_mount
+        # guard, so this is the real choke point.
+        if os.environ.get("TUI4_FROZEN") == "1":
+            return
         if self._timer is None and self.is_running:
             self._timer = self.set_interval(1 / 30, self._tick)
 
@@ -106,6 +112,11 @@ class BrailleCore(Widget):
             self._timer = None
 
     def on_mount(self) -> None:
+        # P15: TUI4_FROZEN=1 (snapshot gate) stops the 30fps core tick so
+        # goldens are deterministic; regular runs keep the sphere alive.
+        if os.environ.get("TUI4_FROZEN") == "1":
+            self.refresh()  # paint one static frame, never animate
+            return
         self.resume()
 
     # ── frame ─────────────────────────────────────────────────────

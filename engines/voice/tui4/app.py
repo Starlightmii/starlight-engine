@@ -10,6 +10,7 @@ Mono standard mapping:
 from __future__ import annotations
 
 import argparse
+import os
 import time
 
 from textual.app import App, ComposeResult
@@ -63,6 +64,14 @@ class TopBar(Horizontal):
     def on_mount(self) -> None:
         # 4Hz animation pump for the name (shimmer + comet spark). Flank
         # chips re-render from cache each beat — cheap, idempotent.
+        # P15: frozen mode paints one deterministic beat (offset 0, no
+        # spark) and stops the pump — ASTRA_OFFSET is module state, so a
+        # random number of pre-freeze beats would otherwise poison goldens.
+        if os.environ.get("TUI4_FROZEN") == "1":
+            theme.ASTRA_OFFSET = 0
+            self._spark_i = 0
+            self.render_from(self.app)
+            return
         self.set_interval(0.25, self._anim)
 
     def _anim(self) -> None:
@@ -163,7 +172,12 @@ class TopBar(Horizontal):
             segs_r.append(f"[{theme.DIM}]{app._speak_msg}[/{theme.DIM}]")
         segs_r.append(f"[{theme.DIM}]up {fmt_uptime(time.time() - app._t0)}"
                       f"[/{theme.DIM}]" if app._t0 else "up —")
-        segs_r.append(time.strftime("%H:%M:%S"))
+        # P15: frozen mode paints a fixed clock — strftime in render() would
+        # otherwise differ between every golden run by definition.
+        if os.environ.get("TUI4_FROZEN") == "1":
+            segs_r.append("00:00:00")
+        else:
+            segs_r.append(time.strftime("%H:%M:%S"))
         right.update("  ".join(segs_r))
 
 
@@ -341,6 +355,12 @@ class StarlightApp(App):
         # defer: pages aren't mounted yet inside on_mount — show/hide now
         # silently no-ops layout (dash rendered nothing, #1 pty-test find)
         self.call_after_refresh(self.action_page, self._page)
+        # P15: TUI4_FROZEN=1 (snapshot gate) skips every repeating timer —
+        # clock, health poll, name shimmer — so golden SVGs are stable.
+        # The _freeze walk in test_snapshots.py is the second line of
+        # defense (pages' own timers) and the only one needed for pages.
+        if os.environ.get("TUI4_FROZEN") == "1":
+            return
         self.set_interval(1.0, self._tick)
         self.set_interval(5.0, self._health_poll)  # cheap; renders in _tick
 
