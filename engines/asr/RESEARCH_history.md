@@ -31,9 +31,13 @@ in-file comment archaeology. Every fix below is real and traced.
 - systemd: `parakeet-asr.service` — GPU FP16, admin :8766, WS :8765,
   MemoryHigh=10G, ExecStartPre tts-off drop-in, nightly restart timer.
   **Do not touch the unit or timer.**
-- Known log noise: `InvalidUpgrade: invalid Connection header: keep-alive` —
-  raw HTTP keep-alive probes hitting the WS port :8765 (513 hits/7d). T10:
-  find the prober, point it at :8766/health.
+- Known log noise: RESOLVED 2026-09-06. Two probers found and fixed:
+  `engines/voice/main.py` `_tui4_stats` (raw TCP probe of :8765 every 2s —
+  now probes :8766, reports under the "8765" key) and the websockets
+  server's own "opening handshake failed" spam (logging.Filter installed;
+  raw zero-byte connects no longer trace). tui4 doctor `_c_parakeet` also
+  moved to :8766/health. Verified: 0 handshake lines post-restart, ports
+  telemetry correct, 21/21 tests green.
 - Consumers (all must survive any server change): `engines/voice/voice_loop.py`
   (drains partials; `{"type":"end"}` → waits final), `engines/voice/asr_watchdog.py`
   (:8766 health only), `engines/core/engine.py` (:8766 status), `cli/switchboard.py`,

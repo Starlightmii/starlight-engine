@@ -957,12 +957,18 @@ class VoicePipeline:
         try:
             import socket as _s
             ports = {}
-            for p in (8771, 8765, 9880, 9881, 8081, 20128):
+            # raw TCP probes of the ASR WS port (:8765) make websockets log
+            # "opening handshake failed" every poll — probe :8766 (HTTP admin)
+            # instead and report it as the ASR port. Same for any other WS.
+            for p in (8771, 8766, 9880, 9881, 8081, 20128):
                 try:
                     with _s.create_connection(("127.0.0.1", p), timeout=0.4):
                         ports[str(p)] = True
                 except OSError:
                     ports[str(p)] = False
+            # sysrow keeps showing 8765 for ASR — map the probe result over
+            ports["8765"] = ports.get("8766", False)
+            del ports["8766"]
             out["ports"] = ports
         except Exception:
             pass

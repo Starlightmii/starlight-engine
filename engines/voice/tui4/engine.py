@@ -24,8 +24,9 @@ TIMEOUT = 2.0
 
 # P8.5: single source for the sysrow port band (display order). 8081 is
 # starlight-llm (Qwen llama.cpp-cuda, offline fallback) — verified against
-# the systemd unit description 2026-09-04; same tuple the engine probes
-# (engines/voice/main.py:956).
+# the systemd unit description 2026-09-04. The engine probes :8766 (HTTP
+# admin) for ASR health and reports it under the "8765" key — never raw-TCP
+# the WS port itself (opening-handshake log spam; engines/voice/main.py).
 KNOWN_PORTS = (8771, 8765, 9880, 9881, 8081, 20128)
 
 

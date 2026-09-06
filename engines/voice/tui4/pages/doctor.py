@@ -71,7 +71,9 @@ def _c_mic() -> tuple[str, str]:
 
 
 def _c_parakeet() -> tuple[str, str]:
-    p = _url("/health", 8765)
+    # health via the HTTP admin port :8766 — a raw probe of the WS port
+    # :8765 makes the ASR server log "opening handshake failed" per poll
+    p = _url("/health", 8766)
     return (OK if p else WARN,
             "up" if p else "down (ASR offline — voice loop degraded)")
 

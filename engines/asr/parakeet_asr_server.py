@@ -329,6 +329,15 @@ async def handle_websocket(websocket):
 async def main():
     await asyncio.get_event_loop().run_in_executor(None, load_model)
 
+    # Quiet the "opening handshake failed" spam: raw TCP port-probers
+    # (health checks, tui4 sysrow) connect+close with zero bytes and each
+    # one logs a full traceback at ~2s cadence. Health consumers now use
+    # :8766/health; this filter is defense-in-depth for any missed one.
+    class _QuietHandshake(logging.Filter):
+        def filter(self, record):
+            return "opening handshake" not in record.getMessage()
+    logging.getLogger("websockets.server").addFilter(_QuietHandshake())
+
     threading.Thread(target=http_server_thread, daemon=True).start()
 
     print(f"[WS] Listening on ws://127.0.0.1:{WS_PORT}/ws", flush=True)
