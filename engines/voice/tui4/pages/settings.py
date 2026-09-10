@@ -62,6 +62,15 @@ def _mode() -> str:
         return "both"
 
 
+def _dev(gpu_unit: str, cpu_unit: str) -> str:
+    """Device switch value: which of the mutually-exclusive units is up."""
+    if _svc(gpu_unit):
+        return "gpu"
+    if _svc(cpu_unit):
+        return "cpu"
+    return "off"
+
+
 _CACHE: tuple[float, list] | None = None
 CACHE_TTL = 2.0  # s — palette per-keystroke reads cached registry
 
@@ -106,12 +115,13 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
          "on" if (cfg.get("aec") or {}).get("enabled", True) else "off",
          "toggle", "aec"),
         ("PIPELINE", "LLM mode", _mode(), "cycle", "llm_mode"),
-        ("PIPELINE", "ASR model (Parakeet)",
-         "on" if _svc("parakeet-asr") else "off", "toggle", "asr_model"),
+        ("PIPELINE", "ASR device",
+         _dev("parakeet-asr", "parakeet-cpu"), "cycle", "asr_device"),
+        ("PIPELINE", "LLM device",
+         _dev("starlight-llm", "starlight-llm-cpu"), "cycle",
+         "llm_device"),
         ("PIPELINE", "TTS voices (GPU)",
          "on" if _svc("moonlight-tts") else "off", "toggle", "tts_voices"),
-        ("PIPELINE", "Local LLM (Qwen)",
-         "on" if _svc("starlight-llm") else "off", "toggle", "llm_model"),
         ("PIPELINE", "Pocket workers (CPU)",
          "on" if _svc("pocket-tts") else "off", "toggle", "pocket"),
         ("PIPELINE", "Mic input", mic_lbl, "cycle", "mic"),
@@ -182,18 +192,30 @@ def run(key: str, app=None) -> str:
         with open("/tmp/starlight_voice_mode", "w") as f:
             f.write(nxt)
         return f"llm mode → {nxt} ✓"
-    if key == "asr_model":
-        on = val != "on"
-        subprocess.run(["systemctl", "--user",
-                        "start" if on else "stop", "parakeet-asr"],
-                       capture_output=True)
-        return f"asr model {'loading (~2min)' if on else 'off — VRAM freed'} ✓"
-    if key == "llm_model":
-        on = val != "on"
-        subprocess.run(["systemctl", "--user",
-                        "start" if on else "stop", "starlight-llm"],
-                       capture_output=True)
-        return f"local llm {'on (~780MB)' if on else 'off'} ✓"
+    if key == "asr_device":
+        # cycle gpu → cpu → off → gpu. Units are mutually exclusive
+        # (parakeet-cpu Conflicts= parakeet-asr) — one start does the swap.
+        nxt = {"gpu": "cpu", "cpu": "off", "off": "gpu"}.get(val, "gpu")
+        subprocess.run(["systemctl", "--user", "stop", "parakeet-asr",
+                        "parakeet-cpu"], capture_output=True)
+        if nxt != "off":
+            subprocess.run(["systemctl", "--user", "start",
+                            "parakeet-asr" if nxt == "gpu" else
+                            "parakeet-cpu"], capture_output=True)
+        return {"gpu": "asr → GPU (~2min load)",
+                "cpu": "asr → CPU sherpa (~15s, 0 VRAM)",
+                "off": "asr off — VRAM freed"}[nxt] + " ✓"
+    if key == "llm_device":
+        nxt = {"gpu": "cpu", "cpu": "off", "off": "gpu"}.get(val, "gpu")
+        subprocess.run(["systemctl", "--user", "stop", "starlight-llm",
+                        "starlight-llm-cpu"], capture_output=True)
+        if nxt != "off":
+            subprocess.run(["systemctl", "--user", "start",
+                            "starlight-llm" if nxt == "gpu" else
+                            "starlight-llm-cpu"], capture_output=True)
+        return {"gpu": "local llm → GPU (~780MB)",
+                "cpu": "local llm → CPU (0 VRAM, slower)",
+                "off": "local llm off"}[nxt] + " ✓"
     if key == "tts_voices":
         on = val != "on"
         subprocess.run(["systemctl", "--user",
@@ -282,7 +304,7 @@ class SettingsPage(Static):
                 sec = s
                 out.append(f"[dim]{s}[/dim]")
             cur = "▸ " if i == self._sel else "  "
-            glyph = STATUS_GLYPH["ok"] if val in ("on", "high") else (
+            glyph = STATUS_GLYPH["ok"] if val in ("on", "high", "gpu") else (
                 STATUS_GLYPH["err"] if val in ("off", "strict") else "·")
             mark = {"toggle": " ", "cycle": "⟳", "action": "→"}[kind]
             out.append(f"{cur}{glyph} {lbl:<24} {val:>10}  {mark}")

@@ -32,7 +32,7 @@ def check(name: str, cond: bool, note: str = "") -> None:
 
 async def sweep(app, pilot, sizes: list[tuple[int, int]], tag: str) -> None:
     """Visit every page at each size; any exception fails the sweep."""
-    pages = ["1", "2", "4", "5", "6"]  # keys; chat via f2
+    pages = ["1", "2", "4", "5", "6", "8"]  # keys; chat/memory via f-keys
     for (w, h) in sizes:
         await pilot.resize_terminal(w, h)
         await pilot.pause()
@@ -82,7 +82,7 @@ async def run() -> None:
         os.makedirs(out, exist_ok=True)
         for key, name in [("1", "dash"), ("2", "chat"), ("3", "workers"),
                           ("4", "miclab"), ("5", "settings"),
-                          ("6", "doctor")]:
+                          ("6", "doctor"), ("8", "stt")]:
             await pilot.press(key)
             await pilot.pause()
             try:

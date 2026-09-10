@@ -31,13 +31,14 @@ from engines.voice.tui4 import engine as engine_mod  # noqa: E402
 from pytest_textual_snapshot import snap_compare  # noqa: E402
 
 PAGES = [
-    ("dash", "1"),
-    ("chat", "2"),
-    ("workers", "3"),
-    ("miclab", "4"),
-    ("settings", "5"),
-    ("doctor", "6"),
-    ("memory", "7"),
+    ("dash", "f1"),
+    ("chat", "f2"),
+    ("workers", "f3"),
+    ("miclab", "f4"),
+    ("settings", "f5"),
+    ("doctor", "f6"),
+    ("memory", "f7"),
+    ("stt", "f8"),
 ]
 
 # ── canned engine payloads ────────────────────────────────────────

@@ -27,6 +27,7 @@ from .pages.miclab import MicLabPage
 from .pages.settings import SettingsPage
 from .pages.doctor import DoctorPage
 from .pages.memory import MemoryPage  # noqa: F401  (B2, F7 page)
+from .pages.stt import SttPage  # B3, F8 page — live ASR transcription
 from .palette import Palette
 from . import theme
 from .persona import PERSONA
@@ -190,8 +191,8 @@ class TabStrip(Horizontal):
 
     SPIN = ("◆", "◈", "◇", "✦")
     _ticker = ("tab persona · ? help", "ctrl+p commands",
-               "1–7 pages · ? keys", "r re-runs doctor",
-               "f7 what she remembers")
+               "1–8 pages · ? keys", "r re-runs doctor",
+               "f7 what she remembers · f8 live stt")
 
     def compose(self) -> ComposeResult:
         yield Label("", id="ts-tabs")
@@ -205,7 +206,7 @@ class TabStrip(Horizontal):
         self._i = getattr(self, "_i", -1) + 1
         active = getattr(app.screen, "_active_page_id", None)
         fkey = dict(zip(app.PAGES,
-                        ("F1", "F2", "F3", "F4", "F5", "F6", "F7")))
+                        ("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8")))
         spin = self.SPIN[self._i % len(self.SPIN)]
         parts = []
         for pg in app.PAGES:
@@ -228,11 +229,12 @@ class ContextBar(Static):
         # dash: speak-bar input holds focus → digits type, F-keys navigate
         "dash": "F1–F7 pages   Tab persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
-        "workers": "R refresh   S start/stop voice   Esc dashboard",
+        "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
         "miclab": "Arrows adjust   R reset   Esc dashboard   ? help",
         "settings": "↑↓ select   Enter toggle   Tab cycle   R reload",
         "doctor": "R re-run checks   Esc dashboard   ? help",
         "memory": "R refresh   Esc dashboard   ? help",
+        "stt": "P pause mic   C clear   Esc dashboard   ? help",
     }
 
     def show_page(self, page: str) -> None:
@@ -250,7 +252,7 @@ class HelpOverlay(Screen):
                 ("F1 / 1", "Dashboard"), ("F2 / 2", "Chat & personas"),
                 ("F3 / 3", "Workers"), ("F4 / 4", "Mic Lab"),
                 ("F5 / 5", "Settings"), ("F6 / 6", "Doctor"),
-                ("F7 / 7", "Memory & timeline"),
+                ("F7 / 7", "Memory & timeline"), ("F8 / 8", "Live STT"),
             ]),
             ("GENERAL", [
                 ("Enter", "Send / activate"), ("Esc", "Back one level"),
@@ -324,6 +326,7 @@ class StarlightApp(App):
         Binding("f5,5", "page('settings')", "Settings", show=False),
         Binding("f6,6", "page('doctor')", "Doctor", show=False),
         Binding("f7,7", "page('memory')", "Memory", show=False),
+        Binding("f8,8", "page('stt')", "Live STT", show=False),
         Binding("ctrl+p", "palette", "Commands", show=False),
         Binding("slash", "palette", "Commands", show=False),
         Binding("tab", "persona", "Persona", show=False),
@@ -356,6 +359,7 @@ class StarlightApp(App):
             yield SettingsPage(id="page-settings")
             yield DoctorPage(id="page-doctor")
             yield MemoryPage(id="page-memory")
+            yield SttPage(id="page-stt")
         yield ContextBar(id="context-bar")
 
     def on_mount(self) -> None:
@@ -366,7 +370,8 @@ class StarlightApp(App):
             self.register_theme(_t)  # B6: alternates, cycle via settings
         self.theme = "starlight"
         for pid in ("page-chat", "page-workers", "page-miclab",
-                    "page-settings", "page-doctor", "page-memory"):
+                    "page-settings", "page-doctor", "page-memory",
+                    "page-stt"):
             self.query_one(f"#{pid}").display = False
         PERSONA.load_saved()
         PERSONA.subscribe(self._on_persona)
@@ -477,7 +482,7 @@ class StarlightApp(App):
         self.set_timer(6.0, _clear)
 
     PAGES = ("dash", "chat", "workers", "miclab", "settings",
-             "doctor", "memory")
+             "doctor", "memory", "stt")
 
     def _tick(self) -> None:
         # TopBar + TabStrip carry states/tabs/ticker; modal screens
@@ -501,7 +506,7 @@ class StarlightApp(App):
         ids = {"dash": "page-dash", "chat": "page-chat",
                "workers": "page-workers", "miclab": "page-miclab",
                "settings": "page-settings", "doctor": "page-doctor",
-               "memory": "page-memory"}
+               "memory": "page-memory", "stt": "page-stt"}
         # pages live on the DEFAULT screen (stack[0]) — action_page can fire
         # while a modal (login gate) is active, and App.query_one would then
         # search only the modal's DOM and crash (P6 gated-boot find)
@@ -555,10 +560,10 @@ def main() -> None:
     ap.add_argument("--no-login", action="store_true")
     ap.add_argument("--page", default="dash",
                     choices=("dash", "chat", "workers", "miclab",
-                             "settings", "doctor", "memory"))
+                             "settings", "doctor", "memory", "stt"))
     args, _ = ap.parse_known_args()
     print("\n".join(theme.astra_banner(56).splitlines()))
-    print(f"  [{theme.DIM}]gpt-6 astra day build · f1–f7 · ctrl+p commands"
+    print(f"  [{theme.DIM}]gpt-6 astra day build · f1–f8 · ctrl+p commands"
           f"[/{theme.DIM}]\n")
     StarlightApp(no_login=args.no_login, page=args.page).run()
 

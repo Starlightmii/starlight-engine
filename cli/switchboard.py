@@ -807,6 +807,10 @@ class Switchboard:
         order = [
             "moonlight-tts.service",       # voices first (dep of everything)
             "parakeet-asr.service",
+            "starlight-llm.service",       # power_off stops it; restore it
+            "pocket-tts.service",          # power_off stops these too —
+            "pocket-persona-adapter.service",  # restore the full pre-off set
+            "omniroute.service",           # cloud LLM route (Fastest mode)
             "starlight-voice-loop.service",
             "starlight-engine.service",    # watchdog back on duty
         ]

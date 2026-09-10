@@ -1,0 +1,329 @@
+"""F8 Live STT — Textual port of engines/asr/live_stt_terminal.py.
+
+The realtime transcription terminal, native to the dashboard shell:
+  · rolling partial line (updates in place, cyan)
+  · VU meter + per-partial latency sparkline (0..2s scale)
+  · session stats: utts, words, p50/p95 partial latency
+  · finals scrollback (green) + ws errors (red) in one RichLog
+
+Threads ported 1:1 from live_stt_terminal.py: MicCapture (arecord
+pipewire → PCM16) + ASRClient (WS ws://127.0.0.1:8765/ws →
+{"partial"|"final"}). Threads mutate plain state only; a 200ms UI
+interval renders it — per-tick labels are fixed-width (reflow lesson).
+
+The ASR device (Settings ▸ PIPELINE ▸ ASR device) swaps parakeet-asr
+(GPU) ↔ parakeet-cpu behind the SAME WS contract — this page just
+reconnects; the header probe shows which backend answered.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import subprocess
+import threading
+import time
+import urllib.request
+from collections import deque
+
+from textual.app import ComposeResult
+from textual.containers import Vertical
+from textual.widget import Widget
+from textual.widgets import RichLog, Sparkline, Static
+
+from .. import theme
+
+WS_URI = "ws://127.0.0.1:8765/ws"
+ADMIN = "http://127.0.0.1:8766/health"
+SAMPLE_RATE = 16000
+CHUNK_BYTES = 3200
+ALSA_DEV = "pipewire"  # shares mic with capture_daemon (live_stt_terminal §ALSA)
+VU_HI = 28000.0
+
+
+def _die_with_parent() -> None:
+    """PR_SET_PDEATHSIG — kernel SIGTERMs arecord if this app dies.
+
+    MicCapture is a daemon thread, so a normal interpreter exit never
+    runs its cleanup: without this, quitting the TUI orphans arecord
+    and it keeps holding the mic.
+    """
+    import ctypes
+    import signal
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+class _State:
+    """Shared thread→UI state; threads write, the render tick reads."""
+
+    def __init__(self) -> None:
+        self.partial = ""
+        self.rms = 0.0
+        self.connected = False
+        self.paused = False
+        self.lat: deque = deque(maxlen=60)      # per-partial ms vs utt start
+        self.finals: deque = deque(maxlen=60)   # (text, ms) — drained by UI
+        self.errors: deque = deque(maxlen=12)   # strings — drained by UI
+        self.utts = 0
+        self.words = 0
+
+
+class MicCapture(threading.Thread):
+    """arecord → queue (live_stt_terminal parity; loop-reconnect)."""
+
+    def __init__(self, out_q: queue.Queue, st: _State) -> None:
+        super().__init__(daemon=True)
+        self.q = out_q
+        self.st = st
+        self.proc: subprocess.Popen | None = None
+
+    def run(self) -> None:
+        cmd = ["arecord", "-D", ALSA_DEV, "-f", "S16_LE", "-r",
+               str(SAMPLE_RATE), "-c", "1", "-t", "raw", "-q"]
+        import numpy as np
+        while True:
+            try:
+                self.proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=CHUNK_BYTES * 8,
+                    preexec_fn=_die_with_parent)
+                while True:
+                    data = self.proc.stdout.read(CHUNK_BYTES) if self.proc.stdout else b""
+                    if not data:
+                        raise RuntimeError("arecord EOF")
+                    if self.st.paused:
+                        continue
+                    arr = np.frombuffer(data, dtype=np.int16)
+                    if arr.size:
+                        self.st.rms = float(
+                            (arr.astype(np.float32) ** 2).mean() ** 0.5)
+                    try:
+                        self.q.put_nowait(data)
+                    except queue.Full:
+                        pass
+            except Exception as e:
+                self.st.errors.append(f"capture: {e}")
+                if self.proc:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+                time.sleep(1.0)
+
+class ASRClient(threading.Thread):
+    """WS client loop — live_stt_terminal's ASRClient, state-dict variant."""
+
+    def __init__(self, audio_q: queue.Queue, st: _State) -> None:
+        super().__init__(daemon=True)
+        self.audio_q = audio_q
+        self.st = st
+
+    def run(self) -> None:
+        import asyncio
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self._main())
+        finally:
+            self.loop.close()
+
+    async def _main(self) -> None:
+        import websockets
+        backoff = 1.0
+        while True:
+            try:
+                async with websockets.connect(WS_URI, ping_interval=20,
+                                              ping_timeout=20,
+                                              max_queue=128) as ws:
+                    self.st.connected = True
+                    self.st.errors.append(f"connected {WS_URI}")
+                    backoff = 1.0
+                    await self._session(ws)
+            except Exception as e:
+                self.st.connected = False
+                self.st.errors.append(f"ws: {e}")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 1.5, 8.0)
+
+    async def _session(self, ws) -> None:
+        import asyncio
+        recv_q: asyncio.Queue = asyncio.Queue()
+        stop = asyncio.Event()
+
+        async def receiver() -> None:
+            try:
+                while not stop.is_set():
+                    msg = await ws.recv()
+                    try:
+                        data = json.loads(msg)
+                    except Exception:
+                        continue
+                    if "partial" in data:
+                        recv_q.put_nowait(("partial", data["partial"]))
+                    elif "final" in data:
+                        recv_q.put_nowait(("final", data["final"]))
+            except Exception as e:
+                self.st.errors.append(f"ws recv: {e}")
+
+        rcv = asyncio.create_task(receiver())
+        utt_t0: float | None = None
+        try:
+            last_send = 0.0
+            while True:
+                while True:
+                    try:
+                        kind, text = recv_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    now = time.monotonic()
+                    if kind == "partial":
+                        if utt_t0 is None:
+                            utt_t0 = now
+                        self.st.partial = text
+                        self.st.lat.append(min((now - utt_t0) * 1000, 2000))
+                    else:
+                        if text:
+                            self.st.utts += 1
+                            self.st.words += len(text.split())
+                            self.st.finals.append((text, self.st.lat[-1]
+                                                   if self.st.lat else 0))
+                        self.st.partial = ""
+                        utt_t0 = None
+                now = asyncio.get_event_loop().time()
+                if now - last_send >= 0.1:  # ~realtime pace
+                    try:
+                        await ws.send(self.audio_q.get_nowait())
+                        last_send = now
+                    except queue.Empty:
+                        await asyncio.sleep(0.01)
+                        continue
+                else:
+                    await asyncio.sleep(0.02)
+        finally:
+            stop.set()
+            rcv.cancel()
+            try:
+                await rcv
+            except Exception:
+                pass
+
+
+def _pctl(vals, p: float) -> float:
+    s = sorted(vals)
+    return s[min(len(s) - 1, int(len(s) * p))] if s else 0.0
+
+
+class SttPage(Widget):
+    can_focus = True
+    """Live transcription session. Keys: P pause · C clear."""
+
+    BINDINGS = [("p", "pause", "Pause mic"),
+                ("c", "clear", "Clear")]
+
+    def __init__(self, **kw) -> None:
+        super().__init__(**kw)
+        self._st = _State()
+        self._audio_q: queue.Queue = queue.Queue(maxsize=128)
+        self._started = False
+        self._shown_finals = 0
+        self._shown_errors = 0
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="stt-grid"):
+            yield Static(" ✦ LIVE STT · :8765 ✦", id="stt-head")
+            yield Static("", id="stt-partial")
+            yield Static("", id="stt-vu")
+            yield Sparkline([], id="stt-spark", max_color=theme.ACCENT)
+            yield Static("", id="stt-stats")
+            yield RichLog(markup=False, wrap=True, id="stt-log",
+                          max_lines=400)
+
+    def on_mount(self) -> None:
+        if os.environ.get("TUI4_FROZEN") == "1":
+            # golden frame: no threads, no timers, deterministic body
+            self.query_one("#stt-partial", Static).update(
+                "  🎙 " + "—" * 52)
+            self.query_one("#stt-vu", Static).update(
+                "  " + theme.bar(0.0, 24, theme.DIM) + "  0.0")
+            self.query_one("#stt-stats", Static).update(
+                f"  [{theme.DIM}]asr idle — frozen golden frame"
+                f"[/{theme.DIM}]")
+            return
+        from .. import cadence
+        self._timer = self.set_interval(0.2, self._paint)
+
+    def on_show(self) -> None:
+        if os.environ.get("TUI4_FROZEN") == "1":
+            return
+        if not self._started:
+            self._started = True
+            MicCapture(self._audio_q, self._st).start()
+            ASRClient(self._audio_q, self._st).start()
+            self._probe()
+        self._paint()
+
+    def _probe(self) -> None:
+        """Which backend answered :8766? (GPU parakeet vs sherpa CPU)"""
+        import threading as _t
+
+        def go() -> None:
+            try:
+                with urllib.request.urlopen(ADMIN, timeout=3) as r:
+                    model = json.loads(r.read()).get("model", "?")
+                self._st.errors.append(f"backend: {model}")
+            except Exception as e:
+                self._st.errors.append(f"admin: {e}")
+        _t.Thread(target=go, daemon=True).start()
+
+    def _paint(self) -> None:
+        s = self._st
+        # drain new log lines (threads never touch widgets directly)
+        log = self.query_one("#stt-log", RichLog)
+        from rich.text import Text
+        while self._shown_errors < len(s.errors):
+            e = s.errors[self._shown_errors]
+            self._shown_errors += 1
+            log.write(Text(f"  ⚠ {e}", style=theme.FAILED))
+        while self._shown_finals < len(s.finals):
+            text, ms = s.finals[self._shown_finals]
+            self._shown_finals += 1
+            t = Text("  ✅ ", style=theme.DIM)
+            t.append(text[:70], style=theme.HEALTHY)
+            t.append(f"  +{ms:.0f}ms", style=theme.DIM)
+            log.write(t)
+        # partial — fixed width (reflow lesson)
+        mark = "⏸" if s.paused else "🎙"
+        self.query_one("#stt-partial", Static).update(
+            f"  {mark} [{theme.ACCENT} italic]{s.partial[:52]:<52}"
+            f"[/{theme.ACCENT} italic]")
+        # VU
+        norm = min(s.rms / VU_HI, 1.0)
+        col = (theme.FAILED if norm > 0.85
+               else theme.HEALTHY if norm > 0.25 else theme.WAITING)
+        self.query_one("#stt-vu", Static).update(
+            "  " + theme.bar(norm, 24, col) + f"  [{theme.MUTED}]"
+            f"{s.rms:7.0f} rms[/{theme.MUTED}]")
+        self.query_one("#stt-spark", Sparkline).data = list(s.lat)
+        # stats — fixed-width fields
+        if not s.connected:
+            stats = (f"  [{theme.FAILED}]○ asr :8765 offline — "
+                     f"retrying…[/{theme.FAILED}]")
+        else:
+            lat = list(s.lat)
+            stats = (f"  [{theme.MUTED}]utts {s.utts:<4} words {s.words:<6}"
+                     f"p50 {_pctl(lat, .5):6.0f}ms  "
+                     f"p95 {_pctl(lat, .95):6.0f}ms[/{theme.MUTED}]")
+        self.query_one("#stt-stats", Static).update(stats)
+
+    def action_pause(self) -> None:
+        self._st.paused = not self._st.paused
+        self.app.flash(f"stt mic {'paused' if self._st.paused else 'live'}")
+
+    def action_clear(self) -> None:
+        self._st.lat.clear()
+        self._st.partial = ""
+        self.query_one("#stt-log", RichLog).clear()
+        self._shown_finals = len(self._st.finals)
+        self._shown_errors = len(self._st.errors)
+        self._paint()
