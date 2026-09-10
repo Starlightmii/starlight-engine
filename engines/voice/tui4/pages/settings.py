@@ -52,10 +52,18 @@ def _post(path: str, payload: dict) -> bool:
         return False
 
 
+def _svc_state(unit: str) -> str:
+    """Full is-active state (active/activating/inactive/failed...)."""
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", "is-active", unit],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return "unknown"
+
+
 def _svc(unit: str) -> bool:
-    return subprocess.run(
-        ["systemctl", "--user", "is-active", unit],
-        capture_output=True, text=True).stdout.strip() == "active"
+    return _svc_state(unit) == "active"
 
 
 def _mode() -> str:
@@ -66,10 +74,15 @@ def _mode() -> str:
 
 
 def _dev(gpu_unit: str, cpu_unit: str) -> str:
-    """Device switch value: which of the mutually-exclusive units is up."""
-    if _svc(gpu_unit):
+    """Device switch value: which of the mutually-exclusive units is up.
+
+    'activating' counts as its target state — mid-swap the row shows
+    where the switch is GOING, not a misleading 'off'.
+    """
+    gpu, cpu = _svc_state(gpu_unit), _svc_state(cpu_unit)
+    if gpu in ("active", "activating"):
         return "gpu"
-    if _svc(cpu_unit):
+    if cpu in ("active", "activating"):
         return "cpu"
     return "off"
 
@@ -198,33 +211,35 @@ def run(key: str, app=None) -> str:
     if key == "asr_device":
         # gpu → cpu → off → gpu. Units are mutually exclusive (Conflicts=)
         # — ONE start does the whole swap. NON-BLOCKING: systemctl start
-        # waits for the model to load (up to 90-120s GPU) — run it in the
-        # background and return instantly; the row refreshes via R.
+        # waits for the model to load (up to 90-120s GPU). The PAGE's job
+        # watcher keeps the row in 'switching…' until the unit is really
+        # active — the ack here is instant so the UI never stalls.
         nxt = {"gpu": "cpu", "cpu": "off", "off": "gpu"}.get(val, "gpu")
-        subprocess.Popen(["systemctl", "--user", "stop", "parakeet-asr",
-                          "parakeet-cpu"], stdout=subprocess.DEVNULL,
+        stop_u = "parakeet-asr" if nxt == "cpu" else "parakeet-cpu"
+        start_u = "parakeet-cpu" if nxt == "cpu" else "parakeet-asr"
+        subprocess.Popen(["systemctl", "--user", "stop", stop_u],
+                         stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
         if nxt != "off":
-            subprocess.Popen(["systemctl", "--user", "start",
-                              "parakeet-asr" if nxt == "gpu" else
-                              "parakeet-cpu"], stdout=subprocess.DEVNULL,
+            subprocess.Popen(["systemctl", "--user", "start", start_u],
+                             stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
-        return {"gpu": "asr → GPU (loading in bg, ~2min)",
-                "cpu": "asr → CPU (ready in ~15s, bg)",
+        return {"gpu": "asr → GPU (switching… loads ~2min)",
+                "cpu": "asr → CPU (switching… ready ~15s)",
                 "off": "asr off — VRAM freed"}[nxt] + " ✓"
     if key == "llm_device":
         nxt = {"gpu": "cpu", "cpu": "off", "off": "gpu"}.get(val, "gpu")
-        subprocess.Popen(["systemctl", "--user", "stop", "starlight-llm",
-                          "starlight-llm-cpu"], stdout=subprocess.DEVNULL,
+        stop_u = "starlight-llm" if nxt == "cpu" else "starlight-llm-cpu"
+        start_u = "starlight-llm-cpu" if nxt == "cpu" else "starlight-llm"
+        subprocess.Popen(["systemctl", "--user", "stop", stop_u],
+                         stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
         if nxt != "off":
-            subprocess.Popen(["systemctl", "--user", "start",
-                              "starlight-llm" if nxt == "gpu" else
-                              "starlight-llm-cpu"],
+            subprocess.Popen(["systemctl", "--user", "start", start_u],
                              stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
-        return {"gpu": "local llm → GPU (loading in bg)",
-                "cpu": "local llm → CPU (0 VRAM, bg)",
+        return {"gpu": "local llm → GPU (switching…)",
+                "cpu": "local llm → CPU (switching…, 0 VRAM)",
                 "off": "local llm off"}[nxt] + " ✓"
     if key == "tts_voices":
         on = val != "on"
@@ -425,16 +440,88 @@ class SettingsPage(Static):
     def _do_action(self, key: str) -> None:
         from . import settings
         import time as _t
-        # LIVE FEEDBACK: row goes spinner+elapsed-s while the worker runs;
-        # cleared when the ack lands. systemctl waits can be 15-90s —
-        # without this the page just looks dead.
+        # LIVE FEEDBACK: row goes spinner+elapsed-s while the action runs.
+        # For background switches (asr/llm device) a JOB WATCHER keeps the
+        # progress alive — polling is-active every 2s until the unit is
+        # genuinely 'active' (or 180s cap) — so the panel shows the real
+        # swap progressing instead of a 1ms flash then a stale row.
         self._pending = key
         self._pending_t0 = _t.time()
         self.app.call_from_thread(self._paint)
         ack = settings.run(key, app=self.app)  # blocking POST/systemctl — worker thread
+        # OWNERSHIP: on the watched path the WATCHER owns _pending (the
+        # old code cleared it here, and that wipe beat the watcher's set
+        # → progress died after ~1s, the "1ms flash" bug). While watching,
+        # skip refresh_rows(): _reload is an exclusive worker that would
+        # kill this one mid-watch.
+        # Readiness = the service's OWN health endpoint, not systemctl
+        # state (Type=simple units read 'active' the moment the process
+        # spawns — the model is still loading for ~100s GPU / ~5s CPU).
+        # Poll health until ok, painting live progress the whole way.
+        targets = {"asr_device": {"GPU": ("http://127.0.0.1:8766/health",
+                                          "parakeet-asr"),
+                                  "CPU": ("http://127.0.0.1:8766/health",
+                                          "parakeet-cpu")},
+                   "llm_device": {"GPU": ("http://127.0.0.1:8081/health",
+                                          "starlight-llm"),
+                                  "CPU": ("http://127.0.0.1:8081/health",
+                                          "starlight-llm-cpu")}}
+        if key in targets:
+            target = "GPU" if "GPU" in ack else ("CPU" if "CPU" in ack else None)
+            if target:
+                url, unit = targets[key][target]
+                self.app.call_from_thread(self.app.flash, ack[:60])
+                self._watch_health(url, unit, target, key)
+                return
         self._pending = None
         self.app.call_from_thread(self._clear_pending, ack[:60])
         self.refresh_rows()
+
+    def _watch_health(self, url: str, unit: str, target: str,
+                      key: str) -> None:
+        """Hold the row in live-progress until the engine's health
+        endpoint answers ok — the REAL 'model loaded' signal (systemd
+        'active' fires at process spawn, long before weights are up)."""
+        import json as _json
+        import subprocess as _sp
+        import time as _t
+        import urllib.request as _ur
+        self._pending = key
+        self._pending_t0 = _t.time()
+        deadline = _t.time() + 300
+        while _t.time() < deadline:
+            ok = False
+            try:
+                with _ur.urlopen(url, timeout=2) as r:
+                    ok = _json.loads(r.read()).get("status") == "ok"
+            except Exception:
+                ok = False
+            if ok:
+                self._pending = None
+                try:
+                    self._pending = None
+                except Exception:
+                    pass
+                self.app.call_from_thread(
+                    self._flash_and_paint,
+                    f"{target} {key.split('_')[0]} ready ✓")
+                return
+            self._paint_async()
+            _t.sleep(1)
+        self._pending = None
+        self.app.call_from_thread(
+            self._flash_and_paint,
+            f"⏳ {target} still loading after 5min — check F3/F6")
+
+    def _paint_async(self) -> None:
+        try:
+            self.app.call_from_thread(self._paint)
+        except Exception:
+            pass
+
+    def _flash_and_paint(self, ack: str) -> None:
+        self.app.flash(ack)
+        self.refresh_rows()  # safe here: the watcher worker is finishing
 
     def _clear_pending(self, ack: str) -> None:
         self._pending = None
