@@ -228,6 +228,9 @@ class SttPage(Widget):
         self._started = False
         self._shown_finals = 0
         self._shown_errors = 0
+        self._backend: str | None = None
+        self._loop_asr: bool | None = None
+        self._stop = threading.Event()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="stt-grid"):
@@ -264,17 +267,34 @@ class SttPage(Widget):
         self._paint()
 
     def _probe(self) -> None:
-        """Which backend answered :8766? (GPU parakeet vs sherpa CPU)"""
+        """Header health line: is ASR up, which device, is the loop feeding it?"""
         import threading as _t
+        import urllib.request as _ur
 
-        def go() -> None:
+        def health() -> dict:
             try:
-                with urllib.request.urlopen(ADMIN, timeout=3) as r:
-                    model = json.loads(r.read()).get("model", "?")
-                self._st.errors.append(f"backend: {model}")
-            except Exception as e:
-                self._st.errors.append(f"admin: {e}")
-        _t.Thread(target=go, daemon=True).start()
+                with _ur.urlopen("http://127.0.0.1:8766/health", timeout=2) as r:
+                    return json.loads(r.read())
+            except Exception:
+                return {}
+
+        def loop() -> None:
+            while not self._stop.is_set():
+                h = health()
+                stats = {}
+                try:
+                    with _ur.urlopen("http://127.0.0.1:8760/stats", timeout=2) as r:
+                        stats = json.loads(r.read())
+                except Exception:
+                    pass
+                if h.get("status") == "ok":
+                    self._backend = ("GPU parakeet" if "parakeet-unified-en"
+                                     in str(h.get("model", "")) else "CPU sherpa")
+                else:
+                    self._backend = None
+                self._loop_asr = (stats.get("live_asr") or {}).get("active")
+                time.sleep(2)
+        _t.Thread(target=loop, daemon=True).start()
 
     def _paint(self) -> None:
         s = self._st
@@ -305,15 +325,28 @@ class SttPage(Widget):
             "  " + theme.bar(norm, 24, col) + f"  [{theme.MUTED}]"
             f"{s.rms:7.0f} rms[/{theme.MUTED}]")
         self.query_one("#stt-spark", Sparkline).data = list(s.lat)
-        # stats — fixed-width fields
+        # stats + header health — fixed-width fields
+        if self._backend:
+            head = (f"  [{theme.HEALTHY}]● asr {self._backend}"
+                    f"[/{theme.HEALTHY}]")
+        else:
+            head = (f"  [{theme.FAILED}]○ asr :8765 down — start it in "
+                    f"F5 ▸ ASR device (or F3)[/{theme.FAILED}]")
+        if self._loop_asr:
+            head += (f"  [{theme.MUTED}]voice loop listening"
+                     f"[/{theme.MUTED}]")
+        elif self._backend:
+            head += f"  [{theme.DIM}]voice loop idle[/{theme.DIM}]"
         if not s.connected:
-            stats = (f"  [{theme.FAILED}]○ asr :8765 offline — "
+            stats = (f"  [{theme.FAILED}]○ :8765 offline — "
                      f"retrying…[/{theme.FAILED}]")
         else:
             lat = list(s.lat)
             stats = (f"  [{theme.MUTED}]utts {s.utts:<4} words {s.words:<6}"
                      f"p50 {_pctl(lat, .5):6.0f}ms  "
                      f"p95 {_pctl(lat, .95):6.0f}ms[/{theme.MUTED}]")
+        self.query_one("#stt-head", Static).update(
+            " ✦ LIVE STT ✦ " + head)
         self.query_one("#stt-stats", Static).update(stats)
 
     def action_pause(self) -> None:

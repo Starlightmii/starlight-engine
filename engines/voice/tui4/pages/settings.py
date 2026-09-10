@@ -193,35 +193,43 @@ def run(key: str, app=None) -> str:
             f.write(nxt)
         return f"llm mode → {nxt} ✓"
     if key == "asr_device":
-        # cycle gpu → cpu → off → gpu. Units are mutually exclusive
-        # (parakeet-cpu Conflicts= parakeet-asr) — one start does the swap.
+        # gpu → cpu → off → gpu. Units are mutually exclusive (Conflicts=)
+        # — ONE start does the whole swap. NON-BLOCKING: systemctl start
+        # waits for the model to load (up to 90-120s GPU) — run it in the
+        # background and return instantly; the row refreshes via R.
         nxt = {"gpu": "cpu", "cpu": "off", "off": "gpu"}.get(val, "gpu")
-        subprocess.run(["systemctl", "--user", "stop", "parakeet-asr",
-                        "parakeet-cpu"], capture_output=True)
+        subprocess.Popen(["systemctl", "--user", "stop", "parakeet-asr",
+                          "parakeet-cpu"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
         if nxt != "off":
-            subprocess.run(["systemctl", "--user", "start",
-                            "parakeet-asr" if nxt == "gpu" else
-                            "parakeet-cpu"], capture_output=True)
-        return {"gpu": "asr → GPU (~2min load)",
-                "cpu": "asr → CPU sherpa (~15s, 0 VRAM)",
+            subprocess.Popen(["systemctl", "--user", "start",
+                              "parakeet-asr" if nxt == "gpu" else
+                              "parakeet-cpu"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"gpu": "asr → GPU (loading in bg, ~2min)",
+                "cpu": "asr → CPU (ready in ~15s, bg)",
                 "off": "asr off — VRAM freed"}[nxt] + " ✓"
     if key == "llm_device":
         nxt = {"gpu": "cpu", "cpu": "off", "off": "gpu"}.get(val, "gpu")
-        subprocess.run(["systemctl", "--user", "stop", "starlight-llm",
-                        "starlight-llm-cpu"], capture_output=True)
+        subprocess.Popen(["systemctl", "--user", "stop", "starlight-llm",
+                          "starlight-llm-cpu"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
         if nxt != "off":
-            subprocess.run(["systemctl", "--user", "start",
-                            "starlight-llm" if nxt == "gpu" else
-                            "starlight-llm-cpu"], capture_output=True)
-        return {"gpu": "local llm → GPU (~780MB)",
-                "cpu": "local llm → CPU (0 VRAM, slower)",
+            subprocess.Popen(["systemctl", "--user", "start",
+                              "starlight-llm" if nxt == "gpu" else
+                              "starlight-llm-cpu"],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"gpu": "local llm → GPU (loading in bg)",
+                "cpu": "local llm → CPU (0 VRAM, bg)",
                 "off": "local llm off"}[nxt] + " ✓"
     if key == "tts_voices":
         on = val != "on"
-        subprocess.run(["systemctl", "--user",
-                        "restart" if on else "stop", "moonlight-tts"],
-                       capture_output=True)
-        return ("tts voices restarting (~60s) ✓" if on
+        subprocess.Popen(["systemctl", "--user",
+                          "restart" if on else "stop", "moonlight-tts"],
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return ("tts voices restarting in bg (~60s) ✓" if on
                 else "tts voices off — ~3GB VRAM freed ✓")
     if key == "pocket":
         on = val != "on"
@@ -266,19 +274,32 @@ def run(key: str, app=None) -> str:
 
 
 class SettingsPage(Static):
-    """F5 — every registry row, enter toggles / cycles, r re-reads."""
+    """F5 — every registry row, enter toggles / cycles, r re-reads.
+
+    Selection is INSTANT: cached rows repaint on every arrow key; the
+    (blocking) engine/systemctl reload runs in the background and lands
+    silently. No more arrow-past-the-end or frozen-feeling navigation.
+    """
 
     can_focus = True
 
     def __init__(self, **kw) -> None:
         super().__init__("[b]SETTINGS[/b]\n\n  ◌ Loading live configuration…", **kw)
         self._sel = 0
+        self._rows: list = []
+        self._pending: str | None = None   # key running right now
+        self._pending_t0: float = 0.0
+        self._pending_lbl: str = ""
+        self._spinner = 0
+        if os.environ.get("TUI4_FROZEN") != "1":
+            self._live = self.set_interval(0.4, self._tick_pending)
 
     def on_show(self) -> None:
         self.refresh_rows()
 
     def refresh_rows(self) -> None:
-        self.update("[b]SETTINGS[/b]\n\n  ◌ Loading live configuration…")
+        if self._rows:  # instant: cached rows repaint now, reload in bg
+            self._paint()
         self._reload()
 
     @work(thread=True, exclusive=True)
@@ -286,48 +307,109 @@ class SettingsPage(Static):
         try:
             rows = actions(force=True)  # blocking /config + systemctl — worker thread
         except Exception as exc:
-            self.app.call_from_thread(
-                self.update,
-                f"[b]SETTINGS[/b]\n\n  ✗ Could not load settings ({type(exc).__name__})"
-                "\n\n  Press R to retry · Esc for dashboard")
+            if not self._rows:
+                self.app.call_from_thread(
+                    self.update,
+                    f"[b]SETTINGS[/b]\n\n  ✗ Could not load settings ({type(exc).__name__})"
+                    "\n\n  Press R to retry · Esc for dashboard")
             return
-        if not rows:
+        self._rows = rows or []
+        if self._rows:
+            self.app.call_from_thread(self._paint)
+        else:
             self.app.call_from_thread(
                 self.update,
                 "[b]SETTINGS[/b]\n\n  — No settings available"
                 "\n\n  Press R to retry · Esc for dashboard")
+
+    SPIN = "◐◑◒◓"
+    PIPE = "PIPELINE"
+
+    def _paint(self) -> None:
+        """Render from self._rows — selection updates are instant."""
+        rows = self._rows
+        if not rows:
             return
+        n_rows = len([1 for r in rows if r[3] in ("toggle", "cycle", "action")])
+        if self._sel >= n_rows:
+            self._sel = max(0, n_rows - 1)  # clamp was missing → arrow off-screen
         out = ["[b]SETTINGS[/b] — enter toggle · tab cycle · r reload", ""]
         sec = None
-        for i, (s, lbl, val, kind, _key) in enumerate(rows):
+        row_i = -1
+        for s, lbl, val, kind, key in rows:
             if s != sec:
                 sec = s
                 out.append(f"[dim]{s}[/dim]")
-            cur = "▸ " if i == self._sel else "  "
+            if kind in ("toggle", "cycle", "action"):
+                row_i += 1
+            cur = "▸ " if row_i == self._sel else "  "
             glyph = STATUS_GLYPH["ok"] if val in ("on", "high", "gpu") else (
                 STATUS_GLYPH["err"] if val in ("off", "strict") else "·")
             mark = {"toggle": " ", "cycle": "⟳", "action": "→"}[kind]
-            out.append(f"{cur}{glyph} {lbl:<24} {val:>10}  {mark}")
-        self.app.call_from_thread(self.update, "\n".join(out))
+            line = f"{cur}{glyph} {lbl:<24} {val:>10}  {mark}"
+            if self._pending == key:  # LIVE ACTION FEEDBACK
+                sp = self.SPIN[self._spinner % len(self.SPIN)]
+                dt = time.time() - self._pending_t0
+                line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<24} {val:>10}"
+                        f"  ⏳ {dt:.0f}s[/{theme.SOLAR}]")
+            out.append(line)
+        if self._pending:
+            unit_hint = (self._pending in ("asr_device", "llm_device",
+                                           "tts_voices"))
+            if unit_hint:
+                out.append("")
+                out.append(f"  [{theme.DIM}]systemd job running — swap "
+                           f"completes in background, GPU state refreshes "
+                           f"on next R[/{theme.DIM}]")
+            elif time.time() - self._pending_t0 > 3:
+                out.append("")
+                out.append(f"  [{theme.DIM}]waiting on engine :8760 …"
+                           f"[/{theme.DIM}]")
+        self.update("\n".join(out))
+
+    def _tick_pending(self) -> None:
+        if self._pending:  # keep elapsed-s / spinner alive while an action runs
+            self._spinner += 1
+            self._paint()
 
     def _move(self, d: int) -> None:
-        self._sel = max(0, self._sel + d)  # clamp on render; count is stable
-        self.refresh_rows()
+        n = len([1 for r in self._rows if r[3] in ("toggle", "cycle", "action")])
+        if not n:
+            return
+        self._sel = max(0, min(n - 1, self._sel + d))
+        if self._rows:
+            self._paint()  # instant, no reload
 
     def _act(self, kind_hint: str) -> None:
-        rows = actions()
+        rows = self._rows or actions()
         if not rows or self._sel >= len(rows):
             return
-        _s, _l, _v, kind, key = rows[self._sel]
+        selectable = [r for r in rows if r[3] in ("toggle", "cycle", "action")]
+        if self._sel >= len(selectable):
+            return
+        _s, _l, _v, kind, key = selectable[self._sel]
         kind = kind if kind in ("toggle", "cycle") else kind_hint
         self._do_action(key)
 
     @work(thread=True, exclusive=True)
     def _do_action(self, key: str) -> None:
         from . import settings
+        import time as _t
+        # LIVE FEEDBACK: row goes spinner+elapsed-s while the worker runs;
+        # cleared when the ack lands. systemctl waits can be 15-90s —
+        # without this the page just looks dead.
+        self._pending = key
+        self._pending_t0 = _t.time()
+        self.app.call_from_thread(self._paint)
         ack = settings.run(key, app=self.app)  # blocking POST/systemctl — worker thread
-        self.app.call_from_thread(self.app.flash, ack[:60])
+        self._pending = None
+        self.app.call_from_thread(self._clear_pending, ack[:60])
         self.refresh_rows()
+
+    def _clear_pending(self, ack: str) -> None:
+        self._pending = None
+        self.app.flash(ack)
+        self._paint()
 
     def on_key(self, event) -> None:
         kmap = {"up": lambda: self._move(-1), "down": lambda: self._move(1),

@@ -298,6 +298,11 @@ class LoginGate(Screen):
 
     def compose(self) -> ComposeResult:
         yield fx.NebulaShader(id="login-fx")
+        yield Static(f"[{theme.MOONLIGHT}]☽[/{theme.MOONLIGHT}]",
+                     id="login-moon")
+        yield Static(theme.astra_wordmark(), id="login-word")
+        yield Static(f"[{theme.DIM}]✦ ─── ✧ ─── ✦[/{theme.DIM}]",
+                     id="login-rule")
         yield Static(f"{APP_TITLE} · access", id="login-title")
         yield Input(placeholder="passphrase", password=True, id="login-pass")
         yield Label("", id="login-msg")
@@ -320,9 +325,11 @@ class LoginGate(Screen):
 
     CSS = """
     LoginGate { align: center middle; }
-    #login-title { margin-bottom: 1; text-style: bold; }
+    #login-moon { text-style: bold; }
+    #login-word { margin-bottom: 1; }
+    #login-title { margin-bottom: 1; text-style: bold; color: $text-muted; }
     #login-pass { width: 34; }
-    #login-msg { color: $error; }
+    #login-msg { color: $error; margin-top: 1; }
     """
 
 
@@ -347,7 +354,18 @@ class StarlightApp(App):
         Binding("question_mark", "help", "Help", show=False),
         Binding("escape", "page('dash')", "Dashboard", show=False),
         Binding("ctrl+q", "quit", "Quit", show=False),
+        Binding("ctrl+s", "shader", "Shader", show=False),
     ]
+
+    def action_shader(self) -> None:
+        """Cycle the global shader (nebula · aurora · ember · moonpool)
+        across intro, login and the page backdrop at once."""
+        fx.NebulaShader._active = fx.SHADERS[
+            (fx.SHADERS.index(fx.NebulaShader._active) + 1) % len(fx.SHADERS)]
+        self.flash(f"shader · {fx.NebulaShader._active}")
+        for sh in self.query(fx.NebulaShader):
+            sh._t = 0
+            sh.refresh()
 
     def __init__(self, no_login: bool = False, page: str = "dash") -> None:
         super().__init__()

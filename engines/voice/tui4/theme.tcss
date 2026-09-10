@@ -99,11 +99,13 @@ StarlightApp.compact #context-bar { text-align: left; }
 
 /* ── fx — intro screen + shader panels ─────────────────────── */
 #intro-core { width: 1fr; height: 12; }
+#intro-summon { content-align: center middle; }
 #intro-art {
     height: 1;
     content-align: center middle;
     text-style: bold;
 }
+#intro-sub { content-align: center middle; }
 #intro-rule { margin-top: 1; }
 #intro-hint { margin-top: 1; content-align: center middle; }
 IntroScreen { align: center middle; background: $background; }
