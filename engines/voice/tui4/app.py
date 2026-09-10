@@ -228,7 +228,7 @@ class ContextBar(Static):
 
     HINTS = {
         # dash: speak-bar input holds focus → digits type, F-keys navigate
-        "dash": "F1–F7 pages   Tab persona   ? help   Ctrl+P commands",
+        "dash": "F1–F8 pages   Tab persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
         "miclab": "Arrows adjust   R reset   Esc dashboard   ? help",
@@ -544,6 +544,23 @@ class StarlightApp(App):
             import os as _os, time as _t
             with open("/tmp/tui4_tick_err.log", "a") as f:
                 f.write(f"{_t.strftime('%H:%M:%S')} {type(e).__name__}: {e}\n")
+        # FOCUS HEAL (2026-09-11): a page-switch race can leave focus on a
+        # HIDDEN widget (dash speak-input while settings shows) — ↑↓/Enter
+        # then vanish into the invisible input and the new page "can't be
+        # selected". Self-heal: hand focus back to the displayed page.
+        try:
+            focused = self.focused
+            if focused is not None and not focused.display:
+                home = self.screen_stack[0]
+                for wid in ("page-dash", "page-chat", "page-workers",
+                            "page-miclab", "page-settings", "page-doctor",
+                            "page-memory", "page-stt"):
+                    w = home.query_one(f"#{wid}")
+                    if w.display:
+                        w.focus()
+                        break
+        except Exception:
+            pass
 
     # ── actions ─────────────────────────────────────────────────────
     def action_page(self, name: str) -> None:
@@ -564,12 +581,22 @@ class StarlightApp(App):
         page.styles.transform = "scale(0.965)"
         page.styles.animate("opacity", 1.0, duration=0.15)
         # focus must move BEFORE the old page hides — a display:none widget
-        # holding focus crashes the 0.89 renderer
+        # holding focus crashes the 0.89 renderer (2026-09-11: a FocusError
+        # raised here (e.g. page not yet visible) silently left focus on
+        # the dash speak-input → settings' arrows dead. Retry the focus
+        # AFTER the hide loop: hiding focused widgets can steal focus back.
         inputs = [w for w in page.query(Input)]
-        (inputs[0] if inputs else page).focus()
+        try:
+            (inputs[0] if inputs else page).focus()
+        except Exception:
+            pass
         for key, wid in ids.items():
             if key != name:
                 home.query_one(f"#{wid}").display = False
+        try:
+            (inputs[0] if inputs else page).focus()
+        except Exception:
+            pass
         home.query_one("#context-bar", ContextBar).show_page(name)
         # AGI §2: the living core runs only while F1 is on screen
         try:

@@ -10,12 +10,15 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
 import urllib.request
 
 from textual import work
 from textual.widgets import Static
 
 from ..engine import ENGINE
+from .. import theme
 from ..theme import STATUS_GLYPH
 from .. import cadence
 
@@ -295,6 +298,14 @@ class SettingsPage(Static):
             self._live = self.set_interval(0.4, self._tick_pending)
 
     def on_show(self) -> None:
+        # FOCUS FIX (2026-09-11): action_page focuses the new page, but a
+        # boot race can leave focus on the dash speak-input — then ↑↓/Enter
+        # type into a hidden text field and the settings list "can't be
+        # selected". The page claims focus explicitly when shown.
+        try:
+            self.focus()
+        except Exception:
+            pass
         self.refresh_rows()
 
     def refresh_rows(self) -> None:
@@ -313,7 +324,8 @@ class SettingsPage(Static):
                     f"[b]SETTINGS[/b]\n\n  ✗ Could not load settings ({type(exc).__name__})"
                     "\n\n  Press R to retry · Esc for dashboard")
             return
-        self._rows = rows or []
+        with self._lock:
+            self._rows = rows or []
         if self._rows:
             self.app.call_from_thread(self._paint)
         else:
@@ -324,44 +336,59 @@ class SettingsPage(Static):
 
     SPIN = "◐◑◒◓"
     PIPE = "PIPELINE"
+    # THREAD SAFETY (2026-09-11): _reload runs on a Textual worker while
+    # the ack path + 400ms UI tick mutate _pending from other threads.
+    # A lock guard (RMW pairs aren't atomic under the GIL) removes the
+    # torn-render flake where the arrow vanished mid-paint.
+    _lock = threading.Lock()
 
     def _paint(self) -> None:
-        """Render from self._rows — selection updates are instant."""
-        rows = self._rows
+        """Render from self._rows — selection updates are instant.
+
+        SINGLE SELECTION MODEL: _sel indexes selectable rows only
+        (toggle/cycle/action); section headers and the pending spinner
+        can no longer disagree about which row the arrow is on (the
+        2026-09-11 F5 bug: arrow pointed at nothing after a reload
+        shifted the index space).
+        """
+        with self._lock:
+            rows = list(self._rows)
+            pending, t0 = self._pending, self._pending_t0
+            spinner = self._spinner
         if not rows:
             return
-        n_rows = len([1 for r in rows if r[3] in ("toggle", "cycle", "action")])
-        if self._sel >= n_rows:
-            self._sel = max(0, n_rows - 1)  # clamp was missing → arrow off-screen
+        selectable = [r for r in rows if r[3] in ("toggle", "cycle", "action")]
+        if not selectable:
+            return
+        if self._sel >= len(selectable) or self._sel < 0:
+            self._sel = max(0, min(len(selectable) - 1, self._sel))
+        sel_key = selectable[self._sel][4]  # identity by action key
         out = ["[b]SETTINGS[/b] — enter toggle · tab cycle · r reload", ""]
         sec = None
-        row_i = -1
         for s, lbl, val, kind, key in rows:
             if s != sec:
                 sec = s
                 out.append(f"[dim]{s}[/dim]")
-            if kind in ("toggle", "cycle", "action"):
-                row_i += 1
-            cur = "▸ " if row_i == self._sel else "  "
+            if kind not in ("toggle", "cycle", "action"):
+                continue  # section-header pseudo rows get no arrow
+            cur = "▸ " if key == sel_key else "  "
             glyph = STATUS_GLYPH["ok"] if val in ("on", "high", "gpu") else (
                 STATUS_GLYPH["err"] if val in ("off", "strict") else "·")
             mark = {"toggle": " ", "cycle": "⟳", "action": "→"}[kind]
             line = f"{cur}{glyph} {lbl:<24} {val:>10}  {mark}"
-            if self._pending == key:  # LIVE ACTION FEEDBACK
-                sp = self.SPIN[self._spinner % len(self.SPIN)]
-                dt = time.time() - self._pending_t0
+            if pending == key:  # LIVE ACTION FEEDBACK
+                sp = self.SPIN[spinner % len(self.SPIN)]
+                dt = time.time() - t0
                 line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<24} {val:>10}"
                         f"  ⏳ {dt:.0f}s[/{theme.SOLAR}]")
             out.append(line)
-        if self._pending:
-            unit_hint = (self._pending in ("asr_device", "llm_device",
-                                           "tts_voices"))
-            if unit_hint:
+        if pending:
+            if pending in ("asr_device", "llm_device", "tts_voices"):
                 out.append("")
                 out.append(f"  [{theme.DIM}]systemd job running — swap "
                            f"completes in background, GPU state refreshes "
                            f"on next R[/{theme.DIM}]")
-            elif time.time() - self._pending_t0 > 3:
+            elif time.time() - t0 > 3:
                 out.append("")
                 out.append(f"  [{theme.DIM}]waiting on engine :8760 …"
                            f"[/{theme.DIM}]")
@@ -373,7 +400,9 @@ class SettingsPage(Static):
             self._paint()
 
     def _move(self, d: int) -> None:
-        n = len([1 for r in self._rows if r[3] in ("toggle", "cycle", "action")])
+        with self._lock:
+            n = len([1 for r in self._rows
+                     if r[3] in ("toggle", "cycle", "action")])
         if not n:
             return
         self._sel = max(0, min(n - 1, self._sel + d))
@@ -381,8 +410,9 @@ class SettingsPage(Static):
             self._paint()  # instant, no reload
 
     def _act(self, kind_hint: str) -> None:
-        rows = self._rows or actions()
-        if not rows or self._sel >= len(rows):
+        with self._lock:
+            rows = list(self._rows)
+        if not rows:
             return
         selectable = [r for r in rows if r[3] in ("toggle", "cycle", "action")]
         if self._sel >= len(selectable):
