@@ -65,9 +65,12 @@ def _as_bool(v, default=False):
 
 
 def _voice_dir(voice_name: str):
+    # Registry-driven (voices.yaml): the zero_two persona borrows the Hu Tao (mi)
+    # GPT-SoVITS engine — placeholder until a dedicated Zero Two ckpt is trained.
+    # GPT-SoVITS carries exactly two trained voices: qiqi + mi.
     if voice_name == "qiqi":
         return os.path.join(MOONLIGHT_DIR, "qiqi_tts")
-    if voice_name in ("mi", "zero_two"):  # Zero Two uses same engine as Mi (Hu Tao voice)
+    if voice_name in ("mi", "zero_two"):
         return os.path.join(MOONLIGHT_DIR, "mi_tts")
     return None
 
@@ -133,6 +136,12 @@ def _ensure_headroom(voice_name: str):
             VOICE_LOCKS.pop(victim, None)
             if victim in VOICE_LRU:
                 VOICE_LRU.remove(victim)
+            # Shared engine (zero_two borrows mi): dropping the engine drops aliases.
+            for alias in [a for a, e in VOICES.items() if e is eng]:
+                VOICES.pop(alias, None)
+                VOICE_LOCKS.pop(alias, None)
+                if alias in VOICE_LRU:
+                    VOICE_LRU.remove(alias)
             del eng
             import gc, torch
             gc.collect()
@@ -304,6 +313,18 @@ def _drop_voice(voice_name: str):
 
 
 def _engine_for(voice_name: str, _reload_depth: int = 0):
+    # MI PERSONA GUARD (2026-08-31): the "mi" PERSONA is Pocket-only (anna voice).
+    # The Hu Tao ckpt loaded here as engine name "mi" belongs to the zero_two
+    # persona. Direct /say or /synthesize with voice="mi" must never speak Hu Tao.
+    if voice_name == "mi":
+        return None, ("voice 'mi' is Pocket-only — use the :9881 persona adapter "
+                      "(mi speaks 'anna'); for Zero Two's GPU voice use voice='zero_two'")
+    # zero_two borrows the mi (Hu Tao) engine — reuse the loaded instance instead
+    # of instantiating a duplicate (2-trained-voice VRAM budget).
+    if voice_name == "zero_two" and "mi" in VOICES and _voice_alive(VOICES["mi"]):
+        VOICES["zero_two"] = VOICES["mi"]
+        _note_voice_used("mi")  # LRU tracks the shared engine's real identity
+        return VOICES["zero_two"], None
     if voice_name not in VOICES:
         _ensure_headroom(voice_name)
         voice_dir = _voice_dir(voice_name)
@@ -369,10 +390,20 @@ def _engine_for(voice_name: str, _reload_depth: int = 0):
     return VOICES.get(voice_name), None
 
 
-def _generate_audio(engine, text: str, streaming: bool = False):
+def _generate_audio(engine, text: str, streaming: bool = False, emotion: str = None, voice: str = None):
     # Pass explicit inference params matching the spec:
     # speed=1.15, top_k=5, sample_steps=12, cut0, streaming=False
+    # emotion: route to the voice's emotion ref clip (web-ui model + library).
     global SYNTH_BUSY
+    kw = {}
+    if emotion and voice:
+        try:
+            import emotion_router
+            r = emotion_router.ref_for(voice, emotion)
+            if r:
+                kw = dict(ref_audio_path=r["path"], prompt_text=r["text"], prompt_lang="en")
+        except Exception as e:
+            print(f"[Moonlight][EMO] router failed: {e}", flush=True)
     with SYNTH_BUSY_LOCK:
         SYNTH_BUSY += 1
     try:
@@ -385,6 +416,7 @@ def _generate_audio(engine, text: str, streaming: bool = False):
                 top_k=5,
                 sample_steps=12,
                 text_split_method="cut0",
+                **kw,
             )
         return sr, audio
     finally:
@@ -414,14 +446,14 @@ SYNTH_CACHE_MAX_FILES = 400   # LRU cap
 os.makedirs(SYNTH_CACHE_DIR, exist_ok=True)
 
 
-def _cache_key(text: str, voice: str) -> str:
+def _cache_key(text: str, voice: str, emotion=None) -> str:
     import hashlib
     norm = " ".join(text.lower().split())
     # NOTE: deliberately NOT keyed by streaming_mode — the same cached audio is
     # valid for both modes (short fixed replies), and voice_loop's tts_speak()
     # sends streaming_mode=False while the global default is True; keying by
     # mode would split the cache and make live calls miss the prewarmed entries.
-    return hashlib.sha1(f"{voice}|{norm}".encode()).hexdigest()[:20]
+    return hashlib.sha1(f"{voice}|{emotion or ''}|{norm}".encode()).hexdigest()[:20]
 
 
 # Dynamic content that must NEVER be cached (would replay stale values).
@@ -438,11 +470,26 @@ def _cacheable(text: str) -> bool:
     return len(text) <= SYNTH_CACHE_MAX_CHARS and not _NO_CACHE_RE.search(text)
 
 
-def _cache_get(text: str, voice: str):
+def _resolve_emotion(payload, text, voice):
+    """Explicit emotion > auto-detect (if enabled) > None (default ref)."""
+    em = (payload.get("emotion") or "").strip().lower() or None
+    if em == "none":
+        return None
+    if em == "auto" or em is None:
+        if CONFIG.get("auto_emotion", True):
+            try:
+                import emotion_router
+                em = emotion_router.detect(text)[0]
+            except Exception:
+                em = None
+    return em
+
+
+def _cache_get(text: str, voice: str, emotion=None):
     """Return (sr, audio) on cache hit, else None. Touches file for LRU."""
     if not _cacheable(text):
         return None
-    path = os.path.join(SYNTH_CACHE_DIR, f"{_cache_key(text, voice)}.npz")
+    path = os.path.join(SYNTH_CACHE_DIR, f"{_cache_key(text, voice, emotion)}.npz")
     if not os.path.isfile(path):
         return None
     try:
@@ -456,13 +503,13 @@ def _cache_get(text: str, voice: str):
         return None
 
 
-def _cache_put(text: str, voice: str, sr: int, audio):
+def _cache_put(text: str, voice: str, sr: int, audio, emotion=None):
     """Store synthesized audio for a short text (best-effort, LRU-evicted)."""
     if not _cacheable(text):
         return
     try:
         import numpy as np
-        path = os.path.join(SYNTH_CACHE_DIR, f"{_cache_key(text, voice)}.npz")
+        path = os.path.join(SYNTH_CACHE_DIR, f"{_cache_key(text, voice, emotion)}.npz")
         np.savez_compressed(path, sr=np.int32(sr), audio=np.asarray(audio))
         # LRU eviction when over cap
         files = sorted(
@@ -707,9 +754,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         elif path == "/voices":
             info = {}
             for v in ("qiqi", "mi", "zero_two"):
-                vdir = os.path.join(MOONLIGHT_DIR, f"{v}_tts")
-                if v == "zero_two":
-                    vdir = os.path.join(MOONLIGHT_DIR, "mi_tts")
+                vdir = _voice_dir(v)  # registry-driven: zero_two borrows mi_tts
                 cfg_path = os.path.join(vdir, "config.yaml")
                 info[v] = {
                     "loaded": v in VOICES and _voice_alive(VOICES[v]),
@@ -717,6 +762,17 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                     "ref_audio": os.path.join(vdir, "ref_audio", "ref.wav"),
                     "weights": os.listdir(os.path.join(vdir, "weights")) if os.path.isdir(os.path.join(vdir, "weights")) else [],
                 }
+            # Workers: Pocket TTS staff (speak via :9881 adapter, not this GPU engine)
+            try:
+                import yaml as _yaml
+                _reg = _yaml.safe_load(open(os.path.join(MOONLIGHT_DIR, "voices.yaml")))
+                info["workers"] = {
+                    k: {"pocket_voice": w.get("pocket_voice"),
+                        "supervisor": w.get("supervisor"),
+                        "role": w.get("role")}
+                    for k, w in _reg.get("workers", {}).items()}
+            except Exception as _e:
+                info["workers"] = {"error": str(_e)}
             self._send_json(200, info)
         elif path == "/admin/state":
             self._send_json(200, {"status": "ok",
@@ -965,7 +1021,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             # longer unload-all-then-reload; _engine_for returns instantly for a
             # resident voice and only loads on demand for a missing one.
             voice = (payload.get("voice_id") or payload.get("voice") or "qiqi").lower()
-            if voice not in ("qiqi", "mi", "zero_two"):
+            if voice not in ("qiqi", "zero_two"):  # mi persona = Pocket-only (anna)
                 self._send_json(400, {"status": "error",
                                       "error": f"unknown voice {voice}; "
                                                f"supported: qiqi, mi, zero_two"})
@@ -1018,7 +1074,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         if not text:
             self._send_json(400, {"error": "text required"})
             return
-        if voice not in ("qiqi", "mi", "zero_two"):
+        if voice not in ("qiqi", "zero_two"):  # mi persona = Pocket-only (anna)
             self._send_json(400, {"error": f"voice must be qiqi, mi, or zero_two, got {voice}"})
             return
 
@@ -1068,14 +1124,15 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         stream_mode = _as_bool(payload.get("streaming_mode"), CONFIG.get("streaming_mode", False)) if stream_on is None else stream_on
         try:
             t0 = time.time()
-            cached = _cache_get(text, voice)
+            emotion = _resolve_emotion(payload, text, voice)
+            cached = _cache_get(text, voice, emotion)
             if cached is not None:
                 sr, audio = cached
                 cache_hit = True
             else:
-                sr, audio = _generate_audio(engine, text, streaming=stream_mode)
+                sr, audio = _generate_audio(engine, text, streaming=stream_mode, emotion=emotion, voice=voice)
                 cache_hit = False
-                _cache_put(text, voice, sr, audio)
+                _cache_put(text, voice, sr, audio, emotion)
             t1 = time.time()
             played = False
             if play:
@@ -1087,6 +1144,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             resp = {
                 "status": "ok",
                 "voice": voice,
+                "emotion": emotion,
                 "synth_time_s": round(t1 - t0, 2),
                 "cache_hit": cache_hit,
                 "sample_rate": sr,
@@ -1140,7 +1198,8 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         # streaming_mode: request override > global /config default
         stream_mode = _as_bool(payload.get("streaming_mode"), CONFIG.get("streaming_mode", True))
         try:
-            sr, audio = _generate_audio(engine, text, streaming=stream_mode)
+            emotion = _resolve_emotion(payload, text, voice)
+            sr, audio = _generate_audio(engine, text, streaming=stream_mode, emotion=emotion, voice=voice)
             wav_bytes = _audio_to_wav_bytes(sr, audio)
             self._send_bytes(200, "audio/wav", wav_bytes)
         except Exception as e:
@@ -1148,7 +1207,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
 
     def _handle_preload(self, payload: dict):
         voice = payload.get("voice", "qiqi").lower()
-        if voice not in ("qiqi", "mi", "zero_two"):
+        if voice not in ("qiqi", "zero_two"):  # mi persona = Pocket-only (anna)
             self._send_json(400, {"error": "voice must be qiqi, mi, or zero_two"})
             return
         # Let _ensure_headroom (via _engine_for) handle eviction based on
@@ -1174,6 +1233,13 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 VOICE_LOCKS.pop(voice, None)
                 if voice in VOICE_LRU:
                     VOICE_LRU.remove(voice)
+                # Shared engine (zero_two borrows mi): purging one name purges aliases
+                # pointing at the same object, so no zombie references survive.
+                for alias in [a for a, e in VOICES.items() if e is eng]:
+                    del VOICES[alias]
+                    VOICE_LOCKS.pop(alias, None)
+                    if alias in VOICE_LRU:
+                        VOICE_LRU.remove(alias)
                 eng = None
                 import gc
                 gc.collect()
@@ -1196,7 +1262,8 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": err})
             return
         try:
-            sr, audio = _generate_audio(engine, text, streaming=False)
+            emotion = _resolve_emotion(payload, text, voice)
+            sr, audio = _generate_audio(engine, text, streaming=False, emotion=emotion, voice=voice)
             wav_bytes = _audio_to_wav_bytes(sr, audio)
             out_path = os.path.join(MOONLIGHT_DIR, "output", f"tg_{voice}_{int(time.time()*1000)}.wav")
             with open(out_path, "wb") as f:
@@ -1270,15 +1337,21 @@ def _keep_warm_loop():
 
 
 def _startup_preload():
-    """Preload BOTH voices (qiqi + mi) at boot with one warmup synth each.
+    """Preload BOTH GPU voices (qiqi + mi) at boot with one warmup synth each.
 
     T3 spec: both voices resident, never unloaded between turns.
     FP16 budget: qiqi ~1.4GB + mi ~1.3GB + ASR ~1.5GB ≈ 4.2GB < 5GB.
     Warmup synth compiles CUDA kernels + cuDNN heuristics so the first real
     turn is fast (no cold-load penalty). Runs in a background thread so the
     HTTP server comes up immediately.
+
+    NOTE (2026-08-31): the 'mi' ENGINE here is the Hu Tao ckpt, which belongs
+    to the zero_two persona. The "mi" PERSONA speaks Pocket/lola only — the
+    name is kept for engine identity; zero_two reuses this loaded instance.
     """
-    for voice in ("qiqi", "mi"):
+    # Boot preload (2026-08-31): qiqi + zero_two (the Hu Tao ckpt's owner). The
+    # engine loads under the zero_two name; /say "zero_two" reuses it instantly.
+    for voice in ("qiqi", "zero_two"):
         try:
             t0 = time.time()
             engine, err = _engine_for(voice)
@@ -1310,7 +1383,8 @@ def run_server(port=PORT):
     # queued chunks in order with blocking=True so parallel /say can't overlap.
     pw = threading.Thread(target=_playback_worker, daemon=True, name="playback-worker")
     pw.start()
-    server = ThreadingHTTPServer(("0.0.0.0", port), MoonlightHandler)
+    # 2026-08-31: bind localhost only (was 0.0.0.0 — exposed TTS to the LAN)
+    server = ThreadingHTTPServer(("127.0.0.1", port), MoonlightHandler)
     server.daemon_threads = True
     print(f"[Moonlight] Server listening on http://0.0.0.0:{port}", flush=True)
     # Preload both voices in background (server stays responsive during load)

@@ -131,6 +131,11 @@ If the GPU engine dies, the voice loop transparently falls back to Pocket TTS on
 starting with `[voice: javert]` is spoken in that worker's Pocket voice (max 2/reply).
 Direct voice command: *"have cosette say good night"*. All 26 workers + roles: see `/voices` on :9880 or `voices.yaml`.
 
+**Emotion engine** (2026-09-11): :9880 speaks with the Web-UI-trained models
+(`qiqi_web` / `hu_tao_web`) and auto-routes every line to an emotion reference
+clip — explicit `[sad]` tags, lexicon+punctuation detection, or `"emotion"` in the
+API call. Details: [docs/EMOTION_ENGINE.md](docs/EMOTION_ENGINE.md).
+
 ---
 
 ## 🛠️ Requirements

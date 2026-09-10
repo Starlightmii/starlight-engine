@@ -1,0 +1,42 @@
+# Moonlight Emotion Engine (2026-09-11)
+
+Live :9880 voices are now the Web-UI-trained models: qiqi_web-e50.ckpt + qiqi_web_e25_s175.pth (Qiqi), hu_tao_web-e50.ckpt + hu_tao_web_e25_s475.pth (Hu Tao / Zero Two persona).
+Jul-19 gold weights are preserved byte-identical on HF starlightmii/moonlight-tts-qiqi and -mi (sha256 verified), and in ~/.hermes/moonlight-tts/backups/jul19-weights-20260911/.
+
+## Emotion routing
+
+emotion_router.py (also engines/tts/emotion_router.py): text -> emotion -> reference-clip selection. Detection ladder:
+1. explicit tags [happy] [sad] [angry] [surprised] [fearful] [disgusted] [soft] [neutral]
+2. lexicon scoring with negation window ("not happy" scores sad)
+3. punctuation cues: ellipsis -> soft/sad, ALLCAPS+! -> angry, ?! -> surprised
+4. neutral when nothing fires
+Emotions absent from a voice's dataset fall back to the nearest neighbor (angry->disgusted->fearful->surprised, soft->sad->fearful, ...).
+
+## API (:9880)
+POST /synthesize and POST /say accept an optional "emotion" field:
+  {"text": "...", "voice": "qiqi", "emotion": "auto|happy|sad|angry|surprised|fearful|disgusted|soft|neutral|none"}
+- auto (default): detect from text; server responds with the emotion used.
+- none: forces the classic production reference (old behavior).
+The emotion picks the inference reference clip + reference text; cache keys include it.
+
+## Reference library
+~/moonlight_voices/library/emotion_refs.json built by ~/ab_3way/make_refs.py:
+per voice x emotion the longest >=3s clip whose emotion2vec-labeled slices
+roll up to that emotion (text from the fw.list ASR lines).
+Built from Web-UI voices: ~/ab_3way/build_library.py -> ~/moonlight_voices/library/<voice>/ (10 qiqi + 8 hutao clips, none truncated).
+Player: http://127.0.0.1:8791/library/player.html
+
+## Sweep evidence (2026-09)
+Broad web-vs-emotion sweep + improved 4-arm x 5-config sweep:
+~/ab_3way/sweep/ and ~/ab_3way/sweep2/ (players at :8791).
+Web models under emotion refs: no truncation on qiqi (5-9s full lines),
+hutao sad still truncates when the REF is a sad hutao clip (dataset-level,
+~8.5s "It's a shame..." ref cuts output to ~2.5s regardless of model).
+Hutao library therefore ships happy/sad-lullaby/surprised/disgusted only.
+Qiqi dataset has no angry/disgusted/soft clips -> those emotions fall back.
+
+## Training provenance (HF)
+- web models local: ~/gptsovits_models/{qiqi,hutao}_web-20260909/ (source of truth now, kept local)
+- emotion retrain winners + grid: starlightmii/gptsovits-retrain-artifacts
+- dataset: starlightmii/gptsovits-retrain-data gsv_dataset_v2.tar (299 clips byte-identical)
+- notebooks: starlightmii/gptsovits-retrain-notebooks (FIXED_v2 + webui + stock, docs cell 0)

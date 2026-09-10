@@ -36,13 +36,16 @@ All endpoints are local-only (127.0.0.1). The HUD consumes these through its pro
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/synthesize` 🎵 | POST | `{voice: "qiqi"\|"mi", text}` → audio |
+| `/synthesize` 🎵 | POST | `{voice: "qiqi"\|"mi", text, emotion?}` → audio |
 | `/admin/state` 🛠️ | GET | loaded voices, VRAM |
 
 ```bash
 curl -X POST http://127.0.0.1:9880/synthesize \
   -H "Content-Type: application/json" \
   -d '{"voice":"qiqi","text":"hello starlight"}'
+# emotion: "auto" (default, detects from text) | "happy|sad|angry|surprised|
+#          fearful|disgusted|soft|neutral" | "none" (classic production ref)
+# /say accepts the same field; both report the emotion actually used.
 ```
 
 ---
