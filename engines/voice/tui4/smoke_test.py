@@ -199,8 +199,8 @@ def main() -> int:
             # __wrapped__), so match the decorator line above the def
             import inspect as _insp
             from engines.voice.tui4.pages.workers import WorkersPage
-            src = _insp.getsource(WorkersPage.action_toggle_voice)
-            check("voice toggle is thread worker",
+            src = _insp.getsource(WorkersPage.action_toggle_selected)
+            check("service toggle is thread worker",
                   "@work(thread=True, exclusive=True)" in src)
             # P8.7 dedupe unit: overlap dropped, gap kept, wrap resumes
             from engines.voice.tui4.pages.chat import new_events
@@ -265,10 +265,15 @@ def main() -> int:
                   app2.query_one("#page-workers").display
                   and not app2.query_one("#page-dash").display)
 
-        # login gate: wrong pass rejected, right pass dismisses
+        # login gate: intro plays first, wrong pass rejected, right pass
+        # dismisses. fx typing flows through, so the intro must be gone
+        # before the gate receives keys.
         app3 = StarlightApp()  # no_login=False
         async with app3.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
+            from engines.voice.tui4.fx import IntroScreen
+            check("intro shown", isinstance(app3.screen, IntroScreen))
+            await pilot.press("enter")  # skip → gate (typed == "")
             gate = app3.screen
             check("login gate shown", isinstance(gate, LoginGate))
             inp = gate.query_one("#login-pass")

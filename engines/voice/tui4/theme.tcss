@@ -97,6 +97,17 @@ StarlightApp.compact #context-bar { text-align: left; }
     padding: 0 1;
 }
 
+/* ── fx — intro screen + shader panels ─────────────────────── */
+#intro-core { width: 1fr; height: 12; }
+#intro-art {
+    height: 1;
+    content-align: center middle;
+    text-style: bold;
+}
+#intro-rule { margin-top: 1; }
+#intro-hint { margin-top: 1; content-align: center middle; }
+IntroScreen { align: center middle; background: $background; }
+
 /* ── chat ──────────────────────────────────────────────────── */
 #chat-log { height: 1fr; padding: 1 2; }
 .chat-ev { color: $text; margin: 0; }

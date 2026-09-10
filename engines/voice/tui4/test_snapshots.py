@@ -131,6 +131,13 @@ def _canned_engine(monkeypatch):
     for mod in (_app, _chat, _dash, _memory, _settings, _workers,
                 engine_mod):
         monkeypatch.setattr(mod, "ENGINE", canned, raising=False)
+    # settings/workers rows embed LIVE `systemctl --user is-active` state —
+    # any unit changing on the host (e.g. a device-switch test) re-broke
+    # those goldens. Freeze them: every unit reads "active" in frozen mode.
+    class _R:
+        stdout = "active\n"
+    monkeypatch.setattr("subprocess.run",
+                        lambda *a, **k: _R())
 
 
 def _freeze(app: StarlightApp) -> None:

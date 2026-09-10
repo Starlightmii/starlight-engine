@@ -30,6 +30,7 @@ from .pages.memory import MemoryPage  # noqa: F401  (B2, F7 page)
 from .pages.stt import SttPage  # B3, F8 page — live ASR transcription
 from .palette import Palette
 from . import theme
+from . import fx
 from .persona import PERSONA
 from .theme import STATUS_GLYPH, STARLIGHT_THEME, ALL_THEMES
 from .engine import ENGINE, safe
@@ -289,14 +290,27 @@ class HelpOverlay(Screen):
 
 
 class LoginGate(Screen):
-    """Password gate — ported from v1; `--no-login` skips (dev only)."""
+    """Password gate — ported from v1; `--no-login` skips (dev only).
+
+    Rides on its own nebula shader (fx.NebulaShader) — the passphrase
+    prompt floats over the same living starfield as the intro.
+    """
 
     def compose(self) -> ComposeResult:
+        yield fx.NebulaShader(id="login-fx")
         yield Static(f"{APP_TITLE} · access", id="login-title")
         yield Input(placeholder="passphrase", password=True, id="login-pass")
         yield Label("", id="login-msg")
 
     BINDINGS = [("escape", "dismiss", "Cancel")]
+
+    def on_mount(self) -> None:
+        # fx.IntroScreen hands over characters typed during the intro —
+        # applied here, after mount, so the Input actually exists.
+        typed = getattr(self, "_intro_typed", "")
+        if typed:
+            self.query_one("#login-pass", Input).value = typed
+            self.query_one("#login-pass", Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.value == LOGIN_PASSWORD:
@@ -352,6 +366,10 @@ class StarlightApp(App):
         yield TopBar()
         yield TabStrip()
         with Horizontal(id="pages"):
+            # env shader: 2fps ambient drift BEHIND every page (auto envs).
+            # Nebula is ~4k cells/frame — 15fps here would chew CPU for a
+            # backdrop; login/intro carry the 15fps hero instances.
+            yield fx.NebulaShader(fps=2.0, id="page-fx")
             yield DashPage(id="page-dash")
             yield ChatPage(id="page-chat")
             yield WorkersPage(id="page-workers")
@@ -373,10 +391,18 @@ class StarlightApp(App):
                     "page-settings", "page-doctor", "page-memory",
                     "page-stt"):
             self.query_one(f"#{pid}").display = False
+        if self._no_login:
+            # no intro → hide the env shader with the gate it would sit
+            # behind (dev/snapshot mode keeps the flat look)
+            self.query_one("#page-fx").display = False
         PERSONA.load_saved()
         PERSONA.subscribe(self._on_persona)
         if not self._no_login:
-            self.push_screen(LoginGate())
+            # cinematic intro under the gate; typed chars flow through
+            # into the passphrase (skip = any key / enter / 4.2s timer).
+            # push_screen BEFORE the page-switch below keeps dash page-0
+            # on the home screen — intro rides on top of the stack.
+            self.push_screen(fx.IntroScreen())
         # defer: pages aren't mounted yet inside on_mount — show/hide now
         # silently no-ops layout (dash rendered nothing, #1 pty-test find)
         self.call_after_refresh(self.action_page, self._page)
