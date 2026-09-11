@@ -126,9 +126,10 @@ def _canned_engine(monkeypatch):
     import engines.voice.tui4.pages.chat as _chat
     import engines.voice.tui4.pages.dash as _dash
     import engines.voice.tui4.pages.memory as _memory
+    import engines.voice.tui4.pages.miclab as _miclab
     import engines.voice.tui4.pages.settings as _settings
     import engines.voice.tui4.pages.workers as _workers
-    for mod in (_app, _chat, _dash, _memory, _settings, _workers,
+    for mod in (_app, _chat, _dash, _memory, _miclab, _settings, _workers,
                 engine_mod):
         monkeypatch.setattr(mod, "ENGINE", canned, raising=False)
     # settings/workers rows embed LIVE `systemctl --user is-active` state —
