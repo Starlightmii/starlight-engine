@@ -263,11 +263,15 @@ class DashPage(Widget):
         up = stats.get("uptime_s")
         up_seg = (f"{int(up)//3600}h{int(up)%3600//60:02d}m"
                   if isinstance(up, (int, float)) else "—")
+        # /mute is session state — surface it persistently, not just in the
+        # one-shot feed ack (the placeholder hint alone is invisible).
+        mute_seg = ("" if not getattr(self, "_muted", False) else
+                    f" · [{theme.WAITING}]✉ muted[/]")
         self.query_one("#sysrow", Static).update(
             f"  {dots}  ·  {gpu_seg}  ·  [{theme.MUTED}]LLM "
             f"{mode}[/] · [{theme.MUTED}]verify "
             f"{'on' if ver else 'off'}[/] · [{theme.MUTED}]up "
-            f"{up_seg}[/{theme.MUTED}]")
+            f"{up_seg}[/{theme.MUTED}]{mute_seg}")
 
     def _poll(self) -> None:
         stats = safe(ENGINE.stats, None)
@@ -543,6 +547,10 @@ class DashPage(Widget):
             g = theme.STATUS_GLYPH["warn" if self._muted else "ok"]
             feed.write(Text(f"  {g} ", style=theme.DIM)
                        .append(state, style=theme.DIM))
+            # placeholder carries the state too — visible right where you type
+            event.input.placeholder = ("muted — enter to unmute · /mute"
+                                       if self._muted else
+                                       "type to talk · enter sends")
             return
         try:
             ENGINE.chat(text, speak=not getattr(self, "_muted", False),
