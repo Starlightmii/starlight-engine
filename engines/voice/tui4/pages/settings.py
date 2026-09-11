@@ -198,6 +198,12 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
          "on" if cfg.get("llm_stream", True) else "off", "toggle", "llm_stream"),
         ("VOICE", "Predictions (proactive)",
          "on" if cfg.get("predict", True) else "off", "toggle", "predict"),
+        ("VOICE", "Clap activation",
+         "on" if (cfg.get("clap") or {}).get("enabled", True) else "off",
+         "toggle", "clap"),
+        ("VOICE", "Heartbeat (idle check-in)",
+         "on" if (cfg.get("heartbeat") or {}).get("enabled", True) else "off",
+         "toggle", "heartbeat"),
         ("PIPELINE", "LLM mode", _mode(), "cycle", "llm_mode"),
         ("PIPELINE", "ASR device",
          _dev("parakeet-asr", "parakeet-cpu"), "cycle", "asr_device"),
@@ -312,6 +318,14 @@ def run(key: str, app=None) -> str:
         on = val != "on"
         return f"predictions {'on' if on else 'off'} ✓" if _post(
             "/config", {"predict": on}) else "✗ engine offline"
+    if key == "clap":
+        on = val != "on"
+        return f"clap {'on' if on else 'off'} ✓" if _post(
+            "/config", {"clap": {"enabled": on}}) else "✗ engine offline"
+    if key == "heartbeat":
+        on = val != "on"
+        return f"heartbeat {'on' if on else 'off'} ✓" if _post(
+            "/config", {"heartbeat": {"enabled": on}}) else "✗ engine offline"
     if key == "asr_stream":
         on = val != "on"
         try:

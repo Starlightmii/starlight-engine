@@ -1276,6 +1276,12 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "rms_threshold": CONFIG["barge_in"]["rms_threshold"],
                     "rms_duration": CONFIG["barge_in"]["rms_duration"],
                 },
+                "clap": {"enabled": CONFIG.get(
+                    "clap", {}).get("enabled", True)},
+                "heartbeat": {
+                    "enabled": getattr(
+                        getattr(PIPELINE, "heartbeat", None),
+                        "enabled", True)},
             })
 
         elif path in ("/jarvis", "/ui", "/"):
@@ -1562,6 +1568,23 @@ class DebugHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 changed["predict"] = on
+
+            # Jarvis parity: clap activation + idle heartbeat switches
+            if "clap" in body:
+                on = bool((body["clap"] or {}).get("enabled"))
+                CONFIG.setdefault("clap", {})["enabled"] = on
+                try:
+                    PIPELINE.clap.enabled = on
+                except Exception:
+                    pass
+                changed["clap.enabled"] = on
+            if "heartbeat" in body:
+                on = bool((body["heartbeat"] or {}).get("enabled"))
+                try:
+                    PIPELINE.heartbeat.enabled = on
+                except Exception:
+                    pass
+                changed["heartbeat.enabled"] = on
 
             bi = body.get("barge_in") or {}
             if "rms_threshold" in bi:
