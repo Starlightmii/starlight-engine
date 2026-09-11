@@ -63,3 +63,12 @@ via Pocket fallback. Re-enable = lazy reload on next line (~3s first hit).
   pays the 8-15s CUDA-kernel compile.
 - **TUI**: F5 settings page + ctrl+P palette now have Speak·qiqi / Speak·hu_tao
   toggles straight against :9880 (goldens updated, 8/8 pass).
+
+## NLP + optimizer pass (2026-09-11 late)
+nlp_tts.py normalizes every /say text (markdown/emoji/URL strip, "3pm"->"three p m",
+dates, abbrevs). seed=sha256(voice|text) -> same line sounds identical (corr 1.0
+measured). OOM retry x1 with VRAM free + reload. Load-time warmup kills the 8-15s
+first-say tail. TUI F5/palette Speak qiqi/hu_tao toggles -> :9880.
+- **Emotion prosody**: speed_factor now follows the emotion (angry 1.22,
+  surprised/fearful 1.20, happy 1.18, disgusted 1.08, neutral 1.10, sad 0.92,
+  soft 0.88) — excited lines talk fast, sad/soft drag, like humans. emotion_router.PROSODY.
