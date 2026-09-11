@@ -40,3 +40,10 @@ Qiqi dataset has no angry/disgusted/soft clips -> those emotions fall back.
 - emotion retrain winners + grid: starlightmii/gptsovits-retrain-artifacts
 - dataset: starlightmii/gptsovits-retrain-data gsv_dataset_v2.tar (299 clips byte-identical)
 - notebooks: starlightmii/gptsovits-retrain-notebooks (FIXED_v2 + webui + stock, docs cell 0)
+
+## Per-voice on/off (2026-09-11)
+POST :9880/voice/enable|disable {"voice":"qiqi"|"hu_tao"|"both"} or
+`starlight voice voices [qiqi|hu_tao|both] [on|off|status]` (menu entry 9).
+State persists in voice_state.json; disabled voices free their VRAM and every
+later /say+/synthesize returns {"status":"disabled"} — voice_loop then speaks
+via Pocket fallback. Re-enable = lazy reload on next line (~3s first hit).
