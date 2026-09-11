@@ -77,6 +77,37 @@ async def run() -> None:
               abs(float(page.styles.opacity or 1.0) - 1.0) < 0.02,
               f"opacity={page.styles.opacity}")
 
+        # 4b) /mute behavior: placeholder flips + sysrow chip appears
+        await pilot.press("1")  # back to dash
+        await pilot.pause()
+        inp = app3.query_one("#speak-input")
+        inp.value = "/mute"
+        await pilot.press("enter")
+        await pilot.pause()
+        check("/mute flips placeholder",
+              "muted" in (inp.placeholder or ""),
+              f"placeholder={inp.placeholder!r}")
+        sysrow = str(app3.query_one("#sysrow").renderable or "")
+        check("/mute shows sysrow chip", "muted" in sysrow,
+              f"sysrow={sysrow[:80]!r}")
+        # unmute → chip gone
+        inp.value = "/mute"
+        await pilot.press("enter")
+        await pilot.pause()
+        sysrow = str(app3.query_one("#sysrow").renderable or "")
+        check("unmute clears sysrow chip", "muted" not in sysrow,
+              f"sysrow={sysrow[:80]!r}")
+
+        # 4c) miclab rail meters exist (live rms/wake widgets mounted)
+        await pilot.press("4")
+        await pilot.pause()
+        from textual.widgets import Static as _St
+        lab_ids = [w.id for w in app3.query(_St)
+                   if w.id and w.id.startswith("mlab-")]
+        check("miclab rail widgets mounted",
+              "mlab-rms" in lab_ids and "mlab-wake" in lab_ids,
+              f"ids={lab_ids}")
+
         # 5) snapshots per page (reviewable SVG)
         out = os.path.join(os.path.dirname(__file__), "snapshots")
         os.makedirs(out, exist_ok=True)
