@@ -819,6 +819,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             self._send_json(200, {
                 "streaming_mode": CONFIG.get("streaming_mode", True),
                 "is_half": CONFIG.get("is_half", True),
+                "auto_emotion": CONFIG.get("auto_emotion", True),
                 "voices_loaded": _loaded_voices(),
             })
         elif path == "/voices":
@@ -1056,8 +1057,10 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 CONFIG["streaming_mode"] = _as_bool(payload.get("streaming_mode"), CONFIG.get("streaming_mode", True))
             if "is_half" in payload:
                 CONFIG["is_half"] = _as_bool(payload.get("is_half"), CONFIG.get("is_half", True))
-            print(f"[Moonlight] /config -> streaming_mode={CONFIG['streaming_mode']} is_half={CONFIG['is_half']}", flush=True)
-            self._send_json(200, {"status": "ok", "streaming_mode": CONFIG["streaming_mode"], "is_half": CONFIG["is_half"]})
+            if "auto_emotion" in payload:
+                CONFIG["auto_emotion"] = _as_bool(payload.get("auto_emotion"), CONFIG.get("auto_emotion", True))
+            print(f"[Moonlight] /config -> streaming_mode={CONFIG['streaming_mode']} is_half={CONFIG['is_half']} auto_emotion={CONFIG.get('auto_emotion', True)}", flush=True)
+            self._send_json(200, {"status": "ok", "streaming_mode": CONFIG["streaming_mode"], "is_half": CONFIG["is_half"], "auto_emotion": CONFIG.get("auto_emotion", True)})
         elif path == "/stop":
             # Barge-in (spec §15): halt current TTS playback immediately.
             STOP_PLAYBACK.set()

@@ -62,15 +62,30 @@ def _vs() -> dict:
 
 
 def _voice_post(path: str, who: str) -> bool:
+    return _tts(path, {"voice": who})
+
+
+def _tts(path: str, payload: dict, timeout: float = 5.0):
+    """Moonlight TTS server :9880 POST → parsed JSON (None on offline)."""
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:9880{path}",
-            data=json.dumps({"voice": who}).encode(),
+            data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=5)
-        return True
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
     except Exception:
-        return False
+        return None
+
+
+def _tts_config() -> dict:
+    """/config GET: {streaming_mode, is_half, auto_emotion, voices_loaded}."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9880/config",
+                                    timeout=2) as x:
+            return json.loads(x.read())
+    except Exception:
+        return {}
 
 
 def _svc_state(unit: str) -> str:
@@ -131,11 +146,19 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         stats = {}
     mic_lbl = (stats.get("capture") or {}).get("device_label", "analog")
     vs = _vs()
+    tc = _tts_config()
     rows = [
         ("VOICE", "Speak · qiqi", "on" if vs.get("qiqi", True) else "off",
          "toggle", "voice_qiqi"),
         ("VOICE", "Speak · hu_tao", "on" if vs.get("zero_two", True) else "off",
          "toggle", "voice_hutao"),
+        ("VOICE", "Auto emotion",
+         "on" if tc.get("auto_emotion", True) else "off", "toggle", "emotion"),
+        ("VOICE", "TTS fp16",
+         "on" if tc.get("is_half", True) else "off", "toggle", "tts_half"),
+        ("VOICE", "TTS streaming",
+         "on" if tc.get("streaming_mode", True) else "off", "toggle",
+         "tts_stream"),
         ("VOICE", "Wake words", "on" if wm <= 0.5 else "off", "toggle", "wake"),
         ("VOICE", "Wake sensitivity",
          "high" if wm <= 0.22 else ("normal" if wm <= 0.3 else "off"),
@@ -170,6 +193,9 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("TEST", "Fire wake · moonlight", "→", "action", "test_moon"),
         ("TEST", "Fire wake · zero_two", "→", "action", "test_zt"),
         ("TEST", "Speak test (qiqi)", "→", "action", "speak_test"),
+        ("TEST", "Speak sad · qiqi", "→", "action", "speak_sad"),
+        ("TEST", "Hush TTS (barge)", "→", "action", "tts_hush"),
+        ("TEST", "Preload voices VRAM", "→", "action", "tts_preload"),
         ("TEST", "Replay last wake (replay)", "→", "action", "wake_replay"),
         ("UI", "Refresh interval", f"{_cadence_ms()}ms", "cycle", "refresh"),
     ]
@@ -198,6 +224,20 @@ def run(key: str, app=None) -> str:
         on = not (val == "on")
         ok = _voice_post("/voice/enable" if on else "/voice/disable", who)
         return f"{who} {'on' if on else 'off'} ✓" if ok else "✗ tts offline"
+    if key == "emotion":
+        on = val != "on"
+        r = _tts("/config", {"auto_emotion": on})
+        if r is None:
+            return "✗ tts offline"
+        return f"auto emotion {'on' if on else 'off'} ✓"
+    if key in ("tts_half", "tts_stream"):
+        on = val != "on"
+        field = "is_half" if key == "tts_half" else "streaming_mode"
+        r = _tts("/config", {field: on})
+        if r is None:
+            return "✗ tts offline"
+        note = " (next synth hot-reloads config)" if key == "tts_half" else ""
+        return f"{field} {'on' if on else 'off'} ✓{note}"
     if key == "wake":
         on = not (val == "on")
         return f"wake {'on' if on else 'off'} ✓" if _post(
@@ -301,6 +341,19 @@ def run(key: str, app=None) -> str:
         ok = _post("/chat", {"text": "say hello", "persona": "moonlight",
                              "speak": True, "wait": False})
         return "qiqi speaking — listen" if ok else "✗ engine offline"
+    if key == "speak_sad":
+        r = _tts("/say", {"text": "Oh... I missed you so much. Where were you all day?",
+                          "voice": "qiqi", "emotion": "sad", "play": True},
+                 timeout=30)
+        return "sad qiqi spoken ✓" if r is not None else "✗ tts offline"
+    if key == "tts_hush":
+        r = _tts("/stop", {})
+        return "tts hushed ✓" if r is not None else "✗ tts offline"
+    if key == "tts_preload":
+        # warm both voices into VRAM → first reply is instant
+        ok = all(_tts("/preload", {"voice": v}, timeout=60) is not None
+                 for v in ("qiqi", "zero_two"))
+        return "voices preloaded ✓" if ok else "✗ tts offline (VRAM?)"
     if key == "wake_replay":
         ok = _get("/debug/wake")
         return ("last wake replayed" if ok else "✗ engine offline")
@@ -418,10 +471,33 @@ class SettingsPage(Static):
             if kind not in ("toggle", "cycle", "action"):
                 continue  # section-header pseudo rows get no arrow
             cur = "▸ " if key == sel_key else "  "
+            # SWITCH STYLE (2026-09-11): kind-colored pills. toggle =
+            # green/red live state, cycle = violet value, action = cyan →,
+            # device rows get gpu=green cpu=amber off=dim so the trio reads
+            # apart at a glance.
             glyph = STATUS_GLYPH["ok"] if val in ("on", "high", "gpu") else (
                 STATUS_GLYPH["err"] if val in ("off", "strict") else "·")
-            mark = {"toggle": " ", "cycle": "⟳", "action": "→"}[kind]
-            line = f"{cur}{glyph} {lbl:<24} {val:>10}  {mark}"
+            gcol = (theme.HEALTHY if glyph == STATUS_GLYPH["ok"] else
+                    theme.FAILED if glyph == STATUS_GLYPH["err"] else
+                    theme.MUTED)
+            if kind == "action":
+                vcol, vtxt = theme.ACCENT, "→  run"
+            elif val in ("gpu", "cpu", "off"):
+                vcol = {"gpu": theme.HEALTHY, "cpu": theme.SOLAR,
+                        "off": theme.DIM}[val]
+                vtxt = val
+            elif val in ("on", "high"):
+                vcol, vtxt = theme.HEALTHY, val
+            elif val in ("off", "strict"):
+                vcol, vtxt = theme.FAILED, val
+            elif kind == "cycle":
+                vcol, vtxt = theme.NOVA, val
+            else:
+                vcol, vtxt = theme.MUTED, val
+            mark = {"toggle": " ", "cycle": f"[{theme.NOVA}]⟳[/{theme.NOVA}]",
+                    "action": f"[{theme.ACCENT}]→[/{theme.ACCENT}]"}[kind]
+            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl:<24}"
+                    f" [{vcol}]{vtxt:>10}[/{vcol}]  {mark}")
             if pending == key:  # LIVE ACTION FEEDBACK
                 sp = self.SPIN[spinner % len(self.SPIN)]
                 dt = time.time() - t0
