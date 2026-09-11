@@ -89,6 +89,44 @@ def _field(d: dict, *names: str):
     return None
 
 
+def activity_graph(items: list[dict], buckets: int = 24,
+                   span_s: float = 3600.0) -> str:
+    """B8: event activity over the last hour, 2.5-min buckets, block bars.
+
+    Counts every timeline event whose timestamp falls in the window —
+    voice, sys, api alike — so the shape shows when she was busy. Empty
+    window renders a flat dotted baseline, never a fake bump.
+    """
+    now = time.time()
+    t0 = now - span_s
+    step = span_s / buckets
+    counts = [0] * buckets
+    for e in items:
+        tv = _field(e, "ts", "time", "timestamp")
+        try:
+            tv = float(tv)
+        except (TypeError, ValueError):
+            continue
+        if tv < t0:
+            continue
+        idx = min(int((tv - t0) / step), buckets - 1)
+        counts[idx] += 1
+    peak = max(counts) if counts else 0
+    cells = []
+    for c in counts:
+        if peak == 0 or c == 0:
+            cells.append(f"[{theme.DIM}]·[/{theme.DIM}]")
+        else:
+            lvl = min(int(c / peak * 7), 7)
+            col = (theme.ACCENT if lvl >= 5 else
+                   theme.MOONLIGHT if lvl >= 3 else theme.WAITING)
+            cells.append(f"[{col}]{'▁▂▃▄▅▆▇█'[lvl]}[/{col}]")
+    label = (f"last {int(span_s // 60)} min · {sum(counts)} events"
+             if peak else f"last {int(span_s // 60)} min · quiet")
+    return ("  " + "".join(cells) +
+            f"\n  [{theme.DIM}]{label}[/{theme.DIM}]")
+
+
 def memory_card(mem: dict) -> str:
     """Left pane — memory stats, persona-glyphed, source-badged (file/api).
 
@@ -236,8 +274,11 @@ class MemoryPage(Static):
         else:  # offline: never pass items to the pane — empty-state would
             tl_head = ""  # mask the real state (engine down, not empty)
             items = []   # zebra over a dead feed is a lie
+        card = head + "\n" + memory_card(mem)
+        if mem:  # offline: no graph — "quiet" over a dead feed is a lie
+            card += "\n\n[b]ACTIVITY[/b]\n" + activity_graph(items)
         self.app.call_from_thread(self.query_one("#mem-card", Static).update,
-                                  head + "\n" + memory_card(mem))
+                                  card)
         # pane owns header + zebra body, re-pads itself on resize
         self.app.call_from_thread(
             self.query_one("#mem-timeline", TimelinePane).render_full,
