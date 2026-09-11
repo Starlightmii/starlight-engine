@@ -329,8 +329,18 @@ class LoginGate(Screen):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.value == LOGIN_PASSWORD:
             self.dismiss()
+            return
+        self._tries = getattr(self, "_tries", 0) + 1
+        msg = self.query_one("#login-msg", Label)
+        # escalate: 1st try terse, then counts, then a real hint at 3
+        if self._tries == 1:
+            msg.update("✗ nope")
+        elif self._tries < 3:
+            msg.update(f"✗ nope — try {self._tries}")
         else:
-            self.query_one("#login-msg", Label).update("✗ nope")
+            msg.update("✗ stuck? — hint: it's her name · ask "
+                       "Starlight to reset the gate")
+        event.input.value = ""
 
     CSS = """
     LoginGate { align: center middle; }
