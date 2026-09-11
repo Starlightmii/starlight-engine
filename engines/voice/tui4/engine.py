@@ -12,16 +12,32 @@ Live endpoints (engines/voice/main.py DebugHandler :8760):
     GET  /events        → {events[{event,timestamp,data}], count}
     GET  /tts/playing   → {tts_playing}
     POST /chat          → type-to-talk {text, persona, speak, wait}
+
+Transport hardening (2026-09-11):
+    * single-flight GETs — pages poll /stats at 0.3–5s cadences from the
+      UI thread AND the app/doctor worker threads; concurrent polls of
+      the same URL join the in-flight call instead of stacking HTTP.
+      POSTs never coalesce (every /chat body must land).
+    * adaptive timeout per endpoint — max(1s, 3× median of the last 10
+      successful round-trips, capped 8s), so a slow-but-alive engine
+      (2.1s /stats spike) isn't marked offline at the old flat 2.0s.
+    * EngineOffline carries path+elapsed: str(e) renders
+      'offline (2.0s /stats)' for doctor/dash.
 """
 from __future__ import annotations
 
 import json
+import statistics
+import threading
 import time
 import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8760"
-TIMEOUT = 2.0
+TIMEOUT = 2.0        # baseline until an endpoint has latency history
+MIN_TIMEOUT = 1.0    # floor — offline detection stays fast
+MAX_TIMEOUT = 8.0    # ceiling — a poll must never wedge a page thread
+LAT_WINDOW = 10     # successful round-trips per endpoint in the median
 
 # P8.5: single source for the sysrow port band (display order). 8081 is
 # starlight-llm (Qwen llama.cpp-cuda, offline fallback) — verified against
@@ -32,26 +48,106 @@ KNOWN_PORTS = (8771, 8765, 9880, 9881, 8081, 20128)
 
 
 class EngineOffline(Exception):
-    """Engine :8760 unreachable — pages must degrade, never crash."""
+    """Engine :8760 unreachable — pages must degrade, never crash.
+
+    Carries the failing path and elapsed seconds so doctor/dash can
+    render 'offline (2.0s /stats)' instead of a bare word.
+    """
+
+    def __init__(self, reason: str = "", path: str = "",
+                 elapsed: float = 0.0) -> None:
+        self.path = path
+        self.elapsed = elapsed
+        msg = (f"offline ({elapsed:.1f}s {path})" if path
+               else (reason or "engine unreachable"))
+        super().__init__(msg)
 
 
-def _get(path: str) -> dict:
+# ── single-flight + adaptive-timeout transport ──────────────────────
+_LOCK = threading.Lock()
+_FLIGHTS: dict = {}  # url → _Flight while one GET is in the air
+_LATENCY: dict = {}  # url → last LAT_WINDOW successful round-trip secs
+
+
+class _Flight:
+    """One in-flight GET; joiners wait on .done and share its result."""
+
+    __slots__ = ("done", "result", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result = None
+        self.error: BaseException | None = None
+
+
+def _timeout(url: str) -> float:
+    with _LOCK:
+        hist = _LATENCY.get(url)
+    if not hist:
+        return TIMEOUT
+    # ponytail: flat 8s ceiling — genuinely slow endpoints still get
+    # headroom; anything slower is offline by any reasonable standard.
+    return min(MAX_TIMEOUT, max(MIN_TIMEOUT, 3.0 * statistics.median(hist)))
+
+
+def _fetch(url: str, path: str, req: urllib.request.Request,
+           coalesce: bool) -> dict:
+    fly: _Flight
+    join = False
+    if coalesce:
+        with _LOCK:
+            existing = _FLIGHTS.get(url)
+            if existing is None:
+                fly = _Flight()
+                _FLIGHTS[url] = fly  # this caller leads the request
+            else:
+                fly, join = existing, True
+    else:
+        fly = _Flight()  # POSTs always run — never coalesced
+    if join:
+        # .wait() is outside _LOCK (leader's finally must take it). The
+        # leader's finally always fires — urlopen is timeout-bounded —
+        # so this can never wedge.
+        fly.done.wait()
+        if fly.error is not None:
+            raise fly.error
+        if fly.result is not None:
+            return fly.result
+        # leader died on an unexpected error class; degrade, don't crash
+        raise EngineOffline("transport failed", path=path)
+    t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(f"{BASE}{path}", timeout=TIMEOUT) as r:
-            return json.loads(r.read().decode())
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise EngineOffline(str(e)) from e
+        with urllib.request.urlopen(req, timeout=_timeout(url)) as r:
+            payload = json.loads(r.read().decode())
+        with _LOCK:
+            hist = _LATENCY.setdefault(url, [])
+            hist.append(time.perf_counter() - t0)
+            del hist[:-LAT_WINDOW]
+        fly.result = payload
+        return payload
+    except (urllib.error.URLError, TimeoutError, OSError,
+            ValueError) as e:  # ValueError ⊇ JSONDecodeError
+        fly.error = EngineOffline(str(e), path=path,
+                                  elapsed=time.perf_counter() - t0)
+        raise fly.error from e
+    finally:
+        fly.done.set()
+        if coalesce:
+            with _LOCK:
+                if _FLIGHTS.get(url) is fly:
+                    del _FLIGHTS[url]
 
 
-def _post(path: str, body: dict) -> dict:
+def _get(path: str, base: str = BASE) -> dict:
+    url = f"{base}{path}"
+    return _fetch(url, path, urllib.request.Request(url), coalesce=True)
+
+
+def _post(path: str, body: dict, base: str = BASE) -> dict:
     req = urllib.request.Request(
-        f"{BASE}{path}", data=json.dumps(body).encode(),
+        f"{base}{path}", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return json.loads(r.read().decode())
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise EngineOffline(str(e)) from e
+    return _fetch(f"{base}{path}", path, req, coalesce=False)
 
 
 class EngineClient:
@@ -61,49 +157,49 @@ class EngineClient:
         self.base = base
 
     def health(self) -> dict:
-        return _get("/health")
+        return _get("/health", self.base)
 
     def stats(self) -> dict:
-        return _get("/stats")
+        return _get("/stats", self.base)
 
     def mic(self) -> dict:
-        return _get("/mic")
+        return _get("/mic", self.base)
 
     def events(self) -> dict:
-        return _get(f"/events")
+        return _get("/events", self.base)
 
     def tts_playing(self) -> bool:
-        return bool(_get("/tts/playing").get("tts_playing"))
+        return bool(_get("/tts/playing", self.base).get("tts_playing"))
 
     # ── self / introspection surface (B1) ────────────────────────────
     def whoami(self) -> dict:
-        return _get("/whoami")
+        return _get("/whoami", self.base)
 
     def memory(self) -> dict:
-        return _get("/memory")
+        return _get("/memory", self.base)
 
     def skills(self) -> dict:
-        return _get("/skills")
+        return _get("/skills", self.base)
 
     def tools(self) -> dict:
-        return _get("/tools")
+        return _get("/tools", self.base)
 
     def agents(self) -> dict:
-        return _get("/agents")
+        return _get("/agents", self.base)
 
     def timeline(self) -> dict:
-        return _get("/timeline")
+        return _get("/timeline", self.base)
 
     def heartbeat(self) -> dict:
-        return _get("/heartbeat")
+        return _get("/heartbeat", self.base)
 
     def sysmon(self) -> dict:
-        return _get("/sysmon")
+        return _get("/sysmon", self.base)
 
     def chat(self, text: str, persona: str = "moonlight",
              speak: bool = True, wait: bool = True) -> dict:
         return _post("/chat", {"text": text, "persona": persona,
-                               "speak": speak, "wait": wait})
+                               "speak": speak, "wait": wait}, self.base)
 
 
 ENGINE = EngineClient()
@@ -143,8 +239,105 @@ def alert_line() -> str | None:
 
 
 def safe(fn, default):
-    """Call an engine accessor; offline/errors → `default` (UI degrades)."""
+    """Call an engine accessor; EngineOffline → `default` (UI degrades).
+
+    Audit (2026-09-11): only EngineOffline is caught, so anything else
+    propagates — including KeyboardInterrupt/SystemExit, which are
+    BaseException and can never be swallowed by an `except EngineOffline`
+    clause. Ctrl+C stays Ctrl+C.
+    """
     try:
         return fn()
     except EngineOffline:
         return default
+
+
+# ── self-check: python engines/voice/tui4/engine.py ─────────────────
+def _selfcheck() -> int:  # pragma: no cover — manual hardening gate
+    import http.server
+
+    hits: list = []
+
+    class _Slow(http.server.BaseHTTPRequestHandler):
+        def _serve(self) -> None:
+            hits.append(1)
+            time.sleep(0.4)  # slower than any joiner's patience
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = _serve
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Slow)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cli = EngineClient(base=f"http://127.0.0.1:{srv.server_port}")
+
+    # 1) single-flight: 6 concurrent stats() → exactly ONE HTTP request
+    bar = threading.Barrier(6)
+    results: list = []
+
+    def _poller() -> dict:
+        bar.wait()
+        return cli.stats()
+
+    polls = [threading.Thread(target=lambda: results.append(_poller()))
+             for _ in range(6)]
+    for t in polls:
+        t.start()
+    for t in polls:
+        t.join()
+    assert len(hits) == 1, f"single-flight broken: {len(hits)} requests"
+    assert all(r == {"ok": True} for r in results), results
+
+    # 2) POSTs never coalesce — every /chat body must land
+    hits.clear()
+    posts = [threading.Thread(target=lambda: results.append(
+        cli.chat("hi", wait=False))) for _ in range(2)]
+    for t in posts:
+        t.start()
+    for t in posts:
+        t.join()
+    assert len(hits) == 2, f"POST coalesced: {len(hits)} requests"
+
+    # 3) adaptive timeout: floor, 3× median, ceiling
+    _LATENCY["u-fast"] = [0.01] * LAT_WINDOW
+    _LATENCY["u-mid"] = [0.5] * LAT_WINDOW
+    _LATENCY["u-slow"] = [5.0] * LAT_WINDOW
+    assert _timeout("u-fast") == MIN_TIMEOUT, _timeout("u-fast")
+    assert _timeout("u-mid") == 1.5, _timeout("u-mid")
+    assert _timeout("u-slow") == MAX_TIMEOUT, _timeout("u-slow")
+    assert _timeout("u-unknown") == TIMEOUT
+
+    # 4) EngineOffline carries path + elapsed
+    dead = EngineClient(base="http://127.0.0.1:1")
+    try:
+        dead.stats()
+        raise AssertionError("dead engine must raise")
+    except EngineOffline as e:
+        assert e.path == "/stats" and e.elapsed > 0 and "/stats" in str(e)
+
+    # 5) safe(): only EngineOffline is swallowed, never KI/SystemExit
+    assert safe(lambda: dead.stats(), "dflt") == "dflt"
+    for exc in (KeyboardInterrupt, SystemExit):
+        try:
+            safe(lambda: (_ for _ in ()).throw(exc()), "dflt")
+        except exc:
+            pass
+        else:
+            raise AssertionError(f"safe() swallowed {exc.__name__}")
+
+    srv.shutdown()
+    print("engine.py self-check: 5/5 "
+          "(single-flight · POST-never-coalesced · adaptive timeout · "
+          "EngineOffline(path,elapsed) · safe() audit)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_selfcheck())

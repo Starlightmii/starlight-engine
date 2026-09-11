@@ -18,6 +18,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.widget import Widget
 from textual.widgets import Input, RichLog
+from textual import work  # 0.89.1: `textual.work` module does not exist
 
 from ..engine import ENGINE, EngineOffline
 from .. import theme
@@ -41,19 +42,26 @@ HINT_MS = 8000
 _SEP = Text("· · ·", style=theme.TRACK)
 
 
-def new_events(events: list, last_id: int,
-               seen: deque | None = None) -> tuple[list, int]:
+def new_events(events: list, last_id: int, seen: deque | None = None,
+               passthrough: bool = False) -> tuple[list, int]:
     """P8.7: restart-safe event dedupe (dash EventFeed parity).
 
     Id path: events carrying a monotonic `id` drop against the watermark;
     an id regress means the engine restarted (ring ids reset, start over).
 
     The LIVE engine emits no ids (main.py log_event → {event,timestamp,
-    data}), which used to make every poll return the whole ring as
-    "fresh" and re-render it. Callers that pass a `seen` deque (maxlen ≥
-    ring size) get fingerprint dedupe for id-less events instead:
-    (event, timestamp) pairs already shown are dropped; entries fall out
-    of the deque naturally once the ring has rotated past them.
+    data}). Callers that pass a `seen` deque (maxlen ≥ ring size) get
+    fingerprint dedupe for id-less events: (event, timestamp) pairs
+    already shown are dropped; entries fall out of the deque naturally
+    once the ring has rotated past them.
+
+    With neither ids nor a `seen` deque the OLD id-based contract was to
+    drop id-less events (seen == None and no ids ⇒ nothing fresh). This
+    rewrite made them passthrough — which re-appended the whole 50-entry
+    ring on EVERY dash poll (measured: 200 dup lines in 2.6s).
+    Passthrough stays only for callers that opt in with `passthrough=True`
+    (a deliberate "show me the raw tail" read); every poll path passes
+    `seen` or gets drops.
     """
     fresh = []
     hi = last_id
@@ -68,8 +76,9 @@ def new_events(events: list, last_id: int,
                 fresh.append(ev)
             continue
         if seen is None:
-            fresh.append(ev)  # no ids, no seen → passthrough
-            continue
+            if passthrough:
+                fresh.append(ev)  # deliberate raw-tail read
+            continue  # no ids, no seen → drop (P8.7 id contract)
         fp = (ev.get("event"), ev.get("timestamp"))
         if fp not in seen:
             seen.append(fp)
@@ -106,8 +115,12 @@ def _line(ev: dict, persona_key: str) -> Text:
 
 
 class ChatPage(Widget):
-    can_focus = True
     """Transcript of engine events + direct speak. Keys: Enter sends."""
+
+    # Focusable page (not Input): smoke presses digit keys with the page
+    # focused — Input would swallow them as text. Tab cycle = the input
+    # only (the log sets can_focus=False in compose).
+    can_focus = True
 
     def compose(self) -> ComposeResult:
         # max_lines=SCROLLBACK: gentle keep-last-400 trim (module doc).
@@ -224,9 +237,9 @@ class ChatPage(Widget):
                     (f"unknown persona {want!r} — moonlight | zero_two",
                      theme.MUTED)))
             else:
-                PERSONA.set(want)  # no-op ack if already active
-                log.write(f"{STATUS_GLYPH['ok']} persona → "
-                          f"{PERSONA.current.key}")
+                # PERSONA.set does file persist + engine /config POST
+                # (2s timeout) — off the UI thread; the ack lands async.
+                self._persona_worker(log, want)
             return
         if text == "/mute":
             self._muted = not self._muted
@@ -235,20 +248,8 @@ class ChatPage(Widget):
             log.write(f"{glyph} {state}")
             return
         if text == "/memory":
-            # live /memory read (same 2s-timeout HTTP as the poll path)
-            try:
-                mem = ENGINE.memory() or {}
-                keys = [(k, v) for k, v in mem.items()
-                        if not isinstance(v, (dict, list))]
-                body = "  ".join(f"{k}={v}" for k, v in keys[:8]) \
-                    or "(empty)"
-                log.write(Text.assemble(("◉ ", theme.HEALTHY),
-                                         ("memory — ", theme.MUTED),
-                                         (body, "")))
-            except EngineOffline:
-                log.write(Text.assemble(("✗ ", theme.FAILED),
-                                         ("memory — engine offline",
-                                          theme.MUTED)))
+            # live /memory read (2s HTTP) — off the UI thread
+            self._memory_worker(log)
             return
         if text == "/clear":
             log.clear()
@@ -256,10 +257,47 @@ class ChatPage(Widget):
             log.write(f"{STATUS_GLYPH['idle']} transcript cleared")
             return
         # user echo arrives via the poll (ChatText) — the engine ring is
-        # the single source of truth for the transcript
+        # the single source of truth for the transcript. wait=False → the
+        # engine 202s immediately; the 2s HTTP timeout is the worst case,
+        # still off the UI thread (see _send_worker below).
+        self._send_worker(log, text)
+
+    @work(thread=True, exclusive=True)
+    def _send_worker(self, log: RichLog, text: str) -> None:
+        """Blocking engine POST — never on the UI thread (UI-freeze fix).
+
+        `log` is captured on the UI thread in on_input_submitted —
+        widgets are never queried from worker threads.
+        """
         try:
             ENGINE.chat(text, persona=PERSONA.current.key,
                         speak=not self._muted, wait=False)
         except EngineOffline:
-            log.write(f"{STATUS_GLYPH['err']} send failed — engine "
-                      f"offline")
+            self.app.call_from_thread(
+                log.write,
+                f"{STATUS_GLYPH['err']} send failed — engine offline")
+
+    @work(thread=True, exclusive=True)
+    def _persona_worker(self, log: RichLog, want: str) -> None:
+        """/persona <key> — PERSONA.set POSTs /config (2s) off the UI thread."""
+        PERSONA.set(want)  # no-op if already active
+        self.app.call_from_thread(
+            log.write,
+            f"{STATUS_GLYPH['ok']} persona → {PERSONA.current.key}")
+
+    @work(thread=True, exclusive=True)
+    def _memory_worker(self, log: RichLog) -> None:
+        """/memory — 2s HTTP read rendered off the UI thread."""
+        try:
+            mem = ENGINE.memory() or {}
+            keys = [(k, v) for k, v in mem.items()
+                    if not isinstance(v, (dict, list))]
+            body = "  ".join(f"{k}={v}" for k, v in keys[:8]) \
+                or "(empty)"
+            line = Text.assemble(("◉ ", theme.HEALTHY),
+                                 ("memory — ", theme.MUTED),
+                                 (body, ""))
+        except EngineOffline:
+            line = Text.assemble(("✗ ", theme.FAILED),
+                                 ("memory — engine offline", theme.MUTED))
+        self.app.call_from_thread(log.write, line)
