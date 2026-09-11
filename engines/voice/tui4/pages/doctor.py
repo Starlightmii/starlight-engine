@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 import urllib.request
 
 from textual import work
@@ -22,7 +23,17 @@ from textual.widgets import Static
 from .. import theme
 from ..theme import STATUS_GLYPH
 
-OK, WARN, FAIL = STATUS_GLYPH["ok"], "▲", STATUS_GLYPH["err"]
+OK, WARN, FAIL = (STATUS_GLYPH["ok"], STATUS_GLYPH["warn"],
+                  STATUS_GLYPH["err"])
+# glyph → level → tint; an unexpected glyph reads as warn, never crashes
+LEVEL = {OK: "ok", WARN: "warn", FAIL: "fail"}
+COLOR = {"ok": theme.HEALTHY, "warn": theme.WAITING, "fail": theme.FAILED}
+
+
+def _row(g: str, nm: str, d: str) -> str:
+    """One check row: glyph + name/detail tinted by its level."""
+    c = COLOR[LEVEL.get(g, "warn")]
+    return f"  {g}  [{c}]{nm:<24} {d}[/{c}]"
 
 
 def _port_open(port: int, host: str = "127.0.0.1", t: float = 1.0) -> bool:
@@ -168,10 +179,14 @@ def telemetry() -> str:
     return "\n".join(lines)
 
 
-def checks() -> list[tuple[str, str, str]]:
-    """(status glyph, name, detail) — every value from the live machine."""
-    return [(fn(), name, detail)  # type: ignore[misc]
-            for name, fn in CHECKS]
+def _summary(rows: list[tuple[str, str, str]]) -> str:
+    """Banner computed from row states: 'X ok · Y warn · Z fail', tinted."""
+    lv = [LEVEL.get(g, "warn") for g, _n, _d in rows]
+    ok, warn, bad = (lv.count("ok"), lv.count("warn"), lv.count("fail"))
+    parts = [f"[{theme.HEALTHY}]{ok} ok[/{theme.HEALTHY}]",
+             f"[{theme.WAITING}]{warn} warn[/{theme.WAITING}]",
+             f"[{theme.FAILED}]{bad} fail[/{theme.FAILED}]"]
+    return " · ".join(parts)
 
 
 class DoctorPage(Static):
@@ -180,7 +195,8 @@ class DoctorPage(Static):
     can_focus = True
 
     def __init__(self, **kw) -> None:
-        super().__init__("[b]DOCTOR[/b]\n\n  ◌ Waiting to run diagnostics…", **kw)
+        super().__init__(f"[b]DOCTOR[/b]\n\n  {STATUS_GLYPH['idle']} "
+                         "Waiting to run diagnostics…", **kw)
 
     def on_show(self) -> None:
         # P15: TUI4_FROZEN=1 (snapshot gate) skips the live sweep — its
@@ -197,27 +213,27 @@ class DoctorPage(Static):
             self.app.call_from_thread(
                 self.update, f"[b]DOCTOR[/b] — checking {i + 1}/{n} "
                              f"· {name} …\n\n"
-                             + "\n".join(f"  {g}  {nm:<24} {d}"
+                             + "\n".join(_row(g, nm, d)
                                          for g, nm, d in rows))
             try:
                 glyph, detail = fn()  # type: ignore[operator]
             except Exception as e:  # a probe must never kill the sweep
                 glyph, detail = WARN, f"probe error: {type(e).__name__}"
             rows.append((glyph, name, detail))
-        bad = sum(1 for g, _n, _d in rows if g == FAIL)
-        warn = sum(1 for g, _n, _d in rows if g == WARN)
-        head = ("[b]DOCTOR[/b] — "
-                + (f"{bad} fail, {warn} warn" if bad or warn
-                   else "all clear") + "\n\n")
-        body = "\n".join(f"  {g}  {n_:<24} {d}" for g, n_, d in rows)
+        head = (f"[b]DOCTOR[/b] — {_summary(rows)}\n\n")
+        body = "\n".join(_row(g, nm, d) for g, nm, d in rows)
+        stamp = time.strftime("%H:%M:%S")
         # B3: engine telemetry (ports/gpu/alerts/heartbeat) after sweep
-        self.app.call_from_thread(self.update, head + body
-                                  + "\n\n" + telemetry()
-                                  + "\n\n  r re-run · esc back")
+        self.app.call_from_thread(
+            self.update, f"{head}{body}\n\n"
+            f"  [{theme.DIM}]checked at {stamp}[/{theme.DIM}]\n\n"
+            + telemetry()
+            + "\n\n  r re-run · esc back")
 
     def on_key(self, event) -> None:
         if event.key == "r":
-            self.update("[b]DOCTOR[/b]\n\n  ◌ Starting diagnostics…")
+            self.update(f"[b]DOCTOR[/b]\n\n  {STATUS_GLYPH['idle']} "
+                        "Starting diagnostics…")
             self.recheck()
             event.prevent_default()
         elif event.key == "escape":

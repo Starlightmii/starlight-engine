@@ -909,6 +909,8 @@ def _mood_active(persona: str) -> bool:
 
 
 # F5 switches (2026-09-11): toggled at runtime via :8760 /config.
+# llm_stream=False → batch the whole reply through llm_complete (one yield);
+# predict=False → skip the proactive-prediction prompt injection.
 LLM_STREAM_ENABLED = True
 PREDICT_ENABLED = True
 
@@ -916,14 +918,16 @@ PREDICT_ENABLED = True
 def llm_stream(user_text: str, persona: str, conversation_history: list = None,
                speaker: str = None):
     """Stream LLM response, yield text chunks for TTS.
-    
+
     Uses mode-aware endpoint (local/omni/both) from realtime_voice.
     Falls back to non-streaming if streaming fails.
     LLM_STREAM_ENABLED off (F5 switch) → batch the whole reply in one yield.
     """
     if not LLM_STREAM_ENABLED:
+        # F5 "LLM streaming" OFF: single complete reply, no chunks — but
+        # if the batch path fails, fall back to streaming so she still talks.
         try:
-            full = llm_complete(user_text, persona, conversation_history, speaker=speaker)
+            full = llm_complete(user_text, persona, conversation_history)
             if full:
                 yield full
                 return

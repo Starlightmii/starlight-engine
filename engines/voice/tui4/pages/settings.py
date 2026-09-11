@@ -88,6 +88,16 @@ def _tts_config() -> dict:
         return {}
 
 
+def _asr_config() -> dict:
+    """ASR admin :8766 /config GET → {streaming: bool} ({} on offline)."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8766/config",
+                                    timeout=2) as x:
+            return json.loads(x.read())
+    except Exception:
+        return {}
+
+
 def _svc_state(unit: str) -> str:
     """Full is-active state (active/activating/inactive/failed...)."""
     try:
@@ -179,9 +189,21 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("VOICE", "AEC",
          "on" if (cfg.get("aec") or {}).get("enabled", True) else "off",
          "toggle", "aec"),
+        # F5 switches (2026-09-11)
+        ("VOICE", "Assistant (voice loop)",
+         "on" if cfg.get("voice_loop", True) else "off", "toggle", "voice_loop"),
+        ("VOICE", "VAD (speech detect)",
+         "on" if vad.get("enabled", True) else "off", "toggle", "vad_on"),
+        ("VOICE", "LLM token streaming",
+         "on" if cfg.get("llm_stream", True) else "off", "toggle", "llm_stream"),
+        ("VOICE", "Predictions (proactive)",
+         "on" if cfg.get("predict", True) else "off", "toggle", "predict"),
         ("PIPELINE", "LLM mode", _mode(), "cycle", "llm_mode"),
         ("PIPELINE", "ASR device",
          _dev("parakeet-asr", "parakeet-cpu"), "cycle", "asr_device"),
+        ("PIPELINE", "ASR streaming partials",
+         "on" if _asr_config().get("streaming", True) else "off",
+         "toggle", "asr_stream"),
         ("PIPELINE", "LLM device",
          _dev("starlight-llm", "starlight-llm-cpu"), "cycle",
          "llm_device"),
@@ -273,6 +295,35 @@ def run(key: str, app=None) -> str:
         on = val != "on"
         return f"aec {'on' if on else 'off'} ✓" if _post(
             "/config", {"aec": {"enabled": on}}) else "✗ engine offline"
+    # F5 switches (2026-09-11)
+    if key == "voice_loop":
+        on = val != "on"
+        return f"assistant {'on' if on else 'off'} ✓" if _post(
+            "/config", {"voice_loop": on}) else "✗ engine offline"
+    if key == "vad_on":
+        on = val != "on"
+        return f"VAD {'on' if on else 'off'} ✓" if _post(
+            "/config", {"vad": {"enabled": on}}) else "✗ engine offline"
+    if key == "llm_stream":
+        on = val != "on"
+        return f"LLM streaming {'on' if on else 'off'} ✓" if _post(
+            "/config", {"llm_stream": on}) else "✗ engine offline"
+    if key == "predict":
+        on = val != "on"
+        return f"predictions {'on' if on else 'off'} ✓" if _post(
+            "/config", {"predict": on}) else "✗ engine offline"
+    if key == "asr_stream":
+        on = val != "on"
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8766/config",
+                data=json.dumps({"streaming": on}).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                json.loads(r.read() or b"{}")
+            return f"ASR streaming {'on' if on else 'off'} ✓"
+        except Exception:
+            return "✗ asr offline"
     if key == "llm_mode":
         nxt = {"local": "omni", "omni": "both", "both": "local"}.get(
             val, "both")

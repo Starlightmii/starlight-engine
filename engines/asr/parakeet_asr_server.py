@@ -175,8 +175,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         global ADMIN_STATE
         if self.path == "/health":
             self._send_json(200, {"status": "ok", "state": ADMIN_STATE, "model": "parakeet-unified-en-0.6b", "uptime": time.time() - BOOT_TIME})
-        elif self.path == "/admin/state":
-            self._send_json(200, {"status": "ok", "state": ADMIN_STATE})
+        elif self.path == "/admin/abort":
+            self._send_json(200, {"status": "ok", "aborted": True})
         elif self.path == "/admin/load":
             ADMIN_STATE = "loaded"
             self._send_json(200, {"status": "ok", "state": "loaded"})
@@ -200,7 +200,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 b = json.loads(self.rfile.read(n) or b"{}")
                 if "streaming" in b:
                     STREAMING_ENABLED = bool(b["streaming"])
-                self._send_json(200, {"status": "ok", "streaming": STREAMING_ENABLED})
+                self._send_json(200, {"status": "ok",
+                                      "streaming": STREAMING_ENABLED})
             except Exception as e:
                 self._send_json(400, {"status": "error", "error": str(e)})
         else:
@@ -270,6 +271,11 @@ async def handle_websocket(websocket):
             await websocket.send(json.dumps({"partial": text}))
 
     async def maybe_partial():
+        # ASR streaming switch (F5): OFF suppresses every partial emit — finals
+        # still land on end. One gate here covers BOTH paths (Tier A + legacy);
+        # the old per-session check left the legacy path streaming anyway.
+        if not STREAMING_ENABLED:
+            return
         if session is not None:
             await streaming_partial()
             return

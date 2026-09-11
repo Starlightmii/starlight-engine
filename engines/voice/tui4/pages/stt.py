@@ -1,10 +1,13 @@
 """F8 Live STT — Textual port of engines/asr/live_stt_terminal.py.
 
 The realtime transcription terminal, native to the dashboard shell:
-  · rolling partial line (updates in place, cyan)
+  · status chip line — PAUSED/LINKING/HEARING/LISTENING, each a distinct
+    glyph+color, followed by the rolling partial (updates in place)
   · VU meter + per-partial latency sparkline (0..2s scale)
-  · session stats: utts, words, p50/p95 partial latency
-  · finals scrollback (green) + ws errors (red) in one RichLog
+  · session stats: utts, words, p50/p95 partial latency, session clock
+  · finals scrollback in one RichLog: dim mm:ss timestamp column,
+    green text, speaker-label tinting when the ASR emits diarization
+    tags (Speaker 0: / [S1] / spk2:), red lines for ws errors
 
 Threads ported 1:1 from live_stt_terminal.py: MicCapture (arecord
 pipewire → PCM16) + ASRClient (WS ws://127.0.0.1:8765/ws →
@@ -20,11 +23,15 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
 import urllib.request
 from collections import deque
+
+from rich.markup import escape
+from rich.text import Text
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
@@ -39,6 +46,16 @@ SAMPLE_RATE = 16000
 CHUNK_BYTES = 3200
 ALSA_DEV = "pipewire"  # shares mic with capture_daemon (live_stt_terminal §ALSA)
 VU_HI = 28000.0
+
+# diarization tags any backend in this stack might emit — tint the whole
+# final line with the speaker's hue when one is present (none today)
+_SPEAKERS = (theme.FLUX, theme.PULSE, theme.HEALTHY, theme.WAITING)
+_SPK_RE = re.compile(r"^\s*\[?(?:speaker|spk)[\s_]*(\d+)\]?\s*:\s*", re.I)
+
+
+def _fmt_mmss(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
 def _die_with_parent() -> None:
@@ -62,11 +79,16 @@ class _State:
         self.rms = 0.0
         self.connected = False
         self.paused = False
+        self.t0 = time.monotonic()          # session clock origin
         self.lat: deque = deque(maxlen=60)      # per-partial ms vs utt start
         self.finals: deque = deque(maxlen=60)   # (text, ms) — drained by UI
         self.errors: deque = deque(maxlen=12)   # strings — drained by UI
         self.utts = 0
         self.words = 0
+        # monotonic totals — len(deque) PINS at maxlen once it wraps, so
+        # the UI's drain cursor must track total-seen, not len()
+        self.n_finals = 0
+        self.n_errors = 0
 
 
 class MicCapture(threading.Thread):
@@ -104,6 +126,7 @@ class MicCapture(threading.Thread):
                         pass
             except Exception as e:
                 self.st.errors.append(f"capture: {e}")
+                self.st.n_errors += 1
                 if self.proc:
                     try:
                         self.proc.kill()
@@ -148,6 +171,7 @@ class ASRClient(threading.Thread):
             except Exception as e:
                 self.st.connected = False
                 self.st.errors.append(f"ws: {e}")
+                self.st.n_errors += 1
                 await _aio.sleep(backoff)
                 backoff = min(backoff * 1.5, 8.0)
 
@@ -170,6 +194,7 @@ class ASRClient(threading.Thread):
                         recv_q.put_nowait(("final", data["final"]))
             except Exception as e:
                 self.st.errors.append(f"ws recv: {e}")
+                self.st.n_errors += 1
 
         rcv = asyncio.create_task(receiver())
         utt_t0: float | None = None
@@ -195,6 +220,7 @@ class ASRClient(threading.Thread):
                             self.st.words += len(text.split())
                             self.st.finals.append((text, self.st.lat[-1]
                                                    if self.st.lat else 0))
+                            self.st.n_finals += 1
                         self.st.partial = ""
                         utt_t0 = None
                 # ── send: pace to realtime, but never block on a SLOW ───
@@ -263,6 +289,8 @@ class SttPage(Widget):
         self._st = _State()
         self._audio_q: queue.Queue = queue.Queue(maxsize=128)
         self._started = False
+        # drain cursors track _State's monotonic n_finals/n_errors —
+        # len(deque) pins at maxlen after wrap (old bug: lines stopped)
         self._shown_finals = 0
         self._shown_errors = 0
         self._backend: str | None = None
@@ -290,8 +318,9 @@ class SttPage(Widget):
                 f"  [{theme.DIM}]asr idle — frozen golden frame"
                 f"[/{theme.DIM}]")
             return
-        from .. import cadence
+        # 5Hz paint only while visible — hidden pages don't re-render
         self._timer = self.set_interval(0.2, self._paint)
+        self._timer.pause()
 
     def on_show(self) -> None:
         if os.environ.get("TUI4_FROZEN") == "1":
@@ -301,16 +330,20 @@ class SttPage(Widget):
             MicCapture(self._audio_q, self._st).start()
             ASRClient(self._audio_q, self._st).start()
             self._probe()
+        self._timer.resume()
         self._paint()
+
+    def on_hide(self) -> None:
+        if os.environ.get("TUI4_FROZEN") == "1":
+            return
+        self._timer.pause()
 
     def _probe(self) -> None:
         """Header health line: is ASR up, which device, is the loop feeding it?"""
-        import threading as _t
-        import urllib.request as _ur
 
         def health() -> dict:
             try:
-                with _ur.urlopen("http://127.0.0.1:8766/health", timeout=2) as r:
+                with urllib.request.urlopen(ADMIN, timeout=2) as r:
                     return json.loads(r.read())
             except Exception:
                 return {}
@@ -320,7 +353,8 @@ class SttPage(Widget):
                 h = health()
                 stats = {}
                 try:
-                    with _ur.urlopen("http://127.0.0.1:8760/stats", timeout=2) as r:
+                    with urllib.request.urlopen(
+                            "http://127.0.0.1:8760/stats", timeout=2) as r:
                         stats = json.loads(r.read())
                 except Exception:
                     pass
@@ -331,29 +365,61 @@ class SttPage(Widget):
                     self._backend = None
                 self._loop_asr = (stats.get("live_asr") or {}).get("active")
                 time.sleep(2)
-        _t.Thread(target=loop, daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+
+    def _final_line(self, text: str, ms: float) -> Text:
+        """RichLog line: mm:ss col · speaker tint · text · +latency."""
+        at = _fmt_mmss(time.monotonic() - self._st.t0)
+        line = Text(f"  {at} ", style=theme.DIM)
+        m = _SPK_RE.match(text)
+        if m:  # diarization tag present → tint the whole line
+            hue = _SPEAKERS[int(m.group(1)) % len(_SPEAKERS)]
+            line.append(m.group(0).rstrip() + " ", style=hue)
+            line.append(text[m.end():][:70], style=hue)
+        else:
+            line.append(text[:70], style=theme.HEALTHY)
+        line.append(f"  +{ms:.0f}ms", style=theme.DIM)
+        return line
+
+    def _status_chip(self, s: _State) -> tuple[str, str, str]:
+        """(glyph, style, label) for the partial-line state — paused/
+        linking/hearing/listening each visually distinct (§R3.4)."""
+        if s.paused:
+            return "⏸", theme.WAITING, "PAUSED"
+        if not s.connected:
+            return "◌", theme.FAILED, "LINKING"
+        if s.partial:
+            return "…", theme.ACCENT, "HEARING"
+        return "●", theme.HEALTHY, "LISTENING"
 
     def _paint(self) -> None:
         s = self._st
-        # drain new log lines (threads never touch widgets directly)
+        # drain new log lines (threads never touch widgets directly).
+        # cursors are clamped to the deque window first: while hidden the
+        # timer is paused, and >maxlen arrivals would push idx negative.
         log = self.query_one("#stt-log", RichLog)
-        from rich.text import Text
-        while self._shown_errors < len(s.errors):
-            e = s.errors[self._shown_errors]
+        self._shown_errors = max(self._shown_errors,
+                                 s.n_errors - len(s.errors))
+        self._shown_finals = max(self._shown_finals,
+                                 s.n_finals - len(s.finals))
+        while self._shown_errors < s.n_errors:
+            idx = self._shown_errors - (s.n_errors - len(s.errors))
+            e = s.errors[idx]
             self._shown_errors += 1
             log.write(Text(f"  ⚠ {e}", style=theme.FAILED))
-        while self._shown_finals < len(s.finals):
-            text, ms = s.finals[self._shown_finals]
+        while self._shown_finals < s.n_finals:
+            idx = self._shown_finals - (s.n_finals - len(s.finals))
+            text, ms = s.finals[idx]
             self._shown_finals += 1
-            t = Text("  ✅ ", style=theme.DIM)
-            t.append(text[:70], style=theme.HEALTHY)
-            t.append(f"  +{ms:.0f}ms", style=theme.DIM)
-            log.write(t)
-        # partial — fixed width (reflow lesson)
-        mark = "⏸" if s.paused else "🎙"
+            log.write(self._final_line(text, ms))
+        # status chip + rolling partial — glyph/color/label encode the
+        # state; escape() because speech can contain Rich's [brackets].
+        # fixed widths (2+1+1+9+1+48 = 62 cols) keep the 64-col band safe
+        mark, style, label = self._status_chip(s)
         self.query_one("#stt-partial", Static).update(
-            f"  {mark} [{theme.ACCENT} italic]{s.partial[:52]:<52}"
-            f"[/{theme.ACCENT} italic]")
+            f"  {mark} [{style} b]{label:<9}[/] "
+            f"[{style} italic]{escape(s.partial[:48]):<48}"
+            f"[/{style} italic]")
         # VU
         norm = min(s.rms / VU_HI, 1.0)
         col = (theme.FAILED if norm > 0.85
@@ -379,7 +445,8 @@ class SttPage(Widget):
                      f"retrying…[/{theme.FAILED}]")
         else:
             lat = list(s.lat)
-            stats = (f"  [{theme.MUTED}]utts {s.utts:<4} words {s.words:<6}"
+            stats = (f"  [{theme.MUTED}]⏱ {_fmt_mmss(time.monotonic() - s.t0)}"
+                     f"  utts {s.utts:<4} words {s.words:<6}"
                      f"p50 {_pctl(lat, .5):6.0f}ms  "
                      f"p95 {_pctl(lat, .95):6.0f}ms[/{theme.MUTED}]")
         self.query_one("#stt-head", Static).update(
@@ -391,9 +458,12 @@ class SttPage(Widget):
         self.app.flash(f"stt mic {'paused' if self._st.paused else 'live'}")
 
     def action_clear(self) -> None:
-        self._st.lat.clear()
-        self._st.partial = ""
+        s = self._st
+        s.lat.clear()
+        s.partial = ""
+        s.utts = s.words = 0
+        s.t0 = time.monotonic()           # restart the session clock
         self.query_one("#stt-log", RichLog).clear()
-        self._shown_finals = len(self._st.finals)
-        self._shown_errors = len(self._st.errors)
+        self._shown_finals = s.n_finals    # cursors = totals (deque may wrap)
+        self._shown_errors = s.n_errors
         self._paint()

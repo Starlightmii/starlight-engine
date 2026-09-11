@@ -26,7 +26,6 @@ from ..core import BrailleCore
 from .. import theme
 from ..persona import PERSONA
 from .chat import new_events
-
 ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
 EVENT_ICON = {"WakeDetected": "🔔", "SpeakerVerified": "🔐",
               "ASRCompleted": "🎧", "ASRPartial": "🎙", "LLMStarted": "🧠",
@@ -203,6 +202,7 @@ class DashPage(Widget):
                                     min_color=theme.WAITING,
                                     max_color=theme.ACCENT)
                     yield Static("", id="rms-caption")
+                    yield Static("", id="spectrum-row")
             yield EventFeed(id="event-feed")
             yield Static("", id="sysrow")
             with Horizontal(id="speak-bar"):
@@ -212,6 +212,23 @@ class DashPage(Widget):
     def on_mount(self) -> None:
         from .. import cadence
         self._timer = self.set_interval(cadence.MS / 1000, self._poll)
+        # cava spectrum (B8): real FFT bars, degrade to nothing if cava dies.
+        # tui3 is a sibling top-level package (engines/voice on sys.path).
+        self._spec = None
+        try:
+            from tui3.data import SpectrumFeed
+            self._spec = SpectrumFeed(bars=22)
+            self._spec.start()
+        except Exception:
+            self._spec = None
+
+    def on_unmount(self) -> None:
+        if getattr(self, "_spec", None) is not None:
+            try:
+                self._spec.stop()
+            except Exception:
+                pass
+            self._spec = None
 
     def reschedule(self, period_s: float) -> None:
         """P8.3: rebuild the poll timer at the new UI cadence."""
@@ -380,6 +397,23 @@ class DashPage(Widget):
             cap_spark.update(
                 f" rms {now:.3f} · lo {lo:.3f} · hi {hi:.3f} · "
                 f"avg {sum(hist) / len(hist):.3f}")
+
+        # cava spectrum row (B8): true FFT bars — dances to mic AND TTS.
+        try:
+            spec = self.query_one("#spectrum-row", Static)
+            heights = self._spec.bars() if self._spec else []
+            if heights:
+                cells = []
+                for h in heights:
+                    lvl = min(int(h * 8), 7)
+                    col = (theme.ACCENT if h > 0.66 else
+                           theme.MOONLIGHT if h > 0.33 else theme.WAITING)
+                    cells.append(f"[{col}]{'▁▂▃▄▅▆▇█'[lvl]}[/{col}]")
+                spec.update(" " + "".join(cells))
+            else:
+                spec.update(f"[{theme.DIM}]  spectrum unavailable (cava)[/{theme.DIM}]")
+        except Exception:
+            pass
 
         partial = (asr.get("last_partial") or "").strip()
         asr_line = ""

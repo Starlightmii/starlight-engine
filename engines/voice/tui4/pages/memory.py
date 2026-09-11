@@ -1,13 +1,20 @@
 """F7 Memory — what she remembers, live from the engine (B2).
 
-Data: GET /memory → whatever the pipeline persists (stats/counts),
-GET /timeline → full event ring buffer rendered newest-first.
-Both degrade: offline = ✗ engine offline card, never a crash (§safe()).
+Data: GET /memory → what the pipeline persists (turns per persona, log
+size), GET /timeline → full event ring rendered newest-first.
+
+Timeline rows carry a type icon, a recency label (just now / Xm / Xh),
+and a source badge (voice / api / sys, inferred from the event name);
+odd rows get a subtle zebra tint that re-renders at the live pane width
+(§1.5 scan aid, §1.6 resize-safe). Both panes degrade: offline = ✗
+engine offline card, never a crash (§safe()).
 """
 from __future__ import annotations
 
 import time
 
+from rich.cells import cell_len
+from rich.markup import escape
 from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
@@ -15,6 +22,8 @@ from textual.widgets import Static
 
 from .. import theme
 from ..engine import ENGINE, safe
+from ..persona import PERSONAS
+from .dash import EVENT_ICON
 from .doctor import FAIL, OK  # glyph pairs (✗ / ◉), §R3.4
 
 MEM_CSS = """
@@ -23,12 +32,53 @@ MEM_CSS = """
 #mem-timeline { width: 2fr; padding: 0 1; }
 """
 
+ZEBRA = "#272340"  # one step above theme BG — alt-row tint
+WARN = f"[{theme.WAITING}]▲[/{theme.WAITING}]"
+ROW_W = 58  # width fallback until the first Resize lands
+
+# memory lists the full ring, not just feed-facing events — extend dash's
+# icon map locally, never edit dash's dict (sibling page)
+_ICON = {**EVENT_ICON,
+         "SpeechDetected": "🎙", "ASRTimeout": "💤", "ASRRetry": "🔁",
+         "ClapWake": "👏", "CommandReady": "⏺", "VoiceLoopStart": "▶",
+         "SpeakerRejected": "🚫", "SysmonAlert": "⚠",
+         "MicFrozenRestart": "🧊", "SilenceDetected": "·"}
+
+# source badge = where the event entered the system, by name prefix
+_VOICE_SRC = ("wake", "speaker", "voiceloop", "silence", "command",
+              "asr", "clap", "barge", "user", "mic", "tts", "speech")
+_API_SRC = ("chat", "config")
+
+
+def _source(kind: str) -> tuple[str, str]:
+    k = kind.lower()
+    if k.startswith(_VOICE_SRC):
+        return "voice", theme.MOONLIGHT
+    if k.startswith(_API_SRC):
+        return "api", theme.ACCENT
+    return "sys", theme.DIM
+
 
 def _fmt_ts(v) -> str:
     try:
         return time.strftime("%H:%M:%S", time.localtime(float(v)))
     except Exception:
-        return "  ·  ·  "
+        return "--:--:--"  # width-stable: keeps the ts column aligned
+
+
+def _age(v) -> str:
+    """Recency label: just now / Xm / Xh / Xd."""
+    try:
+        s = max(0.0, time.time() - float(v))
+    except (TypeError, ValueError):
+        return "—"
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        return f"{int(s // 60)}m"
+    if s < 86400:
+        return f"{int(s // 3600)}h"
+    return f"{int(s // 86400)}d"
 
 
 def _field(d: dict, *names: str):
@@ -40,32 +90,114 @@ def _field(d: dict, *names: str):
 
 
 def memory_card(mem: dict) -> str:
-    head = "[b]MEMORY[/b]\n"
-    keys = [(k, v) for k, v in mem.items()
-            if not isinstance(v, (dict, list))]
-    if not keys:
-        return head + "  (no flat stats persisted yet)"
-    rows = "\n".join(
-        f"  [{theme.DIM}]{k:<22}[/{theme.DIM}] "
-        f"[{theme.MOONLIGHT}]{v}[/{theme.MOONLIGHT}]"
-        for k, v in sorted(keys))
-    return head + rows
+    """Left pane — memory stats, persona-glyphed, source-badged (file/api).
+
+    The MEMORY header is owned by refresh_now; this renders the body only
+    (the old version duplicated it on every render).
+    """
+    if not mem:
+        return (f"  {FAIL} engine :8760 unreachable\n"
+                f"  [{theme.DIM}]she can't recall what she can't hear"
+                f"[/{theme.DIM}]")
+    if not mem.get("loaded", False):
+        err = escape(str(mem.get("error") or "store not loaded"))
+        return (f"  {WARN} memory store not loaded\n"
+                f"  [{theme.DIM}]{err}[/{theme.DIM}]")
+    rows = []
+    for name, n in sorted((mem.get("turns_per_persona") or {}).items()):
+        glyph = getattr(PERSONAS.get(name), "glyph", "·")
+        rows.append(f"  {glyph} {name:<11}"
+                    f"[{theme.MOONLIGHT}]{n}[/{theme.MOONLIGHT}]"
+                    f" turns in context")
+    log_n = _field(mem, "log_entries")
+    if log_n is not None:
+        rows.append(f"  📄 log file "
+                    f"[{theme.MOONLIGHT}]{log_n}[/{theme.MOONLIGHT}]"
+                    f" entries [{theme.DIM}]file[/{theme.DIM}]")
+    tot = _field(mem, "total_msgs")
+    if tot is not None:
+        rows.append(f"  Σ  in context "
+                    f"[{theme.MOONLIGHT}]{tot}[/{theme.MOONLIGHT}]"
+                    f" msgs [{theme.ACCENT}]api[/{theme.ACCENT}]")
+    # future /memory fields surface instead of silently vanishing
+    known = ("loaded", "turns_per_persona", "log_entries",
+             "total_msgs", "error")
+    for k, v in sorted(mem.items()):
+        if k not in known and not isinstance(v, (dict, list)):
+            rows.append(f"  [{theme.DIM}]{escape(str(k))}[/{theme.DIM}] "
+                        f"[{theme.MOONLIGHT}]{escape(str(v))}"
+                        f"[/{theme.MOONLIGHT}]")
+    return ("\n".join(rows) if rows
+            else f"  [{theme.DIM}](no stats yet)[/{theme.DIM}]")
 
 
-def timeline_block(items: list[dict]) -> str:
+def timeline_block(items: list[dict], width: int = ROW_W) -> str:
+    """Newest-first rows: `HH:MM:SS  recency  icon kind  summary  badge`.
+
+    Event text lives in e["data"] (engine shape: {event, timestamp,
+    data}) — the old code looked for e["text"], which never exists, so
+    rows rendered without any content. Text is escaped: transcripts
+    contain '[' and raw markup would raise MarkupError.
+    Zebra: odd rows get a [on ZEBRA] tint padded to the pane width so
+    the band spans the row; 2-cell margin keeps the badge safe from
+    emoji width drift.
+    """
     if not items:
-        return f"  [{theme.DIM}](no events yet)[/{theme.DIM}]"
+        return (f"  [{theme.DIM}]◌ nothing remembered yet[/{theme.DIM}]\n"
+                f"  [{theme.MOONLIGHT}]say something — it lands here"
+                f"[/{theme.MOONLIGHT}]")
+    pad_to = max(0, width - 2)
     out = []
-    for e in reversed(items[-60:]):  # newest first, last 60
-        ts = _fmt_ts(_field(e, "ts", "time", "timestamp"))
-        kind = str(_field(e, "kind", "type", "event") or "?")
-        text = str(_field(e, "text", "message", "content", "summary")
-                   or "")
-        if len(text) > 90:
-            text = text[:89] + "…"
-        out.append(f"[{theme.DIM}]{ts}[/{theme.DIM}] "
-                   f"[{theme.ACCENT}]{kind:<12}[/{theme.ACCENT}] {text}")
+    for i, e in enumerate(reversed(items[-60:])):  # newest first, last 60
+        tv = _field(e, "ts", "time", "timestamp")
+        kind = escape(str(_field(e, "kind", "type", "event")
+                          or "?"))[:17]
+        data = e.get("data") or {}
+        text = escape(next(
+            (f"{k}={str(data[k])[:24]}"
+             for k in ("persona", "text", "error", "misses",
+                       "confidence", "device") if k in data), ""))
+        src, col = _source(kind)
+        cols = [(_fmt_ts(tv), theme.DIM),               # HH:MM:SS
+                (_age(tv).rjust(8), theme.DIM),         # just now / 5m / 3h
+                (_ICON.get(kind, "·"), None),           # type icon
+                (kind.ljust(17), theme.ACCENT),
+                (text, None)]
+        styled = " ".join(f"[{c}]{p}[/{c}]" if c else p for p, c in cols)
+        badge = f"[{col}]{src}[/{col}]"
+        vis = cell_len(" ".join(p for p, _ in cols)) + 1 + cell_len(src)
+        line = f"{styled}{' ' * max(0, pad_to - vis)} {badge}"
+        out.append(f"[on {ZEBRA}]{line}[/on {ZEBRA}]" if i % 2 else line)
     return "\n".join(out)
+
+
+class TimelinePane(Static):
+    """Zebra timeline — renders cached items, re-renders at the live
+    width on Resize (resize re-pads rows; no engine re-fetch)."""
+
+    _items: list[dict] = []
+    _head: str = "[b]TIMELINE[/b]\n\n"
+    _w: int = ROW_W
+    _live: bool = True
+
+    def render_full(self, head: str, items: list[dict],
+                    live: bool = True) -> None:
+        self._head, self._items, self._live = head, items, live
+        self._draw()
+
+    def _draw(self) -> None:
+        if self._live:
+            body = timeline_block(self._items, self._w)
+        else:  # engine down ≠ empty store: show the real state, not the
+            body = (        # empty-state placeholder that would mask it
+                f"  {FAIL} engine offline — timeline unavailable\n"
+                f"  [{theme.DIM}]start the voice loop :8760 to see events"
+                f"[/{theme.DIM}]")
+        self.update(self._head + body)
+
+    def on_resize(self, event) -> None:
+        self._w = event.size.width
+        self._draw()
 
 
 class MemoryPage(Static):
@@ -80,7 +212,7 @@ class MemoryPage(Static):
     def compose(self) -> ComposeResult:
         with Horizontal(id="mem-grid"):
             yield VerticalScroll(Static("…", id="mem-card"))
-            yield VerticalScroll(Static("…", id="mem-timeline"))
+            yield VerticalScroll(TimelinePane("…", id="mem-timeline"))
 
     def on_show(self) -> None:
         t = getattr(self, "_timer", None)
@@ -94,15 +226,22 @@ class MemoryPage(Static):
         mem = safe(ENGINE.memory, {}) or {}
         tl = safe(ENGINE.timeline, {}) or {}
         items = tl.get("timeline") or tl.get("events") or []
-        n = len(items)
-        head = (f"[b]MEMORY[/b]  {OK} live · {n} events"
-                if mem else f"[b]MEMORY[/b]  {FAIL} offline")
-        line = (f"[b]TIMELINE[/b] — newest first\n\n"
-                + timeline_block(items))
+        # state is a real reading: live / store-down / engine-down (§R3.4)
+        state = (f"{OK} live" if mem.get("loaded")
+                 else f"{WARN} no store" if mem else f"{FAIL} offline")
+        head = f"[b]MEMORY[/b]  {state}" + (
+            f" · {len(items)} events" if mem else "")
+        if mem:
+            tl_head = "[b]TIMELINE[/b] — newest first · r refresh\n\n"
+        else:  # offline: never pass items to the pane — empty-state would
+            tl_head = ""  # mask the real state (engine down, not empty)
+            items = []   # zebra over a dead feed is a lie
         self.app.call_from_thread(self.query_one("#mem-card", Static).update,
                                   head + "\n" + memory_card(mem))
+        # pane owns header + zebra body, re-pads itself on resize
         self.app.call_from_thread(
-            self.query_one("#mem-timeline", Static).update, line)
+            self.query_one("#mem-timeline", TimelinePane).render_full,
+            tl_head, items, bool(mem))
 
     def on_key(self, event) -> None:
         if event.key == "r":
