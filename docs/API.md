@@ -38,6 +38,8 @@ All endpoints are local-only (127.0.0.1). The HUD consumes these through its pro
 |---|---|---|
 | `/synthesize` 🎵 | POST | `{voice: "qiqi"\|"mi", text, emotion?}` → audio |
 | `/admin/state` 🛠️ | GET | loaded voices, VRAM |
+| `/voice-state` 🛠️ | GET | `{enabled: {qiqi, zero_two}}` |
+| `/voice/enable` / `/voice/disable` 🛠️ | POST | `{voice: "qiqi"\|"hu_tao"\|"both"}` — per-voice kill switch; state persists, disabled voices fall back to Pocket |
 
 ```bash
 curl -X POST http://127.0.0.1:9880/synthesize \

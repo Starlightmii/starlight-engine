@@ -136,6 +136,11 @@ Direct voice command: *"have cosette say good night"*. All 26 workers + roles: s
 clip — explicit `[sad]` tags, lexicon+punctuation detection, or `"emotion"` in the
 API call. Details: [docs/EMOTION_ENGINE.md](docs/EMOTION_ENGINE.md).
 
+**Per-voice switches:** `starlight voice voices [qiqi|hu_tao|both] [on|off]`
+(or `GET :9880/voice-state`, `POST :9880/voice/disable {"voice":"qiqi"}`).
+Off voices free their VRAM and speak via Pocket fallback instead; state persists
+across restarts (`voice_state.json`).
+
 ---
 
 ## 🛠️ Requirements

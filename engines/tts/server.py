@@ -446,6 +446,28 @@ SYNTH_CACHE_MAX_FILES = 400   # LRU cap
 os.makedirs(SYNTH_CACHE_DIR, exist_ok=True)
 
 
+# VOICE ENABLE/DISABLE (2026-09-11): qiqi + hu_tao(zero_two) can each be turned
+# off at runtime; state persists to voice_state.json so restarts keep it.
+VOICE_STATE_PATH = os.path.join(MOONLIGHT_DIR, "voice_state.json")
+
+def _load_voice_state():
+    try:
+        with open(VOICE_STATE_PATH) as f:
+            d = json.load(f)
+        return {"qiqi": bool(d.get("qiqi", True)), "zero_two": bool(d.get("zero_two", True))}
+    except Exception:
+        return {"qiqi": True, "zero_two": True}
+
+def _save_voice_state():
+    with open(VOICE_STATE_PATH, "w") as f:
+        json.dump(VOICE_STATE, f)
+
+VOICE_STATE = _load_voice_state()
+
+def _voice_enabled(voice_name: str) -> bool:
+    return VOICE_STATE.get(voice_name, True)
+
+
 def _cache_key(text: str, voice: str, emotion=None) -> str:
     import hashlib
     norm = " ".join(text.lower().split())
@@ -728,6 +750,8 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 "vram_mb": vram_mb,
                 "port": PORT,
             })
+        elif path == "/voice-state":
+            self._send_json(200, {"status": "ok", "enabled": dict(VOICE_STATE)})
         elif path == "/playing":
             # Real playback state (2026-08-16): the voice pipeline polls this to
             # know when she has actually FINISHED speaking, so it can keep the
@@ -941,6 +965,45 @@ class MoonlightHandler(BaseHTTPRequestHandler):
             self._handle_preload(payload)
         elif path == "/unload":
             self._handle_unload(payload)
+        elif path in ("/voice/enable", "/voice/disable"):
+            want_on = path.endswith("enable")
+            vs = payload.get("voice", "both")
+            names = {"qiqi": ["qiqi"], "hu_tao": ["zero_two"], "zero_two": ["zero_two"],
+                     "both": ["qiqi", "zero_two"]}.get(vs, [vs])
+            bad = [n for n in names if n not in VOICE_STATE]
+            if bad:
+                self._send_json(400, {"error": f"unknown voice(s): {bad}"})
+                return
+            for n in names:
+                VOICE_STATE[n] = want_on
+                if not want_on:
+                    # free the VRAM immediately (lazy reload on re-enable).
+                    # zero_two shares its engine object with the "mi" key —
+                    # drop every alias that points at the same engine.
+                    eng = VOICES.pop(n, None)
+                    VOICE_LOCKS.pop(n, None)
+                    if n in VOICE_LRU:
+                        VOICE_LRU.remove(n)
+                    if eng is not None:
+                        for alias in [a for a, e2 in VOICES.items() if e2 is eng]:
+                            VOICES.pop(alias, None)
+                            VOICE_LOCKS.pop(alias, None)
+                            if alias in VOICE_LRU:
+                                VOICE_LRU.remove(alias)
+                    if eng and hasattr(eng, "free_models"):
+                        try:
+                            eng.free_models()
+                        except Exception:
+                            pass
+            if not want_on:
+                try:
+                    import torch
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            _save_voice_state()
+            print(f"[Moonlight] voice {'ON' if want_on else 'OFF'}: {names} -> {VOICE_STATE}", flush=True)
+            self._send_json(200, {"status": "ok", "enabled": dict(VOICE_STATE)})
         elif path == "/config":
             # Set global defaults at runtime: {"streaming_mode": true|false, "is_half": true|false}
             if "streaming_mode" in payload:
@@ -1077,6 +1140,9 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         if voice not in ("qiqi", "zero_two"):  # mi persona = Pocket-only (anna)
             self._send_json(400, {"error": f"voice must be qiqi, mi, or zero_two, got {voice}"})
             return
+        if not _voice_enabled(voice):
+            self._send_json(200, {"status": "disabled", "voice": voice})
+            return
 
         stream_on = None
         if streaming_mode is not None:
@@ -1167,6 +1233,9 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         voice = payload.get("voice", "qiqi").lower()
         if not text:
             self._send_json(400, {"error": "text required"})
+            return
+        if not _voice_enabled(voice):
+            self._send_json(200, {"status": "disabled", "voice": voice})
             return
         # Evict other voices ONLY if we'd exceed MAX_LOADED_VOICES or VRAM budget.
         # FP16 allows both qiqi+mi resident. _ensure_headroom handles LRU eviction.
