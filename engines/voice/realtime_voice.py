@@ -601,6 +601,7 @@ def voice_menu():
         "3": ("Status", "status"), "4": ("LLM mode", "mode"),
         "5": ("TTS on/off", "tts"), "6": ("ASR on/off", "asr"),
         "7": ("Wake on/off", "wake"), "8": ("Dashboard (tui4)", "ui"),
+        "9": ("Voices on/off", "voices"),
     }
     while True:
         try:
@@ -628,6 +629,39 @@ def voice_menu():
             break
         else:
             print("  ? 1-8 or q")
+
+
+def _voice_enable_cli(*args):
+    """starlight voice voices [qiqi|hu_tao|both] [on|off|status] — per-voice TTS
+    switch on :9880 (persisted in voice_state.json; disabled lines fall back to Pocket)."""
+    import urllib.request
+    sel = (args[0] if args else "status").lower()
+    sub = (args[1] if len(args) > 1 else "").lower()
+    if sel == "status":
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:9880/voice-state", timeout=5) as r:
+                en = json.loads(r.read())["enabled"]
+            for name, key in (("qiqi    ", "qiqi"), ("hu_tao  ", "zero_two")):
+                print(f"  {name}: {'🟢 ON' if en.get(key) else '🔴 OFF (Pocket fallback)'}")
+        except Exception as e:
+            print(f"  ✗ :9880 unreachable: {e}")
+        return
+    if sel not in ("qiqi", "hu_tao", "zero_two", "both"):
+        print("  Usage: starlight voice voices [qiqi|hu_tao|both] [on|off]")
+        return
+    if sub not in ("on", "off"):
+        print("  Usage: starlight voice voices " + sel + " [on|off]")
+        return
+    payload = json.dumps({"voice": sel}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:9880/voice/{'enable' if sub == 'on' else 'disable'}",
+                                 data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            out = json.loads(r.read())
+        en = out.get("enabled", {})
+        print(f"  ✓ {sel} -> {sub.upper()}   (qiqi={en.get('qiqi')} hu_tao={en.get('zero_two')})")
+    except Exception as e:
+        print(f"  ✗ failed: {e}")
 
 
 def handle_cli(action, *args):
@@ -676,6 +710,8 @@ def handle_cli(action, *args):
             print(gpu_off())
         else:
             print(f"  ✗ Invalid: {sub}. Use: on | off")
+    elif action == "voices":
+        _voice_enable_cli(*args)
     elif action == "ui":
         # Launch terminal dashboard — tui4 (Textual, Mono-standard) is the
         # default since P7 2026-09-03; v1/v2/tui3 as fallbacks.

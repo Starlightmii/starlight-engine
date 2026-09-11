@@ -1248,6 +1248,10 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
 
 # ── TTS via GPT-SoVITS ───────────────────────────────────
 
+class _VoiceDisabled(Exception):
+    """Server said this voice is turned off -> route to Pocket."""
+
+
 def _pocket_emergency(text: str, voice: str) -> dict:
     """T6: Pocket TTS fallback — for mi (her ONLY engine, standard voice) and
     as the emergency path when GPT-SoVITS :9880 is unreachable for others.
@@ -1416,7 +1420,11 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read())
+            out = json.loads(resp.read())
+        # VOICE DISABLED (2026-09-11): server gate -> speak via Pocket instead.
+        if isinstance(out, dict) and out.get("status") == "disabled":
+            raise _VoiceDisabled(voice)
+        return out
 
     def _payload(v: str) -> bytes:
         return json.dumps({"text": text, "voice": v, "streaming_mode": False,
@@ -1437,6 +1445,9 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
     for attempt in range(3):
         try:
             return _post(_payload(voice))
+        except _VoiceDisabled:
+            logger.info(f"[TTS] voice '{voice}' disabled by user — speaking via Pocket")
+            return _pocket_emergency(text, voice)
         except urllib.error.HTTPError as e:
             last_err = e
             # 5xx = transient server-side hiccup → retry. 4xx = bad request → don't.
