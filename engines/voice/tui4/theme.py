@@ -126,7 +126,39 @@ ASTRA_THEME = TextualTheme(
     panel=ASTRA_PANEL,
     dark=True,
 )
-ALL_THEMES = (STARLIGHT_THEME, ASTRA_THEME, NORD_THEME,
+
+# ── MOONWELL — silver-on-midnight, the moon pool at 3am ─────────────
+MOONWELL_THEME = TextualTheme(
+    name="moonwell",
+    primary="#BAC8E8",     # moonlit silver-blue
+    secondary="#7C6BAE",   # dusk violet — persona 2
+    accent="#6EDCD8",      # well-water teal
+    warning="#E8C87A",     # lantern gold
+    error="#E88A9A",       # rose-ember
+    success="#93DCB0",     # pale jade
+    background="#0A0E1C",  # midnight navy
+    surface="#111827",
+    panel="#182236",
+    dark=True,
+)
+
+# ── RUNEFIRE — carved amber glow on warm charcoal ────────────────────
+RUNEFIRE_THEME = TextualTheme(
+    name="runefire",
+    primary="#F0B45A",     # rune-lit amber
+    secondary="#D97757",   # terracotta glow
+    accent="#8FD4C8",      # verdigris patina
+    warning="#FDE047",     # spark yellow
+    error="#F27D72",       # cinder red
+    success="#B7D96F",     # lichen green
+    background="#141009",  # warm charcoal
+    surface="#1E1810",
+    panel="#292117",
+    dark=True,
+)
+
+ALL_THEMES = (STARLIGHT_THEME, ASTRA_THEME, MOONWELL_THEME,
+              RUNEFIRE_THEME, NORD_THEME,
               ROSE_DAWN_THEME, GRAPHITE_THEME)
 
 # per-letter wordmark gradient cycle
