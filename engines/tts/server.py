@@ -134,21 +134,6 @@ def _seed_for(text: str, voice: str) -> int:
     return int.from_bytes(h[:4], "big") % 2_147_483_647
 
 
-def _warmup(engine):
-    """One tiny synthesis at load: compiles CUDA kernels + cuDNN search so
-    the first real /say doesn't pay 8-15s warm cost (RTF tail)."""
-    try:
-        t0 = time.time()
-        sr, audio = engine._run_inference(
-            "Warm up.", "en",
-            getattr(engine, "default_ref_audio", None),
-            getattr(engine, "default_prompt_text", None), "en",
-            seed=1234)
-        print(f"[Moonlight] warmup {audio.shape[0] / sr:.1f}s audio in {time.time()-t0:.1f}s", flush=True)
-    except Exception as e:
-        print(f"[Moonlight] warmup skipped: {e}", flush=True)
-
-
 def _note_voice_used(voice_name: str):
     if voice_name in VOICE_LRU:
         VOICE_LRU.remove(voice_name)
