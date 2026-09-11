@@ -268,9 +268,12 @@ class HelpOverlay(Screen):
             ]),
         ]
         out = ["[b]KEYS[/b]\n"]
+        kw = max(len(k) for _t, rows in groups for k, _v in rows)
+        out.append("\n[dim]LEGEND[/dim]")
+        out.append(f"  [b]{'✓ · ! ✗':<{kw}}[/b]  event feed: ok · info · warn · fail")
         for title, rows in groups:
             out.append(f"\n[dim]{title}[/dim]")
-            out.extend(f"  [b]{k}[/b]  {v}" for k, v in rows)
+            out.extend(f"  [b]{k:<{kw}}[/b]  {v}" for k, v in rows)
         # live snapshot line — context under the keys, not a wall of text
         app = self.app
         st = getattr(app, "_last_stats", None) or {}
