@@ -213,10 +213,10 @@ class DashPage(Widget):
         from .. import cadence
         self._timer = self.set_interval(cadence.MS / 1000, self._poll)
         # cava spectrum (B8): real FFT bars, degrade to nothing if cava dies.
-        # tui3 is a sibling top-level package (engines/voice on sys.path).
+        # tui3 is a sibling subpackage of engines.voice — relative import.
         self._spec = None
         try:
-            from tui3.data import SpectrumFeed
+            from ...tui3.data import SpectrumFeed
             self._spec = SpectrumFeed(bars=22)
             self._spec.start()
         except Exception:
