@@ -56,6 +56,11 @@ class MicLabPage(Widget):
                 yield Static("", id="mlab-pool")
         yield Static("", id="mlab-hints")
 
+    def on_show(self) -> None:
+        # boot/page-switch race can leave focus on the hidden dash speak-input
+        # (settings' proven fix — same claim here so r/t/d/i reach the engine)
+        self.focus()
+
     def on_mount(self) -> None:
         from engines.voice.moon.miclab import MicLab  # engine, untouched
         self.lab = MicLab(notify=lambda s: self.call_from_thread(

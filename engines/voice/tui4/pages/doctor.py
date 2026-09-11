@@ -54,9 +54,14 @@ def _url(path: str, port: int, timeout: float = 2.0):
 
 
 def _svc_active(unit: str) -> bool:
-    return subprocess.run(["systemctl", "--user", "is-active", unit],
-                          capture_output=True,
-                          text=True).stdout.strip() == "active"
+    # 2s cap: systemctl can hang on a hung unit (stopping state) — the
+    # doctor sweep must never wait on it (test flake 1/6 root cause).
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", unit],
+                           capture_output=True, text=True, timeout=2)
+        return r.stdout.strip() == "active"
+    except Exception:
+        return False
 
 
 def _c_engine() -> tuple[str, str]:
@@ -203,10 +208,25 @@ class DoctorPage(Static):
         # progressive "checking i/n" render is timing-dependent by design.
         if os.environ.get("TUI4_FROZEN") == "1":
             return
+        # on_show can fire twice (push + screen-swap) — @work(exclusive)
+        # then cancels the first sweep mid-flight and restarts it, which
+        # doubles the sweep time and races the test's completion poll.
+        # A sweep already in flight for this page is allowed to finish.
+        if self._sweeping:
+            return
         self.recheck()
+
+    _sweeping = False
 
     @work(thread=True, exclusive=True)
     def recheck(self) -> None:
+        self._sweeping = True
+        try:
+            self._sweep()
+        finally:
+            self._sweeping = False
+
+    def _sweep(self) -> None:
         rows: list[tuple[str, str, str]] = []
         n = len(CHECKS)
         for i, (name, fn) in enumerate(CHECKS):

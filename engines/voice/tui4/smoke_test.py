@@ -110,16 +110,25 @@ def main() -> int:
             await pilot.pause()
             await pilot.press("f5")
             import asyncio as _aio
-            await _aio.sleep(0.4)  # let the settings worker thread land
+            # settings _reload worker does 4+ live HTTP calls (~2s timeout
+            # each) — under load 0.4s missed the final paint (flaked 1/8).
+            # Poll for real content up to 15s instead of a fixed sleep.
+            for _ in range(75):
+                await _aio.sleep(0.2)
+                body = str(app.query_one("#page-settings").renderable or "")
+                if "Wake sensitivity" in body:
+                    break
             check("F5 → settings page", app.query_one("#page-settings").display)
             body = str(app.query_one("#page-settings").renderable or "")
             check("settings rows render registry",
                   "SETTINGS" in body and "Wake sensitivity" in body)
             await pilot.press("f6")
             # doctor runs ~9 probes in a worker thread — poll-wait for the
-            # TERMINAL marker ("r re-run" only appears in the final update);
-            # waiting on " …" gone raced partial sweeps (P8 fix, flaked 2/5)
-            for _ in range(50):
+            # TERMINAL marker ("r re-run" only appears in the final update).
+            # 25s budget: probes hit live services; a couple of 2-3s probe
+            # timeouts + slow systemctl can push the sweep past 10s (was
+            # 50×0.2=10s — flaked 1/6 with 8771 refused + amixer slow).
+            for _ in range(125):
                 await _aio.sleep(0.2)
                 dbody = str(app.query_one("#page-doctor").renderable or "")
                 if "r re-run" in dbody:

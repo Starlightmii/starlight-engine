@@ -559,7 +559,12 @@ class StarlightApp(App):
         # selected". Self-heal: hand focus back to the displayed page.
         try:
             focused = self.focused
-            if focused is not None and not focused.display:
+            # .display is the widget's OWN flag — a visible input inside a
+            # hidden page reads True, so the old check never fired (2026-09-
+            # 11: F4 keys vanished into the hidden dash speak-input). Walk
+            # ancestors: focused is stale if any is hidden.
+            if focused is not None and any(
+                    not a.display for a in focused.ancestors):
                 home = self.screen_stack[0]
                 for wid in ("page-dash", "page-chat", "page-workers",
                             "page-miclab", "page-settings", "page-doctor",
