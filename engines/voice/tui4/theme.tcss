@@ -112,11 +112,32 @@ StarlightApp.compact #context-bar { text-align: left; }
 IntroScreen { align: center middle; background: $background; }
 
 /* ── chat ──────────────────────────────────────────────────── */
-#chat-log { height: 1fr; padding: 1 2; }
-.chat-ev { color: $text; margin: 0; }
+#chat-log {
+    height: 1fr;
+    padding: 1 2;
+    background: transparent;
+    border: round $panel;
+    scrollbar-gutter: stable;
+}
+/* input bar: styled cursor line — accent border while focused,
+   soft placeholder, blinking block cursor in brand color */
 #chat-bar { height: 3; padding: 0 1; }
-#chat-input { width: 1fr; }
-#chat-state { color: $text-muted; text-style: italic; }
+#chat-input {
+    width: 1fr;
+    border: tall $border-blurred;
+    background: $surface 60%;
+}
+#chat-input:focus {
+    border: tall $accent;
+    background-tint: $accent 4%;
+}
+#chat-input > .input--placeholder { color: $text-muted; text-style: italic; }
+#chat-input:focus > .input--cursor {
+    background: $primary;
+    color: $background;
+    text-style: bold;
+}
+
 
 /* ── workers ───────────────────────────────────────────────── */
 #workers-list { padding: 1 2; }

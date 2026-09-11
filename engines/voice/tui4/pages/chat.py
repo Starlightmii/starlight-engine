@@ -3,47 +3,57 @@
 Data: GET /events → engine ring buffer (ChatText, VoiceLoopComplete,
 VoiceLoopError …). Enter sends via POST /chat (speak in background).
 /persona switches the outbound persona; /mute stops outbound audio.
+
+Scrollback cap: the RichLog keeps the last SCROLLBACK (400) rendered
+lines — a gentle trim where the oldest lines fade out first. Nothing is
+re-fetched or re-rendered; the widget just forgets lines past the cap.
 """
 from __future__ import annotations
 
+import os
+from collections import deque
+
+from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal
 from textual.widget import Widget
-from textual.widgets import Input, Static
+from textual.widgets import Input, RichLog
 
 from ..engine import ENGINE, EngineOffline
 from .. import theme
+from ..persona import PERSONA, PERSONAS
 from ..theme import STATUS_GLYPH
 
-EVENT_COLOR = {
-    "VoiceLoopComplete": "green",
-    "VoiceLoopError": "red",
-    "ChatText": "cyan",
-}
+# Gentle scrollback cap — same policy as dash's EventFeed. RichLog drops
+# the OLDEST lines past this count (keep-last-N trim); 400 lines ≈ 100+
+# turns with separators.
+SCROLLBACK = 400
+
+# Placeholder rotation — one hint at a time in the input line.
+HINTS = ("speak — she replies out loud · Enter sends",
+         "/persona moonlight | zero_two",
+         "/memory — what she remembers",
+         "/mute — quiet her voice",
+         "/help — all commands")
+HINT_MS = 8000
+
+# Subtle turn break — written before a user line that follows a reply.
+_SEP = Text("· · ·", style=theme.TRACK)
 
 
-def _fmt(ev: dict) -> str:
-    name = ev.get("event", "?")
-    data = ev.get("data") or {}
-    color = EVENT_COLOR.get(name, "dim")
-    if name == "VoiceLoopComplete":
-        body = (data.get("response") or data.get("transcript") or "")[:70]
-        lat = data.get("latency") or 0
-        return f"[{color}]▸ reply[/] {body} [dim]({lat*1000:.0f}ms)[/]"
-    if name == "VoiceLoopError":
-        return f"[red]✗ error[/] {(data.get('error') or '')[:70]}"
-    if name == "ChatText":
-        return f"[cyan]▸ you[/] {(data.get('text') or '')[:70]}"
-    bits = " ".join(f"{k}={v}" for k, v in list(data.items())[:2])
-    return f"[dim]· {name}[/] {bits[:60]}"
+def new_events(events: list, last_id: int,
+               seen: deque | None = None) -> tuple[list, int]:
+    """P8.7: restart-safe event dedupe (dash EventFeed parity).
 
+    Id path: events carrying a monotonic `id` drop against the watermark;
+    an id regress means the engine restarted (ring ids reset, start over).
 
-def new_events(events: list, last_id: int) -> tuple[list, int]:
-    """P8.7: id-based dedupe (dash EventFeed parity).
-
-    Count-slicing (old `events[seen:]`) double-rendered or skipped lines
-    across engine restart / ring-buffer wrap. Events carry a monotonic
-    `id`; drop anything ≤ watermark, return fresh tail + new watermark.
+    The LIVE engine emits no ids (main.py log_event → {event,timestamp,
+    data}), which used to make every poll return the whole ring as
+    "fresh" and re-render it. Callers that pass a `seen` deque (maxlen ≥
+    ring size) get fingerprint dedupe for id-less events instead:
+    (event, timestamp) pairs already shown are dropped; entries fall out
+    of the deque naturally once the ring has rotated past them.
     """
     fresh = []
     hi = last_id
@@ -52,11 +62,47 @@ def new_events(events: list, last_id: int) -> tuple[list, int]:
     if live and max(live) < hi:
         hi = 0  # engine restarted — ring ids reset, start over
     for ev, eid in zip(events, ids):
-        if eid and eid <= hi:
+        if eid:
+            if eid > hi:
+                hi = eid
+                fresh.append(ev)
             continue
-        hi = max(hi, eid)
-        fresh.append(ev)
+        if seen is None:
+            fresh.append(ev)  # no ids, no seen → passthrough
+            continue
+        fp = (ev.get("event"), ev.get("timestamp"))
+        if fp not in seen:
+            seen.append(fp)
+            fresh.append(ev)
     return fresh, hi
+
+
+def _line(ev: dict, persona_key: str) -> Text:
+    """One event → a styled Text row.
+
+    Text objects (not markup strings) so user/engine text can never
+    inject Rich markup — a stray `[x]` used to raise MarkupError.
+    Speaker styles are distinct: cyan `▸ you` vs the persona accent
+    (purple moonlight / pink zero_two) on her reply.
+    """
+    name = ev.get("event", "?")
+    data = ev.get("data") or {}
+    if name == "ChatText":
+        return Text.assemble(
+            ("▸ you  ", theme.ACCENT), (data.get("text") or "", ""))
+    if name == "VoiceLoopComplete":
+        p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
+        body = data.get("response") or data.get("transcript") or ""
+        bits = [(f"{p.glyph} {p.key}  ", p.accent), (body, "")]
+        lat = data.get("latency")
+        if lat:
+            bits.append((f"  {lat * 1000:.0f}ms", theme.DIM))
+        return Text.assemble(*bits)
+    if name == "VoiceLoopError":
+        return Text.assemble(("✗ ", theme.FAILED),
+                             (data.get("error") or "", theme.MUTED))
+    misc = " ".join(f"{k}={v}" for k, v in list(data.items())[:2])
+    return Text(f"· {name} {misc[:60]}", style=theme.DIM)
 
 
 class ChatPage(Widget):
@@ -64,21 +110,33 @@ class ChatPage(Widget):
     """Transcript of engine events + direct speak. Keys: Enter sends."""
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="chat-log"):
-            yield Static(
-                f"{STATUS_GLYPH['idle']} No messages yet — type below or use /help",
-                id="chat-state", classes="chat-ev")
+        # max_lines=SCROLLBACK: gentle keep-last-400 trim (module doc).
+        log = RichLog(id="chat-log", markup=True, highlight=False,
+                      wrap=True, max_lines=SCROLLBACK)
+        log.can_focus = False  # view-only scrollback; Tab must reach input
+        yield log
         with Horizontal(id="chat-bar"):
-            yield Input(placeholder="speak · /help · /persona · /mute",
-                        id="chat-input")
+            yield Input(placeholder=HINTS[0], id="chat-input")
 
     def on_mount(self) -> None:
         from .. import cadence
         self._last_id = 0
-        self._persona = "moonlight"
+        self._seen = deque(maxlen=64)   # fingerprint ring ≥ engine's 50
         self._muted = False
         self._offline_shown = False
+        self._primed = True              # boot hint still alone in the log
+        self._last_speaker = None
+        self._hint_i = 0
+        self._sys("No messages yet — type below or /help")
+        # P15: frozen mode (snapshot gate) skips every repeating timer so
+        # goldens stay deterministic — the poll is NOT idempotent across
+        # fire counts (first fire swaps the boot hint for event lines),
+        # and the rotating placeholder would differ between runs.
+        if os.environ.get("TUI4_FROZEN") == "1":
+            return
         self._timer = self.set_interval(cadence.MS / 1000, self._poll)
+        self._hint_timer = self.set_interval(
+            HINT_MS / 1000, self._rotate_hint)
 
     def reschedule(self, period_s: float) -> None:
         """P8.3: rebuild the poll timer at the new UI cadence."""
@@ -86,29 +144,49 @@ class ChatPage(Widget):
             self._timer.stop()
         self._timer = self.set_interval(period_s, self._poll)
 
+    def _rotate_hint(self) -> None:
+        self._hint_i = (self._hint_i + 1) % len(HINTS)
+        self.query_one("#chat-input", Input).placeholder = HINTS[self._hint_i]
+
+    def _sys(self, msg: str, glyph: str = "○",
+             color: str = theme.DIM) -> None:
+        self.query_one("#chat-log", RichLog).write(
+            Text.assemble((f"{glyph} ", color), (msg, theme.MUTED)))
+
     def _poll(self) -> None:
-        log = self.query_one("#chat-log", VerticalScroll)
+        if not self.display:
+            return  # hidden page — don't poll or render
+        log = self.query_one("#chat-log", RichLog)
         try:
             payload = ENGINE.events()
         except EngineOffline:
             if not self._offline_shown:
                 self._offline_shown = True
-                log.mount(Static(
-                    f"{STATUS_GLYPH['err']} Engine offline — messages cannot be sent",
-                    classes="chat-ev"))
+                log.write(Text.assemble(
+                    ("✗ ", theme.FAILED),
+                    ("Engine offline — messages cannot be sent", theme.MUTED)))
             return
         self._offline_shown = False
         events = payload.get("events", [])
-        # P8.7: id-based dedupe (dash EventFeed parity) — count slicing
-        # double-rendered or skipped lines across engine restart / wrap.
-        fresh, self._last_id = new_events(events, self._last_id)
-        for ev in fresh[-8:]:
-            state = self.query("#chat-state")
-            if state:
-                state.first().remove()
-            log.mount(Static(_fmt(ev), classes="chat-ev"))
-        if fresh:
-            log.scroll_end(animate=False)
+        # P8.7: restart-safe dedupe; `seen` covers the live engine's
+        # id-less ring (see new_events) so polls never double-render.
+        fresh, self._last_id = new_events(events, self._last_id, self._seen)
+        if not fresh:
+            return
+        if self._primed:
+            log.clear()          # drop the boot hint on the first events
+            self._primed = False
+        for ev in fresh:
+            name = ev.get("event", "")
+            speaker = ("you" if name == "ChatText"
+                       else "companion" if name == "VoiceLoopComplete"
+                       else "sys")
+            if speaker == "you" and self._last_speaker not in (None, "you"):
+                log.write(_SEP)   # subtle break between turns
+            log.write(_line(ev, PERSONA.current.key))
+            self._last_speaker = speaker
+        # no scroll_end call: RichLog auto_scroll pins the tail while
+        # we're at the bottom, and leaves you alone when scrolled up.
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "chat-input":
@@ -117,37 +195,44 @@ class ChatPage(Widget):
         event.input.value = ""
         if not text:
             return
-        log = self.query_one("#chat-log", VerticalScroll)
+        log = self.query_one("#chat-log", RichLog)
+        if self._primed:
+            log.clear()
+            self._primed = False
         # ── B5: slash commands (local logic; engine commands POST /chat) ──
         if text == "/help":
-            log.mount(Static(
+            log.write(
                 "[b]commands[/b]\n"
                 f"  [{theme.DIM}]/help[/]    this list\n"
                 f"  [{theme.DIM}]/persona[/] show · /persona <moonlight|"
                 "zero_two> set\n"
                 f"  [{theme.DIM}]/mute[/]     toggle outbound audio\n"
                 f"  [{theme.DIM}]/memory[/]   what she remembers (live)\n"
-                f"  [{theme.DIM}]/clear[/]    clear transcript",
-                classes="chat-ev"))
+                f"  [{theme.DIM}]/clear[/]    clear transcript")
             return
         if text == "/persona" or text.startswith("/persona "):
+            # one persona code path: PERSONA engine (persist + crossfade +
+            # engine /config notify) — the page keeps no drifting copy.
             want = text[9:].strip().lower()
-            if want in ("moonlight", "zero_two"):
-                self._persona = want
-                ack = f"{STATUS_GLYPH['ok']} persona → {want}"
-            elif not want:
-                ack = (f"{STATUS_GLYPH['idle']} persona is "
-                       f"{self._persona}")
+            if not want:
+                log.write(f"{STATUS_GLYPH['idle']} persona is "
+                          f"{PERSONA.current.key}")
+            elif want not in PERSONAS:
+                # user text → Text object, never a markup string
+                log.write(Text.assemble(
+                    ("▲ ", theme.WAITING),
+                    (f"unknown persona {want!r} — moonlight | zero_two",
+                     theme.MUTED)))
             else:
-                ack = (f"{STATUS_GLYPH['warn']} unknown persona "
-                       f"{want!r} — moonlight | zero_two")
-            log.mount(Static(ack, classes="chat-ev"))
+                PERSONA.set(want)  # no-op ack if already active
+                log.write(f"{STATUS_GLYPH['ok']} persona → "
+                          f"{PERSONA.current.key}")
             return
         if text == "/mute":
             self._muted = not self._muted
             state = "muted" if self._muted else "voice on"
             glyph = STATUS_GLYPH["warn"] if self._muted else STATUS_GLYPH["ok"]
-            log.mount(Static(f"{glyph} {state}", classes="chat-ev"))
+            log.write(f"{glyph} {state}")
             return
         if text == "/memory":
             # live /memory read (same 2s-timeout HTTP as the poll path)
@@ -157,20 +242,24 @@ class ChatPage(Widget):
                         if not isinstance(v, (dict, list))]
                 body = "  ".join(f"{k}={v}" for k, v in keys[:8]) \
                     or "(empty)"
-                log.mount(Static(f"{STATUS_GLYPH['ok']} memory — {body}",
-                                 classes="chat-ev"))
+                log.write(Text.assemble(("◉ ", theme.HEALTHY),
+                                         ("memory — ", theme.MUTED),
+                                         (body, "")))
             except EngineOffline:
-                log.mount(Static(f"{STATUS_GLYPH['err']} memory — engine "
-                                 f"offline", classes="chat-ev"))
+                log.write(Text.assemble(("✗ ", theme.FAILED),
+                                         ("memory — engine offline",
+                                          theme.MUTED)))
             return
         if text == "/clear":
-            log.remove_children()
-            log.mount(Static(f"{STATUS_GLYPH['idle']} transcript cleared",
-                             classes="chat-ev"))
+            log.clear()
+            self._last_speaker = None
+            log.write(f"{STATUS_GLYPH['idle']} transcript cleared")
             return
+        # user echo arrives via the poll (ChatText) — the engine ring is
+        # the single source of truth for the transcript
         try:
-            ENGINE.chat(text, persona=self._persona, speak=not self._muted,
-                        wait=False)
+            ENGINE.chat(text, persona=PERSONA.current.key,
+                        speak=not self._muted, wait=False)
         except EngineOffline:
-            log.mount(Static(f"{STATUS_GLYPH['err']} send failed — engine "
-                             f"offline", classes="chat-ev"))
+            log.write(f"{STATUS_GLYPH['err']} send failed — engine "
+                      f"offline")
