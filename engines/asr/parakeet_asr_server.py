@@ -186,6 +186,23 @@ class AdminHandler(BaseHTTPRequestHandler):
         elif self.path == "/admin/abort":
             ABORT_EVENT.set()
             self._send_json(200, {"status": "ok", "aborted": True})
+        elif self.path == "/config":
+            self._send_json(200, {"streaming": STREAMING_ENABLED})
+        else:
+            self._send_json(404, {"status": "error", "error": "not found"})
+
+    def do_POST(self):
+        global STREAMING_ENABLED
+        if self.path == "/config":
+            # F5 switch: ASR streaming partials on/off at runtime.
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                b = json.loads(self.rfile.read(n) or b"{}")
+                if "streaming" in b:
+                    STREAMING_ENABLED = bool(b["streaming"])
+                self._send_json(200, {"status": "ok", "streaming": STREAMING_ENABLED})
+            except Exception as e:
+                self._send_json(400, {"status": "error", "error": str(e)})
         else:
             self._send_json(404, {"status": "error", "error": "not found"})
 

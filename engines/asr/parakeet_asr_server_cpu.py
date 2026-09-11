@@ -40,6 +40,7 @@ def _pick(prefix: str) -> str:
 
 ADMIN_STATE = "booting"
 BOOT_TIME = time.time()
+STREAMING_ENABLED = True  # F5 switch; POST /config {"streaming": bool}
 ABORT_EVENT = threading.Event()
 HTTP_PORT = 8766
 WS_PORT = 8765
@@ -94,6 +95,23 @@ def http_server_thread():
             elif self.path == "/admin/abort":
                 ABORT_EVENT.set()
                 self._send_json(200, {"status": "ok", "aborted": True})
+            elif self.path == "/config":
+                self._send_json(200, {"streaming": STREAMING_ENABLED})
+            else:
+                self._send_json(404, {"status": "error", "error": "not found"})
+
+        def do_POST(self):
+            global STREAMING_ENABLED
+            if self.path == "/config":
+                # F5 switch: ASR streaming partials on/off at runtime.
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    b = json.loads(self.rfile.read(n) or b"{}")
+                    if "streaming" in b:
+                        STREAMING_ENABLED = bool(b["streaming"])
+                    self._send_json(200, {"status": "ok", "streaming": STREAMING_ENABLED})
+                except Exception as e:
+                    self._send_json(400, {"status": "error", "error": str(e)})
             else:
                 self._send_json(404, {"status": "error", "error": "not found"})
 
@@ -132,7 +150,7 @@ async def handle_websocket(websocket):
                 # killing the connection mid-speech (2026-09-11).
                 await loop.run_in_executor(None, _drain, recognizer, stream)
                 text = recognizer.get_result(stream)
-                if text and text != last_text:
+                if text and text != last_text and STREAMING_ENABLED:
                     await websocket.send(json.dumps({"partial": text}))
                     last_text = text
                 continue
@@ -144,7 +162,7 @@ async def handle_websocket(websocket):
                 await loop.run_in_executor(None, _drain, recognizer, stream)
                 text = recognizer.get_result(stream)
                 now = time.monotonic()
-                if text and text != last_text and now - last_emit > 0.15:
+                if text and text != last_text and now - last_emit > 0.15 and STREAMING_ENABLED:
                     await websocket.send(json.dumps({"partial": text}))
                     last_text = text
                     last_emit = now

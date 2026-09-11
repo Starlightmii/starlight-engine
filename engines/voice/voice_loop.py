@@ -728,14 +728,15 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
         system_prompt += "\n\n" + profile_prompt()
     except Exception:
         pass
-    # Prediction (GOAL.md E): anticipate what he'll ask next.
-    try:
-        from predict_engine import predict_for_prompt
-        pred = predict_for_prompt()
-        if pred:
-            system_prompt += "\n\n" + pred
-    except Exception:
-        pass
+    # Prediction (GOAL.md E): anticipate what he'll ask next. F5 switch off → skip.
+    if PREDICT_ENABLED:
+        try:
+            from predict_engine import predict_for_prompt
+            pred = predict_for_prompt()
+            if pred:
+                system_prompt += "\n\n" + pred
+        except Exception:
+            pass
     # Emotion lexicon: match the user's tone, allow real vocalizations
     try:
         from emotion_lexicon import emotion_prompt_addendum
@@ -907,13 +908,27 @@ def _mood_active(persona: str) -> bool:
         return False
 
 
+# F5 switches (2026-09-11): toggled at runtime via :8760 /config.
+LLM_STREAM_ENABLED = True
+PREDICT_ENABLED = True
+
+
 def llm_stream(user_text: str, persona: str, conversation_history: list = None,
                speaker: str = None):
     """Stream LLM response, yield text chunks for TTS.
     
     Uses mode-aware endpoint (local/omni/both) from realtime_voice.
     Falls back to non-streaming if streaming fails.
+    LLM_STREAM_ENABLED off (F5 switch) → batch the whole reply in one yield.
     """
+    if not LLM_STREAM_ENABLED:
+        try:
+            full = llm_complete(user_text, persona, conversation_history, speaker=speaker)
+            if full:
+                yield full
+                return
+        except Exception as e:
+            logger.warning(f"[LLM] batch fallback failed, streaming anyway: {e}")
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from realtime_voice import get_mode, LLM_LOCAL_URL, LLM_OMNI_URL
     

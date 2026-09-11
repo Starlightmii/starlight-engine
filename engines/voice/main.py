@@ -59,6 +59,7 @@ CONFIG = {
         # incomplete thought holds the mic up to 1.2s. Requires ASR partials
         # during recording (LiveASR streaming provides them).
         "semantic_enabled": True,
+        "enabled": True,  # F5 VAD switch: off = pipeline ignores speech entirely
         "semantic_min_silence": 0.3,   # complete → fire after this much silence
         "semantic_max_hold": 1.2,      # incomplete → hold mic up to this long
     },
@@ -105,6 +106,12 @@ CONFIG = {
     "command_buffer": {
         "max_duration": 30.0,
     },
+    # F5 switches (2026-09-11): voice_loop off = wake still hears you but the
+    # assistant never thinks/replies; llm_stream off = batch reply; predict off
+    # = skip proactive hints. vad.enabled off = pipeline ignores speech.
+    "voice_loop": True,
+    "llm_stream": True,
+    "predict": True,
 }
 
 # ── Event log (ring buffer) ────────────────────────────
@@ -304,6 +311,12 @@ class VoicePipeline:
                 # 3. VAD: detect speech/silence
                 vad_result = self.vad.process_chunk(clean_chunk)
                 vad_state = vad_result["is_speech"] if isinstance(vad_result, dict) else bool(vad_result)
+                # F5 VAD switch: off = force silence, but a live recording must
+                # still close (else cmd_buf hangs open).
+                if not CONFIG["vad"].get("enabled", True):
+                    vad_state = False
+                    if self.cmd_buf.is_recording:
+                        self._on_silence({"forced": True})
 
                 # 4. Wake word detection — ONLY when TTS NOT playing AND post-TTS cooldown passed
                 in_tts_cooldown = (time.time() - self._tts_stop_time) < self.tts_cooldown if self._tts_stop_time > 0 else False
@@ -682,6 +695,11 @@ class VoicePipeline:
                             logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
 
                     from voice_loop import VoiceLoop
+                    if not CONFIG.get("voice_loop", True):
+                        # F5 switch: assistant off — wake/ASR still work,
+                        # but she does not think or speak.
+                        log_event("VoiceLoopOff", {"transcript": live_transcript[:80]})
+                        return
                     loop = VoiceLoop()
                     # Real ASR stage latency (silence → final) measured by the
                     # live stream — attribute it to the turn so PERF is honest.
@@ -1246,7 +1264,11 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "semantic_enabled": CONFIG["vad"]["semantic_enabled"],
                     "semantic_min_silence": CONFIG["vad"]["semantic_min_silence"],
                     "semantic_max_hold": CONFIG["vad"]["semantic_max_hold"],
+                    "enabled": CONFIG["vad"].get("enabled", True),
                 },
+                "voice_loop": CONFIG.get("voice_loop", True),
+                "llm_stream": CONFIG.get("llm_stream", True),
+                "predict": CONFIG.get("predict", True),
                 "wake": {"threshold": CONFIG["wake"]["threshold"]},
                 "backchannel": {"enabled": CONFIG.get("backchannel", {}).get("enabled", True)},
                 "aec": {"enabled": CONFIG.get("aec", {}).get("enabled", True)},
@@ -1511,6 +1533,35 @@ class DebugHandler(BaseHTTPRequestHandler):
                     PIPELINE.aec.enabled = bool(aec["enabled"])
                 except Exception:
                     pass
+
+            # F5 switches (2026-09-11): VAD off, voice-loop off, LLM batch vs
+            # stream, proactive prediction. llm_stream/predict sync into the
+            # voice_loop module flags (same process — :8760 runs it).
+            if "enabled" in vad2:
+                on = bool(vad2["enabled"])
+                CONFIG["vad"]["enabled"] = on
+                changed["vad.enabled"] = on
+            if "voice_loop" in body:
+                CONFIG["voice_loop"] = bool(body["voice_loop"])
+                changed["voice_loop"] = CONFIG["voice_loop"]
+            if "llm_stream" in body:
+                on = bool(body["llm_stream"])
+                CONFIG["llm_stream"] = on
+                try:
+                    import voice_loop as _vl
+                    _vl.LLM_STREAM_ENABLED = on
+                except Exception:
+                    pass
+                changed["llm_stream"] = on
+            if "predict" in body:
+                on = bool(body["predict"])
+                CONFIG["predict"] = on
+                try:
+                    import voice_loop as _vl
+                    _vl.PREDICT_ENABLED = on
+                except Exception:
+                    pass
+                changed["predict"] = on
 
             bi = body.get("barge_in") or {}
             if "rms_threshold" in bi:
