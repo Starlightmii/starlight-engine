@@ -551,6 +551,12 @@ class DashPage(Widget):
             event.input.placeholder = ("muted — enter to unmute · /mute"
                                        if self._muted else
                                        "type to talk · enter sends")
+            # repaint sysrow NOW — cadence tick would lag the chip by up to
+            # the full poll interval (race caught by polish_test 4b)
+            try:
+                self._update_sysrow(safe(ENGINE.stats, {}) or {}, True)
+            except Exception:
+                pass
             return
         try:
             ENGINE.chat(text, speak=not getattr(self, "_muted", False),
