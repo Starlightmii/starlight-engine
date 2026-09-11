@@ -25,8 +25,18 @@ import websockets
 
 warnings.filterwarnings("ignore")
 
-MODEL_DIR = "/opt/starlight-venvs/models/sherpa-parakeet-unified-int8"
+MODEL_DIR = os.environ.get(
+    "ASR_MODEL_DIR", "/opt/starlight-venvs/models/zipformer-en-20M")
 SAMPLE_RATE = 16000
+
+
+def _pick(prefix: str) -> str:
+    """Model file by prefix, int8 preferred (zipformer naming differs from
+    parakeet's flat encoder/decoder/joiner.int8.onnx)."""
+    cands = sorted(f for f in os.listdir(MODEL_DIR)
+                   if f.startswith(prefix) and f.endswith(".onnx"))
+    return os.path.join(MODEL_DIR, next(
+        (c for c in cands if "int8" in c), cands[0]))
 
 ADMIN_STATE = "booting"
 BOOT_TIME = time.time()
@@ -40,13 +50,13 @@ DECODE_POOL = None
 def load_model():
     global ADMIN_STATE, RECOGNIZER
     import sherpa_onnx
-    print("[ASR] loading sherpa-onnx parakeet-unified int8 240ms …", flush=True)
+    print(f"[ASR] loading CPU model from {MODEL_DIR} …", flush=True)
     t0 = time.time()
     RECOGNIZER = sherpa_onnx.OnlineRecognizer.from_transducer(
         tokens=os.path.join(MODEL_DIR, "tokens.txt"),
-        encoder=os.path.join(MODEL_DIR, "encoder.int8.onnx"),
-        decoder=os.path.join(MODEL_DIR, "decoder.int8.onnx"),
-        joiner=os.path.join(MODEL_DIR, "joiner.int8.onnx"),
+        encoder=_pick("encoder"),
+        decoder=_pick("decoder"),
+        joiner=_pick("joiner"),
         num_threads=4,
         sample_rate=SAMPLE_RATE,
         feature_dim=80,
@@ -72,7 +82,7 @@ def http_server_thread():
         def do_GET(self):
             global ADMIN_STATE
             if self.path == "/health":
-                self._send_json(200, {"status": "ok", "state": ADMIN_STATE, "model": "parakeet-unified-int8-240ms (sherpa-onnx CPU)", "uptime": time.time() - BOOT_TIME})
+                self._send_json(200, {"status": "ok", "state": ADMIN_STATE, "model": f"{os.path.basename(MODEL_DIR)} (sherpa-onnx CPU)", "uptime": time.time() - BOOT_TIME})
             elif self.path == "/admin/state":
                 self._send_json(200, {"status": "ok", "state": ADMIN_STATE})
             elif self.path == "/admin/load":
@@ -138,6 +148,10 @@ async def handle_websocket(websocket):
                     await websocket.send(json.dumps({"partial": text}))
                     last_text = text
                     last_emit = now
+                # yield between chunks: a firehose client (tui4 pushing
+                # faster than realtime) could otherwise spin send+decode
+                # long enough to trip the client's keepalive ping
+                await asyncio.sleep(0)
             elif isinstance(message, str):
                 try:
                     data = json.loads(message)
@@ -172,7 +186,7 @@ async def main():
     print(f"[WS] Listening on ws://127.0.0.1:{WS_PORT}/ws", flush=True)
     async with websockets.serve(
         handle_websocket, "127.0.0.1", WS_PORT,
-        ping_interval=20, ping_timeout=20,
+        ping_interval=20, ping_timeout=60,
     ):
         await asyncio.Future()
 
