@@ -82,6 +82,16 @@ def ref_for(voice, emotion):
             return r[e]
     return None
 
+# Prosody: how fast each emotion talks (GPT-SoVITS speed_factor, 1.0=normal,
+# >1 faster). Mirrors human speech: excited/angry compress, sad/soft drag.
+# Tuned to stay in 0.9-1.25 — beyond that SoVITS v2 gets artifacty.
+PROSODY = {"angry": 1.22, "happy": 1.18, "surprised": 1.20, "fearful": 1.20,
+           "disgusted": 1.08, "sad": 0.92, "soft": 0.88, "neutral": 1.10}
+
+def speed_for(emotion, default=1.15):
+    return PROSODY.get(emotion, default)
+
+
 def list_emotions(voice):
     return sorted((refs().get(voice) or {}).keys())
 

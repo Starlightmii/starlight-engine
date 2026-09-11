@@ -434,10 +434,17 @@ def _generate_audio(engine, text: str, streaming: bool = False, emotion: str = N
             print(f"[Moonlight][EMO] router failed: {e}", flush=True)
     if seed is not None:
         kw["seed"] = seed   # AFTER emotion kw or it gets clobbered
+    speed = 1.15
+    if emotion:
+        try:
+            import emotion_router
+            speed = emotion_router.speed_for(emotion)
+        except Exception:
+            pass
     with SYNTH_BUSY_LOCK:
         SYNTH_BUSY += 1
     try:
-        params = dict(streaming_mode=streaming, speed_factor=1.15, top_k=5,
+        params = dict(streaming_mode=streaming, speed_factor=speed, top_k=5,
                       sample_steps=12, text_split_method="cut0", **kw)
         for attempt in range(2):
             try:
