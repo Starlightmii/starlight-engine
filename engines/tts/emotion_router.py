@@ -29,9 +29,24 @@ LEX = {
     "fearful":    ["scared", "afraid", "terrified", "worried", "dark", "creepy", "please no", "something is", "gets closer", "nervous", "afraid of"],
     "disgusted":  ["ugh", "gross", "disgusting", "revolting", "ew", "yuck", "take it away", "absolutely not", "filthy"],
     "soft":       ["shh", "whisper", "please", "gently", "sleep", "good night", "close your eyes", "stay right here", "softly", "hush", "it's okay", "its okay"],
+    # micro-emotions (2026-09-11): aliases ride ref-clip of a base emotion but
+    # get their own prosody -> 7 refs, 15+ feels.
+    "excited":      ["yesss", "woohoo", "can't wait", "cant wait", "so hype", "finally", "we did it", "i did it", "lets go", "let's go"],
+    "shocked":      ["seriously", "what the", "you're kidding", "youre kidding", "give me a break", "huh? what", "all without me", "without me?"],
+    "nervous":      ["fingers crossed", "what if i", "hope it works", "hope that", "gonna mess", "mess up", "awkward", "um,"],
+    "sleepy":       ["sleepy", "so tired", "bedtime", "yawn", "five more minutes", "drifting off", "keep my eyes"],
+    "comfort":      ["there there", "i'm here", "im here", "you did great", "did your best", "proud of you", "rest now"],
+    "teasing":      ["hehe", "tehe", "just kidding", "gotcha", "noooo", "oops", "bet you", "say it back"],
+    "disappointed": ["of course", "expected more", "again", "failed again", "typical", "never works", "didn't work", "didnt work"],
+    "grumpy":       ["hmph", "tch", "whatever", "leave me alone", "so done", "annoyed", "not in the mood", "go away"],
 }
+# alias -> base ref clip (emotion voice color); prosody keeps them distinct.
+ALIAS = {"excited": "happy", "shocked": "surprised", "nervous": "fearful",
+         "sleepy": "soft", "comfort": "soft", "teasing": "surprised",
+         "disappointed": "sad", "grumpy": "disgusted"}
+
 NEG = re.compile(r"\b(not|never|no|don't|dont|isn't|isnt|wasn't|wasnt|hardly|barely)\b")
-TAG = re.compile(r"\[(happy|sad|angry|surprised|fearful|disgusted|soft|neutral)\]", re.I)
+TAG = re.compile(r"\[(" + "|".join(LEX) + r"|neutral)\]", re.I)
 
 EMOS = list(LEX.keys()) + ["neutral"]
 
@@ -76,6 +91,7 @@ def ref_for(voice, emotion):
     """Return {path, text} ref entry for voice+emotion (with nearest-neighbor
     fallback for emotions absent from the dataset), or None."""
     voice = {"zero_two": "hutao", "mi": "hutao"}.get(voice, voice)
+    emotion = ALIAS.get(emotion, emotion)
     r = refs().get(voice) or {}
     for e in [emotion] + FALLBACK.get(emotion, []):
         if e in r:
@@ -86,7 +102,9 @@ def ref_for(voice, emotion):
 # >1 faster). Mirrors human speech: excited/angry compress, sad/soft drag.
 # Tuned to stay in 0.9-1.25 — beyond that SoVITS v2 gets artifacty.
 PROSODY = {"angry": 1.22, "happy": 1.18, "surprised": 1.20, "fearful": 1.20,
-           "disgusted": 1.08, "sad": 0.92, "soft": 0.88, "neutral": 1.10}
+           "disgusted": 1.08, "sad": 0.92, "soft": 0.88, "neutral": 1.10,
+           "excited": 1.24, "shocked": 1.24, "nervous": 1.16, "sleepy": 0.80,
+           "comfort": 0.96, "teasing": 1.14, "disappointed": 0.95, "grumpy": 1.16}
 
 def speed_for(emotion, default=1.15):
     return PROSODY.get(emotion, default)
@@ -103,4 +121,10 @@ if __name__ == "__main__":
     assert detect("The meeting is at three o'clock.")[0] is None
     assert detect("ugh, that is revolting, take it away")[0] == "disgusted"
     assert detect("shh, close your eyes, it's okay")[0] == "soft"
+    assert detect("Yesss! We did it!")[0] == "excited"
+    assert detect("Hmph, whatever, leave me alone")[0] == "grumpy"
+    assert detect("Um... what if I mess up?")[0] == "nervous"
+    assert detect("so tired... five more minutes")[0] == "sleepy"
+    assert detect("[teasing] hehe, gotcha")[0] == "teasing"
+    assert ref_for("qiqi", "sleepy") is not None  # alias resolves to soft ref
     print("emotion_router OK")

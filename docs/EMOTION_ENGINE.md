@@ -72,3 +72,11 @@ first-say tail. TUI F5/palette Speak qiqi/hu_tao toggles -> :9880.
 - **Emotion prosody**: speed_factor now follows the emotion (angry 1.22,
   surprised/fearful 1.20, happy 1.18, disgusted 1.08, neutral 1.10, sad 0.92,
   soft 0.88) — excited lines talk fast, sad/soft drag, like humans. emotion_router.PROSODY.
+
+## Micro-emotions (2026-09-11)
+8 new feels riding the 7 base ref-clips via ALIAS + own PROSODY:
+excited(1.24) shocked(1.24) nervous(1.16) sleepy(0.80) comfort(0.96)
+teasing(1.14) disappointed(0.95) grumpy(1.16). Cues: "yesss/woohoo",
+"what the/seriously", "fingers crossed/um", "so tired/yawn", "there
+there/proud of you", "hehe/gotcha", "of course/expected more", "hmph/tch".
+Tags [excited] etc. work; auto-detect covered. Qiqi/hu_tao both speak them.
