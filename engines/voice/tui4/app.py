@@ -237,7 +237,7 @@ class ContextBar(Static):
         "dash": "F1–F8 pages   Tab persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
-        "miclab": "Arrows adjust   R reset   Esc dashboard   ? help",
+        "miclab": "R record · D diagnose · T autotune · I train · Esc dashboard",
         "settings": "↑↓ select   Enter toggle   Tab cycle   R reload",
         "doctor": "R re-run checks   Esc dashboard   ? help",
         "memory": "R refresh   Esc dashboard   ? help",
