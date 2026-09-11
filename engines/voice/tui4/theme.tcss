@@ -80,6 +80,7 @@ StarlightApp.compact #context-bar { text-align: left; }
 }
 #core-right > #rms-spark { height: 3; }
 #rms-spark { height: 3; margin: 1 1 0 1; color: $accent; }
+#rms-caption { height: 1; margin: 0 1 1 1; color: $text-muted; }
 #speak-bar { height: 3; margin-top: 1; }
 #speak-input { width: 1fr; border: round #67E8F9; background: #1E1B2E 70%; }
 

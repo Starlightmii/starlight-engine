@@ -58,6 +58,7 @@ class WorkersPage(Widget):
     def __init__(self, **kw) -> None:
         super().__init__(**kw)
         self._sel = 0
+        self._states: list[str] = ["unknown"] * len(SERVICES)  # last probe
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="workers-list"):
@@ -75,7 +76,6 @@ class WorkersPage(Widget):
         import subprocess
         self.app.call_from_thread(
             self.query_one("#workers-hint", Static).update, "Checking services…")
-        results = []
         for idx, (name, unit, desc) in enumerate(SERVICES):
             try:
                 out = subprocess.run(
@@ -83,24 +83,29 @@ class WorkersPage(Widget):
                     capture_output=True, text=True, timeout=5).stdout.strip()
             except Exception:
                 out = "unknown"
+            self._states[idx] = out
+        self.app.call_from_thread(self._render_rows)
+
+    def _render_rows(self) -> None:
+        """P10: cursor moves re-render from cache — no systemctl storm."""
+        for idx, ((name, unit, desc), out) in enumerate(
+                zip(SERVICES, self._states)):
             glyph = (STATUS_GLYPH["ok"] if out == "active"
                      else STATUS_GLYPH["err"] if out in ("failed", "inactive")
                      else STATUS_GLYPH["warn"])
             sel = "▸ " if idx == self._sel else "  "
-            results.append((idx, f"{sel}{glyph} [b]{name}[/b]  [dim]{unit} · "
-                                 f"{desc} [{out}][/dim]"))
-        for idx, text in results:
-            self.app.call_from_thread(self.query_one(f"#w-{idx}", Static).update,
-                                      text)
-        active = sum("[active]" in text for _idx, text in results)
-        self.app.call_from_thread(
-            self.query_one("#workers-hint", Static).update,
-            f"{active}/{len(SERVICES)} active · ↑↓ select · Enter "
-            f"start/stop · R refresh")
+            self.query_one(f"#w-{idx}", Static).update(
+                f"{sel}{glyph} [b]{name}[/b]  [dim]{unit} · "
+                f"{desc} [{out}][/dim]")
+        active = self._states.count("active")
+        other = len(SERVICES) - active
+        self.query_one("#workers-hint", Static).update(
+            f"● {active} active · ○ {other} down · ↑↓ select · "
+            f"Enter start/stop · R refresh")
 
     def action_move(self, d: int) -> None:
         self._sel = max(0, min(len(SERVICES) - 1, self._sel + d))
-        self.action_refresh()
+        self._render_rows()
 
     @work(thread=True, exclusive=True)
     def action_toggle_selected(self) -> None:

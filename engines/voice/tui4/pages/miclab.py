@@ -13,7 +13,8 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Static
 
-from ..theme import STATUS_GLYPH
+from ..theme import STATUS_GLYPH, bar
+from ..engine import ENGINE, safe
 
 _CMD_KEYS = "r d t i g v m l e w s p 1-9"
 
@@ -137,6 +138,29 @@ class MicLabPage(Widget):
             f"ready {ready} takes\n"
             f"cyc   {lab.cycles_done}/{lab.cycles_target or '—'}"
             + (f" ({lab.cycles_bad} bad)" if lab.cycles_bad else ""))
+
+        # P10: live meters on the rail — RMS from the engine's own meter
+        # (was two dead Statics burning rail space since P4)
+        stats = safe(ENGINE.stats, None) or {}
+        cap = stats.get("capture") or {}
+        rms = float(cap.get("rms", 0.0) or 0.0)
+        rms_hist = getattr(self, "_rms_hist", None)
+        if rms_hist is None:
+            rms_hist = self._rms_hist = []
+        rms_hist.append(rms)
+        del rms_hist[:-24]                      # keep last 24 samples
+        peak = max(rms_hist)
+        col = ("#F87171" if rms > 0.05
+               else "#A7F3D0" if rms > 0.015 else "#67E8F9")
+        self.query_one("#mlab-rms", Static).update(
+            f"rms  {bar(min(rms / 0.1, 1.0), 14, col)}\n"
+            f"     {rms:.3f} peak {peak:.3f}")
+        wake = stats.get("wake") or {}
+        scores = wake.get("last_scores") or {}
+        wsc = float(scores.get(lab.word, 0.0) or 0.0)
+        self.query_one("#mlab-wake", Static).update(
+            f"wake {bar(min(wsc, 1.0), 14, '#C4B5FD')}\n"
+            f"     {wsc:.2f} {lab.word}")
 
         hints = self.query_one("#mlab-hints", Static)
         if lab.input_buf is not None:

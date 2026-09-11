@@ -13,6 +13,7 @@ All data via EngineClient; offline degrades to dim placeholders.
 """
 from __future__ import annotations
 
+import time
 from collections import deque
 
 from textual.app import ComposeResult
@@ -130,6 +131,16 @@ class EventFeed(RichLog):
 
     _last_id = 0
 
+    # severity by event class — drives the row glyph + tint (P10)
+    _SEV = {"ok": ("✓", "HEALTHY"), "info": ("·", "MUTED"),
+            "warn": ("!", "WAITING"), "fail": ("✗", "FAILED")}
+    _SEV_OF = {"TTSFinished": "ok", "VoiceLoopComplete": "ok",
+               "WakeDetected": "info", "SpeakerVerified": "info",
+               "SpeechDetected": "info", "CommandReady": "info",
+               "ClapWake": "info", "ASRTimeout": "warn",
+               "SilenceDetected": "warn", "ASRHealthMiss": "warn",
+               "VoiceLoopError": "fail"}
+
     def _write_event(self, e: dict) -> None:
         from rich.text import Text
         name = e.get("event", "?")
@@ -141,12 +152,22 @@ class EventFeed(RichLog):
             if k in data:
                 summary = f"{k}={str(data[k])[:22]}"
                 break
-        col = (theme.FAILED if name in ("VoiceLoopError", "ASRHealthMiss")
-               else theme.HEALTHY if name in ("TTSFinished",
-                                              "VoiceLoopComplete")
-               else theme.MUTED)
+        # P10: relative timestamp (now/12s/3m/2h) + severity glyph column
+        ts = e.get("timestamp") or 0
+        dt = time.time() - ts if ts else None
+        ago = ("now" if dt is not None and dt < 5
+               else f"{int(dt):>3d}s" if dt is not None and dt < 60
+               else f"{int(dt) // 60:>3d}m" if dt is not None and dt < 3600
+               else f"{int(dt) // 3600:>3d}h" if dt is not None else "  —")
+        sev = self._SEV_OF.get(name, "info")
+        gly, col_name = self._SEV[sev]
+        col = getattr(theme, col_name)
         line = Text()
-        line.append(f"  {icon} ", style=theme.DIM)
+        if dt is not None and dt >= 5:
+            line.append(f" {ago} ", style=theme.DIM)
+        else:
+            line.append(" now  ", style=col)
+        line.append(f"{gly} {icon} ", style=col)
         line.append(f"{name:<18}", style=col)
         line.append(f" {summary}", style=theme.DIM)
         self.write(line)
@@ -181,6 +202,7 @@ class DashPage(Widget):
                     yield Sparkline([], id="rms-spark",
                                     min_color=theme.WAITING,
                                     max_color=theme.ACCENT)
+                    yield Static("", id="rms-caption")
             yield EventFeed(id="event-feed")
             yield Static("", id="sysrow")
             with Horizontal(id="speak-bar"):
@@ -349,7 +371,15 @@ class DashPage(Widget):
 
         # Sparkline widget (RESEARCH §2.5): real min/avg/max summary, colored;
         # replaces v1's hand-drawn ▁▂▃ block wave
-        self.query_one("#rms-spark", Sparkline).data = list(self._rms_hist)
+        hist = list(self._rms_hist)
+        self.query_one("#rms-spark", Sparkline).data = hist
+        # P10: numeric readout under the spark — min/avg/max/now
+        if hist:
+            cap_spark = self.query_one("#rms-caption", Static)
+            lo, hi, now = min(hist), max(hist), hist[-1]
+            cap_spark.update(
+                f" rms {now:.3f} · lo {lo:.3f} · hi {hi:.3f} · "
+                f"avg {sum(hist) / len(hist):.3f}")
 
         partial = (asr.get("last_partial") or "").strip()
         asr_line = ""
