@@ -17,6 +17,10 @@ from ..theme import STATUS_GLYPH, bar
 from ..engine import ENGINE, safe
 
 _CMD_KEYS = "r d t i g v m l e w s p 1-9"
+# engine keys are per-submenu — one hint string lying for all four is worse
+# than none (57a0605 taught root; submenu half stayed generic)
+_SUB_KEYS = {"record": "w s 1-9 g", "train": "w e i r g",
+             "diagnose": "v m l", "tune": "g"}
 
 
 class MicLabPage(Widget):
@@ -173,7 +177,8 @@ class MicLabPage(Widget):
             hints.update(f"path: {typed}▌  ·  [b]enter[/b] submit · "
                          f"[b]esc[/b] cancel")
         elif lab.sub is not None:
-            hints.update(f"[b]{_CMD_KEYS}[/b] · [b]x[/b] abort · "
+            keys = _SUB_KEYS.get(lab.sub, _CMD_KEYS)
+            hints.update(f"[b]{keys}[/b] · [b]x[/b] abort · "
                          f"[b]esc[/b] lab root")
         else:
             hints.update(f"[b]{_CMD_KEYS}[/b] · [b]x[/b] reload · "
