@@ -129,12 +129,17 @@ class ASRClient(threading.Thread):
             self.loop.close()
 
     async def _main(self) -> None:
+        import asyncio as _aio
         import websockets
         backoff = 1.0
         while True:
             try:
-                async with websockets.connect(WS_URI, ping_interval=20,
-                                              ping_timeout=20,
+                # CPU backend can take ~16s to emit the first partial of a
+                # long utterance (decode ~3x realtime); a tight 20s client
+                # ping timeout aborted the session right as text started
+                # flowing — the "CPU loads but never transcribes" bug.
+                async with websockets.connect(WS_URI, ping_interval=25,
+                                              ping_timeout=90,
                                               max_queue=128) as ws:
                     self.st.connected = True
                     self.st.errors.append(f"connected {WS_URI}")
@@ -143,7 +148,7 @@ class ASRClient(threading.Thread):
             except Exception as e:
                 self.st.connected = False
                 self.st.errors.append(f"ws: {e}")
-                await asyncio.sleep(backoff)
+                await _aio.sleep(backoff)
                 backoff = min(backoff * 1.5, 8.0)
 
     async def _session(self, ws) -> None:
@@ -170,7 +175,9 @@ class ASRClient(threading.Thread):
         utt_t0: float | None = None
         try:
             last_send = 0.0
+            last_pcm_t = time.monotonic()   # last time audio entered the q
             while True:
+                # ── receive: drain every queued server event ────────────
                 while True:
                     try:
                         kind, text = recv_q.get_nowait()
@@ -190,14 +197,44 @@ class ASRClient(threading.Thread):
                                                    if self.st.lat else 0))
                         self.st.partial = ""
                         utt_t0 = None
+                # ── send: pace to realtime, but never block on a SLOW ───
+                # server. CPU decode runs ~3x realtime; awaiting the send
+                # inline let the queue back up while recv starved (the
+                # "loaded but not transcribing on CPU" bug — queue sat
+                # full, zero partials). send is fire-and-forget on a task
+                # so the loop keeps draining + receiving regardless.
                 now = asyncio.get_event_loop().time()
-                if now - last_send >= 0.1:  # ~realtime pace
+                if now - last_send >= 0.05:
                     try:
-                        await ws.send(self.audio_q.get_nowait())
-                        last_send = now
+                        pcm = self.audio_q.get_nowait()
+                        last_pcm_t = time.monotonic()
                     except queue.Empty:
-                        await asyncio.sleep(0.01)
+                        # MIC IDLE → end-of-utterance: the CPU server only
+                        # emits {"final"} on an explicit end marker (GPU
+                        # auto-segments). 1.2s of no queued audio = the
+                        # speaker stopped; send end so finals land and the
+                        # partial line resets (live dictation semantics).
+                        if (utt_t0 is not None
+                                and time.monotonic() - last_pcm_t > 1.2
+                                and self.st.partial):
+                            try:
+                                await asyncio.wait_for(
+                                    ws.send(json.dumps({"type": "end"})),
+                                    timeout=0.5)
+                                utt_t0 = None
+                            except Exception:
+                                pass
+                        await asyncio.sleep(0.02)
                         continue
+                    try:
+                        await asyncio.wait_for(ws.send(pcm), timeout=0.5)
+                        last_send = now
+                    except asyncio.TimeoutError:
+                        # server backpressured — drop the pace limiter and
+                        # let the next loop iteration retry immediately
+                        last_send = 0.0
+                    except Exception:
+                        raise  # real connection error → reconnect path
                 else:
                     await asyncio.sleep(0.02)
         finally:
