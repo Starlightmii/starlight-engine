@@ -52,6 +52,27 @@ def _post(path: str, payload: dict) -> bool:
         return False
 
 
+def _vs() -> dict:
+    """Moonlight voice enable-state from :9880 ({} on offline)."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9880/voice-state", timeout=2) as x:
+            return json.loads(x.read()).get("enabled") or {}
+    except Exception:
+        return {}
+
+
+def _voice_post(path: str, who: str) -> bool:
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:9880{path}",
+            data=json.dumps({"voice": who}).encode(),
+            headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=5)
+        return True
+    except Exception:
+        return False
+
+
 def _svc_state(unit: str) -> str:
     """Full is-active state (active/activating/inactive/failed...)."""
     try:
@@ -109,7 +130,12 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
     except Exception:
         stats = {}
     mic_lbl = (stats.get("capture") or {}).get("device_label", "analog")
+    vs = _vs()
     rows = [
+        ("VOICE", "Speak · qiqi", "on" if vs.get("qiqi", True) else "off",
+         "toggle", "voice_qiqi"),
+        ("VOICE", "Speak · hu_tao", "on" if vs.get("zero_two", True) else "off",
+         "toggle", "voice_hutao"),
         ("VOICE", "Wake words", "on" if wm <= 0.5 else "off", "toggle", "wake"),
         ("VOICE", "Wake sensitivity",
          "high" if wm <= 0.22 else ("normal" if wm <= 0.3 else "off"),
@@ -167,6 +193,11 @@ def run(key: str, app=None) -> str:
         v = float(cur) + step
         return round(lo, 2) if v > hi else round(v, 2)
 
+    if key in ("voice_qiqi", "voice_hutao"):
+        who = "qiqi" if key == "voice_qiqi" else "hu_tao"
+        on = not (val == "on")
+        ok = _voice_post("/voice/enable" if on else "/voice/disable", who)
+        return f"{who} {'on' if on else 'off'} ✓" if ok else "✗ tts offline"
     if key == "wake":
         on = not (val == "on")
         return f"wake {'on' if on else 'off'} ✓" if _post(
@@ -488,6 +519,9 @@ class SettingsPage(Static):
         import urllib.request as _ur
         self._pending = key
         self._pending_t0 = _t.time()
+        from ..engine import set_alert, clear_alert
+        who = key.split("_")[0]
+        set_alert(who, target, "loading")
         deadline = _t.time() + 300
         while _t.time() < deadline:
             ok = False
@@ -498,17 +532,14 @@ class SettingsPage(Static):
                 ok = False
             if ok:
                 self._pending = None
-                try:
-                    self._pending = None
-                except Exception:
-                    pass
-                self.app.call_from_thread(
-                    self._flash_and_paint,
-                    f"{target} {key.split('_')[0]} ready ✓")
+                self.app.call_from_thread(self._settle_alert,
+                                          f"{target} {who} ready ✓")
                 return
             self._paint_async()
             _t.sleep(1)
         self._pending = None
+        from ..engine import clear_alert
+        clear_alert()
         self.app.call_from_thread(
             self._flash_and_paint,
             f"⏳ {target} still loading after 5min — check F3/F6")
@@ -518,6 +549,12 @@ class SettingsPage(Static):
             self.app.call_from_thread(self._paint)
         except Exception:
             pass
+
+    def _settle_alert(self, ack: str) -> None:
+        from ..engine import clear_alert
+        clear_alert()
+        self.app.flash(ack)
+        self.refresh_rows()
 
     def _flash_and_paint(self, ack: str) -> None:
         self.app.flash(ack)

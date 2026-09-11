@@ -121,6 +121,12 @@ class TopBar(Horizontal):
             f"[{tts_col}]◉ tts[/{tts_col}]",
             f"[{lat_col}]{lat_s}[/{lat_col}]",
         ]
+        # LIVE SWITCH ALERT (2026-09-11): "GPU asr · loading… 47s" while a
+        # device swap loads — amber while running, green flash on ready.
+        from .engine import alert_line
+        alert = alert_line()
+        if alert:
+            segs.append(f"[{theme.SOLAR}]⏳ {alert}[/{theme.SOLAR}]")
         # host states (vivid tiering — emerald ok, amber warm, rose hot):
         # cpu/ram sampled from /proc in the poll worker; gpu rides the
         # engine stats payload. Hidden below 100 cols so the name wins.

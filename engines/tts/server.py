@@ -22,6 +22,8 @@ import queue as _queue
 import threading
 import tempfile
 import traceback
+import hashlib
+import nlp_tts
 from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -106,6 +108,45 @@ SYNTH_BUSY_LOCK = threading.Lock()
 # corrupt each other's tensors. The server is threaded (parallel /say from the
 # voice loop's sentence threads), so serialize all GPU synthesis here.
 GPU_SYNTH_LOCK = threading.Lock()
+
+
+def _free_engine(eng):
+    """Drop model refs + reclaim VRAM. OOM-safe: if empty_cache itself
+    throws (rare, fragmented driver) we keep going — process survives."""
+    try:
+        if hasattr(eng, "free_models"):
+            eng.free_models()
+    except Exception as e:
+        print(f"[Moonlight] free_models failed: {e}", flush=True)
+    try:
+        import gc, torch
+        gc.collect()
+        torch.cuda.empty_cache()
+    except Exception as e:
+        print(f"[Moonlight] empty_cache failed: {e}", flush=True)
+
+
+def _seed_for(text: str, voice: str) -> int:
+    """Deterministic per (text, voice): same line + voice -> same take.
+    Fixes 'different audio sometimes' — user hears stability, retries on
+    request still vary (seed -1 from params overrides in _generate_audio)."""
+    h = hashlib.sha256(f"{voice}|{text}".encode()).digest()
+    return int.from_bytes(h[:4], "big") % 2_147_483_647
+
+
+def _warmup(engine):
+    """One tiny synthesis at load: compiles CUDA kernels + cuDNN search so
+    the first real /say doesn't pay 8-15s warm cost (RTF tail)."""
+    try:
+        t0 = time.time()
+        sr, audio = engine._run_inference(
+            "Warm up.", "en",
+            getattr(engine, "default_ref_audio", None),
+            getattr(engine, "default_prompt_text", None), "en",
+            seed=1234)
+        print(f"[Moonlight] warmup {audio.shape[0] / sr:.1f}s audio in {time.time()-t0:.1f}s", flush=True)
+    except Exception as e:
+        print(f"[Moonlight] warmup skipped: {e}", flush=True)
 
 
 def _note_voice_used(voice_name: str):
@@ -390,11 +431,13 @@ def _engine_for(voice_name: str, _reload_depth: int = 0):
     return VOICES.get(voice_name), None
 
 
-def _generate_audio(engine, text: str, streaming: bool = False, emotion: str = None, voice: str = None):
+def _generate_audio(engine, text: str, streaming: bool = False, emotion: str = None, voice: str = None, seed: int = None):
     # Pass explicit inference params matching the spec:
     # speed=1.15, top_k=5, sample_steps=12, cut0, streaming=False
     # emotion: route to the voice's emotion ref clip (web-ui model + library).
+    # seed: deterministic take (see _seed_for); None -> engine default.
     global SYNTH_BUSY
+    text = nlp_tts.normalize(text)
     kw = {}
     if emotion and voice:
         try:
@@ -404,21 +447,32 @@ def _generate_audio(engine, text: str, streaming: bool = False, emotion: str = N
                 kw = dict(ref_audio_path=r["path"], prompt_text=r["text"], prompt_lang="en")
         except Exception as e:
             print(f"[Moonlight][EMO] router failed: {e}", flush=True)
+    if seed is not None:
+        kw["seed"] = seed   # AFTER emotion kw or it gets clobbered
     with SYNTH_BUSY_LOCK:
         SYNTH_BUSY += 1
     try:
-        # Serialize GPU inference across the threaded server (see GPU_SYNTH_LOCK).
-        with GPU_SYNTH_LOCK:
-            sr, audio = engine._run_inference(
-                text,
-                streaming_mode=streaming,
-                speed_factor=1.15,
-                top_k=5,
-                sample_steps=12,
-                text_split_method="cut0",
-                **kw,
-            )
-        return sr, audio
+        params = dict(streaming_mode=streaming, speed_factor=1.15, top_k=5,
+                      sample_steps=12, text_split_method="cut0", **kw)
+        for attempt in range(2):
+            try:
+                # Serialize GPU inference across the threaded server (see GPU_SYNTH_LOCK).
+                with GPU_SYNTH_LOCK:
+                    sr, audio = engine._run_inference(text, **params)
+                return sr, audio
+            except Exception as e:
+                es = str(e).lower()
+                if attempt or "out of memory" not in es and "cublas" not in es and "cudnn" not in es:
+                    raise
+                # OOM / one-shot cuDNN-cublas hiccup: free VRAM, retry once
+                # at half sample_steps (shorter graph -> less memory). Keeps
+                # the service up instead of 500-ing the turn.
+                print(f"[Moonlight] inference error ({e}) — clearing VRAM, retrying once", flush=True)
+                _free_engine(engine)
+                VOICES.pop(voice, None)
+                engine.reload_models()
+                params["sample_steps"] = 8
+                params["seed"] = -1
     finally:
         with SYNTH_BUSY_LOCK:
             SYNTH_BUSY -= 1
@@ -1113,6 +1167,8 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         return_file = payload.get("file", False)
         streaming_mode = payload.get("streaming_mode")
         is_half = payload.get("is_half")
+        req_seed = payload.get("seed")
+        seed = _seed_for(text, voice) if req_seed in (None, "") else int(req_seed)
 
         # Turn gating: discard audio from a stale (barged-in) turn so its tail
         # words can't leak into the next reply. Callers without a turn_id are
@@ -1196,7 +1252,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 sr, audio = cached
                 cache_hit = True
             else:
-                sr, audio = _generate_audio(engine, text, streaming=stream_mode, emotion=emotion, voice=voice)
+                sr, audio = _generate_audio(engine, text, streaming=stream_mode, emotion=emotion, voice=voice, seed=seed)
                 cache_hit = False
                 _cache_put(text, voice, sr, audio, emotion)
             t1 = time.time()
@@ -1268,7 +1324,8 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         stream_mode = _as_bool(payload.get("streaming_mode"), CONFIG.get("streaming_mode", True))
         try:
             emotion = _resolve_emotion(payload, text, voice)
-            sr, audio = _generate_audio(engine, text, streaming=stream_mode, emotion=emotion, voice=voice)
+            sr, audio = _generate_audio(engine, text, streaming=stream_mode, emotion=emotion, voice=voice,
+                                        seed=_seed_for(text, voice))
             wav_bytes = _audio_to_wav_bytes(sr, audio)
             self._send_bytes(200, "audio/wav", wav_bytes)
         except Exception as e:

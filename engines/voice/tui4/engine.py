@@ -16,6 +16,7 @@ Live endpoints (engines/voice/main.py DebugHandler :8760):
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -106,6 +107,39 @@ class EngineClient:
 
 
 ENGINE = EngineClient()
+
+
+# ── switch-alert registry (2026-09-11) ──────────────────────────────
+# Device switches (F5) register here; the topbar alert chip renders it
+# live: "◇ asr · loading GPU… 47s". Page-set, topbar-read via the
+# normal 1s/5s polls — no extra polling loop, no cross-widget calls.
+ALERT: dict = {}  # {"who": "asr", "target": "GPU", "t0": epoch, "msg": str}
+
+
+def set_alert(who: str, target: str, msg: str) -> None:
+    ALERT.clear()
+    ALERT.update({"who": who, "target": target, "t0": time.time(),
+                  "msg": msg})
+
+
+def clear_alert() -> None:
+    ALERT.clear()
+
+
+def alert_line() -> str | None:
+    """Rendered alert for the topbar, or None. Stale entries (>6 min,
+    i.e. a load that never finished) expire themselves."""
+    a = ALERT.get("who")
+    if not a:
+        return None
+    dt = time.time() - ALERT.get("t0", time.time())
+    if dt > 360:
+        clear_alert()
+        return None
+    mm, ss = divmod(int(dt), 60)
+    clock = f"{mm}m{ss:02d}s" if mm else f"{ss}s"
+    return (f"{ALERT.get('target', '?')} {a} · {ALERT.get('msg', 'loading')}"
+            f"… {clock}")
 
 
 def safe(fn, default):

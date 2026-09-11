@@ -47,3 +47,19 @@ POST :9880/voice/enable|disable {"voice":"qiqi"|"hu_tao"|"both"} or
 State persists in voice_state.json; disabled voices free their VRAM and every
 later /say+/synthesize returns {"status":"disabled"} — voice_loop then speaks
 via Pocket fallback. Re-enable = lazy reload on next line (~3s first hit).
+
+## NLP + optimizer pass (2026-09-11 late)
+- **nlp_tts.py** (stdlib-only, engines/tts/): every /say+/synthesize text is
+  normalized before inference — markdown/emoji/URL cleanup, "3pm"→"three p m",
+  decimals, ISO dates, 30 common abbreviations (dr./etc./e.g...). Self-test:
+  `python3 nlp_tts.py`.
+- **Deterministic takes**: seed = sha256(voice|text) per request. Same line +
+  voice now sounds identical (measured corr 1.0). Override with "seed":-1 to
+  reroll; cache still skips repeat lines entirely (0.0s).
+- **OOM/crash self-hold**: _generate_audio retries once (free VRAM → reload →
+  sample_steps 8, seed -1) on CUDA OOM or cuDNN/cuBLAS hiccups instead of 500.
+  fp32 fallback already in the engine; eviction is shared via _free_engine().
+- **Warmup**: every voice load runs a tiny synth so first real /say never
+  pays the 8-15s CUDA-kernel compile.
+- **TUI**: F5 settings page + ctrl+P palette now have Speak·qiqi / Speak·hu_tao
+  toggles straight against :9880 (goldens updated, 8/8 pass).
