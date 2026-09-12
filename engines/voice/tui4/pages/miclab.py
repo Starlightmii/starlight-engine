@@ -8,6 +8,8 @@ case-insensitive (Mono §2.2); path input stays exact.
 """
 from __future__ import annotations
 
+import threading as _t
+
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widget import Widget
@@ -67,11 +69,21 @@ class MicLabPage(Widget):
 
     def on_mount(self) -> None:
         from engines.voice.moon.miclab import MicLab  # engine, untouched
-        self.lab = MicLab(notify=lambda s: self.call_from_thread(
-            self._refresh) if s else None)
+        # notify fires from BOTH: the engine's worker threads (train/diagnose)
+        # AND, for instant messages ("set takes first"), the UI thread inside
+        # key(). call_from_thread raises if already on the app thread, so
+        # route by thread id (refresh is sync and cheap).
+        self.lab = MicLab(notify=lambda s: s and self._notify_refresh())
+        self._app_tid = _t.get_ident()  # on_mount runs on the app thread
         self._refresh()
         # engine mutates itself from worker threads; re-render on a cadence
         self.set_interval(0.3, self._refresh)
+
+    def _notify_refresh(self) -> None:
+        if _t.get_ident() == self._app_tid:
+            self._refresh()
+        else:
+            self.app.call_from_thread(self._refresh)
 
     # ── engine drive (same protocol as v1 _miclab_key) ───────────────
     @property
