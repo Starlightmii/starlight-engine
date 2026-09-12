@@ -39,18 +39,6 @@ from .engine import EngineOffline
 APP_TITLE = "STARLIGHT"
 
 
-def _offline_why() -> str:
-    """Diagnose WHY the engine is unreachable — engine.py's EngineOffline
-    carries path+elapsed; render it as 'offline (2.0s /health)'."""
-    try:
-        ENGINE.health()
-        return ""  # actually up — race with the outer poll
-    except EngineOffline as e:
-        return str(e)
-    except Exception:
-        return ""
-
-
 # Ported from v1 (voice_tui.py LOGIN_PASSWORD) so both UIs gate identically.
 LOGIN_PASSWORD = "starlight"
 
@@ -491,14 +479,15 @@ class StarlightApp(App):
         # hardcoded "◉ live" lied offline. Thread worker: the 2s-timeout
         # HTTP probe must never block the UI loop. Renders via _tick.
         t0 = time.perf_counter()
-        payload = safe(ENGINE.health, None)
-        self._last_health = payload is not None
-        if payload is not None:
+        try:
+            payload = ENGINE.health()
+            self._last_health = True
             self._last_latency_ms = int((time.perf_counter() - t0) * 1000)
-        else:
-            # engine.py now carries the failing path+elapsed on the
-            # exception — surface WHY it's offline in the topbar.
-            self._last_offline_why = _offline_why()
+            self._last_offline_why = ""  # stale diag cleared on recovery
+        except EngineOffline as e:
+            self._last_health = False
+            # engine.py carries the failing path+elapsed — surface WHY
+            self._last_offline_why = str(e)
         # chips ride the same 5s poll (dash's 2s sysrow refresh also feeds
         # them when mounted — freshest source wins, worker-writes only)
         stats = safe(ENGINE.stats, None)
