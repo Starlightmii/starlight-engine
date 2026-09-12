@@ -296,6 +296,8 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
          "on" if vad.get("enabled", True) else "off", "toggle", "vad_on"),
         ("VOICE", "LLM token streaming",
          "on" if cfg.get("llm_stream", True) else "off", "toggle", "llm_stream"),
+        ("VOICE", "Chat audio replies",
+         "on" if cfg.get("chat_speak", True) else "off", "toggle", "chat_speak"),
         ("VOICE", "Predictions (proactive)",
          "on" if cfg.get("predict", True) else "off", "toggle", "predict"),
         ("VOICE", "Clap activation",
@@ -421,8 +423,12 @@ def run(key: str, app=None) -> str:
             "/config", {"vad": {"enabled": on}}) else "✗ engine offline"
     if key == "llm_stream":
         on = val != "on"
-        return f"LLM streaming {'on' if on else 'off'} ✓" if _post(
+        return f"streaming {'on' if on else 'off'} ✓" if _post(
             "/config", {"llm_stream": on}) else "✗ engine offline"
+    if key == "chat_speak":
+        on = val != "on"
+        return f"chat audio {'on' if on else 'off'} ✓" if _post(
+            "/config", {"chat_speak": on}) else "✗ engine offline"
     if key == "predict":
         on = val != "on"
         return f"predictions {'on' if on else 'off'} ✓" if _post(

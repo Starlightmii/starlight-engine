@@ -561,9 +561,7 @@ class VoicePipeline:
             while time.time() < deadline:
                 time.sleep(2.0)
                 if not (self.cmd_buf.is_recording and self.post_wake):
-                    return  # already processed or cancelled if recent:
-                    audio = np.concatenate(recent)
-                    recent_rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
+                    return  # already processed or cancelled
                 # Extend ONLY on real detected speech. The old `recent_rms >= 0.06`
                 # clause was dead code that never stopped: the room's ambient floor
                 # is ~0.55 RMS (fan/TV), so it re-armed the deadline every tick and
@@ -1664,7 +1662,7 @@ class DebugHandler(BaseHTTPRequestHandler):
             persona = body.get("persona") or PIPELINE.last_wake_persona or "moonlight"
             if persona not in ("moonlight", "zero_two"):
                 persona = "moonlight"
-            speak = bool(body.get("speak", True))
+            speak = bool(body.get("speak", CONFIG.get("chat_speak", True)))
             wait = bool(body.get("wait", True))
             if not text:
                 self._send_json(400, {"error": "empty text"})
