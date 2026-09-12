@@ -22,6 +22,25 @@ from .. import theme
 from ..theme import STATUS_GLYPH
 from .. import cadence
 
+# P15 snapshot gate: goldens must not read live HTTP//tmp — actions()
+# would otherwise bake whatever the host is running and drift on every
+# config change (this is what broke the settings golden). Frozen mode
+# reads canned defaults instead; smoke/polish (live engine) unaffected.
+_FROZEN = os.environ.get("TUI4_FROZEN") == "1"
+
+# Canned /config payload for frozen mode — the all-on defaults the
+# goldens bake (keeps them stable while matching the live shape).
+_FROZEN_CONFIG = {"/config": {
+    "wake": {"threshold": {"moonlight": 0.30, "zero_two": 0.30}},
+    "vad": {"semantic_enabled": True, "silence_threshold": 0.9},
+    "barge_in": {"rms_threshold": 0.06},
+    "backchannel": {"enabled": True},
+    "aec": {"enabled": True},
+    "voice_loop": True, "llm_stream": True, "predict": True,
+    "clap": {"enabled": True}, "heartbeat": {"enabled": True},
+    "verify": {"enabled": False}, "fast_reply": True,
+}}
+
 
 def _cadence_ms() -> int:
     return cadence.MS
@@ -33,6 +52,8 @@ PRESETS = {"high": ("normal", 0.30, 0.15),
 
 
 def _get(path: str):
+    if _FROZEN:
+        return _FROZEN_CONFIG.get(path)
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:8760{path}", timeout=3) as r:
             return json.loads(r.read())
@@ -54,6 +75,8 @@ def _post(path: str, payload: dict) -> bool:
 
 def _vs() -> dict:
     """Moonlight voice enable-state from :9880 ({} on offline)."""
+    if _FROZEN:
+        return {"qiqi": True, "zero_two": True}
     try:
         with urllib.request.urlopen("http://127.0.0.1:9880/voice-state", timeout=2) as x:
             return json.loads(x.read()).get("enabled") or {}
@@ -79,7 +102,10 @@ def _tts(path: str, payload: dict, timeout: float = 5.0):
 
 
 def _tts_config() -> dict:
-    """/config GET: {streaming_mode, is_half, auto_emotion, voices_loaded}."""
+    """{streaming_mode, is_half, auto_emotion, voices_loaded} ({} offline)."""
+    if _FROZEN:
+        return {"streaming_mode": True, "is_half": True,
+                "auto_emotion": True, "voices_loaded": ["qiqi", "zero_two"]}
     try:
         with urllib.request.urlopen("http://127.0.0.1:9880/config",
                                     timeout=2) as x:
@@ -90,6 +116,8 @@ def _tts_config() -> dict:
 
 def _asr_config() -> dict:
     """ASR admin :8766 /config GET → {streaming: bool} ({} on offline)."""
+    if _FROZEN:
+        return {"streaming": True}
     try:
         with urllib.request.urlopen("http://127.0.0.1:8766/config",
                                     timeout=2) as x:
@@ -100,6 +128,8 @@ def _asr_config() -> dict:
 
 def _svc_state(unit: str) -> str:
     """Full is-active state (active/activating/inactive/failed...)."""
+    if _FROZEN:
+        return "active"
     try:
         return subprocess.run(
             ["systemctl", "--user", "is-active", unit],
@@ -113,6 +143,8 @@ def _svc(unit: str) -> bool:
 
 
 def _mode() -> str:
+    if _FROZEN:
+        return "both"
     try:
         return open("/tmp/starlight_voice_mode").read().strip() or "both"
     except OSError:
@@ -135,6 +167,73 @@ def _dev(gpu_unit: str, cpu_unit: str) -> str:
 
 _CACHE: tuple[float, list] | None = None
 CACHE_TTL = 2.0  # s — palette per-keystroke reads cached registry
+_LIVE: dict = {}  # action key → live /stats readout (refreshed with _CACHE)
+
+
+def _live_vals(s: dict) -> dict:
+    """Per-row LIVE readouts from one /stats payload ('—' when absent).
+
+    The value column shows what /config says; this shows what the
+    engine is DOING right now (wake score, VAD state, effective
+    barge-in guard, live thresholds as the engine actually loaded
+    them). Empty stats (engine offline) → every readout '—'.
+    """
+    def port(n: str) -> str | None:
+        ports = s.get("ports")
+        if not ports:          # engine offline / stats degraded → '—'
+            return None
+        return "up" if ports.get(n) else "down"
+
+    def f2(x) -> str | None:
+        try:
+            return f"{float(x):.2f}"
+        except (TypeError, ValueError):
+            return None
+
+    def d(x) -> dict:  # canned/live payloads mix dicts and scalars —
+        return x if isinstance(x, dict) else {}
+
+    w, vad, bi = d(s.get("wake")), d(s.get("vad")), d(s.get("barge_in"))
+    ver, la = d(s.get("verifier")), d(s.get("live_asr"))
+    sem, aec, cap = d(s.get("semantic_vad")), d(s.get("aec")), d(s.get("capture"))
+    thr = d(w.get("threshold"))
+    scores = d(w.get("last_scores"))
+    v = {
+        # :9880 = Moonlight TTS (voices + its config), :9881 pocket,
+        # :8081 local LLM, :8765 = ASR admin probe (KNOWN_PORTS map).
+        "voice_qiqi": port("9880"), "voice_hutao": port("9880"),
+        "emotion": port("9880"), "tts_half": port("9880"),
+        "tts_stream": port("9880"), "tts_voices": port("9880"),
+        "pocket": port("9881"), "llm_device": port("8081"),
+        "asr_device": port("8765"),
+        "llm_mode": s.get("llm_mode"),          # live mode vs /tmp file
+        "wake": f2(max(scores.values())) if scores else None,
+        "wake_sens": f2(thr.get("moonlight")),  # engine-loaded threshold
+        "wake_moon": f2(thr.get("moonlight")),
+        "wake_zt": f2(thr.get("zero_two")),
+        "vad_on": ("speak" if vad.get("is_speaking") else "idle") if vad else None,
+        "vad_sil": (f"{float(vad['silence_duration']):.1f}s"
+                    if vad.get("silence_duration") is not None else None),
+        "semantic": ("live" if sem.get("transcript") else "quiet") if sem else None,
+        "bi_rms": f2(bi.get("effective_threshold")),  # adaptive guard now
+        "verify_on": f2(ver.get("last_score")),
+        "asr_stream": ("live" if la.get("active") else "idle") if la else None,
+        "voice_loop": ("loop" if s.get("post_wake") else "idle") if s else None,
+        "aec": ("on" if aec.get("enabled") else "off") if aec else None,
+        "mic": f2(cap.get("rms")),              # live mic level
+    }
+    return {k: (x if x else "—") for k, x in v.items()}
+
+
+_THEME_NOW = "starlight"  # kept current by SettingsPage._sync_theme()
+
+
+def _ui_theme(cur: str | None = None) -> str:
+    """UI theme name for the registry row (`cur` records a change)."""
+    if cur:
+        global _THEME_NOW
+        _THEME_NOW = cur
+    return _THEME_NOW
 
 
 def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
@@ -154,6 +253,7 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         stats = ENGINE.stats() or {}
     except Exception:
         stats = {}
+    live = _live_vals(stats)   # {} / offline stats → all-'—' readouts
     mic_lbl = (stats.get("capture") or {}).get("device_label", "analog")
     vs = _vs()
     tc = _tts_config()
@@ -232,8 +332,11 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("TEST", "Preload voices VRAM", "→", "action", "tts_preload"),
         ("TEST", "Replay last wake (replay)", "→", "action", "wake_replay"),
         ("UI", "Refresh interval", f"{_cadence_ms()}ms", "cycle", "refresh"),
+        ("UI", "UI theme", _ui_theme(), "cycle", "ui_theme"),
     ]
     _CACHE = (_t.time(), rows)
+    _LIVE.clear()
+    _LIVE.update(live)
     return rows
 
 
@@ -438,10 +541,12 @@ def run(key: str, app=None) -> str:
         return ("last wake replayed" if ok else "✗ engine offline")
     if key == "ui_theme":
         from ..theme import ALL_THEMES
-        cur = getattr(app, "theme", "starlight") if app else "starlight"
+        cur = getattr(app, "theme", None) if app else None
+        cur = cur or _ui_theme()  # module copy works with app=None (palette)
         names = [t.name for t in ALL_THEMES]
         nxt = names[(names.index(cur) + 1) % len(names)] \
             if cur in names else names[0]
+        _ui_theme(nxt)
         if app is not None:  # reactive → UI thread (run() is a worker)
             app.call_from_thread(setattr, app, "theme", nxt)
         return f"ui theme → {nxt} ✓"
@@ -470,7 +575,6 @@ class SettingsPage(Static):
         self._rows: list = []
         self._pending: str | None = None   # key running right now
         self._pending_t0: float = 0.0
-        self._pending_lbl: str = ""
         self._spinner = 0
         if os.environ.get("TUI4_FROZEN") != "1":
             self._live = self.set_interval(0.4, self._tick_pending)
@@ -484,6 +588,7 @@ class SettingsPage(Static):
             self.focus()
         except Exception:
             pass
+        _ui_theme(getattr(self.app, "theme", None) or None)  # row tracks app
         self.refresh_rows()
 
     def refresh_rows(self) -> None:
@@ -513,7 +618,6 @@ class SettingsPage(Static):
                 "\n\n  Press R to retry · Esc for dashboard")
 
     SPIN = "◐◑◒◓"
-    PIPE = "PIPELINE"
     # THREAD SAFETY (2026-09-11): _reload runs on a Textual worker while
     # the ack path + 400ms UI tick mutate _pending from other threads.
     # A lock guard (RMW pairs aren't atomic under the GIL) removes the
@@ -545,8 +649,11 @@ class SettingsPage(Static):
         sec = None
         for s, lbl, val, kind, key in rows:
             if s != sec:
+                if sec is not None:
+                    out.append("")            # dim break between groups
+                    out.append(f"[{theme.DIM}]{'─' * 46}[/{theme.DIM}]")
                 sec = s
-                out.append(f"[dim]{s}[/dim]")
+                out.append(f"[{theme.DIM}]{s}[/{theme.DIM}]")
             if kind not in ("toggle", "cycle", "action"):
                 continue  # section-header pseudo rows get no arrow
             cur = "▸ " if key == sel_key else "  "
@@ -575,12 +682,17 @@ class SettingsPage(Static):
                 vcol, vtxt = theme.MUTED, val
             mark = {"toggle": " ", "cycle": f"[{theme.NOVA}]⟳[/{theme.NOVA}]",
                     "action": f"[{theme.ACCENT}]→[/{theme.ACCENT}]"}[kind]
-            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl:<24}"
-                    f" [{vcol}]{vtxt:>10}[/{vcol}]  {mark}")
+            # LIVE-VALUE COLUMN: what the engine is doing RIGHT NOW (from
+            # /stats, see _live_vals) beside the configured switch state.
+            lv = _LIVE.get(key, "—")
+            lv_s = f"[{theme.MUTED}]· {lv}[/{theme.MUTED}]" if lv != "—" else (
+                f"[{theme.DIM}]— [/{theme.DIM}]")
+            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl:<26}"
+                    f" [{vcol}]{vtxt:>10}[/{vcol}]  {mark}{lv_s}")
             if pending == key:  # LIVE ACTION FEEDBACK
                 sp = self.SPIN[spinner % len(self.SPIN)]
                 dt = time.time() - t0
-                line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<24} {val:>10}"
+                line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<26} {val:>10}"
                         f"  ⏳ {dt:.0f}s[/{theme.SOLAR}]")
             out.append(line)
         if pending:
@@ -599,6 +711,25 @@ class SettingsPage(Static):
         if self._pending:  # keep elapsed-s / spinner alive while an action runs
             self._spinner += 1
             self._paint()
+        else:
+            # LIVE COLUMN: refresh /stats readouts every ~2s (the tick is
+            # 0.4s). Repaint from the SAME rows — no /config, no systemctl,
+            # no row-count change (selection can't jump under the arrow).
+            self._tick_n = getattr(self, "_tick_n", 0) + 1
+            if self._tick_n % 5 == 0:
+                self._stats_refresh()
+
+    @work(thread=True, exclusive=True)
+    def _stats_refresh(self) -> None:
+        """Stats-only refresh for the live column (worker thread)."""
+        try:
+            s = ENGINE.stats() or {}
+            live = _live_vals(s)
+        except Exception:
+            return
+        _LIVE.clear()
+        _LIVE.update(live)
+        self.app.call_from_thread(self._paint)
 
     def _move(self, d: int) -> None:
         with self._lock:
