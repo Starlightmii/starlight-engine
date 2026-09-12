@@ -1275,6 +1275,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                 },
                 "voice_loop": CONFIG.get("voice_loop", True),
                 "chat_speak": CONFIG.get("chat_speak", True),
+                "persona": PIPELINE.last_wake_persona,
                 "llm_stream": CONFIG.get("llm_stream", True),
                 "predict": CONFIG.get("predict", True),
                 "wake": {"threshold": CONFIG["wake"]["threshold"]},

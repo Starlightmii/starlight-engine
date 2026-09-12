@@ -242,6 +242,8 @@ class ChatPage(Widget):
                 self._persona_worker(log, want)
             return
         if text == "/mute":
+            # Per-session override; the F5 board row "Chat audio replies"
+            # sets the engine default this starts from.
             self._muted = not self._muted
             state = "muted" if self._muted else "voice on"
             glyph = STATUS_GLYPH["warn"] if self._muted else STATUS_GLYPH["ok"]
