@@ -52,11 +52,11 @@ class Palette(ModalScreen[None]):
 
     def _refill(self) -> None:
         q = self.query_one("#pal-filter", Input).value
-        labels = [lbl for lbl, _s, _k, _n in self._items()]
+        items = self._items()
+        labels = [lbl for lbl, _s, _k, _n in items]
         order = fuzzy.rank(q, labels)
         ol = self.query_one("#pal-list", OptionList)
         ol.clear_options()
-        items = self._items()
         for i in order[:12]:
             lbl, sec, _key, _nav = items[i]
             ol.add_option(Option(f"[dim]{sec}[/dim] {lbl}"))
@@ -85,9 +85,14 @@ class Palette(ModalScreen[None]):
                 app.action_page(nav)  # sync page switch, no run_action
                 return
 
+            # ack lands in the topbar speak chip (app.flash); the run
+            # itself is a blocking POST/systemctl in a worker thread
             def doit() -> None:
                 from .pages import settings as S
-                ack = S.run(key, app=app)  # blocking POST/systemctl — worker
+                try:
+                    ack = S.run(key, app=app)  # blocking — worker thread
+                except Exception as exc:      # never wedge the chip on a
+                    ack = f"✗ {type(exc).__name__}"  # crashed action
                 app.call_from_thread(app.flash, ack[:60])
 
             app.run_worker(doit, thread=True, exclusive=True, group="pal")
