@@ -1917,6 +1917,30 @@ def main():
     logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing /thinking")
     logger.info("POST: /tts/playing /transcript /wake/test /chat")
 
+    # COLD-START WARMUP (2026-09-12): first LLM call after boot cost 4.1s
+    # (CUDA context + prompt compile), first TTS synth ~2.5s. Pay it here, in
+    # the background, so the user's first real turn is warm (~0.04s LLM).
+    def _warmup():
+        import urllib.request as _ur
+        try:
+            _ur.urlopen(_ur.Request(
+                "http://127.0.0.1:8081/v1/chat/completions",
+                data=json.dumps({"model": "moonlight-minicpm5-2b",
+                                 "messages": [{"role": "user", "content": "hi"}],
+                                 "max_tokens": 4, "stream": False,
+                                 "chat_template_kwargs": {"enable_thinking": False}}).encode(),
+                headers={"Content-Type": "application/json"}), timeout=60).read()
+        except Exception as e:
+            logger.debug(f"[WARMUP] llm: {e}")
+        try:
+            _ur.urlopen(_ur.Request(
+                "http://127.0.0.1:9880/preload",
+                data=json.dumps({"voice": CONFIG.get("persona_voice", "qiqi")}).encode(),
+                headers={"Content-Type": "application/json"}), timeout=120).read()
+        except Exception as e:
+            logger.debug(f"[WARMUP] tts: {e}")
+    threading.Thread(target=_warmup, daemon=True, name="warmup").start()
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
