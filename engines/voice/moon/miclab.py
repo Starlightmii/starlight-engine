@@ -518,7 +518,11 @@ class MicLab:
                         os.remove(path)        # bad take: deleted, retaken
                     except OSError:
                         pass
-                    verdict = "✗ bad — re-record"
+                    # a digital-silence take is a muted mic, not a bad
+                    # speaker — say so (2026-09-12: 25 silent takes lost)
+                    verdict = ("✗ SILENT — mic muted? (wpctl set-mute 0)"
+                               if res and not res.get("rms")
+                               else "✗ bad — re-record")
                 self.cycles.append({"take": take, "gate": gate,
                                     "score": wsc, "ok": good})
                 acc = (self.cycles_done
