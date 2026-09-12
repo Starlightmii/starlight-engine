@@ -1447,7 +1447,15 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
         return out
 
     def _payload(v: str) -> bytes:
-        return json.dumps({"text": text, "voice": v, "streaming_mode": False,
+        # STREAM FIRST SENTENCE (2026-09-12): GPT-SoVITS streaming_mode is the
+        # chunked fast-time-to-first-audio path. Only the sentence the user is
+        # waiting on benefits; later ones play behind it, so they keep the
+        # higher-quality full pass. seq=None (acks, single-shot replies) counts
+        # as first. The server's reorder buffer plays strictly in seq order,
+        # and the engine honors per-request streaming_mode with no reload
+        # (_engine_config_matches has no callers).
+        stream_first = seq is None or seq == 0
+        return json.dumps({"text": text, "voice": v, "streaming_mode": stream_first,
                            "play": True, "turn_id": turn_id, "seq": seq}).encode()
 
     last_err = None
