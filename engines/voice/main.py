@@ -64,7 +64,9 @@ CONFIG = {
         # during recording (LiveASR streaming provides them).
         "semantic_enabled": True,
         "enabled": True,  # F5 VAD switch: off = pipeline ignores speech entirely
-        "semantic_min_silence": 0.3,   # complete → fire after this much silence
+        "semantic_min_silence": 0.2,   # complete → fire after this much silence
+                                       # (0.3→0.2, 2026-09-12 latency pass; raise
+                                       # via POST :8760/config if it cuts mid-word)
         "semantic_max_hold": 1.2,      # incomplete → hold mic up to this long
     },
     "backchannel": {
