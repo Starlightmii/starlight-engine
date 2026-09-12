@@ -24,8 +24,16 @@ from textual.widgets import Input, RichLog, Sparkline, Static
 from ..engine import ENGINE, KNOWN_PORTS, EngineOffline, safe
 from ..core import BrailleCore
 from .. import theme
-from ..persona import PERSONA
+from ..persona import PERSONA, caption_for
 from .chat import new_events
+
+
+def _caption() -> str:
+    """Live persona caption for the dash core line — rotates every 30s
+    (persona.py CAPTIONS); frozen mode pins line 0 for goldens."""
+    return caption_for(PERSONA.current.key, time.time())
+
+
 ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
 EVENT_ICON = {"WakeDetected": "🔔", "SpeakerVerified": "🔐",
               "ASRCompleted": "🎧", "ASRPartial": "🎙", "LLMStarted": "🧠",
@@ -430,7 +438,8 @@ class DashPage(Widget):
         ver = "on" if ver else "off"
         p = PERSONA.colors()
         cap = self.query_one("#core-caption", Static)
-        cap.update(f"  [{p.dim} italic]{p.caption}[/{p.dim} italic]")
+        cap.update(f"  [{p.dim} italic]{_caption()}"
+                   f"[/{p.dim} italic]")
         self._render_panels(stats, state)
         self._update_sysrow(stats, running)
 

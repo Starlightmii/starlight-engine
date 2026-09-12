@@ -69,6 +69,34 @@ ZERO_TWO = Persona(
 
 PERSONAS = {"moonlight": MOONLIGHT, "zero_two": ZERO_TWO}
 
+# §caption-variety: 2–4 lines per persona, rotated every CAPTION_MS so the
+# dash core line breathes. Index 0 == the base caption (frozen goldens,
+# first paint, and the offline line all use index 0 deterministically).
+CAPTION_MS = 30_000
+CAPTIONS: dict[str, list[str]] = {
+    "moonlight": [
+        "moonlight listening over the night array",
+        "drifting between the stars, still hearing you",
+        "quiet array, warm signal — keep talking",
+        "night sky steady · every word lands",
+    ],
+    "zero_two": [
+        "zero two on the horn — darling, say the word",
+        "darling, the horns are warm and the sky is ours",
+        "no monster tonight — just me, listening",
+        "say it again. i like how you sound",
+    ],
+}
+
+
+def caption_for(key: str, now: float | None = None) -> str:
+    """Rotating caption line for a persona key. `now` injectable for tests;
+    frozen mode (TUI4_FROZEN=1) and now=None always return line 0."""
+    lines = CAPTIONS.get(key) or [PERSONAS[key].caption]
+    if now is None or os.environ.get("TUI4_FROZEN") == "1":
+        return lines[0]
+    return lines[int(now // (CAPTION_MS / 1000)) % len(lines)]
+
 
 class PersonaEngine:
     """Current persona + crossfade + persistence + engine notify."""
