@@ -1447,15 +1447,11 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
         return out
 
     def _payload(v: str) -> bytes:
-        # STREAM FIRST SENTENCE (2026-09-12): GPT-SoVITS streaming_mode is the
-        # chunked fast-time-to-first-audio path. Only the sentence the user is
-        # waiting on benefits; later ones play behind it, so they keep the
-        # higher-quality full pass. seq=None (acks, single-shot replies) counts
-        # as first. The server's reorder buffer plays strictly in seq order,
-        # and the engine honors per-request streaming_mode with no reload
-        # (_engine_config_matches has no callers).
-        stream_first = seq is None or seq == 0
-        return json.dumps({"text": text, "voice": v, "streaming_mode": stream_first,
+        # streaming_mode REVERTED 2026-09-12: this GPT-SoVITS fork crashes on
+        # it (cuda/cpu device mismatch → 500 → double-free crash-loop) and it
+        # only saved ~0.1s/sentence. Non-streaming full pass only. Do not
+        # re-enable without fixing the engine first.
+        return json.dumps({"text": text, "voice": v, "streaming_mode": False,
                            "play": True, "turn_id": turn_id, "seq": seq}).encode()
 
     last_err = None
