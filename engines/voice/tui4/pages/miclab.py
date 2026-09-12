@@ -9,6 +9,7 @@ case-insensitive (Mono §2.2); path input stays exact.
 from __future__ import annotations
 
 import threading as _t
+import time as _time
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -73,11 +74,17 @@ class MicLabPage(Widget):
         # AND, for instant messages ("set takes first"), the UI thread inside
         # key(). call_from_thread raises if already on the app thread, so
         # route by thread id (refresh is sync and cheap).
-        self.lab = MicLab(notify=lambda s: s and self._notify_refresh())
+        self.lab = MicLab(notify=lambda s: s and self._notify(s))
         self._app_tid = _t.get_ident()  # on_mount runs on the app thread
         self._refresh()
         # engine mutates itself from worker threads; re-render on a cadence
         self.set_interval(0.3, self._refresh)
+
+    def _notify(self, s: str) -> None:
+        # engine messages ("set takes first: press 1..9") were dropped on the
+        # floor — user pressed g, nothing visible happened, looked broken
+        self._last_msg = (s, _time.monotonic())
+        self._notify_refresh()
 
     def _notify_refresh(self) -> None:
         if _t.get_ident() == self._app_tid:
@@ -184,10 +191,16 @@ class MicLabPage(Widget):
             f"     {wsc:.2f} {lab.word}")
 
         hints = self.query_one("#mlab-hints", Static)
+        msg = getattr(self, "_last_msg", None)
+        msg = msg[0] if msg and _time.monotonic() - msg[1] < 6 else None
         if lab.input_buf is not None:
             typed = lab.input_buf
             hints.update(f"path: {typed}▌  ·  [b]enter[/b] submit · "
                          f"[b]esc[/b] cancel")
+        elif msg:
+            keys = _SUB_KEYS.get(lab.sub, _CMD_KEYS)
+            hints.update(f"[b][#F87171]{msg}[/#F87171][/b]   "
+                         f"[b]{keys}[/b]")
         elif lab.sub is not None:
             keys = _SUB_KEYS.get(lab.sub, _CMD_KEYS)
             hints.update(f"[b]{keys}[/b] · [b]x[/b] abort · "
