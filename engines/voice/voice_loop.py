@@ -914,6 +914,17 @@ def _mood_active(persona: str) -> bool:
 LLM_STREAM_ENABLED = True
 PREDICT_ENABLED = True
 FAST_REPLY_ENABLED = True
+# F5 switches (2026-09-13, user request):
+# LLM_REASONING_ENABLED: MiniCPM5 emits hidden chain-of-thought before the
+#   answer (enable_thinking). OFF = instant first token (~0.04s); ON = deeper
+#   replies but 2-6s of thinking on a 2B model. Voice turns keep it off.
+LLM_REASONING_ENABLED = False
+# TTS_STREAM_ENABLED: GPT-SoVITS chunked synthesis (fast first audio) vs the
+#   full-pass. OFF is the stable default — the fork's streaming path crashed
+#   (double free) when per-request values ALTERNATED (engine reload thrash).
+#   The switch now also syncs the server's global default (:9880 POST /config)
+#   so requests and the hot-reload check always agree. One reload per toggle.
+TTS_STREAM_ENABLED = False
 
 
 def llm_stream(user_text: str, persona: str, conversation_history: list = None,
@@ -1111,7 +1122,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
     # The cloud router (mistral/codestral) rejects unknown fields with 422, so
     # only send it when targeting the local llama.cpp server.
     if mode == "local":
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["chat_template_kwargs"] = {"enable_thinking": LLM_REASONING_ENABLED}
     
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
@@ -1447,11 +1458,12 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
         return out
 
     def _payload(v: str) -> bytes:
-        # streaming_mode REVERTED 2026-09-12: this GPT-SoVITS fork crashes on
-        # it (cuda/cpu device mismatch → 500 → double-free crash-loop) and it
-        # only saved ~0.1s/sentence. Non-streaming full pass only. Do not
-        # re-enable without fixing the engine first.
-        return json.dumps({"text": text, "voice": v, "streaming_mode": False,
+        # streaming_mode is the GLOBAL engine mode (:9880 CONFIG), toggled via
+        # the F5 "TTS streaming" switch — not per-request. Alternating true/
+        # false per sentence forced hot engine reloads and double-free crashes
+        # (2026-09-12); sending the synced value with matching global = one
+        # reload per deliberate toggle, none mid-turn.
+        return json.dumps({"text": text, "voice": v, "streaming_mode": TTS_STREAM_ENABLED,
                            "play": True, "turn_id": turn_id, "seq": seq}).encode()
 
     last_err = None
@@ -1485,7 +1497,12 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
                     return _post(_payload("qiqi"))
                 except Exception:
                     pass
-            return {"status": "error", "voice": voice, "error": str(e)}
+            # CHAT-SILENT-VOICE FIX (2026-09-13, 6-hr log audit): 12/74 turns
+            # printed text but played NO audio — engine poisoning makes /say
+            # 500 (load fails) but the server stays reachable, so the old
+            # path gave up with {"status":"error"}. Pocket is robotic but
+            # ALWAYS audible; silence is the worse failure.
+            return _pocket_emergency(text, voice)
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
             last_err = e
             if attempt < 2:

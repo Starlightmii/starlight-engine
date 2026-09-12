@@ -296,6 +296,14 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
          "on" if vad.get("enabled", True) else "off", "toggle", "vad_on"),
         ("VOICE", "LLM token streaming",
          "on" if cfg.get("llm_stream", True) else "off", "toggle", "llm_stream"),
+        # F5 switches (2026-09-13): local-LLM chain-of-thought + realtime
+        # streaming TTS + instant regex replies.
+        ("VOICE", "LLM reasoning (thinking)",
+         "on" if cfg.get("llm_reasoning", False) else "off", "toggle",
+         "llm_reasoning"),
+        ("VOICE", "TTS streaming (live voice)",
+         "on" if tc.get("streaming_mode") else "off", "toggle",
+         "tts_streaming"),
         ("VOICE", "Chat audio replies",
          "on" if cfg.get("chat_speak", True) else "off", "toggle", "chat_speak"),
         ("VOICE", "Predictions (proactive)",
@@ -433,6 +441,14 @@ def run(key: str, app=None) -> str:
         on = val != "on"
         return f"predictions {'on' if on else 'off'} ✓" if _post(
             "/config", {"predict": on}) else "✗ engine offline"
+    if key == "llm_reasoning":
+        on = val != "on"
+        return f"thinking {'on' if on else 'off'} ✓" if _post(
+            "/config", {"llm_reasoning": on}) else "✗ engine offline"
+    if key == "tts_streaming":
+        on = val != "on"
+        return f"tts streaming {'on' if on else 'off'} ✓" if _post(
+            "/config", {"tts_stream": on}) else "✗ engine offline"
     if key == "clap":
         on = val != "on"
         return f"clap {'on' if on else 'off'} ✓" if _post(

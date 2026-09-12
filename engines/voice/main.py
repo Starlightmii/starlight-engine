@@ -504,6 +504,25 @@ class VoicePipeline:
                 res = tts_preload(voice)
                 logger.info(f"[PERF] predictive preload '{voice}' for persona "
                             f"'{persona}' done in {time.time()-t0:.1f}s: {res}")
+                # VRAM gate (2026-09-13): BOTH voices resident = 2.9GB = ASR
+                # starvation + crash-loops (that's what killed the TTS engine
+                # for hours, and the real culprit behind the "streaming_mode"
+                # OOM double-free). After the persona's voice is hot, evict
+                # its sibling. Costs one 6s reload if you switch back.
+                try:
+                    from voice_loop import PERSONA_VOICES as _PV
+                    other = next((v for k, v in _PV.items()
+                                  if v and v != "mi" and v != voice), None)
+                    if other:
+                        req = urllib.request.Request(
+                            "http://127.0.0.1:9880/voice/disable",
+                            data=json.dumps({"voice": other}).encode(),
+                            method="POST")
+                        urllib.request.urlopen(req, timeout=15)
+                        logger.info(f"[PERF] evicted sibling voice '{other}' "
+                                    "(6GB VRAM gate)")
+                except Exception:
+                    pass
             except Exception as e:
                 logger.warning(f"[PERF] predictive preload '{voice}' failed: {e}")
 
@@ -1308,6 +1327,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                 "verify": {"enabled": getattr(
                     getattr(PIPELINE, "verifier", None), "enabled", False)},
                 "fast_reply": CONFIG.get("fast_reply", True),
+                "llm_reasoning": CONFIG.get("llm_reasoning", False),
             })
 
         elif path in ("/jarvis", "/ui", "/"):
@@ -1586,16 +1606,35 @@ class DebugHandler(BaseHTTPRequestHandler):
                 if who in ("moonlight", "zero_two"):
                     PIPELINE.last_wake_persona = who
                     changed["persona"] = who
-                    # persona switch must UN-gate that voice: a disabled voice
-                    # routes the turn to Pocket (fallback), so switching to
-                    # zero_two while she's disabled = "sounds like pocket".
-                    # Best-effort, 1s timeout, never blocks the config POST.
+                    # Persona voice gate (2026-09-13, two incidents):
+                    #  a) a DISABLED voice routes the turn to Pocket → the
+                    #     user hears the wrong ("robotic") voice. Always
+                    #     enable the incoming persona's voice.
+                    #  b) 6GB VRAM: TTS with BOTH GPT-SoVITS voices resident
+                    #     (~2.9GB) starves parakeet-asr/llama and crash-loops
+                    #     the engine (the real cause of the "streaming_mode"
+                    #     double-free — CUDA OOM, not a fork bug). So enable
+                    #     one and DISABLE the other. Wake switch does the same
+                    #     via _voice_swap in voice_loop.
                     try:
                         import urllib.request as _ur
-                        _ur.urlopen(_ur.Request(
-                            "http://127.0.0.1:9880/voice/enable",
-                            data=json.dumps({"voice": who}).encode(),
-                            method="POST"), timeout=8)
+                        from voice_loop import PERSONA_VOICES
+                        mine = PERSONA_VOICES.get(who)
+                        other = next((v for k, v in PERSONA_VOICES.items()
+                                      if v and v != "mi" and v != mine), None)
+                        # DISABLE first: enabling both at once = 2.9GB = OOM.
+                        for target, on in ((other, False), (mine, True)):
+                            if not target:
+                                continue
+                            try:
+                                _ur.urlopen(_ur.Request(
+                                    "http://127.0.0.1:9880/voice/%s"
+                                    % ("enable" if on else "disable"),
+                                    data=json.dumps({"voice": target}).encode(),
+                                    method="POST"), timeout=25)
+                            except Exception:
+                                pass
+                        changed["voice_swap"] = mine
                     except Exception:
                         pass
             if "voice_loop" in body:
@@ -1622,6 +1661,39 @@ class DebugHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 changed["predict"] = on
+            if "llm_reasoning" in body:
+                # MiniCPM5 chain-of-thought (2026-09-13, user request): ON =
+                # enable_thinking true (deeper but 2-6s of hidden tokens on a
+                # 2B model before the first spoken word). OFF = instant.
+                on = bool(body["llm_reasoning"])
+                CONFIG["llm_reasoning"] = on
+                try:
+                    import voice_loop as _vl
+                    _vl.LLM_REASONING_ENABLED = on
+                except Exception:
+                    pass
+                changed["llm_reasoning"] = on
+            if "tts_stream" in body:
+                # GPT-SoVITS chunked synth (2026-09-13, user request). Synced:
+                # voice_loop module flag + the server's GLOBAL default in one
+                # POST, so per-request values never alternate mid-engine and
+                # force reload thrash (the 2026-09-12 double-free root cause).
+                on = bool(body["tts_stream"])
+                CONFIG["tts_stream"] = on
+                try:
+                    import voice_loop as _vl
+                    _vl.TTS_STREAM_ENABLED = on
+                except Exception:
+                    pass
+                try:
+                    import urllib.request as _ur
+                    _ur.urlopen(_ur.Request(
+                        "http://127.0.0.1:9880/config",
+                        data=json.dumps({"streaming_mode": on}).encode(),
+                        method="POST"), timeout=90).read()
+                except Exception as e:
+                    logger.warning(f"[CONFIG] tts_stream sync to :9880 failed: {e}")
+                changed["tts_stream"] = on
 
             # Jarvis parity: clap activation + idle heartbeat switches
             if "clap" in body:
@@ -1951,6 +2023,17 @@ def main():
                 headers={"Content-Type": "application/json"}), timeout=120).read()
         except Exception as e:
             logger.debug(f"[WARMUP] tts: {e}")
+        # TTS streaming is the :9880 server's GLOBAL mode (a restart keeps it).
+        # Mirror it into voice_loop's module flag so the synth payload's
+        # streaming_mode key and the F5 row never lie about live state.
+        try:
+            with _ur.urlopen("http://127.0.0.1:9880/config", timeout=5) as r:
+                sm = bool(json.loads(r.read()).get("streaming_mode"))
+            import voice_loop as _vl
+            _vl.TTS_STREAM_ENABLED = sm
+            CONFIG["tts_stream"] = sm
+        except Exception as e:
+            logger.debug(f"[WARMUP] tts stream sync: {e}")
     threading.Thread(target=_warmup, daemon=True, name="warmup").start()
 
     try:
