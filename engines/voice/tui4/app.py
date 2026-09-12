@@ -617,6 +617,8 @@ class StarlightApp(App):
         payload = {"mic_muted": name in ("chat", "stt")}
 
         def _push():
+            if os.environ.get("TUI4_FROZEN") == "1":
+                return  # snapshot gate: never touch the live engine
             try:
                 _post("/config", payload)
             except Exception:
@@ -626,10 +628,7 @@ class StarlightApp(App):
 
     def action_quit(self) -> None:
         # Don't leave the engine muted behind (2026-09-12 panel-mute fix)
-        try:
-            _post("/config", {"mic_muted": False})
-        except Exception:
-            pass
+        self._panel_mic("dash")
         super().action_quit()
 
     def action_page(self, name: str) -> None:
