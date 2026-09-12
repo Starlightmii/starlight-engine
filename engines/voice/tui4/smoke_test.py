@@ -125,12 +125,13 @@ def main() -> int:
             check("settings rows render registry",
                   "SETTINGS" in body and "Wake sensitivity" in body)
             await pilot.press("f6")
-            # doctor runs ~9 probes in a worker thread — poll-wait for the
-            # TERMINAL marker ("r re-run" only appears in the final update).
-            # 25s budget: probes hit live services; a couple of 2-3s probe
-            # timeouts + slow systemctl can push the sweep past 10s (was
-            # 50×0.2=10s — flaked 1/6 with 8771 refused + amixer slow).
-            for _ in range(125):
+            # doctor runs ~9 probes + telemetry in a worker — poll-wait for
+            # the TERMINAL marker ("r re-run" only appears in the final
+            # update). 40s budget: probes hit live services; several 2-3s
+            # probe timeouts + slow systemctl + telemetry's stats/heartbeat
+            # fetches (adaptive timeout up to 8s each) can push the sweep
+            # past 25s under load (flaked 1/9 on flake_hunt5 09-12).
+            for _ in range(200):
                 await _aio.sleep(0.2)
                 dbody = str(app.query_one("#page-doctor").renderable or "")
                 if "r re-run" in dbody:
@@ -138,7 +139,8 @@ def main() -> int:
             check("F6 → doctor page", app.query_one("#page-doctor").display)
             dbody = str(app.query_one("#page-doctor").renderable or "")
             check("doctor rows render checks",
-                  "DOCTOR" in dbody and "voice engine :8760" in dbody)
+                  "DOCTOR" in dbody and "voice engine :8760" in dbody,
+                  f"got {dbody[:160]!r}")
             await pilot.press("escape")
             check("doctor esc → dash", app.query_one("#page-dash").display)
 
