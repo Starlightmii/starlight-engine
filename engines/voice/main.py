@@ -54,7 +54,11 @@ CONFIG = {
     "aec": {"enabled": True},
     "vad": {
         "silence_threshold": 0.9,  # legacy fixed threshold (used when semantic off)
-        "speech_confidence": 0.35,  # Lowered from 0.5 — noisy room, detect more speech
+        "speech_confidence": 0.5,  # raised 0.35→0.5 (2026-09-12): this room's
+        # ambient floor passes the old 0.35 gate — noise drove phantom
+        # conversation triggers + fake live partials that then died at the
+        # energy gate = "hears garbage, never answers". 0.5 rejects the
+        # fan/TV band; real speech still scores 0.85+.
         # P3 (Phase 8): semantic VAD — complete thought fires after 0.3s silence,
         # incomplete thought holds the mic up to 1.2s. Requires ASR partials
         # during recording (LiveASR streaming provides them).
@@ -110,6 +114,9 @@ CONFIG = {
     # assistant never thinks/replies; llm_stream off = batch reply; predict off
     # = skip proactive hints. vad.enabled off = pipeline ignores speech.
     "voice_loop": True,
+    # Chat-panel audio replies (2026-09-12): typed /chat gets text AND spoken
+    # audio when on; text-only when off. Switch lives on the F5 board.
+    "chat_speak": True,
     "llm_stream": True,
     "predict": True,
 }
@@ -554,14 +561,16 @@ class VoicePipeline:
             while time.time() < deadline:
                 time.sleep(2.0)
                 if not (self.cmd_buf.is_recording and self.post_wake):
-                    return  # already processed or cancelled
-                # Is the user speaking right now? If so, keep listening.
-                recent = self.cmd_buf.buffer[-25:]  # ~2s of 80ms chunks
-                recent_rms = 0.0
-                if recent:
+                    return  # already processed or cancelled if recent:
                     audio = np.concatenate(recent)
                     recent_rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2)))
-                if self.vad.is_speaking or recent_rms >= 0.06:
+                # Extend ONLY on real detected speech. The old `recent_rms >= 0.06`
+                # clause was dead code that never stopped: the room's ambient floor
+                # is ~0.55 RMS (fan/TV), so it re-armed the deadline every tick and
+                # every turn ballooned to the 30s max_duration → giant ASR blob →
+                # empty transcript → 11s latency. Silence between sentences now
+                # closes the buffer via normal VAD flow instead.
+                if self.vad.is_speaking:
                     deadline = time.time() + 15.0  # extend: user is active
             # Window elapsed in continuous silence — close quietly.
             if self.cmd_buf.is_recording and self.post_wake:
@@ -1267,6 +1276,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "enabled": CONFIG["vad"].get("enabled", True),
                 },
                 "voice_loop": CONFIG.get("voice_loop", True),
+                "chat_speak": CONFIG.get("chat_speak", True),
                 "llm_stream": CONFIG.get("llm_stream", True),
                 "predict": CONFIG.get("predict", True),
                 "wake": {"threshold": CONFIG["wake"]["threshold"]},
@@ -1550,9 +1560,22 @@ class DebugHandler(BaseHTTPRequestHandler):
                 on = bool(vad2["enabled"])
                 CONFIG["vad"]["enabled"] = on
                 changed["vad.enabled"] = on
+            if "persona" in body:
+                # TAB persona switch (2026-09-12 fix): persona.py POSTed
+                # {persona:key} here but no branch existed — the Tab silently
+                # never reached the engine. Setting last_wake_persona makes the
+                # dash chip follow the toggle AND every turn (voice + /chat
+                # default) answer as that persona until a real wake flips it.
+                who = body["persona"]
+                if who in ("moonlight", "zero_two"):
+                    PIPELINE.last_wake_persona = who
+                    changed["persona"] = who
             if "voice_loop" in body:
                 CONFIG["voice_loop"] = bool(body["voice_loop"])
                 changed["voice_loop"] = CONFIG["voice_loop"]
+            if "chat_speak" in body:
+                CONFIG["chat_speak"] = bool(body["chat_speak"])
+                changed["chat_speak"] = CONFIG["chat_speak"]
             if "llm_stream" in body:
                 on = bool(body["llm_stream"])
                 CONFIG["llm_stream"] = on

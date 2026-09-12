@@ -248,6 +248,11 @@ class ASRClient(threading.Thread):
                                     ws.send(json.dumps({"type": "end"})),
                                     timeout=0.5)
                                 utt_t0 = None
+                                # Utterance is OVER — wipe the rolling
+                                # partial so it doesn't sit frozen above the
+                                # RMS bar; the final lands in the log box
+                                # below instead (2026-09-12 layout fix).
+                                self.st.partial = ""
                             except Exception:
                                 pass
                         await asyncio.sleep(0.02)
@@ -368,8 +373,8 @@ class SttPage(Widget):
         threading.Thread(target=loop, daemon=True).start()
 
     def _final_line(self, text: str, ms: float) -> Text:
-        """RichLog line: mm:ss col · speaker tint · text · +latency."""
-        at = _fmt_mmss(time.monotonic() - self._st.t0)
+        """RichLog line: HH:MM:SS wall clock · speaker tint · text · +latency."""
+        at = time.strftime("%H:%M:%S")
         line = Text(f"  {at} ", style=theme.DIM)
         m = _SPK_RE.match(text)
         if m:  # diarization tag present → tint the whole line
