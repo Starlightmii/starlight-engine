@@ -1334,6 +1334,14 @@ class MoonlightHandler(BaseHTTPRequestHandler):
         if voice not in ("qiqi", "zero_two"):  # mi persona = Pocket-only (anna)
             self._send_json(400, {"error": "voice must be qiqi, mi, or zero_two"})
             return
+        # VRAM GATE FIX (2026-09-13): /preload ignored voice_state.json, so the
+        # per-wake predictive preload re-loaded a voice the user switched OFF
+        # ("turned off qiqi and hu tao but GPU still loaded"). Off = off; the
+        # persona-switch path enables explicitly before preloading.
+        if not _voice_enabled(voice):
+            self._send_json(200, {"status": "skipped", "reason": "disabled",
+                                  "voice": voice})
+            return
         # Let _ensure_headroom (via _engine_for) handle eviction based on
         # MAX_LOADED_VOICES + VRAM budget. FP16 means both qiqi+mi fit.
         engine, err = _engine_for(voice)
@@ -1475,7 +1483,14 @@ def _startup_preload():
     """
     # Boot preload (2026-08-31): qiqi + zero_two (the Hu Tao ckpt's owner). The
     # engine loads under the zero_two name; /say "zero_two" reuses it instantly.
+    # VRAM GATE FIX (2026-09-13): respect voice_state.json — a voice the user
+    # switched OFF must stay OFF across restarts. Booting both every time was
+    # the "turned off qiqi and hu tao but GPU still loaded" bug.
     for voice in ("qiqi", "zero_two"):
+        if not VOICE_STATE.get(voice, True):
+            print(f"[Moonlight] Startup preload '{voice}' SKIPPED (switched off)",
+                  flush=True)
+            continue
         try:
             t0 = time.time()
             engine, err = _engine_for(voice)

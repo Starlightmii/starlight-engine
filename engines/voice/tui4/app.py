@@ -208,7 +208,7 @@ class TabStrip(Horizontal):
     """
 
     SPIN = ("◆", "◈", "◇", "✦")
-    _ticker = ("P persona · ? help", "ctrl+p commands",
+    _ticker = ("⌃⇧tab persona · ? help", "ctrl+p commands",
                "1–8 pages · ? keys", "r re-runs doctor",
                "f7 what she remembers · f8 live stt")
 
@@ -245,7 +245,7 @@ class ContextBar(Static):
 
     HINTS = {
         # dash: speak-bar input holds focus → digits type, F-keys navigate
-        "dash": "F1–F8 pages   P/F9 persona   ? help   Ctrl+P commands",
+        "dash": "F1–F8 pages   Ctrl+Tab persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
         "miclab": "R record · D diagnose · T autotune · I train · Esc dashboard",
@@ -274,7 +274,7 @@ class HelpOverlay(Screen):
             ]),
             ("GENERAL", [
                 ("Enter", "Send / activate"), ("Esc", "Back one level"),
-                ("P", "Swap persona"),
+                ("Ctrl+Tab", "Swap persona"),
                 ("ctrl+p", "Command palette"), ("?", "This help"),
                 ("ctrl+q", "Quit"),
             ]),
@@ -381,10 +381,9 @@ class StarlightApp(App):
         Binding("f8,8", "page('stt')", "Live STT", show=False),
         Binding("ctrl+p", "palette", "Commands", show=False),
         Binding("slash", "palette", "Commands", show=False),
-        # P persona (2026-09-13, user request): works whenever a text Input
-        # isn't focused (inputs eat 'p'); F9 kept as the always-works key.
-        Binding("p", "persona", "Persona", show=False),
-        Binding("f9", "persona", "Persona", show=False),
+        # Persona swap = Ctrl+Tab (2026-09-13, user request): Tab alone is
+        # the TUI focus key, P collided with typing, F9 was forgotten.
+        Binding("ctrl+tab", "persona", "Persona", show=False),
         Binding("question_mark", "help", "Help", show=False),
         Binding("escape", "page('dash')", "Dashboard", show=False),
         Binding("ctrl+q", "quit", "Quit", show=False),
