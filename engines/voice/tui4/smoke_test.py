@@ -312,7 +312,15 @@ def main() -> int:
         r2 = fuzzy.rank("mic", cands)
         ok2 = r2[0] == 2
         r3 = fuzzy.rank("zzz", cands) == []
-        return ok and ok2 and r3
+        # EngineOffline diagnostic contract (topbar offline-why, 2026-09-12)
+        try:
+            from engines.voice.tui4.engine import EngineOffline
+            e = EngineOffline("x", "/health", 2.0)
+            ok4 = (e.path == "/health" and e.elapsed == 2.0
+                   and "(2.0s /health)" in str(e))
+        except Exception:
+            ok4 = False
+        return ok and ok2 and r3 and ok4
 
     from textual.widgets import Static
     from engines.voice.tui4.app import HelpOverlay
