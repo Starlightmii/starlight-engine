@@ -34,8 +34,23 @@ from . import fx
 from .persona import PERSONA
 from .theme import STATUS_GLYPH, STARLIGHT_THEME, ALL_THEMES
 from .engine import ENGINE, safe
+from .engine import EngineOffline
 
 APP_TITLE = "STARLIGHT"
+
+
+def _offline_why() -> str:
+    """Diagnose WHY the engine is unreachable — engine.py's EngineOffline
+    carries path+elapsed; render it as 'offline (2.0s /health)'."""
+    try:
+        ENGINE.health()
+        return ""  # actually up — race with the outer poll
+    except EngineOffline as e:
+        return str(e)
+    except Exception:
+        return ""
+
+
 # Ported from v1 (voice_tui.py LOGIN_PASSWORD) so both UIs gate identically.
 LOGIN_PASSWORD = "starlight"
 
@@ -115,6 +130,13 @@ class TopBar(Horizontal):
             lat_s, lat_col = f"lat {lat}ms", theme.SOLAR
         else:
             lat_s, lat_col = f"lat {lat}ms", theme.ASTRA_ROSE
+        # when offline, the why beats latency — "(2.0s /health)" says
+        # timeout vs refused instantly; "lat —" says nothing
+        if not live:
+            why = getattr(app, "_last_offline_why", "")
+            if why:
+                lat_s, lat_col = why.replace(
+                    "offline ", ""), theme.ASTRA_ROSE
         segs = [
             f"{theme.STATUS_GLYPH['ok'] if live else theme.STATUS_GLYPH['err']} eng",
             f"{theme.STATUS_GLYPH['ok'] if asr_up else theme.STATUS_GLYPH['idle']} asr",
@@ -395,6 +417,7 @@ class StarlightApp(App):
         # topbar chip state (live /stats telemetry, worker-fetched only)
         self._last_stats: dict | None = None
         self._last_latency_ms: int | None = None
+        self._last_offline_why: str = ""  # "offline (2.0s /health)" diag
         self._speak_msg: str = ""  # transient acks surfacing in the topbar
         self._tts_ts = 0.0
         self._tts_state = False
@@ -472,6 +495,10 @@ class StarlightApp(App):
         self._last_health = payload is not None
         if payload is not None:
             self._last_latency_ms = int((time.perf_counter() - t0) * 1000)
+        else:
+            # engine.py now carries the failing path+elapsed on the
+            # exception — surface WHY it's offline in the topbar.
+            self._last_offline_why = _offline_why()
         # chips ride the same 5s poll (dash's 2s sysrow refresh also feeds
         # them when mounted — freshest source wins, worker-writes only)
         stats = safe(ENGINE.stats, None)
