@@ -208,7 +208,7 @@ class TabStrip(Horizontal):
     """
 
     SPIN = ("◆", "◈", "◇", "✦")
-    _ticker = ("tab persona · ? help", "ctrl+p commands",
+    _ticker = ("f9 persona · ? help", "ctrl+p commands",
                "1–8 pages · ? keys", "r re-runs doctor",
                "f7 what she remembers · f8 live stt")
 
@@ -245,7 +245,7 @@ class ContextBar(Static):
 
     HINTS = {
         # dash: speak-bar input holds focus → digits type, F-keys navigate
-        "dash": "F1–F8 pages   Tab persona   ? help   Ctrl+P commands",
+        "dash": "F1–F8 pages   F9 persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
         "miclab": "R record · D diagnose · T autotune · I train · Esc dashboard",
@@ -274,6 +274,7 @@ class HelpOverlay(Screen):
             ]),
             ("GENERAL", [
                 ("Enter", "Send / activate"), ("Esc", "Back one level"),
+                ("F9", "Swap persona"),
                 ("ctrl+p", "Command palette"), ("?", "This help"),
                 ("ctrl+q", "Quit"),
             ]),
@@ -367,8 +368,8 @@ class StarlightApp(App):
     TITLE = APP_TITLE
     CSS_PATH = "theme.tcss"
     # §2.2: both F-key and common key for every page action.
-    # AGI §0: the footer is GONE — keys are invisible until asked (?),
-    # so every binding is show=False. Tab swaps persona (AGI §1).
+    # AGI §1: persona swap moved Tab->F9 (2026-09-13): Tab is the TUI focus
+    # key — widgets eat it before the binding. Every binding is show=False.
     BINDINGS = [
         Binding("f1,1", "page('dash')", "Dash", show=False),
         Binding("f2,2", "page('chat')", "Chat", show=False),
@@ -380,7 +381,7 @@ class StarlightApp(App):
         Binding("f8,8", "page('stt')", "Live STT", show=False),
         Binding("ctrl+p", "palette", "Commands", show=False),
         Binding("slash", "palette", "Commands", show=False),
-        Binding("tab", "persona", "Persona", show=False),
+        Binding("f9", "persona", "Persona", show=False),
         Binding("question_mark", "help", "Help", show=False),
         Binding("escape", "page('dash')", "Dashboard", show=False),
         Binding("ctrl+q", "quit", "Quit", show=False),
