@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import threading
 import time
 
 from textual.app import App, ComposeResult
@@ -33,7 +34,7 @@ from . import theme
 from . import fx
 from .persona import PERSONA
 from .theme import STATUS_GLYPH, STARLIGHT_THEME, ALL_THEMES
-from .engine import ENGINE, safe
+from .engine import ENGINE, _post, safe
 from .engine import EngineOffline
 
 APP_TITLE = "STARLIGHT"
@@ -603,7 +604,36 @@ class StarlightApp(App):
             pass
 
     # ── actions ─────────────────────────────────────────────────────
+    def _panel_mic(self, name: str) -> None:
+        # Voice-loop mic policy for the page being shown (2026-09-12):
+        #   chat  -> typed input; env noise must not wake or ghost-reply: mute
+        #   stt   -> panel streams mic to ASR itself; wake/backchannel off via
+        #            wake_enabled:false, recording stays alive for clap feed
+        #   other -> unmuted, voice loop as normal
+        # (stt.py streams the mic straight to ASR :8765 on its own — the
+        # voice loop has nothing to add there, so full mute is correct.)
+        # mic_muted is the single gate: it stops wake, clap, conversation
+        # auto-record, backchannels and the phantom-reply path in one place.
+        payload = {"mic_muted": name in ("chat", "stt")}
+
+        def _push():
+            try:
+                _post("/config", payload)
+            except Exception:
+                pass  # engine offline - nothing to tell
+
+        threading.Thread(target=_push, daemon=True).start()
+
+    def action_quit(self) -> None:
+        # Don't leave the engine muted behind (2026-09-12 panel-mute fix)
+        try:
+            _post("/config", {"mic_muted": False})
+        except Exception:
+            pass
+        super().action_quit()
+
     def action_page(self, name: str) -> None:
+        self._panel_mic(name)
         ids = {"dash": "page-dash", "chat": "page-chat",
                "workers": "page-workers", "miclab": "page-miclab",
                "settings": "page-settings", "doctor": "page-doctor",

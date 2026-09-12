@@ -117,6 +117,7 @@ CONFIG = {
     # Chat-panel audio replies (2026-09-12): typed /chat gets text AND spoken
     # audio when on; text-only when off. Switch lives on the F5 board.
     "chat_speak": True,
+    "mic_muted": False,  # panel-coordination gate, see _loop
     "llm_stream": True,
     "predict": True,
 }
@@ -314,6 +315,16 @@ class VoicePipeline:
                     # DO NOT run wake word detection during TTS — the TTS audio
                     # itself triggers false wakes (e.g. "Simon HK" loop).
                     # Only barge-in (loud user speech above TTS) can interrupt.
+
+                # Panel mute (2026-09-12): F8 STT streams the mic straight to
+                # ASR itself and the chat panel is keyboard input — while
+                # either is open the voice loop must NOT wake, auto-record,
+                # backchannel or produce ghost replies from env noise. Barge-in
+                # above still works (chat audio replies stay interruptible).
+                if CONFIG.get("mic_muted"):
+                    if self.cmd_buf.is_recording:
+                        self.cmd_buf.cancel()
+                    continue
 
                 # 3. VAD: detect speech/silence
                 vad_result = self.vad.process_chunk(clean_chunk)
@@ -1275,6 +1286,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                 },
                 "voice_loop": CONFIG.get("voice_loop", True),
                 "chat_speak": CONFIG.get("chat_speak", True),
+                "mic_muted": CONFIG.get("mic_muted", False),
                 "persona": PIPELINE.last_wake_persona,
                 "llm_stream": CONFIG.get("llm_stream", True),
                 "predict": CONFIG.get("predict", True),
@@ -1481,6 +1493,9 @@ class DebugHandler(BaseHTTPRequestHandler):
             # barge_in.rms_threshold, barge_in.rms_duration.
             changed = {}
 
+            if "mic_muted" in body:
+                CONFIG["mic_muted"] = bool(body["mic_muted"])
+                changed["mic_muted"] = CONFIG["mic_muted"]
             if "wake_enabled" in body:
                 wake_enabled = body.get("wake_enabled", True)
                 if wake_enabled:
