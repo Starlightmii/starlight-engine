@@ -111,9 +111,11 @@ def main() -> int:
             await pilot.press("f5")
             import asyncio as _aio
             # settings _reload worker does 4+ live HTTP calls (~2s timeout
-            # each) — under load 0.4s missed the final paint (flaked 1/8).
-            # Poll for real content up to 15s instead of a fixed sleep.
-            for _ in range(75):
+            # each) — under load 0.4s missed the final paint (flaked 1/8),
+            # and 15s missed the whole sweep once more under a concurrent
+            # gate run (flake_hunt3 09-11: 5 sequential calls ~11s worst +
+            # endpoint contention). 25s budget, same as doctor below.
+            for _ in range(125):
                 await _aio.sleep(0.2)
                 body = str(app.query_one("#page-settings").renderable or "")
                 if "Wake sensitivity" in body:
