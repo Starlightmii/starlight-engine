@@ -1586,6 +1586,18 @@ class DebugHandler(BaseHTTPRequestHandler):
                 if who in ("moonlight", "zero_two"):
                     PIPELINE.last_wake_persona = who
                     changed["persona"] = who
+                    # persona switch must UN-gate that voice: a disabled voice
+                    # routes the turn to Pocket (fallback), so switching to
+                    # zero_two while she's disabled = "sounds like pocket".
+                    # Best-effort, 1s timeout, never blocks the config POST.
+                    try:
+                        import urllib.request as _ur
+                        _ur.urlopen(_ur.Request(
+                            "http://127.0.0.1:9880/voice/enable",
+                            data=json.dumps({"voice": who}).encode(),
+                            method="POST"), timeout=8)
+                    except Exception:
+                        pass
             if "voice_loop" in body:
                 CONFIG["voice_loop"] = bool(body["voice_loop"])
                 changed["voice_loop"] = CONFIG["voice_loop"]
