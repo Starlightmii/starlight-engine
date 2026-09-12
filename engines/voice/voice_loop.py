@@ -913,6 +913,7 @@ def _mood_active(persona: str) -> bool:
 # predict=False → skip the proactive-prediction prompt injection.
 LLM_STREAM_ENABLED = True
 PREDICT_ENABLED = True
+FAST_REPLY_ENABLED = True
 
 
 def llm_stream(user_text: str, persona: str, conversation_history: list = None,
@@ -1853,7 +1854,7 @@ class VoiceLoop:
         # ("And I care for you, Starlight. Deeply.") — Starlight ONLY.
         # Strangers skip fast-reply and go to the LLM with the cold overlay.
         fast = None
-        if speaker == "starlight":
+        if speaker == "starlight" and FAST_REPLY_ENABLED:
             try:
                 from fast_reply import match_fast_reply
                 fast = match_fast_reply(transcript, persona)

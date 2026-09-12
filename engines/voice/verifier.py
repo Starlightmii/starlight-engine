@@ -145,6 +145,16 @@ class SpeakerVerifier:
     def enabled(self) -> bool:
         return self._enabled
 
+    @enabled.setter
+    def enabled(self, on: bool) -> None:
+        # F5 switch: runtime gate without unloading the model. Refuse ON
+        # when load() left us in disabled mode (no embedding/classifier) —
+        # verify() would crash on the None classifier.
+        if on and (self.classifier is None or self.owner_embedding is None):
+            logger.warning("[VERIFY] can't enable: model/embedding not loaded")
+            return
+        self._enabled = bool(on)
+
     def stats(self) -> dict:
         return {
             "enabled": self._enabled,

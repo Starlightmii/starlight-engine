@@ -1282,6 +1282,9 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "enabled": getattr(
                         getattr(PIPELINE, "heartbeat", None),
                         "enabled", True)},
+                "verify": {"enabled": getattr(
+                    getattr(PIPELINE, "verifier", None), "enabled", False)},
+                "fast_reply": CONFIG.get("fast_reply", True),
             })
 
         elif path in ("/jarvis", "/ui", "/"):
@@ -1585,6 +1588,22 @@ class DebugHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 changed["heartbeat.enabled"] = on
+            if "verify" in body:
+                on = bool((body["verify"] or {}).get("enabled"))
+                try:
+                    PIPELINE.verifier.enabled = on
+                except Exception:
+                    pass
+                changed["verify.enabled"] = on
+            if "fast_reply" in body:
+                on = bool(body["fast_reply"])
+                CONFIG["fast_reply"] = on
+                try:
+                    import voice_loop as _vl
+                    _vl.FAST_REPLY_ENABLED = on
+                except Exception:
+                    pass
+                changed["fast_reply"] = on
 
             bi = body.get("barge_in") or {}
             if "rms_threshold" in bi:

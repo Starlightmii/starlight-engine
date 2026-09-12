@@ -204,6 +204,12 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("VOICE", "Heartbeat (idle check-in)",
          "on" if (cfg.get("heartbeat") or {}).get("enabled", True) else "off",
          "toggle", "heartbeat"),
+        ("VOICE", "Speaker verification",
+         "on" if (cfg.get("verify") or {}).get("enabled", False) else "off",
+         "toggle", "verify_on"),
+        ("VOICE", "Fast replies (no LLM)",
+         "on" if cfg.get("fast_reply", True) else "off",
+         "toggle", "fast_reply"),
         ("PIPELINE", "LLM mode", _mode(), "cycle", "llm_mode"),
         ("PIPELINE", "ASR device",
          _dev("parakeet-asr", "parakeet-cpu"), "cycle", "asr_device"),
@@ -326,6 +332,14 @@ def run(key: str, app=None) -> str:
         on = val != "on"
         return f"heartbeat {'on' if on else 'off'} ✓" if _post(
             "/config", {"heartbeat": {"enabled": on}}) else "✗ engine offline"
+    if key == "verify_on":
+        on = val != "on"
+        r = _post("/config", {"verify": {"enabled": on}})
+        return f"verify {'on' if on else 'off'} ✓" if r else "✗ engine offline"
+    if key == "fast_reply":
+        on = val != "on"
+        return f"fast replies {'on' if on else 'off'} ✓" if _post(
+            "/config", {"fast_reply": on}) else "✗ engine offline"
     if key == "asr_stream":
         on = val != "on"
         try:
