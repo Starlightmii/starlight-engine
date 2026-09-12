@@ -153,6 +153,11 @@ def try_heal_service(name: str) -> bool:
     if state in ("activating", "reloading"):
         logger.info(f"[SYSMON] service {name} is '{state}' (mid-load) — leaving it alone")
         return False
+    # 'parakeet-cpu' Conflicts= with GPU ASR: healing parakeet-asr while the
+    # CPU engine is the deliberate choice just kills it again (systemd war).
+    if name.startswith("parakeet-asr") and service_state("parakeet-cpu") == "active":
+        logger.info("[SYSMON] parakeet-asr down but CPU ASR engine is active — deliberate switch, not healing")
+        return False
     logger.warning(f"[SYSMON] service {name} is '{state}' — auto-restarting")
     _run(f"systemctl --user restart {name}", timeout=15)
     time.sleep(2)
