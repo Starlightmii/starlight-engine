@@ -142,16 +142,19 @@ def _note_voice_used(voice_name: str):
 
 def _ensure_headroom(voice_name: str):
     """Evict least-recently-used loaded voices when a new voice must load.
-    On 6GB: ASR fp8 (~0.76GB) + one TTS voice (fp32-load ~3.8GB / fp16 ~2.6GB) is the safe max."""
+    On 6GB: ASR fp8 (~0.76GB) + one TTS voice (fp32-load ~3.8GB / fp16 ~2.6GB) is the safe max.
+    Count DISTINCT ENGINES, not VOICES keys: zero_two borrows mi's engine, so the dict can
+    hold 3 names over 2 engines — counting keys evicted a resident voice with plenty of VRAM
+    free, and the next persona switch paid a full ~30s reload."""
     if voice_name in VOICES:
         return
-    target_free_mb = 2200  # VRAM needed to load one FP16 v2ProPlus voice (~1.9GB peak)
+    target_free_mb = 1500  # ~1.4GB voice load + slop; GPU-ASR off (was 2200)
     try:
         import torch
         free_mb = torch.cuda.mem_get_info()[0] / (1024 * 1024) if torch.cuda.is_available() else 99999
     except Exception:
         free_mb = 99999
-    while len(VOICES) >= MAX_LOADED_VOICES or free_mb < target_free_mb:
+    while len({id(e) for e in VOICES.values()}) >= MAX_LOADED_VOICES or free_mb < target_free_mb:
         victim = next((v for v in VOICE_LRU if v in VOICES and v != voice_name), None)
         if victim is None:
             victim = next((v for v in VOICES if v != voice_name), None)
@@ -1296,7 +1299,7 @@ class MoonlightHandler(BaseHTTPRequestHandler):
                 free_mb = _torch3.cuda.mem_get_info()[0] / (1024 * 1024) if _torch3.cuda.is_available() else 99999
             except Exception:
                 free_mb = 99999
-            if len(VOICES) >= MAX_LOADED_VOICES or free_mb < 2200:
+            if len(VOICES) >= MAX_LOADED_VOICES or free_mb < 1500:
                 for other in list(VOICES):
                     if other != voice:
                         try:

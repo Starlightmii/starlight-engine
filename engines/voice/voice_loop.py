@@ -46,7 +46,7 @@ def tts_mode_off() -> bool:
     except OSError:
         return False
 LLM_BASE = "http://127.0.0.1:20128/v1"
-LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "Fastest")  # T5: cloud "Fastest" primary
+LLM_MODEL = os.environ.get("MOONLIGHT_LLM_MODEL", "Google-gemini-ultra-faster")  # T5: cloud primary (Fastest alias hangs at router since 2026-09-12)
 
 # Persona → TTS voice mapping (registry-driven — see voices.yaml / persona.py)
 try:
@@ -954,7 +954,7 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
     else:
         # both or omni — T5: cloud "Fastest" primary, fallback to local on error
         url = LLM_OMNI_URL
-        model = "Fastest"
+        model = LLM_MODEL  # user pick: Google-gemini-ultra-faster (Fastest alias dead)
         # FAST-PATH ROUTER (2026-08-18): beat Gemini Live on perceived latency.
         # Local TTFT is 31-153ms vs cloud ~1000ms (network-bound, prompt-size
         # independent). For SHORT conversational turns (greetings/chitchat) the

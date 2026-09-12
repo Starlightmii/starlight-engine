@@ -26,6 +26,18 @@ logger = logging.getLogger("moonlight.asr_watchdog")
 
 ASR_HEALTH_URL = "http://127.0.0.1:8766/health"
 ASR_SERVICE = "parakeet-asr.service"
+# a healthy CPU-ASR on the same port is a deliberate switch, not an outage
+CPU_ALT = "parakeet-cpu.service"
+
+
+def cpu_alt_running() -> bool:
+    """True when the CPU ASR unit is active — the GPU watchdog must stay off."""
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", CPU_ALT],
+                           timeout=5, check=False)
+        return r.returncode == 0
+    except Exception:
+        return False
 
 
 def asr_is_healthy(timeout: float = 5.0) -> bool:
@@ -309,6 +321,9 @@ class ASRServiceWatchdog:
                         self._emit("ASRRecovered", {"after_swap_restart": True})
             elif self._in_grace():
                 # Mid model-load after a restart — expected not-ok. Don't count.
+                self.misses = 0
+            elif cpu_alt_running():
+                # a deliberate CPU-ASR switch (same port) — not an outage
                 self.misses = 0
             else:
                 self.misses += 1
