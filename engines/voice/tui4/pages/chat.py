@@ -274,6 +274,24 @@ class ChatPage(Widget):
         try:
             ENGINE.chat(text, persona=PERSONA.current.key,
                         speak=not self._muted, wait=False)
+            # LINKED SIGNAL (2026-09-13): the panels are one body — if the
+            # wake/voice engine is OFF while chatting, say so here instead
+            # of silently text-only (user: "if voice off ... persona tell
+            # that engine off").
+            if not self._muted:
+                try:
+                    import json as _json, urllib.request as _ur
+                    with _ur.urlopen("http://127.0.0.1:8760/config",
+                                     timeout=1) as _r:
+                        _st = _json.loads(_r.read())
+                    if not _st.get("voice_loop", True):
+                        self.app.call_from_thread(
+                            log.write,
+                            f"{STATUS_GLYPH['idle']} ⚡ voice engine OFF — "
+                            f"wake-word talk disabled; engine: "
+                            f"{_st.get('tts_engine', '?')}")
+                except Exception:
+                    pass
         except EngineOffline:
             self.app.call_from_thread(
                 log.write,

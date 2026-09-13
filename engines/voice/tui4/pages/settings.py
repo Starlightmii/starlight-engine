@@ -301,6 +301,9 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("VOICE", "LLM reasoning (thinking)",
          "on" if cfg.get("llm_reasoning", False) else "off", "toggle",
          "llm_reasoning"),
+        ("VOICE", "TTS engine · personas",
+         "pocket" if tc.get("tts_engine") == "pocket" else "sovits", "cycle",
+         "tts_engine"),
         ("VOICE", "TTS streaming (live voice)",
          "on" if tc.get("streaming_mode") else "off", "toggle",
          "tts_streaming"),
@@ -445,6 +448,10 @@ def run(key: str, app=None) -> str:
         on = val != "on"
         return f"thinking {'on' if on else 'off'} ✓" if _post(
             "/config", {"llm_reasoning": on}) else "✗ engine offline"
+    if key == "tts_engine":
+        nxt = "gpt-sovits" if val == "sovits" else "pocket"
+        return f"voice engine → {nxt} ✓" if _post(
+            "/config", {"tts_engine": nxt}) else "✗ engine offline"
     if key == "tts_streaming":
         on = val != "on"
         return f"tts streaming {'on' if on else 'off'} ✓" if _post(
@@ -598,6 +605,7 @@ class SettingsPage(Static):
         self._pending: str | None = None   # key running right now
         self._pending_t0: float = 0.0
         self._spinner = 0
+        self._top = 0  # PAGER: first visible line (Static can't scroll)
         if os.environ.get("TUI4_FROZEN") != "1":
             self._live = self.set_interval(0.4, self._tick_pending)
 
@@ -667,7 +675,7 @@ class SettingsPage(Static):
         if self._sel >= len(selectable) or self._sel < 0:
             self._sel = max(0, min(len(selectable) - 1, self._sel))
         sel_key = selectable[self._sel][4]  # identity by action key
-        out = ["[b]SETTINGS[/b] — enter toggle · tab cycle · r reload", ""]
+        out = ["[b]SETTINGS[/b] — enter toggle · tab cycle · PgUp/Dn scroll", ""]
         sec = None
         for s, lbl, val, kind, key in rows:
             if s != sec:
@@ -727,7 +735,27 @@ class SettingsPage(Static):
                 out.append("")
                 out.append(f"  [{theme.DIM}]waiting on engine :8760 …"
                            f"[/{theme.DIM}]")
-        self.update("\n".join(out))
+        # PAGER WINDOWING (2026-09-13): a Static reports max_scroll_y==0,
+        # so the old full-blob render clipped the bottom rows off-screen
+        # (user could never reach the tail of the list). Draw ONE viewport
+        # of lines, keep the ▸ cursor inside it, PgUp/PgDn/Home/End page.
+        try:
+            vh = self.parent.content_region.height
+        except Exception:
+            vh = 40
+        h = max(6, vh - 2)
+        sel = next((i for i, ln in enumerate(out) if ln.startswith("▸")), 0)
+        if sel < self._top:
+            self._top = sel
+        elif sel >= self._top + h:
+            self._top = sel - h + 1
+        self._top = max(0, min(self._top, max(0, len(out) - h)))
+        head, tail = out[:self._top], out[self._top + h:]
+        page = "\n".join(out[self._top:self._top + h])
+        if head or tail:
+            page += (f"\n[{theme.DIM}]▲{len(head)} ▼{len(tail)} · "
+                     f"PgUp/PgDn · Home/End[/{theme.DIM}]")
+        self.update(page)
 
     def _tick_pending(self) -> None:
         if self._pending:  # keep elapsed-s / spinner alive while an action runs
@@ -762,6 +790,14 @@ class SettingsPage(Static):
         self._sel = max(0, min(n - 1, self._sel + d))
         if self._rows:
             self._paint()  # instant, no reload
+
+    def _page(self, d: int) -> None:
+        try:
+            n = max(6, self.parent.content_region.height - 6)
+        except Exception:
+            n = 24
+        self._top = max(0, self._top + d * n)
+        self._paint()
 
     def _act(self, kind_hint: str) -> None:
         with self._lock:
@@ -878,6 +914,10 @@ class SettingsPage(Static):
                 "enter": lambda: self._act("toggle"),
                 "tab": lambda: self._act("cycle"),
                 "r": lambda: self.refresh_rows(),
+                "pageup": lambda: self._page(-1),
+                "pagedown": lambda: self._page(1),
+                "home": lambda: setattr(self, "_top", 0) or self._paint(),
+                "end": lambda: setattr(self, "_top", 9_999_999) or self._paint(),
                 "escape": lambda: self.app.action_page("dash")}
         fn = kmap.get(event.key)
         if fn:

@@ -1296,6 +1296,7 @@ class DebugHandler(BaseHTTPRequestHandler):
 
         elif path == "/config":
             # HOLO-DECK H3: expose live-tunable voice-pipeline config.
+            import voice_loop as _vl
             self._send_json(200, {
                 "vad": {
                     "silence_threshold": CONFIG["vad"]["silence_threshold"],
@@ -1328,6 +1329,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                     getattr(PIPELINE, "verifier", None), "enabled", False)},
                 "fast_reply": CONFIG.get("fast_reply", True),
                 "llm_reasoning": CONFIG.get("llm_reasoning", False),
+                "tts_engine": _vl.TTS_ENGINE,
             })
 
         elif path in ("/jarvis", "/ui", "/"):
@@ -1661,6 +1663,14 @@ class DebugHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 changed["predict"] = on
+            if "tts_engine" in body:
+                # ENGINE SWITCH (2026-09-13): pocket <-> gpt-sovits for the
+                # persona voices. One assignment — tts_speak reads it live.
+                import voice_loop as _vl
+                eng = "pocket" if body["tts_engine"] == "pocket" else "gpt-sovits"
+                _vl.TTS_ENGINE = eng
+                CONFIG["tts_engine"] = eng
+                changed["tts_engine"] = eng
             if "llm_reasoning" in body:
                 # MiniCPM5 chain-of-thought (2026-09-13, user request): ON =
                 # enable_thinking true (deeper but 2-6s of hidden tokens on a

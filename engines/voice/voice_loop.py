@@ -926,6 +926,11 @@ LLM_REASONING_ENABLED = False
 #   so requests and the hot-reload check always agree. One reload per toggle.
 TTS_STREAM_ENABLED = False
 
+# ENGINE SWITCH (2026-09-13, user request): "pocket" routes the persona
+# voices through Pocket TTS :9881 instead of GPT-SoVITS :9880. Hot-toggle
+# via POST :8760/config {"tts_engine": "pocket"|"gpt-sovits"}.
+TTS_ENGINE = os.environ.get("STARLIGHT_TTS_ENGINE", "gpt-sovits")
+
 
 def llm_stream(user_text: str, persona: str, conversation_history: list = None,
                speaker: str = None):
@@ -1283,7 +1288,7 @@ class _VoiceDisabled(Exception):
     """Server said this voice is turned off -> route to Pocket."""
 
 
-def _pocket_emergency(text: str, voice: str) -> dict:
+def _pocket_emergency(text: str, voice: str, emergency: bool = True) -> dict:
     """T6: Pocket TTS fallback — for mi (her ONLY engine, standard voice) and
     as the emergency path when GPT-SoVITS :9880 is unreachable for others.
 
@@ -1308,9 +1313,12 @@ def _pocket_emergency(text: str, voice: str) -> dict:
         p.communicate(input=wav_bytes, timeout=60)
         if voice == "mi":
             logger.info(f"[TTS] Mi speaks via Pocket TTS ({voice}) — her standard engine")
-        else:
+        elif emergency:
             logger.warning(f"[TTS] EMERGENCY: spoke via Pocket TTS ({voice}) — GPT-SoVITS was down")
-        return {"status": "ok", "voice": voice, "engine": "pocket_fallback"}
+        else:
+            logger.info(f"[TTS] spoke via Pocket TTS ({voice}) — engine=pocket switch")
+        return {"status": "ok", "voice": voice,
+                "engine": "pocket_fallback" if emergency else "pocket"}
     except Exception as e:
         logger.error(f"[TTS] Pocket emergency also failed: {e}")
         return {"status": "error", "voice": voice, "error": f"both engines down: {e}"}
@@ -1438,11 +1446,15 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
     turn_id: gates this sentence to the current turn (stale → discarded).
     seq: sentence index within the turn — the TTS server's reorder buffer uses
          it to play parallel-synthesized sentences in the right order.
+    ENGINE SWITCH: TTS_ENGINE == "pocket" sends persona voices to :9881.
 
     Retries transient failures (HTTP 5xx, timeouts, connection resets) up to
     3× with short backoff so a momentary GPU/VRAM hiccup doesn't silently drop
     a sentence (the "sometimes misses speech" bug).
     """
+    if TTS_ENGINE == "pocket" and voice != "mi":
+        return _pocket_emergency(text, voice, emergency=False)
+
     def _post(payload_bytes: bytes, timeout: float = 30):
         req = urllib.request.Request(
             f"{TTS_BASE}/say",
