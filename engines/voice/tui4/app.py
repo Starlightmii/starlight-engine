@@ -383,7 +383,7 @@ class StarlightApp(App):
         Binding("slash", "palette", "Commands", show=False),
         # Persona swap = Ctrl+Tab (2026-09-13, user request): Tab alone is
         # the TUI focus key, P collided with typing, F9 was forgotten.
-        Binding("ctrl+tab", "persona", "Persona", show=False),
+        Binding("ctrl+tab", "persona", "Persona", show=False, priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("escape", "page('dash')", "Dashboard", show=False),
         Binding("ctrl+q", "quit", "Quit", show=False),
