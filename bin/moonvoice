@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# moonvoice — launch the Starlight voice TUI (tui4) in a kitty window.
+# start/stop/status manage the voice-stack services.
+VENV=/opt/starlight-venvs/moonlight-v2/bin/python3
+ROOT=/home/starlight/Projects/starlight   # miclab imports engines.* — needs repo root
+TUI="engines.voice.tui4.app"
+case "${1:-}" in
+  start)
+    systemctl --user start moonlight-tts starlight-voice-loop 2>/dev/null
+    starlight stt & starlight llm &
+    echo "daemons starting — run 'moonvoice' to talk"
+    ;;
+  stop)
+    systemctl --user stop starlight-voice-loop 2>/dev/null
+    pkill -f "starlight (stt|llm)" 2>/dev/null
+    ;;
+  status)
+    systemctl --user is-active moonlight-tts starlight-voice-loop 2>/dev/null
+    curl -s -m 2 localhost:8760/health >/dev/null && echo "engine :8760 up" || echo "engine :8760 down"
+    ;;
+  flash)
+    kitty --title moonvoice "$VENV" -m run -c "$ROOT/engines/voice" -m engines.voice.tui4.app --no-login "$@"
+    ;;
+  *)
+    # base mode: voice loop must be up for the TUI to talk to the engine
+    systemctl --user is-active --quiet starlight-voice-loop || \
+      systemctl --user start starlight-voice-loop 2>/dev/null
+    cd "$ROOT" && exec "$VENV" -m "$TUI" --no-login "$@"
+    ;;
+esac
