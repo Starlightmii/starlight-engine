@@ -116,15 +116,19 @@ if [ "$DRY_RUN" = "0" ]; then
   log "GATE 8 — commit + push"
   cd "$REPO"
   git add -A
-  git commit -m "voice: FireRedVAD becomes the sole VAD; retire Silero fallback + orphan wake-word models
+  if git diff --cached --quiet; then
+    log "(nothing to commit — already committed)"
+  else
+    git commit -m "voice: FireRedVAD becomes the sole VAD; retire Silero fallback + orphan wake-word models
 
 - omnivad confirmed live (backend non-UNAVAILABLE); FireRed test suite green
 - main.py: FireRed primary; Silero fallback replaced with fail-fast RuntimeError
 - removed vendor/silero_v6.onnx and engines/voice/vad_gate.py
 - pruned wakeword_models/ to moonlight_v6 + zero_two_v3 only"
-  git push origin master:main
-  git push origin master:master
-  log "Committed + pushed (master:main and master:master)."
+    git push origin master:main
+    git push origin master:master
+    log "Committed + pushed (master:main and master:master)."
+  fi
 else
   log "(dry) would commit + push master:main and master:master"
 fi
