@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # apply_firered_vad.sh
-# Make FireRedVAD the SOLE VAD, retire the Silero fallback, prune orphan
-# wake-word models, restart the voice loop, verify, and commit.
+# ONE-SHOT migration (COMPLETE 2026-09-20): made FireRedVAD the sole
+# WAKE-PATH VAD (the post-wake VADEngine Silero is retained BY DESIGN —
+# see engines/voice/vad_engine.py SCOPE NOTE), pruned orphan wake-word
+# models, restarted the voice loop, verified, and committed.
 #
 # SAFE BY CONSTRUCTION:
 #   * DRY_RUN=1 (default) previews every action without touching anything.
@@ -102,7 +104,13 @@ run "systemctl --user restart $SERVICE"
 # ── GATE 7: verify live (only on a real run) ─────────────────────────
 if [ "$DRY_RUN" = "0" ]; then
   log "GATE 7 — verify live"
-  sleep 8
+  # Startup takes up to ~18s (VAD + wake models load); poll instead of a
+  # fixed sleep so the curl can't race the listener (2026-09-20 lesson:
+  # curl at 8s refused while the listener came up at 18s).
+  for _i in $(seq 1 15); do
+    curl -sS --max-time 3 http://127.0.0.1:8760/health >/dev/null 2>&1 && break
+    sleep 2
+  done
   systemctl --user is-active "$SERVICE" || { echo "FATAL: voice loop did not come up active after restart."; exit 1; }
   curl -sS --max-time 5 http://127.0.0.1:8760/health || true
   echo
@@ -112,6 +120,12 @@ if [ "$DRY_RUN" = "0" ]; then
 fi
 
 # ── GATE 8: commit + push ────────────────────────────────────────────
+# COMMIT MESSAGE POLICY (2026-09-20 verdict 2026-09-20-firered-vad-swap):
+# this migration is ONE-SHOT and COMPLETE — the script must NEVER auto-commit.
+# A hardcoded message here once stamped "sole VAD; retire Silero" onto an
+# unrelated staged diff (c860cfe). New rule: if anything is still staged at
+# GATE 8 on a re-run, ABORT and let a human commit it with an accurate
+# message. Only the "nothing to commit" path is allowed to proceed.
 if [ "$DRY_RUN" = "0" ]; then
   log "GATE 8 — commit + push"
   cd "$REPO"
@@ -119,15 +133,11 @@ if [ "$DRY_RUN" = "0" ]; then
   if git diff --cached --quiet; then
     log "(nothing to commit — already committed)"
   else
-    git commit -m "voice: FireRedVAD becomes the sole VAD; retire Silero fallback + orphan wake-word models
-
-- omnivad confirmed live (backend non-UNAVAILABLE); FireRed test suite green
-- main.py: FireRed primary; Silero fallback replaced with fail-fast RuntimeError
-- removed vendor/silero_v6.onnx and engines/voice/vad_gate.py
-- pruned wakeword_models/ to moonlight_v6 + zero_two_v3 only"
-    git push origin master:main
-    git push origin master:master
-    log "Committed + pushed (master:main and master:master)."
+    echo "FATAL: GATE 8 found uncommitted staged changes on a re-run." >&2
+    echo "This script is one-shot; its commit message is baked to the original swap." >&2
+    echo "Commit the leftover changes MANUALLY with an accurate message, then re-run." >&2
+    git reset >/dev/null
+    exit 1
   fi
 else
   log "(dry) would commit + push master:main and master:master"

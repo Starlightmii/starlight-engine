@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mic_capture import AudioCapture
 from aec_filter import EchoCanceller
 from vad_engine import VADEngine
-from vad_gate_firered import VADGateFireRed  # sole VAD: FireRedVAD (omnivad)
+from vad_gate_firered import VADGateFireRed  # sole WAKE-path VAD: FireRedVAD (omnivad); VADEngine (Silero) below = post-wake command VAD, retained by design
 from wakeword import WakeWordDetector
 from command_buffer import CommandBuffer
 from semantic_vad import SemanticVAD
