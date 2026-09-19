@@ -23,13 +23,16 @@ from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
 import urllib.request
 
+from typing import Optional, Any
+
 # Add this dir to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mic_capture import AudioCapture
 from aec_filter import EchoCanceller
 from vad_engine import VADEngine
-from vad_gate import VADGate
+from vad_gate import VADGate  # fallback: Silero v6.2.1 ONNX
+from vad_gate_firered import VADGateFireRed  # primary: FireRedVAD (omnivad)
 from wakeword import WakeWordDetector
 from command_buffer import CommandBuffer
 from semantic_vad import SemanticVAD
@@ -37,6 +40,10 @@ from verifier import SpeakerVerifier
 from barge_in import BargeInController
 from backchannel import BackchannelPlayer
 from live_asr import LiveASRStream
+try:
+    from vad_metrics import VADTelemetry
+except ImportError:
+    VADTelemetry = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,6 +75,18 @@ CONFIG = {
                                        # (0.3→0.2, 2026-09-12 latency pass; raise
                                        # via POST :8760/config if it cuts mid-word)
         "semantic_max_hold": 1.2,      # incomplete → hold mic up to this long
+    },
+    "vad_gate": {
+        # FireRedVAD Stream-VAD via omnivad (2026-09-18 swap from Silero).
+        # These thresholds map to omnivad.OmniStreamVAD constructor params.
+        # Calibrate in 18k RMS noise: capture 60s room noise → measure prob p99;
+        # capture 60s owner speech → measure prob p01; set threshold between.
+        "speech_on": 0.50,           # omnivad threshold (smoothed_prob >= this)
+        "warmup_frames": 6,           # ~60ms DFSMN settling (6 frames @ 100Hz)
+        "smooth_window_size": 5,       # causal moving-average window (frames)
+        "pad_start_frame": 5,         # extend confirmed start backward by N frames
+        "min_speech_frame": 8,        # 80ms min speech to confirm START
+        "min_silence_frame": 20,      # 200ms min silence to confirm END
     },
     "backchannel": {
         # ChatGPT Advanced Voice style: while the user speaks, she stays quiet
@@ -159,12 +178,27 @@ class VoicePipeline:
             semantic_min_silence=CONFIG["vad"].get("semantic_min_silence", 0.3),
             semantic_max_hold=CONFIG["vad"].get("semantic_max_hold", 1.2),
         )
-        # Wake-path VAD gate (2026-09-01): Silero v6.2.1 vendored ONNX.
-        # Replaces the torch.hub VADEngine as the ALWAYS-ON speech gate for
-        # wake + clap: boot-network-independent, 0.1ms/frame, hysteresis
-        # thresholds measured on the owner's real recordings (ambient p99/p95).
+        # Wake-path VAD gate (2026-09-18): FireRedVAD Stream-VAD via omnivad
+        # (NCNN, bundled model, zero PyTorch). DFSMN stateless — no LSTM state
+        # tensor, built-in smoothing + hysteresis. False alarm rate 2.69% vs
+        # Silero's 9.41% (5.8x fewer phantom triggers in 18k RMS noise).
+        # Falls back to Silero VADGate if omnivad is not installed.
         # VADEngine below stays for the POST-WAKE command VAD (main loop :1564).
-        self.vad_gate = VADGate()
+        _gate_cfg = CONFIG.get("vad_gate", {})
+        self.vad_gate = VADGateFireRed(
+            speech_on=_gate_cfg.get("speech_on", 0.50),
+            warmup_frames=_gate_cfg.get("warmup_frames", 6),
+            smooth_window_size=_gate_cfg.get("smooth_window_size", 5),
+            pad_start_frame=_gate_cfg.get("pad_start_frame", 5),
+            min_speech_frame=_gate_cfg.get("min_speech_frame", 8),
+            min_silence_frame=_gate_cfg.get("min_silence_frame", 20),
+        )
+        if self.vad_gate._backend_name == "UNAVAILABLE":
+            logger.warning(
+                "[VOICE] FireRedVAD backend unavailable (omnivad not installed), "
+                "falling back to Silero v6 VADGate"
+            )
+            self.vad_gate = VADGate()
         # MIC LAB tap (2026-09-02): while active, the loop appends post-AEC
         # chunks to _tap_chunks so /mic/record records EXACTLY what the wake
         # models hear (no pw-record divergence), and wake/clap/conversation
@@ -178,7 +212,14 @@ class VoicePipeline:
             models_dir=CONFIG["wake"]["models_dir"],
             vad_gate=self.vad_gate,
         )
-        # Clap activation (GOAL.md Workstream M): double-clap wakes Moonlight.
+        # VAD telemetry (2026-09-18): instrument the wake-path VAD gate
+        # (FireRedVAD or Silero fallback) for false-alarm proxy, skip ratio,
+        # and frame latency. Exposed via /debug/wake and VoicePipeline.stats().
+        self.vad_telemetry: Any = None
+        if VADTelemetry is not None:
+            self.vad_telemetry = VADTelemetry(gate=self.vad_gate, wake_detector=self.wake)
+            self.wake.vad_telemetry = self.vad_telemetry
+        # Clap activation (GOAL.md M): double-clap wakes Moonlight.
         from clap_detector import ClapDetector
         clap_cfg = CONFIG.get("clap", {})
         self.clap = ClapDetector(
@@ -982,6 +1023,7 @@ class VoicePipeline:
             "verifier": self.verifier.stats(),
             "barge_in": self.barge_in.stats(),
             "post_wake": self.post_wake,
+            "vad_telemetry": self.vad_telemetry.summary() if getattr(self, "vad_telemetry", None) is not None else {"status": "not_available"},
             "last_wake_persona": self.last_wake_persona,
             "worker_speaking": WORKER_SPEAKING,
             # tui4 sysrow (P4): LLM mode, service ports, GPU, uptime.
@@ -1288,6 +1330,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "silent_chunks_skipped": PIPELINE.wake._silent_chunks_skipped,
                     "mic_age_s": round(PIPELINE.capture.last_chunk_age_s(), 1),
                 },
+                "vad_telemetry": PIPELINE.vad_telemetry.summary() if getattr(PIPELINE, "vad_telemetry", None) is not None else {"status": "not_available"},
                 "post_wake": PIPELINE.post_wake,
             })
 
@@ -1305,6 +1348,18 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "semantic_min_silence": CONFIG["vad"]["semantic_min_silence"],
                     "semantic_max_hold": CONFIG["vad"]["semantic_max_hold"],
                     "enabled": CONFIG["vad"].get("enabled", True),
+                },
+                "vad_gate": {
+                    "speech_on": CONFIG["vad_gate"]["speech_on"],
+                    "warmup_frames": CONFIG["vad_gate"]["warmup_frames"],
+                    "smooth_window_size": CONFIG["vad_gate"]["smooth_window_size"],
+                    "pad_start_frame": CONFIG["vad_gate"]["pad_start_frame"],
+                    "min_speech_frame": CONFIG["vad_gate"]["min_speech_frame"],
+                    "min_silence_frame": CONFIG["vad_gate"]["min_silence_frame"],
+                    "backend": getattr(PIPELINE.vad_gate, "_backend_name", "unknown"),
+                    "live_tunable": ["speech_on", "warmup_frames"],
+                    "requires_restart": ["smooth_window_size", "pad_start_frame",
+                                         "min_speech_frame", "min_silence_frame"],
                 },
                 "voice_loop": CONFIG.get("voice_loop", True),
                 "chat_speak": CONFIG.get("chat_speak", True),
@@ -1513,8 +1568,10 @@ class DebugHandler(BaseHTTPRequestHandler):
         elif path == "/config":
             # HOLO-DECK H3: live-tunable voice-pipeline config.
             # Accepts: wake_enabled (legacy), vad.silence_threshold,
-            # vad.speech_confidence, wake.threshold.{moonlight,zero_two},
-            # barge_in.rms_threshold, barge_in.rms_duration.
+            # vad.speech_confidence, vad.enabled, vad.semantic_enabled,
+            # wake.threshold.{moonlight,zero_two}, vad_gate.speech_on,
+            # vad_gate.warmup_frames, barge_in.rms_threshold,
+            # barge_in.rms_duration.
             changed = {}
 
             if "mic_muted" in body:
@@ -1751,6 +1808,25 @@ class DebugHandler(BaseHTTPRequestHandler):
                     CONFIG["barge_in"]["rms_duration"] = v
                     PIPELINE.barge_in.rms_duration = v
                     changed["barge_in.rms_duration"] = v
+
+            # VAD gate tuning (FireRedVAD, 2026-09-18).
+            # speech_on + warmup_frames are live-tunable (instance attrs).
+            # The postprocessor params need an omnivad session rebuild (restart).
+            vg = body.get("vad_gate") or {}
+            if "speech_on" in vg:
+                v = float(vg["speech_on"])
+                if 0.05 <= v <= 0.95:
+                    CONFIG["vad_gate"]["speech_on"] = v
+                    if hasattr(PIPELINE.vad_gate, "speech_on"):
+                        PIPELINE.vad_gate.speech_on = v
+                    changed["vad_gate.speech_on"] = v
+            if "warmup_frames" in vg:
+                v = int(vg["warmup_frames"])
+                if 0 <= v <= 20:
+                    CONFIG["vad_gate"]["warmup_frames"] = v
+                    if hasattr(PIPELINE.vad_gate, "warmup_frames"):
+                        PIPELINE.vad_gate.warmup_frames = v
+                    changed["vad_gate.warmup_frames"] = v
 
             log_event("ConfigChanged", changed)
             self._send_json(200, {"status": "ok", "changed": changed})

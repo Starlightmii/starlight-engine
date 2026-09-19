@@ -12,7 +12,12 @@ import numpy as np
 import time
 import logging
 import os
-from typing import Optional, Callable, Dict
+from typing import Optional, Callable, Dict, Any
+
+try:
+    from vad_metrics import VADTelemetry
+except ImportError:
+    VADTelemetry = None
 
 logger = logging.getLogger("moonlight.wake")
 
@@ -52,6 +57,7 @@ class WakeWordDetector:
         self.vad_gate = vad_gate          # optional VADGate (vad_gate.py)
         self.last_vad = None              # last gate verdict dict (for /debug)
         self._silent_chunks_skipped = 0   # metric: wake inferences avoided
+        self.vad_telemetry: Optional[Any] = None  # VADTelemetry (set by VoicePipeline in main.py)
         self.models: Dict[str, dict] = {}
         self.last_wake_time = 0
         self.running = False
@@ -206,6 +212,9 @@ class WakeWordDetector:
                 if chunk.dtype == np.int16 else chunk
             )
             self.last_vad = gate
+            if self.vad_telemetry is not None:
+                fchunk = chunk.astype(np.float32) / 32768.0 if chunk.dtype == np.int16 else chunk.astype(np.float32)
+                self.vad_telemetry.tick(fchunk, gate, wake_score=None)
             if not gate["is_speech"]:
                 self._silent_chunks_skipped += 1
                 if self._chunks_since_inference < 3:  # heartbeat cadence 320ms
