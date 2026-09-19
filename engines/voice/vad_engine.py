@@ -1,4 +1,11 @@
-"""Module 3: Voice Activity Detection — Silero VAD.
+"""Module 3: Voice Activity Detection — Silero VAD (POST-WAKE command VAD).
+
+SCOPE NOTE (2026-09-20, verdict 2026-09-20-firered-vad-swap): FireRedVAD is
+the sole WAKE-path VAD (vad_gate_firered, commit 96cba2d). This module is
+the POST-WAKE command VAD — turn-end silence timing in the main loop — and
+retains Silero BY DESIGN (main.py: "VADEngine below stays for the POST-WAKE
+command VAD"). Its boot-time "[VAD] Loading Silero VAD model..." journal
+line is therefore expected and does NOT contradict the wake-path swap.
 
 Detects speech/silence in audio chunks. Fires SpeechDetected and
 SilenceDetected events via callback. Integrates with SemanticVAD.
