@@ -54,7 +54,7 @@ class WakeWordDetector:
         self.cooldown = cooldown
         self.models_dir = models_dir
         self.consecutive_frames = consecutive_frames
-        self.vad_gate = vad_gate          # optional VADGate (vad_gate.py)
+        self.vad_gate = vad_gate            # optional VAD gate (VADGateFireRed; Silero retired 2026-09-19)
         self.last_vad = None              # last gate verdict dict (for /debug)
         self._silent_chunks_skipped = 0   # metric: wake inferences avoided
         self.vad_telemetry: Optional[Any] = None  # VADTelemetry (set by VoicePipeline in main.py)
@@ -92,11 +92,8 @@ class WakeWordDetector:
                 # of distribution. v3: 60/60 pos, 0.999 @15dB SNR, zt-word cross 0.003.
                 "zero_two": os.path.join(self.models_dir, "zero_two_v3.onnx"),
             }
-            # graceful fallbacks to older models if newer are missing
-            if not os.path.isfile(onnx_files["moonlight"]):
-                onnx_files["moonlight"] = os.path.join(self.models_dir, "moonlight_v2.onnx")
-            if not os.path.isfile(onnx_files["zero_two"]):
-                onnx_files["zero_two"] = os.path.join(self.models_dir, "zero_two_v1.onnx")
+            # Superseded models (moonlight v1-v5, zero_two v1/v2) pruned 2026-09-19.
+            # If a live model is missing, `available` stays empty -> keyword mode.
 
             available = {name: path for name, path in onnx_files.items() if os.path.isfile(path)}
 

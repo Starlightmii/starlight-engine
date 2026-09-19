@@ -9,7 +9,7 @@ import subprocess as sp
 
 import numpy as np
 
-from vad_gate import VADGate
+from vad_gate_firered import VADGateFireRed
 
 
 def clap_burst(t=1.6, sr=16000):
@@ -38,7 +38,7 @@ def gate_allows_clap(gate, x, step=480):
 
 
 def test_real_clap_allowed_by_gate():
-    g = VADGate(warmup_frames=8)
+    g = VADGateFireRed(warmup_frames=8)
     # pre-roll silence for state settling
     for i in range(0, 16000, 512):
         g.process_chunk((0.002 * np.random.randn(512)).astype(np.float32))
@@ -46,7 +46,7 @@ def test_real_clap_allowed_by_gate():
 
 
 def test_vocal_music_blocked_by_gate():
-    g = VADGate(warmup_frames=8)
+    g = VADGateFireRed(warmup_frames=8)
     # owner speech = VAD-positive audio (surrogate for vocal music/speech)
     x = owner_speech()[:16000 * 5]
     allowed = True

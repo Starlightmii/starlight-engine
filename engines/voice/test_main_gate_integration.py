@@ -6,13 +6,13 @@ the wiring contract by constructing the real classes the way main.py does.
 """
 import numpy as np
 
-from vad_gate import VADGate
+from vad_gate_firered import VADGateFireRed
 from wakeword import WakeWordDetector
 
 
 def test_pipeline_wiring_contract():
     # exactly what main.py:VoicePipeline.__init__ does (lines 140-152)
-    vad_gate = VADGate()
+    vad_gate = VADGateFireRed()
     wake = WakeWordDetector(
         threshold={"moonlight": 0.5, "zero_two": 0.7},
         cooldown=2.0,

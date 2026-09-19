@@ -29,7 +29,7 @@ def read_wav(path):
 
 def main():
     import numpy as np
-    from engines.voice.vad_gate import VADGate
+    from engines.voice.vad_gate_firered import VADGateFireRed
     from engines.voice.wakeword import WakeWordDetector
 
     path = sys.argv[1]
@@ -45,7 +45,7 @@ def main():
     dur = len(x) / 16000.0
     rms = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)) / 32768.0)
 
-    g = VADGate()
+    g = VADGateFireRed()
     gate_max = 0.0
     f = x.astype(np.float32) / 32768.0
     for i in range(0, len(f) - 1280, 1280):

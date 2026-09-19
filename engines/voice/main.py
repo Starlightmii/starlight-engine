@@ -31,8 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mic_capture import AudioCapture
 from aec_filter import EchoCanceller
 from vad_engine import VADEngine
-from vad_gate import VADGate  # fallback: Silero v6.2.1 ONNX
-from vad_gate_firered import VADGateFireRed  # primary: FireRedVAD (omnivad)
+from vad_gate_firered import VADGateFireRed  # sole VAD: FireRedVAD (omnivad)
 from wakeword import WakeWordDetector
 from command_buffer import CommandBuffer
 from semantic_vad import SemanticVAD
@@ -182,7 +181,7 @@ class VoicePipeline:
         # (NCNN, bundled model, zero PyTorch). DFSMN stateless — no LSTM state
         # tensor, built-in smoothing + hysteresis. False alarm rate 2.69% vs
         # Silero's 9.41% (5.8x fewer phantom triggers in 18k RMS noise).
-        # Falls back to Silero VADGate if omnivad is not installed.
+        # Fails fast if omnivad is not installed (Silero fallback retired 2026-09-19).
         # VADEngine below stays for the POST-WAKE command VAD (main loop :1564).
         _gate_cfg = CONFIG.get("vad_gate", {})
         self.vad_gate = VADGateFireRed(
@@ -194,11 +193,11 @@ class VoicePipeline:
             min_silence_frame=_gate_cfg.get("min_silence_frame", 20),
         )
         if self.vad_gate._backend_name == "UNAVAILABLE":
-            logger.warning(
-                "[VOICE] FireRedVAD backend unavailable (omnivad not installed), "
-                "falling back to Silero v6 VADGate"
+            raise RuntimeError(
+                "[VOICE] FireRedVAD backend unavailable — omnivad is not installed in the "
+                "voice-loop venv. Install it: /opt/starlight-venvs/moonlight-v2/bin/pip install omnivad. "
+                "The Silero fallback was retired 2026-09-19; failing loud instead of going deaf."
             )
-            self.vad_gate = VADGate()
         # MIC LAB tap (2026-09-02): while active, the loop appends post-AEC
         # chunks to _tap_chunks so /mic/record records EXACTLY what the wake
         # models hear (no pw-record divergence), and wake/clap/conversation

@@ -7,7 +7,7 @@ import subprocess as sp
 
 import numpy as np
 
-from vad_gate import VADGate
+from vad_gate_firered import VADGateFireRed
 from wakeword import WakeWordDetector
 
 
@@ -46,7 +46,7 @@ def _owner_speech():
 def test_silence_skips_most_inference():
     w = WakeWordDetector(models_dir="data/wakeword_models", cooldown=0)
     w.load_models()
-    w.vad_gate = VADGate("vendor/silero_v6.onnx", warmup_frames=4)
+    w.vad_gate = VADGateFireRed(warmup_frames=4)
     spy = _spy(w)
     sil = _silence(2.0)
     n_chunks = 0
@@ -62,7 +62,7 @@ def test_silence_skips_most_inference():
 def test_speech_runs_full_cadence():
     w = WakeWordDetector(models_dir="data/wakeword_models", cooldown=0)
     w.load_models()
-    w.vad_gate = VADGate("vendor/silero_v6.onnx", warmup_frames=4)
+    w.vad_gate = VADGateFireRed(warmup_frames=4)
     spy = _spy(w)
     speech = _owner_speech()
     n_chunks = 0
