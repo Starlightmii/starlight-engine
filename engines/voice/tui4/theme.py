@@ -24,6 +24,10 @@ STATUS_GLYPH = {
     "err": f"[{FAILED}]✗[/{FAILED}]",
     "warn": f"[{WAITING}]▲[/{WAITING}]",
     "idle": f"[{DIM}]○[/{DIM}]",
+    # MOONLIGHT SPEC #2 (2026-09-21): cycle-row "selected state" glyph —
+    # ◉/✗ stay strictly binary on/off; ◆ marks a held choice (violet,
+    # matches the cycle pill + ⟳ mark so the whole row reads as one state).
+    "sel": f"[{NOVA}]◆[/{NOVA}]",
 }
 
 def bar(frac: float, width: int, color: str, track: str = TRACK) -> str:

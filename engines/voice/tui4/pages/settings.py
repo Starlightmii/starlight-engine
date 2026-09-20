@@ -738,7 +738,17 @@ class SettingsPage(Static):
             if s != sec:
                 if sec is not None:
                     out.append("")            # dim break between groups
-                    out.append(f"[{theme.DIM}]{'─' * 46}[/{theme.DIM}]")
+                    # MOONLIGHT SPEC #3 (2026-09-21): rule width derives
+                    # from the content region (clamped 20..46) instead of a
+                    # hardcoded 46 — narrow terminals shrink the rule
+                    # instead of wrapping it; 80+ cols keep 46 (goldens
+                    # stable on normal widths).
+                    try:
+                        _cols = self.parent.content_region.width
+                    except Exception:
+                        _cols = 80
+                    rule_w = max(20, min(46, _cols - 34))
+                    out.append(f"[{theme.DIM}]{'─' * rule_w}[/{theme.DIM}]")
                 sec = s
                 out.append(f"[{theme.DIM}]{s}[/{theme.DIM}]")
             if kind not in ("toggle", "cycle", "action"):
@@ -748,10 +758,16 @@ class SettingsPage(Static):
             # green/red live state, cycle = violet value, action = cyan →,
             # device rows get gpu=green cpu=amber off=dim so the trio reads
             # apart at a glance.
-            glyph = STATUS_GLYPH["ok"] if val in ("on", "high", "gpu") else (
-                STATUS_GLYPH["err"] if val in ("off", "strict") else "·")
+            # MOONLIGHT SPEC #2 (2026-09-21): cycle rows get the ◆ "held
+            # choice" glyph in NOVA — same color as the pill + ⟳ mark, so
+            # glyph+pill+mark read as ONE selected-ish state. ◉/✗ remain
+            # strictly binary; device rows keep their gpu/cpu/off trio.
+            glyph = (STATUS_GLYPH["ok"] if val in ("on", "high", "gpu") else
+                     STATUS_GLYPH["err"] if val in ("off", "strict") else
+                     ("◆" if kind == "cycle" else "·"))
             gcol = (theme.HEALTHY if glyph == STATUS_GLYPH["ok"] else
                     theme.FAILED if glyph == STATUS_GLYPH["err"] else
+                    theme.NOVA if glyph == "◆" else
                     theme.MUTED)
             if kind == "action":
                 vcol, vtxt = theme.ACCENT, "→  run"
@@ -781,7 +797,12 @@ class SettingsPage(Static):
                 lv_s = f"[{theme.MUTED}]· {lv}[/{theme.MUTED}]"
             else:
                 lv_s = ""
-            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl:<{lbl_w}} "
+            # MOONLIGHT SPEC #5 (2026-09-21): selected row's label bold —
+            # bold markup is zero-width in Rich, and the pad is computed
+            # on the VISIBLE length so the label column stays exact.
+            lbl_txt = f"[b]{lbl}[/b]" if key == sel_key else lbl
+            pad = " " * max(0, lbl_w - len(lbl))
+            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl_txt}{pad} "
                     f" [{vcol}]{vtxt:>10}[/{vcol}]  {mark}{lv_s}")
             if pending == key:  # LIVE ACTION FEEDBACK
                 sp = self.SPIN[spinner % len(self.SPIN)]
@@ -817,7 +838,12 @@ class SettingsPage(Static):
         head, tail = out[:self._top], out[self._top + h:]
         page = "\n".join(out[self._top:self._top + h])
         if head or tail:
-            page += (f"\n[{theme.DIM}]▲{len(head)} ▼{len(tail)} · "
+            # MOONLIGHT SPEC #4 (2026-09-21): conditional arrows — a hidden
+            # side renders nothing, so "▲0" noise is gone; the hint line
+            # only exists when head or tail is non-empty (see guard above).
+            _parts = (([f"▲{len(head)}"] if head else []) +
+                      ([f"▼{len(tail)}"] if tail else []))
+            page += (f"\n[{theme.DIM}]{' '.join(_parts)} · "
                      f"PgUp/PgDn · Home/End[/{theme.DIM}]")
         self.update(page)
 
