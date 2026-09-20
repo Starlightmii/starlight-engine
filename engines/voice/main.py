@@ -1069,6 +1069,14 @@ class VoicePipeline:
             out["llm_mode"] = get_mode()
         except Exception:
             pass
+        # TTS ENGINE LIVE READOUT (2026-09-21): mirror the active engine into
+        # /stats so the F5 settings page's live column shows pocket vs sovits
+        # as the loop is actually routing it (voice_loop.TTS_ENGINE).
+        try:
+            from voice_loop import TTS_ENGINE as _tts_eng
+            out["tts_engine"] = _tts_eng
+        except Exception:
+            pass
         try:
             out["persona"] = self.last_wake_persona or "moonlight"
         except Exception:

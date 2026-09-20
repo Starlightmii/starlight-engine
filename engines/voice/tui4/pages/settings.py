@@ -225,6 +225,7 @@ def _live_vals(s: dict) -> dict:
         # read-only row: the engine picks the backend at boot, not here.
         "vad_gate_backend": (d(s.get("vad_telemetry")).get("backend")
                              or None),
+        "tts_engine": s.get("tts_engine"),      # live pocket/sovits routing
     }
     return {k: (x if x else "—") for k, x in v.items()}
 
@@ -264,6 +265,12 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
     mic_lbl = (stats.get("capture") or {}).get("device_label", "analog")
     vs = _vs()
     tc = _tts_config()
+    # TTS ENGINE ROW (2026-09-21): read tts_engine from the ENGINE's /config
+    # (:8760 — the live _vl.TTS_ENGINE mirror), NOT from _tts_config() (:9880).
+    # The :9880 server has no tts_engine field, so the old tc.get() was always
+    # undefined → row rendered "sovits" forever and run() re-posted "pocket"
+    # every time = the user-reported dead one-way switch.
+    eng_row = "pocket" if cfg.get("tts_engine") == "pocket" else "sovits"
     rows = [
         ("VOICE", "Speak · qiqi", "on" if vs.get("qiqi", True) else "off",
          "toggle", "voice_qiqi"),
@@ -318,7 +325,7 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
          "on" if cfg.get("llm_reasoning", False) else "off", "toggle",
          "llm_reasoning"),
         ("VOICE", "TTS engine · personas",
-         "pocket" if tc.get("tts_engine") == "pocket" else "sovits", "cycle",
+         eng_row, "cycle",
          "tts_engine"),
         # MODEL SWITCH (2026-09-21): omni = cloud :20128, local = MiniCPM
         # :8081 (VRAM), both = local-first with cloud fallback. cycles via
@@ -718,6 +725,11 @@ class SettingsPage(Static):
         sel_key = selectable[self._sel][4]  # identity by action key
         out = ["[b]SETTINGS[/b] — enter toggle · tab cycle · PgUp/Dn scroll", ""]
         sec = None
+        # DYNAMIC LABEL COLUMN (2026-09-21): 26 was hardcoded; the wake-switch
+        # label ("Wake switch (gated ↔ listen-all)", 31 chars) overflowed it and
+        # pushed that row's value/live columns right — the grid read ragged.
+        # Width now tracks the longest label, so any future long row stays aligned.
+        lbl_w = max([len(r[1]) for r in rows] + [26])
         for s, lbl, val, kind, key in rows:
             if s != sec:
                 if sec is not None:
@@ -758,12 +770,12 @@ class SettingsPage(Static):
             lv = _LIVE.get(key, "—")
             lv_s = f"[{theme.MUTED}]· {lv}[/{theme.MUTED}]" if lv != "—" else (
                 f"[{theme.DIM}]— [/{theme.DIM}]")
-            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl:<26}"
+            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl:<{lbl_w}} "
                     f" [{vcol}]{vtxt:>10}[/{vcol}]  {mark}{lv_s}")
             if pending == key:  # LIVE ACTION FEEDBACK
                 sp = self.SPIN[spinner % len(self.SPIN)]
                 dt = time.time() - t0
-                line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<26} {val:>10}"
+                line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<{lbl_w}} {val:>10}"
                         f"  ⏳ {dt:.0f}s[/{theme.SOLAR}]")
             out.append(line)
         if pending:

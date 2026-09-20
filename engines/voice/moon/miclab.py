@@ -44,6 +44,14 @@ TUNE_LADDER = [
 AMBIENT_LO = 0.012
 AMBIENT_HI = 0.060
 
+# VAD gate calibration (2026-09-21): FireRedVAD speech_on is live-tunable
+# via POST :8760/config {"vad_gate": {"speech_on": v}} (0.05..0.95). This
+# room's ambient sits ~18k int16 RMS — a static 0.50 gate either chops
+# speech or passes fan/TV noise. Autotune now also sets it from the room:
+# speech p99/p01 gap measured through the gate's own telemetry.
+VAD_GATE_LO = 0.05
+VAD_GATE_HI = 0.95
+
 
 def _get(url, timeout=3.0):
     import json
@@ -638,6 +646,32 @@ class MicLab:
             subprocess.run(
                 ["pactl", "set-source-volume", _default_source(), "15%"],
                 capture_output=True, timeout=2)
+            # VAD GATE CALIBRATION (2026-09-21): after the gain ladder, read
+            # the gate's own prob distribution (telemetry windows hold the
+            # last 60s of ambient+speech frames) and place speech_on in the
+            # p99(ambient)/p01(speech) gap. Falls back silently when the
+            # distribution is empty — gain tuning stays the primary fix.
+            gate_set = None
+            vt = (_get(ENGINE + "/debug/wake") or {}).get("vad_telemetry") or {}
+            sp = vt.get("speech_prob") or {}
+            si = vt.get("silence_prob") or {}
+            if (vt.get("status") != "no_data"
+                    and sp.get("n", 0) >= 5 and si.get("n", 0) >= 5):
+                lo = float(si.get("p95", 0.0))      # ambient ceiling
+                hi = float(sp.get("p05", 1.0)) if sp.get("n") else None
+                # want gate above ambient p95, below speech p05; keep a
+                # safety margin on the quiet side (speech p05, not p01)
+                if hi is not None and hi > si.get("p50", 0.0):
+                    cand = min(max(si.get("p95", 0.5), 0.05), hi - 0.05)
+                    v = round(min(max(cand, VAD_GATE_LO), VAD_GATE_HI), 2)
+                    if _post(ENGINE + "/config",
+                             {"vad_gate": {"speech_on": v}}):
+                        gate_set = v
+                        out.append(f"vad gate speech_on → {v:.2f} "
+                                   f"(ambient p95 {si.get('p95', 0):.3f} · "
+                                   f"speech p05 {hi:.2f})")
+            if gate_set is None:
+                out.append("vad gate: left as-is (telemetry thin)")
             g = _gains()
             if best:
                 self.lines = (["autotune: ✓ settled", ""]
