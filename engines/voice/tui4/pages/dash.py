@@ -206,6 +206,7 @@ class DashPage(Widget):
                     yield Static("", id="pn-cognitive", classes="pn")
                     yield Static("", id="pn-hardware", classes="pn")
                     yield Static("", id="pn-biometric", classes="pn")
+                    yield Static("", id="vad-gate-row")
                     yield Sparkline([], id="rms-spark",
                                     min_color=theme.WAITING,
                                     max_color=theme.ACCENT)
@@ -310,6 +311,11 @@ class DashPage(Widget):
             self.query_one("#sysrow", Static).update(
                 f"[{theme.DIM}]  {theme.STATUS_GLYPH['err']} ports & GPU "
                 f"unavailable — engine offline[/{theme.DIM}]")
+            try:
+                self.query_one("#vad-gate-row", Static).update(
+                    f"  [{theme.DIM}]○ vad-gate — offline[/{theme.DIM}]")
+            except Exception:
+                pass
             return
 
         mode = (stats.get("llm_mode")
@@ -383,20 +389,35 @@ class DashPage(Widget):
         rms_vad = float(vad.get("confidence", 0) or 0)
 
         # ── wake bars with real thresholds ──────────────────────────
-        scores = wake.get("last_scores") or {}
-        thr = wake.get("threshold") or {}
-        wake_rows = []
-        for name in WAKE_MODELS:
-            sc = float(scores.get(name, 0) or 0)
-            th = float(thr.get(name, 0.3))
-            c = (theme.HEALTHY if sc >= th
-                 else theme.WAITING if sc > th * 0.5 else theme.DIM)
-            name_col = (theme.MOONLIGHT if name == "moonlight"
-                        else theme.ZERO_TWO)
-            wake_rows.append(f"  [{name_col}]{name:<11}[/{name_col}] "
-                             + theme.bar(min(sc, 1.0), 18, c)
-                             + f" [{c}]{sc:.2f}[/{c}]"
-                             f" [{theme.DIM}]/ {th:.2f}[/{theme.DIM}]")
+        # FireRed wake-gate row: backend literal + live prob vs the
+        # gate's hysteresis band. /stats carries vad_telemetry only;
+        # the numeric gate state (prob/is_speech/speech_on/off) lives on
+        # /debug/wake (ENGINE.vad_debug) — one extra cheap GET, same
+        # cadence, silent fallback when the debug route is absent.
+        gate = safe(ENGINE.vad_debug, None) or {}
+        if not gate.get("vad_gate") and stats.get("vad_gate"):
+            gate = stats
+        if not isinstance(gate, dict):
+            gate = {}
+        tel = gate.get("vad_telemetry") or stats.get("vad_telemetry") or {}
+        backend = tel.get("backend", "unknown") if isinstance(tel, dict) else "unknown"
+        in_speech = bool((gate.get("vad_gate") or {}).get("is_speech"))
+        prob = float((gate.get("vad_gate") or {}).get("prob", 0.0) or 0.0)
+        s_on = float((gate.get("vad_gate") or {}).get("speech_on", 0.5) or 0.5)
+        s_off = float((gate.get("vad_gate") or {}).get("speech_off", 0.2))
+        gcol = (theme.FAILED if backend == "UNAVAILABLE"
+                else theme.HEALTHY if "omnivad" in backend.lower()
+                or "firered" in backend.lower() else theme.WAITING)
+        gate_mark = "◉" if in_speech else "○"
+        gate_row = (f"  [b]{gate_mark} vad-gate[/b] [{gcol}]{backend:<16}[/{gcol}] "
+                    + theme.bar(min(prob, 1.0), 18, gcol)
+                    + f" [{gcol}]{prob:.2f}[/{gcol}]"
+                    f" [{theme.DIM}]on≥{s_on:.2f} off<{s_off:.2f}"
+                    f"[/{theme.DIM}]")
+        try:
+            self.query_one("#vad-gate-row", Static).update(gate_row)
+        except Exception:
+            pass
 
         # Sparkline widget (RESEARCH §2.5): real min/avg/max summary, colored;
         # replaces v1's hand-drawn ▁▂▃ block wave

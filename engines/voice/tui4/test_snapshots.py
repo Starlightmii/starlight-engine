@@ -1,7 +1,7 @@
 """P15 snapshot gate — pytest-textual-snapshot golden layer.
 
 One SVG golden per page at 120x40 (RESEARCH §4.2). Determinism comes
-from three layers:
+from four layers:
   1. TUI4_FROZEN=1 — app skips clock/health/shimmer timers, core skips
      its 30fps tick, doctor skips the live recheck sweep, topbar clock
      renders 00:00:00.
@@ -10,6 +10,8 @@ from three layers:
      noise inside goldens; the telemetry layout is still exercised.
   3. run_before freeze walk — stops every remaining repeating timer
      (pages' own polls) before the frame is captured.
+  4. Frozen time.time() — memory's timeline stamps/ages (and any other
+     clock reader) are pinned, so goldens can't drift with the wall.
 
 Goldens: engines/voice/tui4/__snapshots__/
 Regenerate AFTER eyeballing the HTML report (snapshot_report.html):
@@ -19,6 +21,7 @@ Regenerate AFTER eyeballing the HTML report (snapshot_report.html):
 from __future__ import annotations
 
 import os
+import time
 
 import pytest
 
@@ -41,6 +44,13 @@ PAGES = [
     ("stt", "f8"),
 ]
 
+# memory's recency labels compute (now - ts): a fixed ts: 0 epoch stamp
+# rendered "20716d" and drifted the memory golden EVERY DAY (20709d in
+# the stale golden = captured a week prior). Freeze BOTH columns: fixed
+# epoch stamps (stable HH:MM:SS) + a frozen time.time() in the fixture
+# (stable "just now" age + stable activity-graph bucket counts).
+_T0 = 1750000000.0
+
 # ── canned engine payloads ────────────────────────────────────────
 # Fixed shapes straight from the DebugHandler contracts (engine.py).
 # Any accessor not listed here raises EngineOffline → UI renders its
@@ -48,9 +58,11 @@ PAGES = [
 _CANNED = {
     "health": {"status": "ok", "running": True},
     "stats": {"capture": {"device": "PCH", "rms": 0.21, "peak": 0.44},
-              "vad": True, "wake": {"active": True},
+              "vad": {"enabled": True, "confidence": 0.0, "is_speaking": False},
+              "wake": {"active": True},
               "live_asr": {"active": True, "partial": "hello"},
-              "worker_speaking": False, "persona": "moonlight"},
+              "worker_speaking": False, "persona": "moonlight",
+              "vad_telemetry": {"backend": "omnivad (NCNN)"}},
     "mic": {"current": "PCH", "inputs": ["PCH"],
             "levels": {"rms": 0.21, "peak": 0.44}},
     "events": {"events": [
@@ -60,7 +72,7 @@ _CANNED = {
     ], "count": 3},
     "memory": {"facts": [{"k": "name", "v": "Starlight"}], "count": 1},
     "timeline": {"timeline": [
-        {"ts": 0, "event": "boot"}, {"ts": 1, "event": "wake"}]},
+        {"ts": _T0, "event": "boot"}, {"ts": _T0 + 1, "event": "wake"}]},
     "whoami": {"persona": "moonlight"},
     "sysmon": {"cpu": 12, "ram": 40, "vram": 3.1},
     "heartbeat": {"beat": 1},
@@ -90,6 +102,12 @@ class _CannedEngine(engine_mod.EngineClient):
 
     def timeline(self) -> dict:
         return dict(_CANNED["timeline"])
+
+    def vad_debug(self) -> dict:
+        # dash's gate row calls this every poll — must degrade the same
+        # way as live-offline ({} → 'unknown' backend) or the frozen
+        # golden would hit the REAL engine over HTTP when it's running.
+        raise engine_mod.EngineOffline("canned engine")
 
     def whoami(self) -> dict:
         return dict(_CANNED["whoami"])
@@ -132,13 +150,18 @@ def _canned_engine(monkeypatch):
     for mod in (_app, _chat, _dash, _memory, _miclab, _settings, _workers,
                 engine_mod):
         monkeypatch.setattr(mod, "ENGINE", canned, raising=False)
-    # settings/workers rows embed LIVE `systemctl --user is-active` state —
+    # memory/workers rows embed LIVE `systemctl --user is-active` state —
     # any unit changing on the host (e.g. a device-switch test) re-broke
     # those goldens. Freeze them: every unit reads "active" in frozen mode.
     class _R:
         stdout = "active\n"
     monkeypatch.setattr("subprocess.run",
                         lambda *a, **k: _R())
+    # memory timeline renders wall-clock stamps + recency ages from
+    # time.time(); without this, "just now" decays minute-by-minute and
+    # the ACTIVITY graph buckets slide — same drift family as the old
+    # ts:0 "20716d" bug. Freeze the clock for the whole test module.
+    monkeypatch.setattr(time, "time", lambda: _T0 + 1.0)
 
 
 def _freeze(app: StarlightApp) -> None:
@@ -153,6 +176,23 @@ def _freeze(app: StarlightApp) -> None:
             pump._timers.discard(timer)
 
 
+def _pre_freeze(pilot) -> None:
+    """One deterministic DashPage._poll() BEFORE the timer freeze.
+
+    The vad-gate row (and chips / event feed / panels) render only inside
+    _poll(); with no tick before _freeze() the dash golden captured the
+    compose-only frame and the FireRed gate row stayed invisible. The
+    canned engine makes this poll byte-stable (fixed stats payload, frozen
+    clock), so it puts the live-looking gate row under golden protection
+    without adding flake.
+    """
+    try:
+        pilot.app.query_one("#page-dash")._poll()
+    except Exception:  # pragma: no cover — poll must never break the frame
+        pass
+    _freeze(pilot.app)
+
+
 @pytest.mark.parametrize("name,key", PAGES, ids=[n for n, _ in PAGES])
 def test_page_golden(snap_compare, name: str, key: str) -> None:
     app = StarlightApp(no_login=True)
@@ -160,5 +200,5 @@ def test_page_golden(snap_compare, name: str, key: str) -> None:
         app,
         press=[key, "_"],
         terminal_size=(120, 40),
-        run_before=lambda pilot: _freeze(pilot.app),
+        run_before=lambda pilot: _pre_freeze(pilot),
     )

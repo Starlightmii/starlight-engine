@@ -221,6 +221,10 @@ def _live_vals(s: dict) -> dict:
         "voice_loop": ("loop" if s.get("post_wake") else "idle") if s else None,
         "aec": ("on" if aec.get("enabled") else "off") if aec else None,
         "mic": f2(cap.get("rms")),              # live mic level
+        # FireRed wake-gate backend (live literal from vad_telemetry) —
+        # read-only row: the engine picks the backend at boot, not here.
+        "vad_gate_backend": (d(s.get("vad_telemetry")).get("backend")
+                             or None),
     }
     return {k: (x if x else "—") for k, x in v.items()}
 
@@ -254,6 +258,9 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
     except Exception:
         stats = {}
     live = _live_vals(stats)   # {} / offline stats → all-'—' readouts
+    # WAKE SWITCH v2 (2026-09-21): the switch reads the ENGINE's live
+    # listen_all flag (POSTed to /stats echo), not a threshold heuristic.
+    listen_all = bool(cfg.get("listen_all", False))
     mic_lbl = (stats.get("capture") or {}).get("device_label", "analog")
     vs = _vs()
     tc = _tts_config()
@@ -269,7 +276,12 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("VOICE", "TTS streaming",
          "on" if tc.get("streaming_mode", True) else "off", "toggle",
          "tts_stream"),
-        ("VOICE", "Wake words", "on" if wm <= 0.5 else "off", "toggle", "wake"),
+        # WAKE SWITCH v2 (2026-09-21, regenerated row per user spec):
+        # ON = wake-gated (only wake words respond, rest ignored);
+        # OFF = listen-all (every word answered in realtime). Replaces the
+        # old "wake_enabled" toggle whose OFF state just deafened her.
+        ("VOICE", "Wake switch (gated ↔ listen-all)",
+         "listen-all" if listen_all else "gated", "toggle", "wake"),
         ("VOICE", "Wake sensitivity",
          "high" if wm <= 0.22 else ("normal" if wm <= 0.3 else "off"),
          "cycle", "wake_sens"),
@@ -294,6 +306,10 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
          "on" if cfg.get("voice_loop", True) else "off", "toggle", "voice_loop"),
         ("VOICE", "VAD (speech detect)",
          "on" if vad.get("enabled", True) else "off", "toggle", "vad_on"),
+        # read-only live readout — run() no-ops on it (backend is
+        # engine-boot-selected; see _live_vals vad_gate_backend)
+        ("VOICE", "VAD backend", str(live.get("vad_gate_backend", "—")),
+         "live", "vad_gate_backend"),
         ("VOICE", "LLM token streaming",
          "on" if cfg.get("llm_stream", True) else "off", "toggle", "llm_stream"),
         # F5 switches (2026-09-13): local-LLM chain-of-thought + realtime
@@ -304,6 +320,12 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("VOICE", "TTS engine · personas",
          "pocket" if tc.get("tts_engine") == "pocket" else "sovits", "cycle",
          "tts_engine"),
+        # MODEL SWITCH (2026-09-21): omni = cloud :20128, local = MiniCPM
+        # :8081 (VRAM), both = local-first with cloud fallback. cycles via
+        # POST :8760/config {"llm_mode": ...} (route added 2026-09-21);
+        # live value comes from /stats llm_mode.
+        ("VOICE", "LLM model (omni/local/both)",
+         str(live.get("llm_mode", "omni")), "cycle", "llm_mode"),
         ("VOICE", "TTS streaming (live voice)",
          "on" if tc.get("streaming_mode") else "off", "toggle",
          "tts_streaming"),
@@ -364,6 +386,8 @@ def run(key: str, app=None) -> str:
     if not item:
         return f"✗ unknown action {key}"
     val, kind = item
+    if kind == "live":  # read-only telemetry row — nothing to run
+        return f"{key}: {val} (read-only)"
 
     def cyc(cur, lo, hi, step):
         v = float(cur) + step
@@ -389,9 +413,14 @@ def run(key: str, app=None) -> str:
         note = " (next synth hot-reloads config)" if key == "tts_half" else ""
         return f"{field} {'on' if on else 'off'} ✓{note}"
     if key == "wake":
-        on = not (val == "on")
-        return f"wake {'on' if on else 'off'} ✓" if _post(
-            "/config", {"wake_enabled": on}) else "✗ engine offline"
+        # WAKE SWITCH v2 (2026-09-21): val is the current MODE string —
+        # "gated" or "listen-all". Toggle flips the semantics, not the
+        # wake threshold. Post the NEXT state (this is exactly the class
+        # of bug the old tts_engine ternary had — post the NEXT value).
+        going_listen_all = val != "listen-all"
+        return (f"wake switch → {'listen-all' if going_listen_all else 'gated'} ✓"
+                if _post("/config", {"listen_all": going_listen_all})
+                else "✗ engine offline")
     if key in ("wake_moon", "wake_zt"):
         who = "moonlight" if key == "wake_moon" else "zero_two"
         v = cyc(val, 0.10, 0.90, 0.05) if kind == "cycle" else float(val)
@@ -449,9 +478,21 @@ def run(key: str, app=None) -> str:
         return f"thinking {'on' if on else 'off'} ✓" if _post(
             "/config", {"llm_reasoning": on}) else "✗ engine offline"
     if key == "tts_engine":
-        nxt = "gpt-sovits" if val == "sovits" else "pocket"
+        # row value: "pocket" = on pocket, "sovits" = on gpt-sovits —
+        # cycle to the OTHER engine (2026-09-21: was inverted, re-posted
+        # the current engine = silent no-op, user-reported dead switch)
+        nxt = "pocket" if val == "sovits" else "gpt-sovits"
         return f"voice engine → {nxt} ✓" if _post(
             "/config", {"tts_engine": nxt}) else "✗ engine offline"
+    if key == "llm_mode":
+        # MODEL SWITCH cycle: omni → local → both → omni. Validated by the
+        # engine route (unknown values ignored); live /stats readout
+        # confirms on the next refresh tick.
+        order = ["omni", "local", "both"]
+        cur = str(val) if val in order else "omni"
+        nxt = order[(order.index(cur) + 1) % 3]
+        return f"llm mode → {nxt} ✓" if _post(
+            "/config", {"llm_mode": nxt}) else "✗ engine offline"
     if key == "tts_streaming":
         on = val != "on"
         return f"tts streaming {'on' if on else 'off'} ✓" if _post(

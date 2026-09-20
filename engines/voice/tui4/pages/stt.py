@@ -58,6 +58,38 @@ def _fmt_mmss(sec: float) -> str:
     return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
+def _chunk_rms(pcm: bytes) -> float:
+    """Per-chunk RMS (PCM16 LE) for the adaptive end-of-utterance detector.
+
+    Mirrors MicCapture's numpy RMS so thread-side and client-side numbers
+    share a scale; falls back to pure-python when numpy is missing.
+    """
+    try:
+        import numpy as _np
+        return float(_np.sqrt(_np.mean(
+            _np.frombuffer(pcm, dtype=_np.int16).astype(_np.float64) ** 2)))
+    except Exception:
+        import struct as _s
+        vals = _s.unpack(f"<{len(pcm) // 2}h", pcm[:len(pcm) - len(pcm) % 2])
+        return (sum(v * v for v in vals) / max(len(vals), 1)) ** 0.5
+
+
+def _quiet_thr(quiet: deque) -> float:
+    """Adaptive speech threshold from room-tone samples.
+
+    p90 * 1.15 + 600 — wide enough that 18k-RMS ambient sits below it and
+    direct speech clears it; a fixed ceiling would either never end an
+    utterance in this room or chop every word in a quiet one.
+    Until ~20 samples land (first seconds), return a deliberately-high
+    sentinel so warmup can never chop an utterance.
+    """
+    if len(quiet) < 20:
+        return 32000.0
+    s = sorted(quiet)
+    p90 = s[int(len(s) * 0.9) - 1]
+    return max(p90 * 1.15 + 600.0, 1500.0)
+
+
 def _die_with_parent() -> None:
     """PR_SET_PDEATHSIG — kernel SIGTERMs arecord if this app dies.
 
@@ -83,6 +115,9 @@ class _State:
         self.lat: deque = deque(maxlen=60)      # per-partial ms vs utt start
         self.finals: deque = deque(maxlen=60)   # (text, ms) — drained by UI
         self.errors: deque = deque(maxlen=12)   # strings — drained by UI
+        self.quiet: deque = deque(maxlen=100)   # room-tone rms → adaptive
+        # end-of-utterance threshold (18k-RMS ambient room: fixed thresholds
+        # either never fire or always fire — see _quiet_thr)
         self.utts = 0
         self.words = 0
         # monotonic totals — len(deque) PINS at maxlen once it wraps, so
@@ -198,6 +233,7 @@ class ASRClient(threading.Thread):
 
         rcv = asyncio.create_task(receiver())
         utt_t0: float | None = None
+        last_voice_t = 0.0    # last chunk that cleared the quiet floor
         try:
             last_send = 0.0
             last_pcm_t = time.monotonic()   # last time audio entered the q
@@ -257,6 +293,34 @@ class ASRClient(threading.Thread):
                                 pass
                         await asyncio.sleep(0.02)
                         continue
+                    # 2026-09-21 FINALS FIX: the queue-idle end marker above
+                    # NEVER fires with a continuous pipewire feed (18k-RMS
+                    # ambient room → audio_q always non-empty), so finals
+                    # only ever landed on mic hiccups — words stayed stuck
+                    # in the rolling partial, the big log panel stayed
+                    # empty. Detect end-of-utterance by ENERGY instead:
+                    # calibrate the room floor between utterances, start a
+                    # turn on a voice-clearing chunk, and close the utterance
+                    # after 1.2s below the floor.
+                    _rms = _chunk_rms(pcm)
+                    if utt_t0 is None:
+                        self.st.quiet.append(_rms)
+                        if _rms >= _quiet_thr(self.st.quiet):
+                            utt_t0 = time.monotonic()
+                            last_voice_t = utt_t0
+                            self.st.quiet.clear()
+                    elif _rms >= _quiet_thr(self.st.quiet):
+                        last_voice_t = time.monotonic()
+                    if (utt_t0 is not None
+                            and time.monotonic() - last_voice_t > 1.2):
+                        try:
+                            await asyncio.wait_for(
+                                ws.send(json.dumps({"type": "end"})),
+                                timeout=0.5)
+                        except Exception:
+                            pass
+                        utt_t0 = None
+                        self.st.partial = ""
                     try:
                         await asyncio.wait_for(ws.send(pcm), timeout=0.5)
                         last_send = now

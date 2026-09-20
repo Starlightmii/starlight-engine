@@ -2,8 +2,8 @@
 
 Checks (each → OK / WARN / FAIL glyph pair per §R3.4):
   engine :8760 /health       voice loop service        capture device switch
-  parakeet ASR :8765         sovits TTS :9880          pocket TTS :9890
-  orchestrator :8771         HF token                  wake thresholds
+  vad gate (FireRed)         parakeet ASR :8765        sovits TTS :9880
+  pocket TTS :9890           orchestrator :8771        HF token / wake thr
 
 §10.2: the full sweep takes ~3s → recheck renders progressively
 ("checking k/n — name") after every probe; no hanging blank screen.
@@ -123,10 +123,23 @@ def _c_wake() -> tuple[str, str]:
     return (WARN, "engine offline — unknown")
 
 
+def _c_vad_gate() -> tuple[str, str]:
+    # FireRed wake-gate backend literal via /debug/wake vad_telemetry
+    # (same source the re-gate criterion reads: /stats vad_telemetry).
+    tel = ((_url("/debug/wake", 8760) or {}).get("vad_telemetry") or {})
+    be = str(tel.get("backend", "")) if isinstance(tel, dict) else ""
+    if "omnivad" in be.lower() or "firered" in be.lower():
+        return (OK, be)
+    if be:
+        return (WARN, f"{be} (fallback?)")
+    return (WARN, "unknown — engine offline or telemetry missing")
+
+
 CHECKS: list[tuple[str, object]] = [
     ("voice engine :8760", _c_engine),
     ("voice-loop service", _c_voice_loop),
     ("mic capture switch", _c_mic),
+    ("vad gate (FireRed)", _c_vad_gate),
     ("parakeet ASR :8765", _c_parakeet),
     ("sovits TTS :9880", _c_sovits),
     ("pocket TTS :9890", _c_pocket),

@@ -162,6 +162,14 @@ class EngineClient:
     def stats(self) -> dict:
         return _get("/stats", self.base)
 
+    def vad_debug(self) -> dict:
+        """GET /debug/wake — wake + vad_gate (FireRed) + vad_telemetry.
+
+        Richer than /stats for the gate: backend literal, prob,
+        speech_on/off thresholds, frame latency, chunk counters.
+        """
+        return _get("/debug/wake", self.base)
+
     def mic(self) -> dict:
         return _get("/mic", self.base)
 

@@ -156,6 +156,15 @@ def log_event(name: str, data: dict):
     logger.info(f"EVENT: {name} {json.dumps(data, default=str)[:120]}")
 
 
+def _get_llm_mode_safe() -> str:
+    """Current LLM mode for /config echo (2026-09-21 model switch)."""
+    try:
+        from realtime_voice import get_mode
+        return get_mode()
+    except Exception:
+        return "omni"
+
+
 # ── Pipeline ────────────────────────────────────────────
 class VoicePipeline:
     def __init__(self):
@@ -261,6 +270,11 @@ class VoicePipeline:
         self.running = False
         self._thread = None
         self.post_wake = False
+        # WAKE SWITCH v2 (2026-09-21): False = wake-gated (default — only
+        # wake words respond); True = listen-all (every word answered in
+        # realtime). Flipped via POST :8760/config {"listen_all": bool};
+        # _wake_and_clap bypasses wake scoring when True.
+        self.listen_all = False
         self.last_wake_persona = None
         self._last_wake_was_conversation = False
         self._heard_speech = False      # set when VAD hears speech during recording
@@ -484,8 +498,20 @@ class VoicePipeline:
     def _wake_and_clap(self, vad_state, clean_chunk, in_tts_cooldown):
         """Normal wake-word + clap detection (extracted verbatim from the
         loop; skipped entirely while a Mic Lab take is being tapped)."""
-        # Normal wake word detection
-        if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown and self.wake.mode in ("onnx", "verifier"):
+        # LISTEN-ALL bypass (2026-09-21, wake switch OFF): no wake scoring —
+        # sustained VAD speech (3 consecutive speech chunks, same
+        # anti-self-echo streak the conversation path uses) opens a turn
+        # directly in conversation mode (no presence ack). The streak is
+        # maintained by the caller (main loop section 4).
+        if getattr(self, "listen_all", False):
+            if (not self.post_wake and not self.barge_in.is_playing
+                    and not in_tts_cooldown
+                    and self._conv_speech_streak >= 3):
+                self._conv_speech_streak = 0
+                self._on_wake({"persona": self.last_wake_persona or "moonlight",
+                               "confidence": 1.0, "conversation": True})
+            return  # bypass wake scoring AND clap while listen-all
+
             if self.wake.mode == "onnx" or vad_state:
                 persona = self.wake.check_wake(clean_chunk)
                 if persona:
@@ -1384,6 +1410,10 @@ class DebugHandler(BaseHTTPRequestHandler):
                 "fast_reply": CONFIG.get("fast_reply", True),
                 "llm_reasoning": CONFIG.get("llm_reasoning", False),
                 "tts_engine": _vl.TTS_ENGINE,
+                # WAKE SWITCH v2 (2026-09-21) + LLM mode echo — the TUI
+                # rows read these; /stats llm_mode is the same value.
+                "listen_all": bool(getattr(PIPELINE, "listen_all", False)),
+                "llm_mode": _get_llm_mode_safe(),
             })
 
         elif path in ("/jarvis", "/ui", "/"):
@@ -1584,6 +1614,29 @@ class DebugHandler(BaseHTTPRequestHandler):
                     CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
                 PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
                 changed["wake_enabled"] = wake_enabled
+            if "listen_all" in body:
+                # WAKE SWITCH v2 (2026-09-21, user spec): the switch's OFF
+                # state is NOT "threshold 1.0" (that made her DEAF — no wake
+                # model fires, no turn starts, dead air). OFF = LISTEN-ALL:
+                # skip wake scoring entirely; sustained VAD speech opens a
+                # conversation-mode turn (no presence ack), replying in
+                # realtime. ON = classic wake-gated (only "moonlight"/
+                # "zero two" wake words respond, everything else ignored).
+                listen_all = bool(body["listen_all"])
+                CONFIG["listen_all"] = listen_all
+                try:
+                    PIPELINE.listen_all = listen_all
+                except Exception:
+                    pass
+                if listen_all:
+                    # lower the wake bar so stray model hits can't fight the
+                    # bypass (threshold 1.0 = models never fire on their own)
+                    CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
+                    PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+                else:
+                    CONFIG["wake"]["threshold"] = {"moonlight": 0.3, "zero_two": 0.3}
+                    PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
+                changed["listen_all"] = listen_all
 
             vad = body.get("vad") or {}
             if "silence_threshold" in vad:
@@ -1727,6 +1780,18 @@ class DebugHandler(BaseHTTPRequestHandler):
                 _vl.TTS_ENGINE = eng
                 CONFIG["tts_engine"] = eng
                 changed["tts_engine"] = eng
+            if "llm_mode" in body:
+                # MODEL SWITCH (2026-09-21, user-reported missing/broken):
+                # both|local|omni — persisted via realtime_voice.set_mode
+                # (MODE_FILE). No restart needed: llm_stream/llm_complete
+                # call get_mode() per turn. "local" auto-starts :8081.
+                from realtime_voice import set_mode as _set_mode
+                _mode = str(body["llm_mode"]).strip().lower()
+                if _mode not in ("both", "local", "omni"):
+                    changed["llm_mode_error"] = f"bad mode {_mode!r}"
+                else:
+                    _set_mode(_mode)
+                    changed["llm_mode"] = _mode
             if "llm_reasoning" in body:
                 # MiniCPM5 chain-of-thought (2026-09-13, user request): ON =
                 # enable_thinking true (deeper but 2-6s of hidden tokens on a
@@ -1760,6 +1825,21 @@ class DebugHandler(BaseHTTPRequestHandler):
                 except Exception as e:
                     logger.warning(f"[CONFIG] tts_stream sync to :9880 failed: {e}")
                 changed["tts_stream"] = on
+
+            if "llm_mode" in body:
+                # MODEL SWITCH (2026-09-21, user request): TUI model row →
+                # realtime_voice MODE_FILE. Accepts the three real modes:
+                # "omni" (cloud :20128), "local" (MiniCPM :8081, VRAM),
+                # "both" (local first, omni fallback). Unknown values are
+                # ignored rather than persisted.
+                mode = str(body["llm_mode"]).strip()
+                if mode in ("local", "omni", "both"):
+                    try:
+                        from realtime_voice import set_mode
+                        set_mode(mode)
+                        changed["llm_mode"] = mode
+                    except Exception as e:
+                        logger.warning(f"[CONFIG] set_mode({mode}) failed: {e}")
 
             # Jarvis parity: clap activation + idle heartbeat switches
             if "clap" in body:
