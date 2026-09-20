@@ -225,7 +225,11 @@ def _live_vals(s: dict) -> dict:
         # read-only row: the engine picks the backend at boot, not here.
         "vad_gate_backend": (d(s.get("vad_telemetry")).get("backend")
                              or None),
-        "tts_engine": s.get("tts_engine"),      # live pocket/sovits routing
+        # live pocket/sovits routing — normalized to the row's vocabulary
+        # (engine stores the literal "gpt-sovits"; row shows "sovits")
+        "tts_engine": ("pocket"
+                       if s.get("tts_engine") == "pocket" else "sovits")
+        if s.get("tts_engine") else None,
     }
     return {k: (x if x else "—") for k, x in v.items()}
 
@@ -768,8 +772,15 @@ class SettingsPage(Static):
             # LIVE-VALUE COLUMN: what the engine is doing RIGHT NOW (from
             # /stats, see _live_vals) beside the configured switch state.
             lv = _LIVE.get(key, "—")
-            lv_s = f"[{theme.MUTED}]· {lv}[/{theme.MUTED}]" if lv != "—" else (
-                f"[{theme.DIM}]— [/{theme.DIM}]")
+            # PHANTOM GUTTER FIX (2026-09-21, Moonlight spec #1): the old
+            # dim "— " placeholder rendered even when a row had no live
+            # value, adding a trailing gutter — rows with live data sat
+            # at a different right edge than rows without. Render nothing
+            # when there's no live value; the mark column carries the line.
+            if lv != "—":
+                lv_s = f"[{theme.MUTED}]· {lv}[/{theme.MUTED}]"
+            else:
+                lv_s = ""
             line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl:<{lbl_w}} "
                     f" [{vcol}]{vtxt:>10}[/{vcol}]  {mark}{lv_s}")
             if pending == key:  # LIVE ACTION FEEDBACK
