@@ -50,7 +50,7 @@ EMOTION_VOCAB = {
     "moonlight": {
         "happy": "haha, hehe, mm",
         "sad": "aww, hmm, *soft sigh*",
-        "angry": "hmm, I see",
+        "angry": "hmph, tsk",
         "surprised": "oh, wow, hmm",
         "affectionate": "aww, mm, hehe",
         "neutral": "mm, hmm",
@@ -58,7 +58,7 @@ EMOTION_VOCAB = {
     "mi": {
         "happy": "mm, hm hm, ah",
         "sad": "mm... hmm",
-        "angry": "hm. mm.",
+        "angry": "hmph, tsk",
         "surprised": "oh? ah, hm",
         "affectionate": "mm, ah",
         "neutral": "mm, hm",
@@ -76,7 +76,8 @@ EMOTION_VOCAB = {
 _TONE_GUIDANCE = {
     "happy": "The user sounds happy/playful. Match their energy — you may laugh (write 'hahaha' or 'hehe' as real words).",
     "sad": "The user sounds down. Be gentle and comforting. A soft 'aww' or 'hmm' is welcome.",
-    "angry": "The user sounds frustrated. Stay calm, validating, don't escalate.",
+    "angry": "The user sounds frustrated. Stay calm, validating, don't escalate. Your voice may carry mild irritation (write 'hmph' or 'tsk' as words) but keep it controlled.",
+    "grumpy": "The user pushed a sore spot. A small 'hmph' or 'tch' fits — pouty, not furious.",
     "surprised": "The user sounds surprised. React with genuine surprise ('wow', 'oh').",
     "affectionate": "The user sounds warm/affectionate. Reciprocate warmly.",
     "neutral": "",
