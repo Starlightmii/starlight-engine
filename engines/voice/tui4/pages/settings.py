@@ -337,8 +337,8 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         # live value comes from /stats llm_mode.
         ("VOICE", "LLM model (omni/local/both)",
          str(live.get("llm_mode", "omni")), "cycle", "llm_mode"),
-        ("VOICE", "TTS streaming (live voice)",
-         "on" if tc.get("streaming_mode") else "off", "toggle",
+        ("VOICE", "TTS streaming (engine :8760)",
+         "on" if cfg.get("tts_stream", True) else "off", "toggle",
          "tts_streaming"),
         ("VOICE", "Chat audio replies",
          "on" if cfg.get("chat_speak", True) else "off", "toggle", "chat_speak"),
@@ -356,7 +356,13 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
         ("VOICE", "Fast replies (no LLM)",
          "on" if cfg.get("fast_reply", True) else "off",
          "toggle", "fast_reply"),
-        ("PIPELINE", "LLM mode", _mode(), "cycle", "llm_mode"),
+        # DUPLICATE ROW FIX (2026-09-21, audit item 1): this row used to
+        # display the stale /tmp/starlight_voice_mode file while posting to
+        # the engine — two rows, one setting, guaranteed disagreement. The
+        # VOICE "LLM model" row (same action key) is the single source of
+        # truth now; PIPELINE keeps the mode TOGGLE (local-only ↔ both).
+        ("PIPELINE", "Local-LLM only (fallback omni)",
+         "on" if _mode() == "local" else "off", "toggle", "llm_local_only"),
         ("PIPELINE", "ASR device",
          _dev("parakeet-asr", "parakeet-cpu"), "cycle", "asr_device"),
         ("PIPELINE", "ASR streaming partials",
@@ -505,9 +511,18 @@ def run(key: str, app=None) -> str:
         return f"llm mode → {nxt} ✓" if _post(
             "/config", {"llm_mode": nxt}) else "✗ engine offline"
     if key == "tts_streaming":
+        # row value + this toggle both read/write the ENGINE's tts_stream
+        # (:8760/config) — was a read(:9880 streaming_mode)/write(:8760
+        # tts_stream) mismatch, the same disease as the dead engine switch
         on = val != "on"
         return f"tts streaming {'on' if on else 'off'} ✓" if _post(
             "/config", {"tts_stream": on}) else "✗ engine offline"
+    if key == "llm_local_only":
+        # DUPLICATE ROW FIX: single PIPELINE toggle for local-only vs both;
+        # full omni/local/both selection stays on the VOICE LLM-model row
+        nxt = "local" if val != "local" else "both"
+        return f"llm local-only {'on' if nxt == 'local' else 'off'} ✓" if _post(
+            "/config", {"llm_mode": nxt}) else "✗ engine offline"
     if key == "clap":
         on = val != "on"
         return f"clap {'on' if on else 'off'} ✓" if _post(
@@ -734,20 +749,17 @@ class SettingsPage(Static):
         # pushed that row's value/live columns right — the grid read ragged.
         # Width now tracks the longest label, so any future long row stays aligned.
         lbl_w = max([len(r[1]) for r in rows] + [26])
+        _pend_idx = None  # row index of the pending spinner (footer anchor)
         for s, lbl, val, kind, key in rows:
             if s != sec:
                 if sec is not None:
                     out.append("")            # dim break between groups
-                    # MOONLIGHT SPEC #3 (2026-09-21): rule width derives
-                    # from the content region (clamped 20..46) instead of a
-                    # hardcoded 46 — narrow terminals shrink the rule
-                    # instead of wrapping it; 80+ cols keep 46 (goldens
-                    # stable on normal widths).
-                    try:
-                        _cols = self.parent.content_region.width
-                    except Exception:
-                        _cols = 80
-                    rule_w = max(20, min(46, _cols - 34))
+                    # MOONLIGHT SPEC #3 v2 (2026-09-21): rule derives from
+                    # the grid itself — lbl_w + pill(10) + gutters(4), capped
+                    # 60 — NOT a terminal query. Same number every render
+                    # incl. frozen mode (goldens deterministic); matches the
+                    # widest row's real extent by construction.
+                    rule_w = min(60, lbl_w + 14)
                     out.append(f"[{theme.DIM}]{'─' * rule_w}[/{theme.DIM}]")
                 sec = s
                 out.append(f"[{theme.DIM}]{s}[/{theme.DIM}]")
@@ -758,13 +770,23 @@ class SettingsPage(Static):
             # green/red live state, cycle = violet value, action = cyan →,
             # device rows get gpu=green cpu=amber off=dim so the trio reads
             # apart at a glance.
-            # MOONLIGHT SPEC #2 (2026-09-21): cycle rows get the ◆ "held
-            # choice" glyph in NOVA — same color as the pill + ⟳ mark, so
-            # glyph+pill+mark read as ONE selected-ish state. ◉/✗ remain
-            # strictly binary; device rows keep their gpu/cpu/off trio.
-            glyph = (STATUS_GLYPH["ok"] if val in ("on", "high", "gpu") else
-                     STATUS_GLYPH["err"] if val in ("off", "strict") else
-                     ("◆" if kind == "cycle" else "·"))
+            # MOONLIGHT SPEC #2 v2 (2026-09-21): cycle rows glow ◆ in NOVA
+            # ONLY when the user deviated from the default (held choice =
+            # a decision, not ambient state); at-default cycles sit DIM "·".
+            # Unmapped cycle keys stay DIM by design — thresholds deviate by
+            # purpose, they should never look "selected". ◉/✗ stay binary;
+            # device rows keep their gpu/cpu/off trio.
+            _CYCLE_DEFAULTS = {"tts_engine": "sovits", "llm_mode": "omni",
+                               "wake_sens": "high", "asr_stream": "gpu",
+                               "llm_device": "gpu", "pocket": "gpu"}
+            if kind == "cycle":
+                glyph = ("◆" if str(val) != _CYCLE_DEFAULTS.get(key)
+                         else "·")
+            else:
+                glyph = (STATUS_GLYPH["ok"]
+                         if val in ("on", "high", "gpu") else
+                         STATUS_GLYPH["err"] if val in ("off", "strict")
+                         else "·")
             gcol = (theme.HEALTHY if glyph == STATUS_GLYPH["ok"] else
                     theme.FAILED if glyph == STATUS_GLYPH["err"] else
                     theme.NOVA if glyph == "◆" else
@@ -810,6 +832,8 @@ class SettingsPage(Static):
                 line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<{lbl_w}} {val:>10}"
                         f"  ⏳ {dt:.0f}s[/{theme.SOLAR}]")
             out.append(line)
+            if pending == key:
+                _pend_idx = len(out) - 1   # for off-screen pending footer
         if pending:
             if pending in ("asr_device", "llm_device", "tts_voices"):
                 out.append("")
@@ -838,11 +862,15 @@ class SettingsPage(Static):
         head, tail = out[:self._top], out[self._top + h:]
         page = "\n".join(out[self._top:self._top + h])
         if head or tail:
-            # MOONLIGHT SPEC #4 (2026-09-21): conditional arrows — a hidden
-            # side renders nothing, so "▲0" noise is gone; the hint line
-            # only exists when head or tail is non-empty (see guard above).
+            # MOONLIGHT SPEC #4 v2 (2026-09-21): footer = quiet status
+            # strip. Arrows conditional (▲0/▼0 noise gone); carries the
+            # pending count ONLY when the spinner row itself scrolled off
+            # — on-screen pending already shows the SOLAR spinner inline.
             _parts = (([f"▲{len(head)}"] if head else []) +
                       ([f"▼{len(tail)}"] if tail else []))
+            if pending and _pend_idx is not None and not (
+                    self._top <= _pend_idx < self._top + h):
+                _parts.insert(0, "⟳ 1 swap running")
             page += (f"\n[{theme.DIM}]{' '.join(_parts)} · "
                      f"PgUp/PgDn · Home/End[/{theme.DIM}]")
         self.update(page)
