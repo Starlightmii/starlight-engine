@@ -25,6 +25,7 @@ from ..engine import ENGINE, safe
 from ..persona import PERSONAS
 from .dash import EVENT_ICON
 from .doctor import FAIL, OK  # glyph pairs (✗ / ◉), §R3.4
+# offline_line (theme, spec C) reached via theme. namespace — no star import
 
 MEM_CSS = """
 #mem-grid { height: 1fr; }
@@ -134,7 +135,9 @@ def memory_card(mem: dict) -> str:
     (the old version duplicated it on every render).
     """
     if not mem:
-        return (f"  {FAIL} engine :8760 unreachable\n"
+        # ROUND-3 (spec C): shared dead-state phrasing; the persona line
+        # below stays — it's voice, not furniture.
+        return ("  " + theme.offline_line("engine :8760") + "\n"
                 f"  [{theme.DIM}]she can't recall what she can't hear"
                 f"[/{theme.DIM}]")
     if not mem.get("loaded", False):

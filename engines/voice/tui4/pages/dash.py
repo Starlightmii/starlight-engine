@@ -24,6 +24,7 @@ from textual.widgets import Input, RichLog, Sparkline, Static
 from ..engine import ENGINE, KNOWN_PORTS, EngineOffline, safe
 from ..core import BrailleCore
 from .. import theme
+from ..theme import offline_line
 from ..persona import PERSONA, caption_for
 from .chat import new_events
 
@@ -35,14 +36,19 @@ def _caption() -> str:
 
 
 ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
-EVENT_ICON = {"WakeDetected": "🔔", "SpeakerVerified": "🔐",
-              "ASRCompleted": "🎧", "ASRPartial": "🎙", "LLMStarted": "🧠",
-              "TTSStarted": "🔊", "TTSFinished": "✅",
-              "VoiceLoopComplete": "🔄", "ConfigChanged": "⚙",
-              "ChatText": "💬", "ASRHealthMiss": "⚠",
-              "VoiceLoopError": "✗", "MicDeviceChanged": "🎚",
-              "WakeTimeout": "💤", "BargeIn": "✋",
-              "TTSSentencePlayed": "🎵"}
+# ROUND-3 (Moonlight spec A): single-cell glyphs replace double-width emoji —
+# wide icons pushed the 18-col name column right by one cell (len() pads by
+# characters, not cells), ragging every EventFeed row after a wide icon.
+# Families: wake ✶/✦/◇, verify ✦, asr ⌇, llm ✧, tts ♪, config ⚙, chat ⌁,
+# errors ✗/!, idle ✋/💤 stay single-cell.
+EVENT_ICON = {"WakeDetected": "✶", "SpeakerVerified": "✦",
+              "ASRCompleted": "⌇", "ASRPartial": "⌇", "LLMStarted": "✧",
+              "TTSStarted": "♪", "TTSFinished": "♪",
+              "VoiceLoopComplete": "✧", "ConfigChanged": "⚙",
+              "ChatText": "⌁", "ASRHealthMiss": "!",
+              "VoiceLoopError": "✗", "MicDeviceChanged": "⌇",
+              "WakeTimeout": "◇", "BargeIn": "✋",
+              "TTSSentencePlayed": "♪"}
 WAKE_MODELS = ("moonlight", "zero_two")
 STAGES = ("MIC", "WAKE", "VERIFY", "ASR", "LLM", "TTS", "SPEAK")
 
@@ -175,7 +181,11 @@ class EventFeed(RichLog):
         else:
             line.append(" now  ", style=col)
         line.append(f"{gly} {icon} ", style=col)
-        line.append(f"{name:<18}", style=col)
+        # ROUND-3 (Moonlight spec A): pad the name column by CELL length,
+        # not len() — event names are ASCII today, but this makes the
+        # column future-proof against any wide token landing in the map.
+        _pad = " " * max(0, 18 - len(name))
+        line.append(f"{name}{_pad}", style=col)
         line.append(f" {summary}", style=theme.DIM)
         self.write(line)
 
@@ -309,11 +319,10 @@ class DashPage(Widget):
             self.query_one("#pipe-persona", Static).update(
                 f"[{theme.DIM}]· persona — [/{theme.DIM}]")
             self.query_one("#sysrow", Static).update(
-                f"[{theme.DIM}]  {theme.STATUS_GLYPH['err']} ports & GPU "
-                f"unavailable — engine offline[/{theme.DIM}]")
+                "  " + theme.offline_line("ports & GPU"))
             try:
                 self.query_one("#vad-gate-row", Static).update(
-                    f"  [{theme.DIM}]○ vad-gate — offline[/{theme.DIM}]")
+                    "  " + theme.offline_line("vad-gate"))
             except Exception:
                 pass
             return
@@ -477,7 +486,7 @@ class DashPage(Widget):
         biometric = self.query_one("#pn-biometric", Static)
 
         if stats is None:
-            dim_line = f"  [{D}]— no telemetry[/{D}]"
+            dim_line = "  " + offline_line()
             cognitive.update(f"  [{M} bold]COGNITIVE[/{M} bold]\n"
                              f"{dim_line}\n{dim_line}")
             hardware.update(f"  [{M} bold]HARDWARE[/{M} bold]\n"

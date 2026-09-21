@@ -19,7 +19,7 @@ from textual.widgets import Static
 
 from ..engine import ENGINE
 from .. import theme
-from ..theme import STATUS_GLYPH
+from ..theme import STATUS_GLYPH, offline_line
 from .. import cadence
 
 # P15 snapshot gate: goldens must not read live HTTP//tmp — actions()
@@ -697,12 +697,16 @@ class SettingsPage(Static):
     def _reload(self) -> None:
         try:
             rows = actions(force=True)  # blocking /config + systemctl — worker thread
-        except Exception as exc:
+        except Exception:  # engine down / systemd timeout — show dead chip
             if not self._rows:
+                # ROUND-3 (spec C, audit item 1c): offline first-paint used
+                # to hang on "◌ Loading…" when actions() raised; now renders
+                # the shared dead-state chip + retry path.
                 self.app.call_from_thread(
                     self.update,
-                    f"[b]SETTINGS[/b]\n\n  ✗ Could not load settings ({type(exc).__name__})"
-                    "\n\n  Press R to retry · Esc for dashboard")
+                    "[b]SETTINGS[/b]\n\n  "
+                    + offline_line("engine :8760")
+                    + "\n\n  Press R to retry · Esc for dashboard")
             return
         with self._lock:
             self._rows = rows or []
@@ -711,8 +715,9 @@ class SettingsPage(Static):
         else:
             self.app.call_from_thread(
                 self.update,
-                "[b]SETTINGS[/b]\n\n  — No settings available"
-                "\n\n  Press R to retry · Esc for dashboard")
+                "[b]SETTINGS[/b]\n\n  "
+                + offline_line("no settings returned")
+                + "\n\n  Press R to retry · Esc for dashboard")
 
     SPIN = "◐◑◒◓"
     # THREAD SAFETY (2026-09-11): _reload runs on a Textual worker while

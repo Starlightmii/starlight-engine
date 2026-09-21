@@ -30,6 +30,19 @@ STATUS_GLYPH = {
     "sel": f"[{NOVA}]◆[/{NOVA}]",
 }
 
+
+def offline_line(context: str = "") -> str:
+    """ROUND-3 (Moonlight spec C): ONE dead-state phrasing for status rows.
+
+    Consumed by dash/stt/settings/memory chips; replaces the five
+    per-widget phrasings ("— no telemetry", "ports & GPU unavailable",
+    "○ vad-gate — offline", "✗ engine offline", "○:8765 down").
+    Chat prose keeps its own sentences — this is for CHIPS/ROWS only.
+    """
+    ctx = f" · {context}" if context else ""
+    return f"[{DIM}]○{ctx} — offline[/{DIM}]"
+
+
 def bar(frac: float, width: int, color: str, track: str = TRACK) -> str:
     """█░ meter with colored fill + track (v1's signature bar)."""
     frac = max(0.0, min(1.0, frac))

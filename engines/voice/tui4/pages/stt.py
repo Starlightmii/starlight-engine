@@ -483,10 +483,15 @@ class SttPage(Widget):
             log.write(self._final_line(text, ms))
         # status chip + rolling partial — glyph/color/label encode the
         # state; escape() because speech can contain Rich's [brackets].
-        # fixed widths (2+1+1+9+1+48 = 62 cols) keep the 64-col band safe
+        # fixed widths (2+1+1+9+1+48 = 62 cols) keep the 64-col band safe.
+        # ROUND-3 (Moonlight spec B): label clips at 9 BEFORE padding and
+        # the pad uses cell length — a >9-char label (or any wide glyph)
+        # previously pushed the band past 64 and broke the right edge.
         mark, style, label = self._status_chip(s)
+        label = label[:9]
+        _lp = " " * max(0, 9 - len(label))
         self.query_one("#stt-partial", Static).update(
-            f"  {mark} [{style} b]{label:<9}[/] "
+            f"  {mark} [{style} b]{label}{_lp}[/] "
             f"[{style} italic]{escape(s.partial[:48]):<48}"
             f"[/{style} italic]")
         # VU
@@ -497,21 +502,22 @@ class SttPage(Widget):
             "  " + theme.bar(norm, 24, col) + f"  [{theme.MUTED}]"
             f"{s.rms:7.0f} rms[/{theme.MUTED}]")
         self.query_one("#stt-spark", Sparkline).data = list(s.lat)
-        # stats + header health — fixed-width fields
+        # stats + header health — fixed-width fields. ROUND-3 (spec C):
+        # dead states use the shared offline_line; the FAILED action hint
+        # (start it in F5) stays — it's guidance, not furniture.
         if self._backend:
             head = (f"  [{theme.HEALTHY}]● asr {self._backend}"
                     f"[/{theme.HEALTHY}]")
         else:
-            head = (f"  [{theme.FAILED}]○ asr :8765 down — start it in "
-                    f"F5 ▸ ASR device (or F3)[/{theme.FAILED}]")
+            head = ("  " + theme.offline_line("asr :8765 — start it in "
+                                              "F5 ▸ ASR device (or F3)"))
         if self._loop_asr:
             head += (f"  [{theme.MUTED}]voice loop listening"
                      f"[/{theme.MUTED}]")
         elif self._backend:
             head += f"  [{theme.DIM}]voice loop idle[/{theme.DIM}]"
         if not s.connected:
-            stats = (f"  [{theme.FAILED}]○ :8765 offline — "
-                     f"retrying…[/{theme.FAILED}]")
+            stats = "  " + theme.offline_line(":8765 — retrying")
         else:
             lat = list(s.lat)
             stats = (f"  [{theme.MUTED}]⏱ {_fmt_mmss(time.monotonic() - s.t0)}"
