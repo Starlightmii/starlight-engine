@@ -782,7 +782,7 @@ class SettingsPage(Static):
             # purpose, they should never look "selected". ◉/✗ stay binary;
             # device rows keep their gpu/cpu/off trio.
             _CYCLE_DEFAULTS = {"tts_engine": "sovits", "llm_mode": "omni",
-                               "wake_sens": "high", "asr_stream": "gpu",
+                               "wake_sens": "high", "asr_device": "gpu",
                                "llm_device": "gpu", "pocket": "gpu"}
             if kind == "cycle":
                 # v2.1 (Moonlight self-catch): unmapped cycle keys (the

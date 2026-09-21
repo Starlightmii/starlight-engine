@@ -31,11 +31,11 @@ SERVICES = [
     ("parakeet ASR (GPU)", "parakeet-asr.service",
      "Parakeet-Unified EN 0.6B fp16 WS :8765"),
     ("parakeet ASR (CPU)", "parakeet-cpu.service",
-     "sherpa-onnx int8 WS :8765 — 0 VRAM, slower"),
+     "sherpa-onnx int8 WS :8765 — 0 VRAM, slower", "standby"),
     ("local LLM (GPU)", "starlight-llm.service",
      "Qwen3.5-0.8B llama.cpp :8081"),
     ("local LLM (CPU)", "starlight-llm-cpu.service",
-     "Qwen3.5-0.8B -ngl 0 :8081 — 0 VRAM, slower"),
+     "Qwen3.5-0.8B -ngl 0 :8081 — 0 VRAM, slower", "standby"),
     ("omniroute", "omniroute.service",
      "cloud LLM router :20128 (Fastest mode)"),
     ("pocket TTS", "pocket-tts.service",
@@ -88,19 +88,32 @@ class WorkersPage(Widget):
 
     def _render_rows(self) -> None:
         """P10: cursor moves re-render from cache — no systemctl storm."""
-        for idx, ((name, unit, desc), out) in enumerate(
-                zip(SERVICES, self._states)):
-            glyph = (STATUS_GLYPH["ok"] if out == "active"
-                     else STATUS_GLYPH["err"] if out in ("failed", "inactive")
-                     else STATUS_GLYPH["warn"])
+        # STANDBY-AWARE (user report: CPU fallback rows read as failures →
+        # "restart" spam on a healthy standby). 4th tuple field marks
+        # standby units: when inactive they render DIM "○ (standby — the
+        # GPU primary is serving :8765/:8081)", never ✗/down. failed stays
+        # a hard ✗ even for standby — a crash is a failure, by design.
+        for idx, (row, out) in enumerate(zip(SERVICES, self._states)):
+            name, unit, desc = row[0], row[1], row[2]
+            role = row[3] if len(row) > 3 else "primary"
+            if out == "active":
+                glyph, note = STATUS_GLYPH["ok"], ""
+            elif role == "standby" and out == "inactive":
+                glyph, note = STATUS_GLYPH["idle"], " (standby — idle by design)"
+            elif out in ("failed", "inactive"):
+                glyph, note = STATUS_GLYPH["err"], ""
+            else:
+                glyph, note = STATUS_GLYPH["warn"], ""
             sel = "▸ " if idx == self._sel else "  "
             self.query_one(f"#w-{idx}", Static).update(
                 f"{sel}{glyph} [b]{name}[/b]  [dim]{unit} · "
-                f"{desc} [{out}][/dim]")
+                f"{desc}{note} [{out}][/dim]")
         active = self._states.count("active")
-        other = len(SERVICES) - active
+        down = sum(1 for row, out in zip(SERVICES, self._states)
+                   if out != "active"
+                   and (len(row) <= 3 or out == "failed"))
         self.query_one("#workers-hint", Static).update(
-            f"● {active} active · ○ {other} down · ↑↓ select · "
+            f"● {active} active · ○ {down} down · ↑↓ select · "
             f"Enter start/stop · R refresh")
 
     def action_move(self, d: int) -> None:

@@ -191,8 +191,23 @@ def timeline_block(items: list[dict], width: int = ROW_W) -> str:
                 f"  [{theme.MOONLIGHT}]say something — it lands here"
                 f"[/{theme.MOONLIGHT}]")
     pad_to = max(0, width - 2)
+    # CONFIG-FLOOD COLLAPSE (user report: 25+ ConfigChanged rows drown the
+    # ring — mic_muted toggles etc.): consecutive ConfigChanged runs
+    # collapse into ONE row "×N" (key summary + count + span end). Other
+    # events render 1:1; newest-first ordering preserved.
+    evs = list(reversed(items[-60:]))  # newest first, last 60
+    rows: list[tuple[dict, int, str]] = []  # (event, run_count, span)
+    for e in evs:
+        k = str(_field(e, "kind", "type", "event") or "?")
+        if (rows and k == "ConfigChanged"
+                and str(_field(rows[-1][0], "kind", "type", "event")
+                        or "?") == "ConfigChanged"):
+            rows[-1][1] += 1
+            rows[-1][2] = _field(e, "ts", "time", "timestamp")  # run's oldest ts
+            continue
+        rows.append([e, 1, None])
     out = []
-    for i, e in enumerate(reversed(items[-60:])):  # newest first, last 60
+    for i, (e, n, run_end) in enumerate(rows):
         tv = _field(e, "ts", "time", "timestamp")
         kind = escape(str(_field(e, "kind", "type", "event")
                           or "?"))[:17]
@@ -201,6 +216,12 @@ def timeline_block(items: list[dict], width: int = ROW_W) -> str:
             (f"{k}={str(data[k])[:24]}"
              for k in ("persona", "text", "error", "misses",
                        "confidence", "device") if k in data), ""))
+        if n > 1:
+            # collapse summary: "mic_muted=True… ×14 → 09:52:38" — the
+            # ×N run's oldest timestamp (span end), newest-first order.
+            first_key = next(iter(data), "config")
+            end = _fmt_ts(run_end) if run_end else ""
+            text = escape(f"{first_key}=… ×{n} → {end}".rstrip())
         src, col = _source(kind)
         cols = [(_fmt_ts(tv), theme.DIM),               # HH:MM:SS
                 (_age(tv).rjust(8), theme.DIM),         # just now / 5m / 3h

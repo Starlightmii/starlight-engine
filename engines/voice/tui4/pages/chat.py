@@ -169,6 +169,8 @@ class ChatPage(Widget):
         self._primed = True              # boot hint still alone in the log
         self._last_speaker = None
         self._pending_reply = False      # F2 ordering: ReplyText → VLC dedupe
+        self._cfg_run = 0                # ConfigChanged run counter (flood)
+        self._cfg_pending = False        # run open → flush before next line
         self._hint_i = 0
         self._sys("No messages yet — type below or /help")
         # P15: frozen mode (snapshot gate) skips every repeating timer so
@@ -221,6 +223,17 @@ class ChatPage(Widget):
             self._primed = False
         for ev in fresh:
             name = ev.get("event", "")
+            # CONFIG-FLOOD COLLAPSE (user report: 25+ ConfigChanged rows
+            # drown the conversation): consecutive config events count into
+            # ONE dim line "⚙ config ×N"; any other event flushes the open
+            # run first. Single config event still collapses to one line.
+            if name == "ConfigChanged":
+                self._cfg_run += 1
+                continue
+            if self._cfg_run:
+                log.write(Text(f"⚙ config ×{self._cfg_run}",
+                               style=theme.DIM))
+                self._cfg_run = 0
             speaker = ("you" if name == "ChatText"
                        else "companion" if name in ("VoiceLoopComplete",
                                                     "ReplyText")
