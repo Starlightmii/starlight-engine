@@ -234,6 +234,7 @@ class ASRClient(threading.Thread):
         rcv = asyncio.create_task(receiver())
         utt_t0: float | None = None
         last_voice_t = 0.0    # last chunk that cleared the quiet floor
+        awaiting_final = False  # end marker sent → next {final} belongs to us
         try:
             last_send = 0.0
             last_pcm_t = time.monotonic()   # last time audio entered the q
@@ -246,17 +247,24 @@ class ASRClient(threading.Thread):
                         break
                     now = time.monotonic()
                     if kind == "partial":
-                        if utt_t0 is None:
-                            utt_t0 = now
-                        self.st.partial = text
-                        self.st.lat.append(min((now - utt_t0) * 1000, 2000))
-                    else:
+                        # NOISE GATE (user report: fake words from 18k-RMS
+                        # ambient room): render partials only inside a
+                        # voice-confirmed utterance — the energy detector
+                        # (below) owns utt_t0, not the server. A partial
+                        # arriving with no voiced turn is room noise the
+                        # GPU server auto-segmented; drop it instead of
+                        # starting a phantom utterance with 0ms latency.
+                        if utt_t0 is not None:
+                            self.st.partial = text
+                            self.st.lat.append(min((now - utt_t0) * 1000, 2000))
+                    elif awaiting_final or utt_t0 is not None:
                         if text:
                             self.st.utts += 1
                             self.st.words += len(text.split())
                             self.st.finals.append((text, self.st.lat[-1]
                                                    if self.st.lat else 0))
                             self.st.n_finals += 1
+                        awaiting_final = False
                         self.st.partial = ""
                         utt_t0 = None
                 # ── send: pace to realtime, but never block on a SLOW ───
@@ -284,6 +292,7 @@ class ASRClient(threading.Thread):
                                     ws.send(json.dumps({"type": "end"})),
                                     timeout=0.5)
                                 utt_t0 = None
+                                awaiting_final = True
                                 # Utterance is OVER — wipe the rolling
                                 # partial so it doesn't sit frozen above the
                                 # RMS bar; the final lands in the log box
@@ -320,6 +329,7 @@ class ASRClient(threading.Thread):
                         except Exception:
                             pass
                         utt_t0 = None
+                        awaiting_final = True
                         self.st.partial = ""
                     try:
                         await asyncio.wait_for(ws.send(pcm), timeout=0.5)

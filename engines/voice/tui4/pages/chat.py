@@ -86,7 +86,32 @@ def new_events(events: list, last_id: int, seen: deque | None = None,
     return fresh, hi
 
 
-def _line(ev: dict, persona_key: str) -> Text:
+def _metrics_line(data: dict) -> Text | None:
+    """F2 live metrics strip (user request): dim stats line under her reply.
+
+    llm ttft · tts 1st-sentence · first audio out · tok/s · total — all
+    from the engine's stage_ms timeline (HOLO-DECK H2), so the numbers are
+    measured truth, not estimates.
+    """
+    sm = data.get("stage_ms") or {}
+    lat = data.get("latency") or 0
+    parts = []
+    if sm.get("llm_ttft_ms") is not None:
+        parts.append(f"llm {sm['llm_ttft_ms']}ms")
+    if sm.get("tts_first_sentence_ms") is not None:
+        parts.append(f"tts 1st {sm['tts_first_sentence_ms']}ms")
+    if sm.get("first_audio_out_ms") is not None:
+        parts.append(f"audio {sm['first_audio_out_ms']}ms")
+    if lat and data.get("response"):
+        wps = len(data["response"].split()) / lat
+        parts.append(f"{wps:.1f} w/s" if wps >= 1
+                     else f"{wps * 1000:.0f} mw/s")
+    if lat:
+        parts.append(f"total {lat * 1000:.0f}ms")
+    return Text("  · ".join(parts), style=theme.DIM) if parts else None
+
+
+def _line(ev: dict, persona_key: str = "moonlight") -> Text:
     """One event → a styled Text row.
 
     Text objects (not markup strings) so user/engine text can never
@@ -99,14 +124,18 @@ def _line(ev: dict, persona_key: str) -> Text:
     if name == "ChatText":
         return Text.assemble(
             ("▸ you  ", theme.ACCENT), (data.get("text") or "", ""))
+    if name == "ReplyText":
+        # F2 ORDERING FIX: reply text event, fired by voice_loop the moment
+        # the LLM finishes — BEFORE TTS playback joins. Renders her line
+        # immediately; the later VoiceLoopComplete renders metrics only
+        # (see ChatPage._poll) so the text never duplicates.
+        p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
+        body = data.get("text") or ""
+        return Text.assemble((f"{p.glyph} {p.key}  ", p.accent), (body, ""))
     if name == "VoiceLoopComplete":
         p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
         body = data.get("response") or data.get("transcript") or ""
-        bits = [(f"{p.glyph} {p.key}  ", p.accent), (body, "")]
-        lat = data.get("latency")
-        if lat:
-            bits.append((f"  {lat * 1000:.0f}ms", theme.DIM))
-        return Text.assemble(*bits)
+        return Text.assemble((f"{p.glyph} {p.key}  ", p.accent), (body, ""))
     if name == "VoiceLoopError":
         return Text.assemble(("✗ ", theme.FAILED),
                              (data.get("error") or "", theme.MUTED))
@@ -139,6 +168,7 @@ class ChatPage(Widget):
         self._offline_shown = False
         self._primed = True              # boot hint still alone in the log
         self._last_speaker = None
+        self._pending_reply = False      # F2 ordering: ReplyText → VLC dedupe
         self._hint_i = 0
         self._sys("No messages yet — type below or /help")
         # P15: frozen mode (snapshot gate) skips every repeating timer so
@@ -192,10 +222,33 @@ class ChatPage(Widget):
         for ev in fresh:
             name = ev.get("event", "")
             speaker = ("you" if name == "ChatText"
-                       else "companion" if name == "VoiceLoopComplete"
+                       else "companion" if name in ("VoiceLoopComplete",
+                                                    "ReplyText")
                        else "sys")
-            if speaker == "you" and self._last_speaker not in (None, "you"):
+            if (name == "ChatText"
+                    and self._last_speaker not in (None, "you")):
                 log.write(_SEP)   # subtle break between turns
+            if name == "ReplyText":
+                # F2 ORDERING: her text, rendered the moment the LLM
+                # finished — before TTS. The late VoiceLoopComplete for
+                # this turn then prints only the metrics strip.
+                self._pending_reply = True
+                self._last_speaker = "companion"
+                log.write(_line(ev, PERSONA.current.key))
+                continue
+            if name == "VoiceLoopComplete":
+                # F2 ORDERING: the reply bubble already printed (ReplyText);
+                # this late event carries the measured stage timings, so
+                # render the dim metrics strip instead of repeating text.
+                # _pending_reply survives across polls (TTS join can take
+                # longer than one poll cycle).
+                if self._pending_reply:
+                    stats = _metrics_line(ev.get("data") or {})
+                    if stats is not None:
+                        log.write(stats)
+                    self._pending_reply = False
+                    self._last_speaker = "companion"
+                    continue
             log.write(_line(ev, PERSONA.current.key))
             self._last_speaker = speaker
         # no scroll_end call: RichLog auto_scroll pins the tail while

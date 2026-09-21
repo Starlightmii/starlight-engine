@@ -2204,10 +2204,24 @@ class VoiceLoop:
                 
                 self._timeline("llm_done", {"response": all_text[:100], "sentences": len(sentences)})
                 response = " ".join(sentences)
-                
+
+                # F2 ORDERING FIX (user report: reply must render BEFORE
+                # speech finishes): with wait_for_playback the loop blocks
+                # until TTS joins, so the old single VoiceLoopComplete
+                # (fired by main after this returns) printed her text only
+                # after the audio ended. Emit the reply TEXT now — LLM done,
+                # first sentences already queued to TTS — so chat shows it
+                # the moment it exists. Local import: voice_loop can't
+                # import main at module level (circular); runtime sys.modules
+                # entry is fully initialized by the time a loop runs.
+                try:
+                    from main import log_event as _log_event
+                    _log_event("ReplyText", {"text": response[:600],
+                                             "sentences": len(sentences)})
+                except Exception:
+                    pass
+
                 # Wait for all TTS sentences to finish playing
-                # (text chat: skip — return immediately so the reply prints
-                #  while she speaks; audio keeps playing in the background)
                 if wait_for_playback:
                     for t in tts_threads:
                         t.join(timeout=30)
@@ -2224,7 +2238,17 @@ class VoiceLoop:
                 
                 self._timeline("llm_done", {"response": response[:100], "sentences": len(sentences)})
                 self._timeline("tts_start", {"voice": voice, "sentences": len(sentences)})
-                
+
+                # F2 ORDERING FIX (non-streaming path): same early-reply
+                # event as the streaming path above — text renders before
+                # the sequential TTS loop below starts playing.
+                try:
+                    from main import log_event as _log_event
+                    _log_event("ReplyText", {"text": response[:600],
+                                             "sentences": len(sentences)})
+                except Exception:
+                    pass
+
                 # Speak each sentence sequentially (silent mode: skip audio)
                 if speak:
                     for i, sentence in enumerate(sentences):
