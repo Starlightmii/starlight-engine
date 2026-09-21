@@ -18,8 +18,9 @@ ACCENT = "#67E8F9"      # cyan — highlights, selection
 MUTED = "#A1A1AA"       # zinc-400 body text
 TRACK = "#3F3F46"       # unfilled bar track
 BG = "#1E1B2E"          # v1 deep background (borders/panels)
+NOVA = "#A78BFA"        # violet — cycle/held-choice rows (moonlight spec #2)
 
-STATUS_GLYPH = {
+STATUS_GLYPH = {  # all tokens defined above this line — import-time safe
     "ok": f"[{HEALTHY}]◉[/{HEALTHY}]",
     "err": f"[{FAILED}]✗[/{FAILED}]",
     "warn": f"[{WAITING}]▲[/{WAITING}]",
@@ -118,7 +119,8 @@ ALL_THEMES = (STARLIGHT_THEME, NORD_THEME, ROSE_DAWN_THEME, GRAPHITE_THEME)
 # ── B8: ASTRA — vivid cosmic layer (GPT-6 Astra day: star/quantum motifs) ──
 # Vivid saturated accents on deep space; the "astra" theme is a real registered
 # palette, the rest are markup helpers any theme can use.
-NOVA = "#A78BFA"         # violet-400 — primary starlight
+# (NOVA moved to the top palette block — STATUS_GLYPH["sel"] needs it at
+# import time; same hex, single definition.)
 PULSE = "#22D3EE"        # cyan-400   — signal/energy
 FLUX = "#F472B6"         # pink-400   — persona/voice
 ION = "#818CF8"          # indigo-400 — compute/LLM
