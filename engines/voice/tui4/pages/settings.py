@@ -785,7 +785,13 @@ class SettingsPage(Static):
                                "wake_sens": "high", "asr_stream": "gpu",
                                "llm_device": "gpu", "pocket": "gpu"}
             if kind == "cycle":
-                glyph = ("◆" if str(val) != _CYCLE_DEFAULTS.get(key)
+                # v2.1 (Moonlight self-catch): unmapped cycle keys (the
+                # threshold rows) must stay DIM "·" — .get(key) returned
+                # None for them, so "val != None" was always True and every
+                # threshold row glowed ◆ as a held choice. Only keys IN the
+                # map can deviate; unknown keys are dim by definition.
+                glyph = ("◆" if (key in _CYCLE_DEFAULTS
+                                 and str(val) != _CYCLE_DEFAULTS[key])
                          else "·")
             else:
                 glyph = (STATUS_GLYPH["ok"]
