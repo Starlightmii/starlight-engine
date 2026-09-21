@@ -39,11 +39,14 @@ ROW_W = 58  # width fallback until the first Resize lands
 
 # memory lists the full ring, not just feed-facing events — extend dash's
 # icon map locally, never edit dash's dict (sibling page)
+# ROUND-3.1 (Moonlight cell_len probe): single-cell literals only —
+# 💤🔁👏🚫🧊 were all 2-cell (Emoji_Presentation=Yes) and staggered the
+# icon→kind column on their rows; swaps verified cell_len==1.
 _ICON = {**EVENT_ICON,
-         "SpeechDetected": "🎙", "ASRTimeout": "💤", "ASRRetry": "🔁",
-         "ClapWake": "👏", "CommandReady": "⏺", "VoiceLoopStart": "▶",
-         "SpeakerRejected": "🚫", "SysmonAlert": "⚠",
-         "MicFrozenRestart": "🧊", "SilenceDetected": "·"}
+         "SpeechDetected": "⌇", "ASRTimeout": "◇", "ASRRetry": "↻",
+         "ClapWake": "✶", "CommandReady": "⏺", "VoiceLoopStart": "▶",
+         "SpeakerRejected": "✗", "SysmonAlert": "!",
+         "MicFrozenRestart": "⌇", "SilenceDetected": "·"}
 
 # source badge = where the event entered the system, by name prefix
 _VOICE_SRC = ("wake", "speaker", "voiceloop", "silence", "command",

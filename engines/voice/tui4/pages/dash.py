@@ -47,7 +47,7 @@ EVENT_ICON = {"WakeDetected": "✶", "SpeakerVerified": "✦",
               "VoiceLoopComplete": "✧", "ConfigChanged": "⚙",
               "ChatText": "⌁", "ASRHealthMiss": "!",
               "VoiceLoopError": "✗", "MicDeviceChanged": "⌇",
-              "WakeTimeout": "◇", "BargeIn": "✋",
+              "WakeTimeout": "◇", "BargeIn": "⌦",  # ⌦ not ✋: ✋ is 2-cell
               "TTSSentencePlayed": "♪"}
 WAKE_MODELS = ("moonlight", "zero_two")
 STAGES = ("MIC", "WAKE", "VERIFY", "ASR", "LLM", "TTS", "SPEAK")
