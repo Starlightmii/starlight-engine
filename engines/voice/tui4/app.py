@@ -208,7 +208,7 @@ class TabStrip(Horizontal):
     """
 
     SPIN = ("◆", "◈", "◇", "✦")
-    _ticker = ("⌃⇧tab persona · ? help", "ctrl+p commands",
+    _ticker = ("⌃⇧p persona · ? help", "ctrl+p commands",
                "1–8 pages · ? keys", "r re-runs doctor",
                "f7 what she remembers · f8 live stt")
 
@@ -245,7 +245,7 @@ class ContextBar(Static):
 
     HINTS = {
         # dash: speak-bar input holds focus → digits type, F-keys navigate
-        "dash": "F1–F8 pages   Ctrl+Tab persona   ? help   Ctrl+P commands",
+        "dash": "F1–F8 pages   Ctrl+Shift+P persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
         "miclab": "R record · D diagnose · T autotune · I train · Esc dashboard",
@@ -274,7 +274,7 @@ class HelpOverlay(Screen):
             ]),
             ("GENERAL", [
                 ("Enter", "Send / activate"), ("Esc", "Back one level"),
-                ("Ctrl+Tab", "Swap persona"),
+                ("Ctrl+Shift+P", "Swap persona"),
                 ("ctrl+p", "Command palette"), ("?", "This help"),
                 ("ctrl+q", "Quit"),
             ]),
@@ -368,8 +368,9 @@ class StarlightApp(App):
     TITLE = APP_TITLE
     CSS_PATH = "theme.tcss"
     # §2.2: both F-key and common key for every page action.
-    # AGI §1: persona swap moved Tab->F9 (2026-09-13): Tab is the TUI focus
-    # key — widgets eat it before the binding. Every binding is show=False.
+    # Persona swap: Tab -> F9 (2026-09-13) -> Ctrl+Shift+P (2026-09-17, user
+    # request). Tab is the TUI focus key — widgets eat it before the binding,
+    # so never bind persona to Tab. Every binding here is show=False.
     BINDINGS = [
         Binding("f1,1", "page('dash')", "Dash", show=False),
         Binding("f2,2", "page('chat')", "Chat", show=False),
@@ -381,9 +382,10 @@ class StarlightApp(App):
         Binding("f8,8", "page('stt')", "Live STT", show=False),
         Binding("ctrl+p", "palette", "Commands", show=False),
         Binding("slash", "palette", "Commands", show=False),
-        # Persona swap = Ctrl+Tab (2026-09-13, user request): Tab alone is
-        # the TUI focus key, P collided with typing, F9 was forgotten.
-        Binding("ctrl+tab", "persona", "Persona", show=False, priority=True),
+        # Persona swap = Ctrl+Shift+P (2026-09-17, user request): moved off
+        # Ctrl+Tab (too close to focus Tab) and Ctrl+P (command palette).
+        Binding("ctrl+shift+p", "persona", "Persona",
+                show=False, priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("escape", "page('dash')", "Dashboard", show=False),
         Binding("ctrl+q", "quit", "Quit", show=False),

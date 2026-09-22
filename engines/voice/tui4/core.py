@@ -66,6 +66,7 @@ class StateSpec:
 SPECS = {
     "idle":      StateSpec(rot=0.55, breath=0.035, moons=3),
     "listening": StateSpec(rot=1.5, breath=0.06, ripple=2, moons=4),
+    "hearing":   StateSpec(rot=2.2, breath=0.10, ripple=3, moons=5),
     "thinking":  StateSpec(rot=2.6, spiral=1.1, moons=8),
     "speaking":  StateSpec(rot=0.8, pulse=0.9, moons=5),
     "alert":     StateSpec(rot=3.2, chaos=1.0, ripple=2, moons=6),

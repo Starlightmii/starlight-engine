@@ -340,6 +340,30 @@ class DashPage(Widget):
         ambient = max(self._rms_hist) or 1.0
         tts = safe(ENGINE.tts_playing, False)
 
+        # ── FireRed wake-gate truth (fetched BEFORE the state machine ──
+        # so label and core can never contradict). /stats carries
+        # vad_telemetry only; the numeric gate state (prob/is_speech/
+        # speech_on/off) lives on /debug/wake (ENGINE.vad_debug) — one
+        # extra cheap GET, same cadence, silent fallback when the
+        # debug route is absent.
+        gate = safe(ENGINE.vad_debug, None) or {}
+        if not gate.get("vad_gate") and stats.get("vad_gate"):
+            gate = stats
+        if not isinstance(gate, dict):
+            gate = {}
+        tel = gate.get("vad_telemetry") or stats.get("vad_telemetry") or {}
+        backend = tel.get("backend", "unknown") if isinstance(tel, dict) else "unknown"
+        in_speech = bool((gate.get("vad_gate") or {}).get("is_speech"))
+        prob = float((gate.get("vad_gate") or {}).get("prob", 0.0) or 0.0)
+        s_on = float((gate.get("vad_gate") or {}).get("speech_on", 0.5) or 0.5)
+        s_off = float((gate.get("vad_gate") or {}).get("speech_off", 0.2))
+        _gate_present = bool(gate.get("vad_gate") or stats.get("vad_gate"))
+        # Gate truth for the listening state machine: the FireRed
+        # hysteresis verdict. Legacy /stats VAD-confidence heuristic
+        # only when no gate data arrives at all.
+        hearing = (in_speech if _gate_present
+                   else float(vad.get("confidence", 0) or 0) > 0.5)
+
         # ── pipeline chips (v1 flow) ────────────────────────────────
         llm_label = "LLM " + {"local": "LOCAL", "omni": "OMNI",
                               "both": "BOTH"}.get(mode, "BOTH")
@@ -376,15 +400,20 @@ class DashPage(Widget):
         elif cb.get("recording") and (cb.get("buffer_samples", 0) > 8000):
             state, col = "RECORDING", theme.ZERO_TWO
             core_state = "listening"
-        elif float(vad.get("confidence", 0) or 0) > 0.5:
+        elif hearing:
+            # gate truth (/debug/wake vad_gate.is_speech) — not a local
+            # VAD-confidence guess; core + label both read `hearing`
             state, col = "HEARING YOU", theme.WAITING
-            core_state = "listening"
+            core_state = "hearing"
         elif asr.get("active") or asr.get("last_partial"):
             state, col = "TRANSCRIBING", theme.ACCENT
             core_state = "thinking"
         else:
+            # engine up, pipeline idle = genuinely listening: label and
+            # core AGREE (the old idle-core/listening-label split was the
+            # "she was listening but the panel showed not-listening" bug)
             state, col = "LISTENING", theme.MOONLIGHT
-            core_state = "idle"
+            core_state = "listening"
         try:
             self.query_one("#living-core", BrailleCore).feed(core_state)
         except Exception:
@@ -397,23 +426,8 @@ class DashPage(Widget):
                    else theme.HEALTHY if rms_norm > 0.25 else theme.WAITING)
         rms_vad = float(vad.get("confidence", 0) or 0)
 
-        # ── wake bars with real thresholds ──────────────────────────
-        # FireRed wake-gate row: backend literal + live prob vs the
-        # gate's hysteresis band. /stats carries vad_telemetry only;
-        # the numeric gate state (prob/is_speech/speech_on/off) lives on
-        # /debug/wake (ENGINE.vad_debug) — one extra cheap GET, same
-        # cadence, silent fallback when the debug route is absent.
-        gate = safe(ENGINE.vad_debug, None) or {}
-        if not gate.get("vad_gate") and stats.get("vad_gate"):
-            gate = stats
-        if not isinstance(gate, dict):
-            gate = {}
-        tel = gate.get("vad_telemetry") or stats.get("vad_telemetry") or {}
-        backend = tel.get("backend", "unknown") if isinstance(tel, dict) else "unknown"
-        in_speech = bool((gate.get("vad_gate") or {}).get("is_speech"))
-        prob = float((gate.get("vad_gate") or {}).get("prob", 0.0) or 0.0)
-        s_on = float((gate.get("vad_gate") or {}).get("speech_on", 0.5) or 0.5)
-        s_off = float((gate.get("vad_gate") or {}).get("speech_off", 0.2))
+        # ── gate row render (gate truth fetched above the state ─────
+        # machine — round-5 item 3: label + core derive from ONE value)
         gcol = (theme.FAILED if backend == "UNAVAILABLE"
                 else theme.HEALTHY if "omnivad" in backend.lower()
                 or "firered" in backend.lower() else theme.WAITING)

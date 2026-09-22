@@ -190,12 +190,16 @@ def main() -> int:
                   any(k == "workers" for k, _l in NAV))
             # P8.3 cadence: F5 row displays live value, cycle advances it
             from engines.voice.tui4 import cadence
-            body = str(app.query_one("#page-settings").renderable or "")
-            row = [ln for ln in body.splitlines() if "Refresh interval" in ln]
-            check("refresh row shows cadence",
-                  bool(row) and f"{cadence.MS}ms" in row[0],
-                  f"cadence={cadence.MS}ms, row={row[:1]!r}")
+            # Paged Static (settings PAGER, 15786a3): the renderable is a
+            # viewport window — "Refresh interval" sits in the UI section,
+            # off-screen at the test size. Assert on the registry rows
+            # (actions() = the source the screen + palette both paint from).
             from engines.voice.tui4.pages import settings as S
+            row = [r for r in S.actions(force=True)
+                   if r[1] == "Refresh interval"]
+            check("refresh row shows cadence",
+                  bool(row) and f"{cadence.MS}ms" in row[0][2],
+                  f"cadence={cadence.MS}ms, row={row[:1]!r}")
             before = cadence.MS
             ack = S.run("refresh", app=None)  # no app → value-only branch
             check("cadence cycles 250→500→1000→2000",

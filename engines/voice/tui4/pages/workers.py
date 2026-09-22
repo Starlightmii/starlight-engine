@@ -62,7 +62,8 @@ class WorkersPage(Widget):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="workers-list"):
-            for idx, (name, unit, desc) in enumerate(SERVICES):
+            for idx, row in enumerate(SERVICES):
+                name, unit, desc = row[0], row[1], row[2]
                 yield Static(
                     f"{STATUS_GLYPH['idle']} [b]{name}[/b]  [dim]{unit} · "
                     f"{desc}[/dim]", classes="worker-row", id=f"w-{idx}")
@@ -76,7 +77,8 @@ class WorkersPage(Widget):
         import subprocess
         self.app.call_from_thread(
             self.query_one("#workers-hint", Static).update, "Checking services…")
-        for idx, (name, unit, desc) in enumerate(SERVICES):
+        for idx, row in enumerate(SERVICES):
+            name, unit, desc = row[0], row[1], row[2]
             try:
                 out = subprocess.run(
                     ["systemctl", "--user", "is-active", unit],

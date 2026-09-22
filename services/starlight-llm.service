@@ -18,7 +18,7 @@ Type=simple
 #   --cache-prompt is default-on but kept explicit.
 # --parallel 1 REQUIRED: multiple slots split the KV cache and tank tok/s.
 ExecStart=/usr/bin/llama-server \
-  -m "/opt/starlight-venvs/models/Qwen3.5-0.8B-Q4_K_M.gguf" \
+  -m "/home/starlight/Projects/starlight/models/Qwen3.5-0.8B-Q4_K_M.gguf" \
   --host 127.0.0.1 \
   --port 8081 \
   --alias moonlight-qwen35-0.8b \
