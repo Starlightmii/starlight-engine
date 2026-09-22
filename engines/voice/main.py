@@ -391,6 +391,15 @@ class VoicePipeline:
                     vad_state = False
                     if self.cmd_buf.is_recording:
                         self._on_silence({"forced": True})
+                # Listen-all feeds the wake gate HERE: the bypass below skips
+                # wake scoring (wakeword.check_wake is the gated-mode feed
+                # point), so without this the gate would freeze in listen-all
+                # — /debug/wake telemetry, the F1 "hearing" display, and the
+                # noise gate in _wake_and_clap would all go blind.
+                # Exactly one feed per mode: here, or wake.check_wake.
+                if self.listen_all:
+                    self.vad_gate.process_chunk(
+                        clean_chunk.astype(np.float32) / 32768.0)
 
                 # 4. Wake word detection — ONLY when TTS NOT playing AND post-TTS cooldown passed
                 in_tts_cooldown = (time.time() - self._tts_stop_time) < self.tts_cooldown if self._tts_stop_time > 0 else False
@@ -491,7 +500,10 @@ class VoicePipeline:
         """Conversation-mode auto-trigger (extracted verbatim from the loop
         so /mic/record takes can bypass ALL wake triggers while tapping)."""
         if in_conversation and not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
-            if self._conv_speech_streak >= 8 and not self.cmd_buf.is_recording:
+            # Noise gate (same as listen-all): ambient noise in the 10s
+            # post-TTS window used to auto-open empty follow-up turns.
+            if (self._conv_speech_streak >= 8 and self.vad_gate.in_speech
+                    and not self.cmd_buf.is_recording):
                 logger.info(f"[PIPELINE] Conversation mode: sustained speech ({self._conv_speech_streak} chunks), starting recording")
                 self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
 
@@ -504,18 +516,32 @@ class VoicePipeline:
         # directly in conversation mode (no presence ack). The streak is
         # maintained by the caller (main loop section 4).
         if getattr(self, "listen_all", False):
+            # NOISE GATE (2026-09-22): the Silero streak alone opened turns
+            # on ambient room noise — 30-45s empty turns (no ASR partials,
+            # VoiceLoopComplete with transcript="" and no reply) that held
+            # post_wake True the whole time, so the F5 listen switch
+            # appeared dead until the noise turn timed out. FireRed's
+            # stream-VAD rejects ambient noise (prob ~0.0 in the same room)
+            # and is fed every chunk in listen-all — require it.
             if (not self.post_wake and not self.barge_in.is_playing
                     and not in_tts_cooldown
+                    and self.vad_gate.in_speech
                     and self._conv_speech_streak >= 3):
                 self._conv_speech_streak = 0
                 self._on_wake({"persona": self.last_wake_persona or "moonlight",
                                "confidence": 1.0, "conversation": True})
             return  # bypass wake scoring AND clap while listen-all
 
-            if self.wake.mode == "onnx" or vad_state:
-                persona = self.wake.check_wake(clean_chunk)
-                if persona:
-                    self._on_wake({"persona": persona, "confidence": 0.5})
+        # Gated mode (wake switch ON): score every speech chunk. This is the
+        # ONLY live feed to the FireRed gate — it used to sit inside the
+        # `if listen_all:` block, i.e. after that block's `return`, so it
+        # never ran in EITHER mode: chunks_seen stayed 0, the wake word could
+        # not fire, and every in_speech consumer (F1 "hearing", the noise
+        # gate) was blind. Fixed 2026-09-22 by dedenting to the method body.
+        if self.wake.mode == "onnx" or vad_state:
+            persona = self.wake.check_wake(clean_chunk)
+            if persona:
+                self._on_wake({"persona": persona, "confidence": 0.5})
 
         # Clap activation (GOAL.md M): double-clap wakes Moonlight.
         # Runs on AEC-cleaned audio so TTS echo can't trigger it.
