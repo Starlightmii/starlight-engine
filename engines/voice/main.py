@@ -353,6 +353,29 @@ class VoicePipeline:
         self._thread.start()
         logger.info("=== Pipeline running ===")
 
+    def _speak_voice_guard(self):
+        """Spoken companion to the `voice_load_alert` event (user policy
+        2026-09-23): when a 2nd TTS voice loads, tell the user out loud that
+        the LLM's context budget is degraded until one is unloaded. Runs in
+        a daemon thread — tts_speak blocks on synthesis+playback."""
+        try:
+            from voice_loop import tts_speak
+            voice = "qiqi"
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:9880/health", timeout=2) as r:
+                    loaded = json.loads(r.read()).get("voices_loaded") or []
+                voice = loaded[0] if loaded else "qiqi"
+            except Exception:
+                pass
+            tts_speak(
+                "Heads up — a second voice just loaded. That squeezes the "
+                "memory left for the LLM, so replies may take a little "
+                "longer. Unload one voice to get full speed back.",
+                voice, turn_id=None, seq=None,
+            )
+        except Exception as e:
+            logger.warning(f"[VOICEGUARD] spoken alert failed: {e}")
+
     def _loop(self):
         """Main audio processing loop."""
         while self.running:
@@ -381,6 +404,23 @@ class VoicePipeline:
                     if self.cmd_buf.is_recording:
                         self.cmd_buf.cancel()
                     continue
+
+                # 2c. Single-voice VRAM guard (user policy 2026-09-23): a 2nd
+                # TTS voice just loaded → one-time TUI event + spoken alert
+                # that LLM context is degraded. 3s-cached poll, ~0 cost here;
+                # the speak itself runs off-loop (tts_speak blocks ~7s).
+                try:
+                    from voice_loop import voice_load_alert_due, voice_count
+                    if voice_load_alert_due():
+                        log_event("voice_load_alert", {
+                            "reason": "llm_context_degraded",
+                            "voices_loaded": voice_count(),
+                        })
+                        threading.Thread(
+                            target=self._speak_voice_guard, daemon=True
+                        ).start()
+                except Exception:
+                    pass
 
                 # 3. VAD: detect speech/silence
                 vad_result = self.vad.process_chunk(clean_chunk)

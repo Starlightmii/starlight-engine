@@ -1099,7 +1099,11 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
             "i can't love",
             "i cannot love",
         )
-        _hist = list(conversation_history[-16:])
+        # Single-voice guard: 2+ TTS voices resident = crowded GPU → leaner
+        # LLM context compensates the pressure (1-voice mode gets the full
+        # window — better recall + realtime, per user policy 2026-09-23).
+        _depth = 8 if context_budget_degraded() else 16
+        _hist = list(conversation_history[-_depth:])
         if _fast_path:
             _hist = _hist[-4:]  # lean context for chitchat (fewer prefill tokens)
         _clean = []
@@ -1435,6 +1439,53 @@ def split_worker_lines(text: str):
             voices.append(None)
         lines.append(body)
     return lines, voices
+
+
+# ── Single-voice VRAM guard (user policy, 2026-09-23) ─────────────────────
+# 6GB GPU: a GPT-SoVITS voice costs ~2.2GB. TWO resident voices leave less
+# headroom for ASR + LLM prefill → degraded realtime. Policy:
+#   * 2nd voice load  → one-time ALERT (TUI event + spoken, via voice_loop)
+#   * 2+ voices live  → LLM context budget shrinks (leaner prefill = faster
+#     replies while the GPU is crowded — the "more KV for LLM in 1-voice
+#     mode" rule, implemented as context-window scaling on the router lane)
+#   * back to 1       → alert re-arms, budget restores
+_VOICE_COUNT = {"n": 0, "ts": 0.0}
+_ALERT_STATE = {"fired": False, "last_check": 0.0}
+
+def voice_count() -> int:
+    """Resident GPT-SoVITS voice count (3s-cached /health poll — safe in
+    the hot audio loop: after the cache window it's a dict read)."""
+    now = time.time()
+    if now - _VOICE_COUNT["ts"] < 3.0:
+        return _VOICE_COUNT["n"]
+    n = 0
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9880/health", timeout=2) as r:
+            n = len(json.loads(r.read()).get("voices_loaded") or [])
+    except Exception:
+        pass  # TTS offline → treat as 0, never block the loop
+    _VOICE_COUNT.update(n=n, ts=now)
+    return n
+
+def context_budget_degraded() -> bool:
+    """True while 2+ TTS voices share the GPU with the LLM."""
+    return voice_count() >= 2
+
+def voice_load_alert_due() -> bool:
+    """Edge-triggered, 5s-throttled: fires ONCE when voice count reaches 2,
+    re-arms when it drops back below 2. Caller speaks the alert (off-loop)."""
+    now = time.time()
+    if now - _ALERT_STATE["last_check"] < 5.0:
+        return False
+    _ALERT_STATE["last_check"] = now
+    n = voice_count()
+    if n >= 2:
+        if not _ALERT_STATE["fired"]:
+            _ALERT_STATE["fired"] = True
+            return True
+    else:
+        _ALERT_STATE["fired"] = False
+    return False
 
 
 def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
