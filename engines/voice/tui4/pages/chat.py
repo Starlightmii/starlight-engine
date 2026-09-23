@@ -4,6 +4,13 @@ Data: GET /events → engine ring buffer (ChatText, VoiceLoopComplete,
 VoiceLoopError …). Enter sends via POST /chat (speak in background).
 /persona switches the outbound persona; /mute stops outbound audio.
 
+Item-1 (round 5): a live one-line turn state machine (#chat-turn) above
+the input — listening → hearing you (gate truth) → thinking (with T+
+tick) → speaking, re-derived from engine truth every poll and updated
+in place; the RichLog stays a pure transcript. Item-2: a dim "↳"
+detail line under the metrics strip carrying the measured stages the
+strip doesn't (asr_ms, word count; grows with the engine payload).
+
 Scrollback cap: the RichLog keeps the last SCROLLBACK (400) rendered
 lines — a gentle trim where the oldest lines fade out first. Nothing is
 re-fetched or re-rendered; the widget just forgets lines past the cap.
@@ -11,13 +18,14 @@ re-fetched or re-rendered; the widget just forgets lines past the cap.
 from __future__ import annotations
 
 import os
+import time
 from collections import deque
 
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.widget import Widget
-from textual.widgets import Input, RichLog
+from textual.widgets import Input, RichLog, Static
 from textual import work  # 0.89.1: `textual.work` module does not exist
 
 from ..engine import ENGINE, EngineOffline
@@ -111,6 +119,32 @@ def _metrics_line(data: dict) -> Text | None:
     return Text("  · ".join(parts), style=theme.DIM) if parts else None
 
 
+def _metrics_detail(data: dict) -> Text | None:
+    """Item-2: dim detail line under the metrics strip — the measured
+    stages the strip does not already carry: ASR latency
+    (stage_ms.asr_ms) and the turn's word count. Grows as the engine's
+    VoiceLoopComplete payload gains fields (prompt/completion tokens,
+    tps, TTS engine + voice — pending engine-side add, spec on the
+    round-5 board); reads them defensively, shows nothing it lacks."""
+    sm = data.get("stage_ms") or {}
+    parts = []
+    if sm.get("asr_ms") is not None:
+        parts.append(f"asr {sm['asr_ms']}ms")
+    words = len((data.get("response") or "").split())
+    if words:
+        parts.append(f"{words} w")
+    return Text("↳ " + " · ".join(parts), style=theme.DIM) if parts else None
+
+
+def _idle_turn_line() -> Text:
+    """Item-1: the turn state line's resting state — the engine idles
+    listening. Rendered at mount so the compose-only frame (and the
+    frozen golden, which never ticks a poll on a non-active page) shows
+    a truthful state instead of a blank line; the first live poll
+    re-derives it from engine truth."""
+    return Text("○ listening", style=theme.DIM)
+
+
 def _line(ev: dict, persona_key: str = "moonlight") -> Text:
     """One event → a styled Text row.
 
@@ -157,6 +191,9 @@ class ChatPage(Widget):
                       wrap=True, max_lines=SCROLLBACK)
         log.can_focus = False  # view-only scrollback; Tab must reach input
         yield log
+        # Item-1: live turn-state line — listening→thinking→speaking,
+        # updated in place every poll (the log stays a transcript).
+        yield Static("", id="chat-turn")
         with Horizontal(id="chat-bar"):
             yield Input(placeholder=HINTS[0], id="chat-input")
 
@@ -172,6 +209,16 @@ class ChatPage(Widget):
         self._cfg_run = 0                # ConfigChanged run counter (flood)
         self._cfg_pending = False        # run open → flush before next line
         self._hint_i = 0
+        # Item-1: turn state machine (listening→thinking→speaking→idle)
+        self._turn_active = False      # a turn is in flight
+        self._turn_start = 0.0         # wall time the turn opened
+        self._llm_done = False         # LLM finished (text is out)
+        self._turn_cached = ""         # last rendered state-line text
+        # Item-1: seed the state line with the resting state so the
+        # compose-only frame is never blank (the first poll re-derives it
+        # from engine truth; see _idle_turn_line).
+        self.query_one("#chat-turn", Static).update(_idle_turn_line())
+        self._turn_cached = "○ listening"
         self._sys("No messages yet — type below or /help")
         # P15: frozen mode (snapshot gate) skips every repeating timer so
         # goldens stay deterministic — the poll is NOT idempotent across
@@ -212,6 +259,10 @@ class ChatPage(Widget):
                     ("Engine offline — messages cannot be sent", theme.MUTED)))
             return
         self._offline_shown = False
+        # Item-1: the live turn-state line runs on every poll — even with
+        # no new events — so state transitions and the T+ tick stay live
+        # while the transcript below only grows when the engine emits.
+        self._turn_refresh(time.time())
         events = payload.get("events", [])
         # P8.7: restart-safe dedupe; `seen` covers the live engine's
         # id-less ring (see new_events) so polls never double-render.
@@ -223,6 +274,20 @@ class ChatPage(Widget):
             self._primed = False
         for ev in fresh:
             name = ev.get("event", "")
+            # Item-1: turn state machine — ChatText/VoiceLoopStart open a
+            # turn; ReplyText marks the LLM done; Complete/Error close it.
+            # TTS may already be speaking the first sentences while the
+            # LLM finishes the rest — _turn_refresh renders that
+            # thinking·speaking interleave honestly.
+            if name in ("ChatText", "VoiceLoopStart") and not self._turn_active:
+                self._turn_active = True
+                self._turn_start = time.time()
+                self._llm_done = False
+            elif name == "ReplyText":
+                self._llm_done = True
+            elif name in ("VoiceLoopComplete", "VoiceLoopError"):
+                self._turn_active = False
+                self._llm_done = False
             # CONFIG-FLOOD COLLAPSE (user report: 25+ ConfigChanged rows
             # drown the conversation): consecutive config events count into
             # ONE dim line "⚙ config ×N"; any other event flushes the open
@@ -256,9 +321,14 @@ class ChatPage(Widget):
                 # _pending_reply survives across polls (TTS join can take
                 # longer than one poll cycle).
                 if self._pending_reply:
-                    stats = _metrics_line(ev.get("data") or {})
+                    data = ev.get("data") or {}
+                    stats = _metrics_line(data)
                     if stats is not None:
                         log.write(stats)
+                    # Item-2: measured stages the strip doesn't carry.
+                    detail = _metrics_detail(data)
+                    if detail is not None:
+                        log.write(detail)
                     self._pending_reply = False
                     self._last_speaker = "companion"
                     continue
@@ -266,6 +336,60 @@ class ChatPage(Widget):
             self._last_speaker = speaker
         # no scroll_end call: RichLog auto_scroll pins the tail while
         # we're at the bottom, and leaves you alone when scrolled up.
+
+    def _turn_refresh(self, now: float) -> None:
+        """Item-1: visible turn state machine as a live one-line state.
+
+        listening → (gate truth) hearing you → thinking → speaking,
+        with the LLM-done moment and a T+ tick while thinking. Re-derived
+        from engine truth every poll; the #chat-turn Static updates in
+        place, so the transcript log stays a transcript (no flicker, no
+        log flooding). Mirrors the dash panel's gate-truth treatment
+        (vad_gate.is_speech from /debug/wake), degrading to the
+        stats.vad confidence heuristic when no gate data arrives.
+        """
+        try:
+            tts = bool(ENGINE.tts_playing())
+        except EngineOffline:
+            tts = False
+        try:
+            stats = ENGINE.stats() or {}
+        except EngineOffline:
+            stats = {}
+        try:
+            gate = ENGINE.vad_debug() or {}
+        except EngineOffline:
+            gate = {}
+        if not isinstance(gate, dict):
+            gate = {}
+        if not gate.get("vad_gate") and stats.get("vad_gate"):
+            gate = stats
+        in_speech = bool((gate.get("vad_gate") or {}).get("is_speech"))
+        gate_present = bool(gate.get("vad_gate") or stats.get("vad_gate"))
+        hearing = (in_speech if gate_present
+                   else float((stats.get("vad") or {}).get("confidence", 0) or 0) > 0.5)
+        if self._turn_active and not self._llm_done and tts:
+            # Interleaved truth: TTS is speaking the first sentences while
+            # the LLM is still generating the rest.
+            line = Text.assemble(
+                ("✧ thinking ", theme.ACCENT),
+                ("· ", theme.DIM),
+                ("♪ speaking…", theme.HEALTHY))
+        elif tts:
+            line = Text("♪ speaking…", style=theme.HEALTHY)
+        elif self._turn_active and not self._llm_done:
+            elapsed = max(0.0, now - self._turn_start)
+            line = Text.assemble(
+                ("✧ thinking… ", theme.ACCENT),
+                (f"T+{elapsed:.1f}s", theme.DIM))
+        elif hearing:
+            line = Text("◉ hearing you", style=theme.WAITING)
+        else:
+            line = _idle_turn_line()
+        rendered = line.plain
+        if rendered != self._turn_cached:
+            self._turn_cached = rendered
+            self.query_one("#chat-turn", Static).update(line)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "chat-input":

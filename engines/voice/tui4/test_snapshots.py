@@ -190,6 +190,13 @@ def _pre_freeze(pilot) -> None:
         pilot.app.query_one("#page-dash")._poll()
     except Exception:  # pragma: no cover — poll must never break the frame
         pass
+    # Item-1: chat's live turn-state line (#chat-turn) also renders only
+    # inside _poll(); one canned-engine poll puts it under golden
+    # protection the same way (fixed payloads + frozen clock = stable).
+    try:
+        pilot.app.query_one("#page-chat")._poll()
+    except Exception:  # pragma: no cover — poll must never break the frame
+        pass
     _freeze(pilot.app)
 
 

@@ -120,6 +120,9 @@ IntroScreen { align: center middle; background: $background; }
     border: round $panel;
     scrollbar-gutter: stable;
 }
+/* item-1: live turn-state line — one dim glyph line above the input
+   (listening → thinking → speaking, updated in place each poll) */
+#chat-turn { height: 1; padding: 0 2; }
 /* input bar: styled cursor line — accent border while focused,
    soft placeholder, blinking block cursor in brand color */
 #chat-bar { height: 3; padding: 0 1; }

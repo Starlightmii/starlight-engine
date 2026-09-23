@@ -41,14 +41,24 @@ ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
 # characters, not cells), ragging every EventFeed row after a wide icon.
 # Families: wake ✶/✦/◇, verify ✦, asr ⌇, llm ✧, tts ♪, config ⚙, chat ⌁,
 # errors ✗/!, idle ✋/💤 stay single-cell.
-EVENT_ICON = {"WakeDetected": "✶", "SpeakerVerified": "✦",
-              "ASRCompleted": "⌇", "ASRPartial": "⌇", "LLMStarted": "✧",
-              "TTSStarted": "♪", "TTSFinished": "♪",
-              "VoiceLoopComplete": "✧", "ConfigChanged": "⚙",
-              "ChatText": "⌁", "ASRHealthMiss": "!",
-              "VoiceLoopError": "✗", "MicDeviceChanged": "⌇",
-              "WakeTimeout": "◇", "BargeIn": "⌦",  # ⌦ not ✋: ✋ is 2-cell
-              "TTSSentencePlayed": "♪"}
+EVENT_ICON = {
+    "WakeDetected": "✨",      # Sparkle cluster - magical awakening
+    "SpeakerVerified": "🔯",    # Hexagram/magic seal - verification
+    "ASRCompleted": "📜✨",     # Unfurling scroll with sparkle - completed hearing
+    "ASRPartial": "👂💫",       # Ear with idea spark - partial hearing
+    "LLMStarted": "⚗️💫",      # Alembic with swirling potion - processing/thinking
+    "TTSStarted": "📢✨",       # Megaphone with sparkle - beginning to speak
+    "TTSFinished": "·",
+    "VoiceLoopComplete": "·",
+    "ClapWake": "⚡",           # Lightning bolt - wake word detected
+    "SpeechDetected": "👂",     # Ear listening - speech detected
+    "CommandReady": "⌨️",       # Keyboard ready - command awaiting input
+    "ASRTimeout": "⏳",         # Hourglass - timeout/waiting
+    "SilenceDetected": "🌙",    # Crescent moon - silence/peace
+    "ASRHealthMiss": "⚠️",      # Warning sign - health check missed
+    "VoiceLoopError": "💥",     # Burst/collision - error state
+    "WakeTimeout": "⏰",        # Alarm clock - wake timeout
+}
 WAKE_MODELS = ("moonlight", "zero_two")
 STAGES = ("MIC", "WAKE", "VERIFY", "ASR", "LLM", "TTS", "SPEAK")
 
@@ -213,6 +223,7 @@ class DashPage(Widget):
                     yield BrailleCore(id="living-core")
                     yield Static("", id="core-caption")
                 with Vertical(id="core-right"):
+                    yield ListenPanel(id="listen-panel")
                     yield Static("", id="pn-cognitive", classes="pn")
                     yield Static("", id="pn-hardware", classes="pn")
                     yield Static("", id="pn-biometric", classes="pn")
@@ -416,6 +427,11 @@ class DashPage(Widget):
             core_state = "listening"
         try:
             self.query_one("#living-core", BrailleCore).feed(core_state)
+        except Exception:
+            pass
+        # Update the ListenPanel with the state string
+        try:
+            self.query_one("#listen-panel", ListenPanel).set_body(state)
         except Exception:
             pass
         ring = ARCS[min(3, len(self._rms_hist) % 4)]

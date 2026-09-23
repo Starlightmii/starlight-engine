@@ -208,7 +208,8 @@ class TabStrip(Horizontal):
     """
 
     SPIN = ("◆", "◈", "◇", "✦")
-    _ticker = ("⌃⇧p persona · ? help", "ctrl+p commands",
+    _ticker = ("Tab×2 persona · ? help", "ctrl+alt+p persona",
+               "ctrl+p commands",
                "1–8 pages · ? keys", "r re-runs doctor",
                "f7 what she remembers · f8 live stt")
 
