@@ -162,7 +162,8 @@ class EventFeed(RichLog):
                "SpeechDetected": "info", "CommandReady": "info",
                "ClapWake": "info", "ASRTimeout": "warn",
                "SilenceDetected": "warn", "ASRHealthMiss": "warn",
-               "VoiceLoopError": "fail"}
+               "VoiceLoopError": "fail", "kv_resize": "warn",
+               "voice_load_alert": "warn"}
 
     def _write_event(self, e: dict) -> None:
         from rich.text import Text
@@ -253,9 +254,10 @@ class DashPage(Widget):
             self._spec = None
 
     def on_unmount(self) -> None:
-        if getattr(self, "_spec", None) is not None:
+        spec = getattr(self, "_spec", None)
+        if spec is not None:
             try:
-                self._spec.stop()
+                spec.stop()
             except Exception:
                 pass
             self._spec = None

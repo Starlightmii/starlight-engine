@@ -1471,6 +1471,20 @@ def context_budget_degraded() -> bool:
     """True while 2+ TTS voices share the GPU with the LLM."""
     return voice_count() >= 2
 
+
+def kv_governor_tick(log_event=None) -> None:
+    """VRAM budget governor (user workflow 2026-09-23): leftover VRAM after
+    1 voice + ASR + LLM becomes the local LLM's KV cache. Polls the cached
+    voice_count (3s TTL) and rewrites config/llm_ctx.env on a voice-count
+    transition: 1 voice → full 32k ctx; 2nd voice → 8192 floor + pending
+    apply (idle-watchdog stop frees the process; next start reads the env).
+    All failures swallowed — never blocks the audio loop."""
+    try:
+        from vram_budget import reconcile
+        reconcile(voice_count(), log_event=log_event)
+    except Exception:
+        pass
+
 def voice_load_alert_due() -> bool:
     """Edge-triggered, 5s-throttled: fires ONCE when voice count reaches 2,
     re-arms when it drops back below 2. Caller speaks the alert (off-loop)."""

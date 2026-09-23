@@ -17,6 +17,11 @@ Type=simple
 #   --no-cb removed (not a valid flag; context-shift is the modern equivalent)
 #   --cache-prompt is default-on but kept explicit.
 # --parallel 1 REQUIRED: multiple slots split the KV cache and tank tok/s.
+# VRAM budget governor (2026-09-23): context size comes from env file
+# config/llm_ctx.env (written by engines/voice/vram_budget.py). LLAMA_ARG_CTX_SIZE
+# overrides -c. One TTS voice resident → leftover VRAM = big KV (32k);
+# 2nd voice → governor downsizes to the 8192 floor and restarts when idle.
+EnvironmentFile=/home/starlight/Projects/starlight/config/llm_ctx.env
 ExecStart=/usr/bin/llama-server \
   -m "/home/starlight/Projects/starlight/models/Qwen3.5-0.8B-Q4_K_M.gguf" \
   --host 127.0.0.1 \

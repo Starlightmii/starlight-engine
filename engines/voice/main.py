@@ -421,6 +421,14 @@ class VoicePipeline:
                         ).start()
                 except Exception:
                     pass
+                # 2d. VRAM budget governor (2026-09-23): leftover VRAM after
+                # 1 voice + ASR + LLM becomes the LLM KV cache; a 2nd voice
+                # downsizes it. Cached poll, ~0 cost; env write off-loop.
+                try:
+                    from voice_loop import kv_governor_tick
+                    kv_governor_tick(log_event=log_event)
+                except Exception:
+                    pass
 
                 # 3. VAD: detect speech/silence
                 vad_result = self.vad.process_chunk(clean_chunk)
