@@ -245,7 +245,7 @@ class ContextBar(Static):
 
     HINTS = {
         # dash: speak-bar input holds focus → digits type, F-keys navigate
-        "dash": "F1–F8 pages   Ctrl+Shift+P persona   ? help   Ctrl+P commands",
+        "dash": "F1–F8 pages   Tab×2 persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
         "miclab": "R record · D diagnose · T autotune · I train · Esc dashboard",
@@ -274,7 +274,8 @@ class HelpOverlay(Screen):
             ]),
             ("GENERAL", [
                 ("Enter", "Send / activate"), ("Esc", "Back one level"),
-                ("Ctrl+Shift+P", "Swap persona"),
+                ("Tab ×2", "Swap persona (Tab = focus)"),
+                ("ctrl+alt+p", "Swap persona"),
                 ("ctrl+p", "Command palette"), ("?", "This help"),
                 ("ctrl+q", "Quit"),
             ]),
@@ -368,9 +369,12 @@ class StarlightApp(App):
     TITLE = APP_TITLE
     CSS_PATH = "theme.tcss"
     # §2.2: both F-key and common key for every page action.
-    # Persona swap: Tab -> F9 (2026-09-13) -> Ctrl+Shift+P (2026-09-17, user
-    # request). Tab is the TUI focus key — widgets eat it before the binding,
-    # so never bind persona to Tab. Every binding here is show=False.
+    # Persona swap = DOUBLE-TAP TAB (2026-09-23, user request) + Ctrl+Alt+P.
+    # History: Tab(single) → F9 → Ctrl+Shift+P → Ctrl+Alt+P → Tab² (current).
+    # Ctrl+Shift+P is delivered as plain Ctrl+P (\x10) by most terminals,
+    # which collides with the command-palette binding — the swap silently
+    # opened the palette instead. Single Tab stays 100% focus/navigation;
+    # a Tab press within _TAB2_WINDOW_MS of the previous one swaps persona.
     BINDINGS = [
         Binding("f1,1", "page('dash')", "Dash", show=False),
         Binding("f2,2", "page('chat')", "Chat", show=False),
@@ -382,9 +386,7 @@ class StarlightApp(App):
         Binding("f8,8", "page('stt')", "Live STT", show=False),
         Binding("ctrl+p", "palette", "Commands", show=False),
         Binding("slash", "palette", "Commands", show=False),
-        # Persona swap = Ctrl+Shift+P (2026-09-17, user request): moved off
-        # Ctrl+Tab (too close to focus Tab) and Ctrl+P (command palette).
-        Binding("ctrl+shift+p", "persona", "Persona",
+        Binding("ctrl+alt+p", "persona", "Persona",
                 show=False, priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("escape", "page('dash')", "Dashboard", show=False),
@@ -682,6 +684,22 @@ class StarlightApp(App):
     def action_persona(self) -> None:
         other = PERSONA.toggle()
         self.flash(f"persona → {other}")
+
+    # ── double-tap Tab = persona swap ────────────────────────────────
+    # Single Tab → normal focus cycle. A second Tab inside the window
+    # counts as the swap gesture (persona toggles once per gesture, so
+    # Tab-Tab-Tab-Tab = two swaps, no runaway).
+    _TAB2_WINDOW_MS = 350
+
+    def action_focus_next(self) -> None:
+        now_ms = int(time.time() * 1000)
+        last = getattr(self, "_last_tab_ms", 0)
+        self._last_tab_ms = now_ms
+        if now_ms - last <= self._TAB2_WINDOW_MS:
+            self._last_tab_ms = 0  # one swap per double-tap
+            self.action_persona()
+            return
+        super().action_focus_next()
 
     def _on_persona(self, persona) -> None:
         """Crossfade hook — TopBar/TabStrip re-render on the next tick."""

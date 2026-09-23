@@ -22,7 +22,12 @@ import os
 import time
 
 from rich.segment import Segment
+from rich.style import Style
 from textual.widget import Widget
+
+# textual ≥8.2 _apply_opacity calls style.color on every segment — a
+# style=None segment crashes the styles cache when opacity is 0.
+_NULL_STYLE = Style()
 
 # ══ braille machinery ═══════════════════════════════════════════════
 # matrix[row 0..3][col 0..1] → bit  (Unicode braille dot order)
@@ -223,12 +228,12 @@ class BrailleCore(Widget):
         from textual.strip import Strip
         width = self.size.width
         if y // 4 >= self._rows:
-            return Strip([Segment(" " * width)])
+            return Strip([Segment(" " * width, style=_NULL_STYLE)])
         text = []
         for cx in range(min(width // 2, self._cols)):
             cell = self._buf.get((cx, y // 4))
             if not cell or cell[0] == 0:
-                text.append((" ", None))
+                text.append((" ", _NULL_STYLE))
             else:
                 text.append((chr(0x2800 + cell[0]), cell[1]))
         # coalesce runs of same slot into styled runs
@@ -245,7 +250,7 @@ class BrailleCore(Widget):
             self._flush(out, run, run_slot)
         pad = width - 2 * len(text)
         if pad > 0:
-            out.append(Segment(" " * pad))
+            out.append(Segment(" " * pad, style=_NULL_STYLE))
         from textual.strip import Strip
         return Strip(out)
 
@@ -256,5 +261,8 @@ class BrailleCore(Widget):
         p = PERSONA.colors()
         hexes = {0: p.soft, 1: p.ring, 2: p.accent, 3: p.dim}
         hx = hexes.get(slot)
+        # textual ≥8.2 _apply_opacity dereferences style.color on every
+        # segment — a style=None segment crashes the render cache when the
+        # widget opacity is 0 (2026-09-23 dash boot crash). Never emit None.
         out.append(Segment("".join(run),
-                           style=Style(color=hx) if hx else None))
+                           style=Style(color=hx) if hx else Style()))
