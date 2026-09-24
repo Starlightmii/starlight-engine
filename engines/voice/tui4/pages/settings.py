@@ -633,8 +633,10 @@ def run(key: str, app=None) -> str:
                  for v in ("qiqi", "zero_two"))
         return "voices preloaded ✓" if ok else "✗ tts offline (VRAM?)"
     if key == "wake_replay":
-        ok = _get("/debug/wake")
-        return ("last wake replayed" if ok else "✗ engine offline")
+        # 2026-09-24: real replay now — POST re-fires the last wake handler
+        # (GET /debug/wake was telemetry-only and the old label lied).
+        ok = _post("/debug/wake/replay", {})
+        return ("last wake replayed ✓" if ok else "✗ engine offline / tts playing")
     if key == "ui_theme":
         from ..theme import ALL_THEMES
         cur = getattr(app, "theme", None) if app else None

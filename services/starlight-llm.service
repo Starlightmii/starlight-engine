@@ -1,5 +1,5 @@
 [Unit]
-Description=Qwen3.5-0.8B LLM Server (llama.cpp-cuda :8081, offline fallback)
+Description=MiniCPM5-2B LLM Server (llama.cpp-cuda :8081, offline fallback)
 After=network.target
 
 [Service]
@@ -8,10 +8,9 @@ Type=simple
 # (mode=omni, zero VRAM, ~0.8s). This local server starts on demand when cloud
 # fails, and is idle-stopped by the voice-loop watchdog to free VRAM.
 #
-# Model: Qwen3.5-0.8B-Q4_K_M (~528MB file, 794 MiB VRAM at -ngl 99). Small
-# enough to full-offload alongside ASR + both TTS voices without eviction.
-# Canonical copy on ext4: /opt/starlight-venvs/models/ (2026-08-25) —
-# survives Data Storage unmounts; original kept on Data Storage as backup.
+# Model: MiniCPM5-2B-Q4_K_M (1.45 GB file, swapped in from Qwen3.5-0.8B on
+# 2026-09-25 per user). Canonical copy also in /opt/starlight-venvs/models/
+# — survives Data Storage unmounts.
 #
 # Flags per user spec, adapted to llama.cpp build 10433:
 #   --no-cb removed (not a valid flag; context-shift is the modern equivalent)
@@ -20,21 +19,23 @@ Type=simple
 #   this fallback is single-user. Batch threads use the P cores (8 threads);
 #   generation threads stay at 6 because token decode is GPU-bound.
 # --parallel 1 REQUIRED: multiple slots split the KV cache and tank tok/s.
-# VRAM budget governor (2026-09-23): context size comes from env file
-# config/llm_ctx.env (written by engines/voice/vram_budget.py). LLAMA_ARG_CTX_SIZE
-# overrides -c. One TTS voice resident → leftover VRAM = big KV (32k);
-# 2nd voice → governor downsizes to the 8192 floor and restarts when idle.
-# Full-budget math: 32,768 * 16,128 B = 528,482,304 B = 504 MiB (~528 MB);
-# 794 MiB base + 504 MiB KV = 1,298 MiB. Policy leftover after ASR and one
-# voice is 5,500 - 1,500 - 2,200 = 1,800 MB, leaving ~502 MiB headroom.
+# VRAM budget governor (2026-09-23, fixed 2026-09-24): context size comes ONLY
+# from env file config/llm_ctx.env (written by engines/voice/vram_budget.py).
+# Do NOT add -c back to ExecStart: llama.cpp CLI args override
+# LLAMA_ARG_CTX_SIZE (the binary warns "will be overwritten by command line
+# argument -c"), which silently made the governor inert.
+# One TTS voice resident → leftover VRAM = full KV (32768 ctx);
+# 2nd voice → governor downsizes ctx to ~19894 and restarts when idle;
+# ctx floor 8192 only reachable at 3+ voices (which cannot fit this card).
+# Math: policy 5500 - ASR 1400 - voices*1500 - base 794 = KV MB;
+# ctx = KV MB * 2^20 / 16128 B-per-token, clamped [8192, 32768].
 EnvironmentFile=/home/starlight/Projects/starlight/config/llm_ctx.env
 ExecStart=/usr/bin/llama-server \
-  -m "/home/starlight/Projects/starlight/models/Qwen3.5-0.8B-Q4_K_M.gguf" \
+  -m "/home/starlight/Projects/starlight/models/MiniCPM5-2B-Q4_K_M.gguf" \
   --host 127.0.0.1 \
   --port 8081 \
-  --alias moonlight-qwen35-0.8b \
+  --alias moonlight-minicpm5-2b \
   -ngl 99 \
-  -c 32768 \
   -b 64 \
   -ub 32 \
   -fa on \

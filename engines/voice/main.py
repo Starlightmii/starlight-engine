@@ -368,9 +368,7 @@ class VoicePipeline:
             except Exception:
                 pass
             tts_speak(
-                "Heads up — a second voice just loaded. That squeezes the "
-                "memory left for the LLM, so replies may take a little "
-                "longer. Unload one voice to get full speed back.",
+                "Low VRAM, sir — downsizing the KV cache.",
                 voice, turn_id=None, seq=None,
             )
         except Exception as e:
@@ -1322,7 +1320,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                         snap["text"] = snap["text"][-int(tail):]
                     except ValueError:
                         pass
-                # LOCAL-LLM FALLBACK: Qwen3.5-0.8B emits no reasoning_content —
+                # LOCAL-LLM FALLBACK: MiniCPM5-2B emits no reasoning_content —
                 # surface what she's HEARING instead so HER MIND stays alive.
                 if not snap.get("text") and PIPELINE is not None:
                     hearing = ""
@@ -1466,6 +1464,17 @@ class DebugHandler(BaseHTTPRequestHandler):
                 "vad_telemetry": PIPELINE.vad_telemetry.summary() if getattr(PIPELINE, "vad_telemetry", None) is not None else {"status": "not_available"},
                 "post_wake": PIPELINE.post_wake,
             })
+
+        elif path == "/debug/wake/replay":
+            # F5 wake_replay switch (real replay, not telemetry): re-fire the
+            # same _on_wake handler a real wake word uses. Rejected while a
+            # reply is playing (would collide with barge-in).
+            if PIPELINE.barge_in.is_playing:
+                self._send_json(409, {"ok": False, "error": "tts playing — try again after it finishes"})
+            else:
+                persona = PIPELINE.last_wake_persona or "moonlight"
+                PIPELINE._on_wake({"persona": persona, "confidence": 0.99})
+                self._send_json(200, {"ok": True, "persona": persona})
 
         elif path == "/tts/playing":
             self._send_json(200, {"tts_playing": PIPELINE.barge_in.is_playing})
@@ -1669,8 +1678,9 @@ class DebugHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 if res.get("status") == "ok":
                     # Schedule a clean restart AFTER this response is flushed.
-                    threading.Timer(0.5, lambda: os.system(
-                        "systemctl --user restart starlight-voice-loop")).start()
+                    threading.Timer(0.5, lambda: subprocess.run(
+                        ["systemctl", "--user", "restart", "starlight-voice-loop"],
+                        check=False)).start()
             except Exception as e:
                 self._send_json(500, {"status": "error", "error": str(e)})
         elif path == "/mic/record":

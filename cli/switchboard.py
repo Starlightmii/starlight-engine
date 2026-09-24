@@ -119,7 +119,7 @@ SERVICES = {
 
     # ─── LLM Server (Qwen2.5-3B) ───
     "starlight-llm": {
-        "description": "Qwen3.5-0.8B LLM Server (llama.cpp :8081, short-turn fast path + offline fallback)",
+        "description": "MiniCPM5-2B LLM Server (llama.cpp :8081, short-turn fast path + offline fallback)",
         "type": "service",
         "enabled": True,
         "deps": [],

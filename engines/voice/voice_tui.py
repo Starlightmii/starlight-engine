@@ -254,7 +254,7 @@ def make_vram_bar():
             if ".hermes/moonlight-tts" in name_lower or "moonlight-tts" in name_lower:
                 label = "TTS (Qiqi+Mi FP16)"
             elif "llama-server" in name_lower or "llama_server" in name_lower:
-                label = "LLM (Qwen3.5-0.8B GPU)"
+                label = "LLM (MiniCPM5-2B GPU)"
             elif "parakeet_asr" in name_lower or "parakeet" in name_lower:
                 label = "ASR (Parakeet-Unified FP16)"
             elif "moonlight v2" in name_lower or "starlight-venvs/moonlight" in name_lower:
@@ -292,7 +292,7 @@ def make_services():
         ("moonlight-tts", "TTS GPT-SoVITS", "9880"),
         ("pocket-persona-adapter", "TTS Pocket Adapter", "9881"),
         ("pocket-tts", "TTS Pocket (CPU fb)", "9890"),
-        ("starlight-llm", "LLM Qwen3.5-0.8B", "8081"),
+        ("starlight-llm", "LLM MiniCPM5-2B", "8081"),
         ("starlight-engine", "Engine", "8771"),
     ]
 
@@ -1137,8 +1137,8 @@ def make_llm_mode():
     content = Text()
 
     mode_info = {
-        "both": ("CLOUD + LOCAL", C_MOONLIGHT, "OmniRouter primary · Qwen3.5-0.8B fallback"),
-        "local": ("LOCAL ONLY", C_HEALTHY, "Qwen3.5-0.8B GPU · ~100ms short turns · zero cloud"),
+        "both": ("CLOUD + LOCAL", C_MOONLIGHT, "OmniRouter primary · MiniCPM5-2B fallback"),
+        "local": ("LOCAL ONLY", C_HEALTHY, "MiniCPM5-2B GPU · ~100ms short turns · zero cloud"),
         "omni": ("CLOUD ONLY", C_ACCENT, "OmniRouter, smart, zero VRAM"),
     }
     label, color, desc = mode_info.get(mode, ("???", C_WAITING, "unknown"))

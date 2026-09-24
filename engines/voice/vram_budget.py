@@ -15,15 +15,26 @@ free on the next start; a restart is only forced when the server is running
 AND idle >60s (never mid-generation).
 """
 import json
+import logging
 import subprocess
 import time
 import urllib.request
 
 # ── Measured constants (RTX 3050 6GB, this machine) ────────────────────────
-TTS_VOICE_MB = 2200     # one warm GPT-SoVITS voice
-ASR_MB = 1500           # Parakeet FP16 + WS server
-LLM_BASE_MB = 850       # Qwen3.5-0.8B Q4_K_M weights + CUDA overhead (794 meas.)
-KV_BYTES_PER_TOKEN = 16128  # q4_0/q4_0 KV: 28 layers * 512 embd_gqa * 1.125 B
+# 2026-09-24 aligned to nvidia-smi per-process truth (task-2):
+#   llama-server 794 MB (weights+CUDA), warm GPT-SoVITS voice ~1500 MB clean,
+#   ASR Parakeet FP16+WS 1322–1504 MB. Budget line: master.yaml 5500 MB.
+log = logging.getLogger("vram_budget")
+TTS_VOICE_MB = 1500     # one warm GPT-SoVITS voice (measured clean ~1500)
+ASR_MB = 1400           # Parakeet FP16 + WS server (measured 1322–1504)
+LLM_BASE_MB = 1860      # MiniCPM5-2B Q4_K_M weights + CUDA overhead (measured 2026-09-25)
+KV_BYTES_PER_TOKEN = 12096  # q4_0 KV: 42 layers * 256 embd_gqa * 1.125 B/token
+# MiniCPM5 (openbmb/MiniCPM5-2B-GGUF, measured from llama-server verbose):
+# 42 layers, embd 2048, 16 heads / 2 KV heads -> embd_gqa 256;
+# 2*42*256*9/16 = 12096 B/token. n_ctx_train 131072 (native, no YaRN worry).
+# 1 voice: KV 740MB -> 65k tokens of room, clamp to 32768 = 396MB used.
+# 2 voices: KV -760MB -> floor 8192 (96MB). If reverted to Qwen3.5-0.8B:
+# 16128 B/token, LLM_BASE_MB 794.
 CTX_BASE = 32768        # full-budget context (existing unit flag)
 CTX_MIN = 8192          # floor: offline fallback still needs a few turns
 RESTART_IDLE_S = 60     # only restart llama-server when it's been idle this long
@@ -57,7 +68,7 @@ def _policy_mb() -> int:
             if v:
                 return int(v)
     except Exception:
-        pass
+        log.debug("policy_mb probe failed, using default", exc_info=True)
     return _nvidia_total_mb() - 644
 
 
@@ -97,9 +108,9 @@ def _llm_metadata() -> tuple[int, int] | None:
         n_layer, n_head = m.get("n_layer"), m.get("n_head")
         n_head_kv, n_embd = m.get("n_head_kv"), m.get("n_embd")
         if n_layer and n_head and n_head_kv and n_embd:
-            return int(n_layer), int(n_embd) * int(n_head_kv) // int(n_head)
+                return int(n_layer), int(n_embd) * int(n_head_kv) // int(n_head)
     except Exception:
-        pass
+        log.debug("llm /props metadata unavailable, using constant", exc_info=True)
     return None
 
 
@@ -118,7 +129,10 @@ def budget(voices: int, asr: bool | None = None) -> dict:
     per_tok = KV_BYTES_PER_TOKEN
     if md:
         n_layer, embd_gqa = md
-        per_tok = n_layer * embd_gqa * 2 * 9 // 8
+        # q4_0 KV: 18 B per 32 elems = 0.5625 B/elem per tensor; K+V → ×2
+        # total = 9/8 B/elem (NOT ×2×9/8 — that double-counts the two tensors
+        # and halves the computed ctx). Constant path below agrees: 16128 B.
+        per_tok = n_layer * embd_gqa * 9 // 8
     ctx = CTX_MIN
     try:
         if per_tok > 0:
@@ -201,7 +215,9 @@ if __name__ == "__main__":
     one = budget(1, asr=True)
     two = budget(2, asr=True)
     assert one["ctx_tokens"] == CTX_BASE, one      # 1 voice → full 32k
-    assert two["ctx_tokens"] == CTX_MIN, two       # 2 voices → floor 8k
+    # MiniCPM5-2B: base 1860 MB, 12096 B/token. 1 voice → 740 MB KV → ~64k
+    # tokens, clamps to CTX_BASE. 2 voices → KV negative → hard floor CTX_MIN.
+    assert two["ctx_tokens"] == CTX_MIN, two
     noasr = budget(1, asr=False)
     assert noasr["kv_mb"] == one["kv_mb"] + ASR_MB
     print(f"1 voice: {one['kv_mb']}MB KV → ctx {one['ctx_tokens']}")

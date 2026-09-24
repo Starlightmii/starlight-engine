@@ -964,7 +964,7 @@ def llm_stream(user_text: str, persona: str,
     _fast_path = False
     if mode == "local":
         url = LLM_LOCAL_URL
-        model = "moonlight-qwen35-0.8b"  # actual model id served by :8081
+        model = "moonlight-minicpm5-2b"  # actual model id served by :8081
         # LOCAL MODE FIX (2026-08-18): the streaming path hit :8081 directly
         # WITHOUT auto-starting the service (only the non-streaming path did),
         # and sent the wrong model name. Ensure it's up before streaming.
@@ -994,7 +994,7 @@ def llm_stream(user_text: str, persona: str,
         if (_is_fast_path_query(user_text) and _local_llm_is_up()
                 and not _mood_active(persona) and _is_starlight):
             url = LLM_LOCAL_URL
-            model = "moonlight-qwen35-0.8b"
+            model = "moonlight-minicpm5-2b"
             _fast_path = True
             logger.info("[LLM] fast-path: short chitchat → local (TTFT ~100ms)")
         else:
@@ -1529,6 +1529,14 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
     """
     if TTS_ENGINE == "pocket" and voice != "mi":
         return _pocket_emergency(text, voice, emergency=False)
+
+    # UNSPEAKABLE GUARD (2026-09-24): pure-punctuation/emoji chunks crash the
+    # GPT-SoVITS engine (torch stack traces). Skip them before the POST — the
+    # server now also self-guards, this just avoids the round-trip and the
+    # reorder-buffer slot being consumed by a chunk that can never speak.
+    import re as _re
+    if not _re.sub(r"[^\w\s]", "", text or "", flags=_re.UNICODE).strip():
+        return {"status": "skipped", "reason": "unspeakable", "text": (text or "")[:40]}
 
     def _post(payload_bytes: bytes, timeout: float = 30):
         req = urllib.request.Request(
