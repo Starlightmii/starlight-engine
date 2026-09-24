@@ -1,0 +1,8 @@
+{
+    "venvPath": "/opt/starlight-venvs",
+    "venv": "moonlight-v2",
+    "include": ["engines"],
+    "exclude": ["**/node_modules", "**/__pycache__", "**/snapshots"],
+    "reportMissingImports": "warning",
+    "reportMissingTypeStubs": false
+}

@@ -212,7 +212,7 @@ class VoicePipeline:
         # models hear (no pw-record divergence), and wake/clap/conversation
         # triggers are muted so saying the wake word during a take doesn't
         # fire the assistant.
-        self._tap_chunks = None          # None = off, else list of int16 arrays
+        self._tap_chunks: "list | None" = None  # None = off, else list of int16 arrays
         self.wake = WakeWordDetector(
             threshold=CONFIG["wake"]["threshold"],
             cooldown=CONFIG["wake"]["cooldown"],
@@ -654,13 +654,25 @@ class VoicePipeline:
                     other = next((v for k, v in _PV.items()
                                   if v and v != "mi" and v != voice), None)
                     if other:
-                        req = urllib.request.Request(
-                            "http://127.0.0.1:9880/voice/disable",
-                            data=json.dumps({"voice": other}).encode(),
-                            method="POST")
-                        urllib.request.urlopen(req, timeout=15)
-                        logger.info(f"[PERF] evicted sibling voice '{other}' "
-                                    "(6GB VRAM gate)")
+                        # 2026-09-24: evict ONLY if the sibling is actually
+                        # resident. The unconditional POST fired on every
+                        # preload (129x in 14 min) even when only one voice
+                        # was loaded, hammering :9880 and racing failing
+                        # turns. Health check first; skip eviction otherwise.
+                        try:
+                            with urllib.request.urlopen(
+                                    "http://127.0.0.1:9880/health", timeout=3) as hr:
+                                hh = json.loads(hr.read())
+                            if other in (hh.get("voices_loaded") or []):
+                                req = urllib.request.Request(
+                                    "http://127.0.0.1:9880/voice/disable",
+                                    data=json.dumps({"voice": other}).encode(),
+                                    method="POST")
+                                urllib.request.urlopen(req, timeout=15)
+                                logger.info(f"[PERF] evicted sibling voice '{other}' "
+                                            "(6GB VRAM gate)")
+                        except Exception:
+                            pass
                 except Exception:
                     pass
             except Exception as e:
@@ -1194,13 +1206,27 @@ class VoicePipeline:
                 }
         except Exception:
             pass
+        # KV governor readout (2026-09-23): what the TUI dash needs to show
+        # ctx/KV state. Zero HTTP — vram_budget.STATE is already cached.
+        try:
+            from vram_budget import STATE as _kv_state, CTX_BASE, CTX_MIN
+            if _kv_state.get("ctx") is not None:
+                ctx = int(_kv_state["ctx"])
+                out["kv"] = {
+                    "ctx_target": ctx,
+                    "voices": _kv_state.get("voices"),
+                    "full": ctx >= CTX_BASE,
+                    "at_floor": ctx <= CTX_MIN,
+                }
+        except Exception:
+            pass
         out["ts"] = _now.time()
         self._tui4_cache = out
         return {k: v for k, v in out.items() if k != "ts"}
 
 
 # ── HTTP Debug Server ──────────────────────────────────
-PIPELINE: VoicePipeline = None
+PIPELINE: VoicePipeline = None  # pyright: ignore[reportAssignmentType] — built in main() before any HTTP access
 
 
 class DebugHandler(BaseHTTPRequestHandler):
@@ -1220,7 +1246,7 @@ class DebugHandler(BaseHTTPRequestHandler):
         vals = qs.get(name)
         return vals[0] if vals else None
 
-    def log_message(self, fmt, *args):
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — base-class signature
         pass  # Silence HTTP request logging (was spamming /stats /events polls)
 
     def do_GET(self):
@@ -1612,7 +1638,10 @@ class DebugHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            length = 0
         body = {}
         if length:
             try:
@@ -1651,7 +1680,12 @@ class DebugHandler(BaseHTTPRequestHandler):
             # and all wake triggers are muted for the duration. body:
             # {"seconds": 4, "path": "/abs/dir/word_000.wav"} → the wav is
             # written at `path` (parent dirs must exist).
-            secs = min(max(float(body.get("seconds", 4)), 1.0), 15.0)
+            try:
+                secs = min(max(float(body.get("seconds", 4)), 1.0), 15.0)
+            except (TypeError, ValueError):
+                self._send_json(400, {"status": "error",
+                                      "error": "invalid 'seconds'"})
+                return
             out = body.get("path", "")
             if not out or not os.path.isabs(out):
                 self._send_json(400, {"status": "error",
@@ -1722,14 +1756,20 @@ class DebugHandler(BaseHTTPRequestHandler):
 
             vad = body.get("vad") or {}
             if "silence_threshold" in vad:
-                v = float(vad["silence_threshold"])
-                if 0.1 <= v <= 5.0:
+                try:
+                    v = float(vad["silence_threshold"])
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and 0.1 <= v <= 5.0:
                     CONFIG["vad"]["silence_threshold"] = v
                     PIPELINE.vad.silence_threshold = v
                     changed["vad.silence_threshold"] = v
             if "speech_confidence" in vad:
-                v = float(vad["speech_confidence"])
-                if 0.05 <= v <= 0.95:
+                try:
+                    v = float(vad["speech_confidence"])
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and 0.05 <= v <= 0.95:
                     CONFIG["vad"]["speech_confidence"] = v
                     if hasattr(PIPELINE.vad, "speech_confidence"):
                         PIPELINE.vad.speech_confidence = v
@@ -1740,8 +1780,11 @@ class DebugHandler(BaseHTTPRequestHandler):
             if thr:
                 for k in ("moonlight", "zero_two"):
                     if k in thr:
-                        v = float(thr[k])
-                        if 0.01 <= v <= 1.0:
+                        try:
+                            v = float(thr[k])
+                        except (TypeError, ValueError):
+                            v = None
+                        if v is not None and 0.01 <= v <= 1.0:
                             CONFIG["wake"]["threshold"][k] = v
                             changed[f"wake.threshold.{k}"] = v
                 PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
@@ -1758,8 +1801,11 @@ class DebugHandler(BaseHTTPRequestHandler):
                         pass
                 changed["vad.semantic_enabled"] = on
             if "silence_threshold" in vad2:
-                v = float(vad2["silence_threshold"])
-                if 0.1 <= v <= 5.0:
+                try:
+                    v = float(vad2["silence_threshold"])
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and 0.1 <= v <= 5.0:
                     CONFIG["vad"]["silence_threshold"] = v
                     PIPELINE.vad.silence_threshold = v
                     changed["vad.silence_threshold"] = v
@@ -1958,14 +2004,20 @@ class DebugHandler(BaseHTTPRequestHandler):
 
             bi = body.get("barge_in") or {}
             if "rms_threshold" in bi:
-                v = float(bi["rms_threshold"])
-                if 0.01 <= v <= 1.0:
+                try:
+                    v = float(bi["rms_threshold"])
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and 0.01 <= v <= 1.0:
                     CONFIG["barge_in"]["rms_threshold"] = v
                     PIPELINE.barge_in.rms_threshold = v
                     changed["barge_in.rms_threshold"] = v
             if "rms_duration" in bi:
-                v = float(bi["rms_duration"])
-                if 0.05 <= v <= 3.0:
+                try:
+                    v = float(bi["rms_duration"])
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and 0.05 <= v <= 3.0:
                     CONFIG["barge_in"]["rms_duration"] = v
                     PIPELINE.barge_in.rms_duration = v
                     changed["barge_in.rms_duration"] = v
@@ -1975,15 +2027,21 @@ class DebugHandler(BaseHTTPRequestHandler):
             # The postprocessor params need an omnivad session rebuild (restart).
             vg = body.get("vad_gate") or {}
             if "speech_on" in vg:
-                v = float(vg["speech_on"])
-                if 0.05 <= v <= 0.95:
+                try:
+                    v = float(vg["speech_on"])
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and 0.05 <= v <= 0.95:
                     CONFIG["vad_gate"]["speech_on"] = v
                     if hasattr(PIPELINE.vad_gate, "speech_on"):
                         PIPELINE.vad_gate.speech_on = v
                     changed["vad_gate.speech_on"] = v
             if "warmup_frames" in vg:
-                v = int(vg["warmup_frames"])
-                if 0 <= v <= 20:
+                try:
+                    v = int(vg["warmup_frames"])
+                except (TypeError, ValueError):
+                    v = None
+                if v is not None and 0 <= v <= 20:
                     CONFIG["vad_gate"]["warmup_frames"] = v
                     if hasattr(PIPELINE.vad_gate, "warmup_frames"):
                         PIPELINE.vad_gate.warmup_frames = v
@@ -2178,7 +2236,10 @@ def main():
         duration = 10
         for i, arg in enumerate(sys.argv):
             if arg == "--seconds" and i + 1 < len(sys.argv):
-                duration = int(sys.argv[i + 1])
+                try:
+                    duration = int(sys.argv[i + 1])
+                except ValueError:
+                    logger.warning(f"bad --seconds {sys.argv[i + 1]!r}, using 10")
         logger.info(f"=== MIC TEST MODE ({duration}s) ===")
         PIPELINE.capture.start()
         logger.info(f"Capturing for {duration} seconds... speak now!")
@@ -2208,7 +2269,10 @@ def main():
         duration = 15
         for i, arg in enumerate(sys.argv):
             if arg == "--seconds" and i + 1 < len(sys.argv):
-                duration = int(sys.argv[i + 1])
+                try:
+                    duration = int(sys.argv[i + 1])
+                except (TypeError, ValueError):
+                    logger.warning(f"bad --seconds {sys.argv[i + 1]!r}, using 15")
         logger.info(f"=== VAD TEST MODE ({duration}s) ===")
         PIPELINE.vad.load()
         PIPELINE.capture.start()

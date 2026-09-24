@@ -287,7 +287,8 @@ CONVO_LOG_PATH = os.path.expanduser("~/.hermes/moonlight-voice/conversations.jso
 _CONVO_LOG_LOCK = __import__("threading").Lock()
 
 
-def _log_turn(persona: str, user_text: str, assistant_text: str, meta: dict = None):
+def _log_turn(persona: str, user_text: str, assistant_text: str,
+              meta: "dict | None" = None):
     """Append one exchange to the persistent conversation log (JSONL)."""
     try:
         entry = {
@@ -715,7 +716,8 @@ def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000) -> str:
 
 # ── LLM via OpenAI-compatible API ─────────────────────────
 
-def llm_complete(user_text: str, persona: str, conversation_history: list = None) -> str:
+def llm_complete(user_text: str, persona: str,
+                 conversation_history: "list | None" = None) -> str:
     """Send transcript to LLM, get response text."""
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
     # Worker personas: if `persona` is actually a registered worker name, use
@@ -835,7 +837,11 @@ def llm_complete(user_text: str, persona: str, conversation_history: list = None
     )
     
     with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read())
+        _body = resp.read()
+    try:
+        result = json.loads(_body)
+    except ValueError as e:
+        raise RuntimeError(f"LLM endpoint returned invalid JSON: {e}") from e
     
     text = result["choices"][0]["message"]["content"].strip()
     
@@ -932,8 +938,9 @@ TTS_STREAM_ENABLED = False
 TTS_ENGINE = os.environ.get("STARLIGHT_TTS_ENGINE", "gpt-sovits")
 
 
-def llm_stream(user_text: str, persona: str, conversation_history: list = None,
-               speaker: str = None):
+def llm_stream(user_text: str, persona: str,
+               conversation_history: "list | None" = None,
+               speaker: "str | None" = None):
     """Stream LLM response, yield text chunks for TTS.
 
     Uses mode-aware endpoint (local/omni/both) from realtime_voice.
@@ -1277,9 +1284,12 @@ def llm_stream(user_text: str, persona: str, conversation_history: list = None,
                     return
             except Exception as e2:
                 logger.error(f"[LLM] local streaming also failed: {e2}")
-        # Last resort: non-streaming
-        from realtime_voice import llm_complete
-        response = llm_complete(user_text, persona, max_tokens=200)
+        # Last resort: non-streaming. NOTE: must alias the import — binding the
+        # bare name `llm_complete` here makes it function-local for ALL of
+        # llm_stream, so the F5-off batch call at the top raised UnboundLocalError
+        # (swallowed by except → batch path silently never worked).
+        from realtime_voice import llm_complete as _llm_complete
+        response = _llm_complete(user_text, persona, max_tokens=200)
         if response:
             for sentence in re.split(r'(?<=[.!?。！？\n])\s+', response):
                 if sentence.strip():
@@ -1528,7 +1538,13 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            out = json.loads(resp.read())
+            try:
+                out = json.loads(resp.read())
+            except ValueError as e:
+                # Corrupt 200 body -> route into the existing retry/fallback
+                # machinery instead of crashing tts_speak past its handlers
+                # (JSONDecodeError is a ValueError, not URLError/OSError).
+                raise urllib.error.URLError(f"TTS /say invalid JSON: {e}") from e
         # VOICE DISABLED (2026-09-11): server gate -> speak via Pocket instead.
         if isinstance(out, dict) and out.get("status") == "disabled":
             raise _VoiceDisabled(voice)
@@ -1602,7 +1618,10 @@ def tts_preload(voice: str) -> dict:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read())
+        try:
+            return json.loads(resp.read())
+        except ValueError as e:
+            return {"status": "error", "error": f"invalid JSON: {e}"}
 
 
 def tts_stop():
@@ -1650,8 +1669,9 @@ class VoiceLoop:
         # Live-stream path: the real ASR work happened in the pipeline BEFORE
         # this loop started (partials computed while the user spoke). Attribute
         # the measured silence→final latency so PERF shows truth, not 0.
-        if getattr(self, "_pre_asr_ms", None) is not None:
-            out["asr_ms"] = round(self._pre_asr_ms)
+        pre_ms = getattr(self, "_pre_asr_ms", None)
+        if pre_ms is not None:
+            out["asr_ms"] = round(pre_ms)
         if "llm_start" in t and self._first_llm_sentence_t is not None:
             out["llm_ttft_ms"] = round((self._first_llm_sentence_t - t["llm_start"]) * 1000)
         if "tts_say_0" in t and "tts_done_0" in t:
@@ -1660,7 +1680,7 @@ class VoiceLoop:
             out["first_audio_out_ms"] = round(t["tts_done_0"] * 1000)
         return out
     
-    def _timeline(self, event: str, data: dict = None):
+    def _timeline(self, event: str, data: "dict | None" = None):
         """Record a timeline event."""
         t = time.time() - self._loop_t0
         entry = {"t": round(t, 3), "event": event, "data": data or {}}
@@ -1695,8 +1715,8 @@ class VoiceLoop:
                         pipeline=None, pre_transcript: str = "",
                         text_input: bool = False, speak: bool = True,
                         wait_for_playback: bool = True,
-                        pre_asr_ms: float = None,
-                        speaker: str = None) -> dict:
+                        pre_asr_ms: "float | None" = None,
+                        speaker: "str | None" = None) -> dict:
         """Full voice loop: audio → ASR → LLM → TTS.
         
         Args:
@@ -2279,8 +2299,9 @@ class VoiceLoop:
                 # the moment it exists. Local import: voice_loop can't
                 # import main at module level (circular); runtime sys.modules
                 # entry is fully initialized by the time a loop runs.
+                # pyright resolves `main` to repo-root main.py; runtime sys.path makes it engines/voice/main.py
                 try:
-                    from main import log_event as _log_event
+                    from main import log_event as _log_event  # pyright: ignore[reportAttributeAccessIssue]
                     _log_event("ReplyText", {"text": response[:600],
                                              "sentences": len(sentences)})
                 except Exception:
@@ -2307,8 +2328,9 @@ class VoiceLoop:
                 # F2 ORDERING FIX (non-streaming path): same early-reply
                 # event as the streaming path above — text renders before
                 # the sequential TTS loop below starts playing.
+                # pyright resolves `main` to repo-root main.py; runtime sys.path makes it engines/voice/main.py
                 try:
-                    from main import log_event as _log_event
+                    from main import log_event as _log_event  # pyright: ignore[reportAttributeAccessIssue]
                     _log_event("ReplyText", {"text": response[:600],
                                              "sentences": len(sentences)})
                 except Exception:
@@ -2393,7 +2415,7 @@ class VoiceLoop:
         
         return result
     
-    def reset_history(self, persona: str = None):
+    def reset_history(self, persona: "str | None" = None):
         """Clear conversation history."""
         if persona:
             self.conversation_history.pop(persona, None)
@@ -2413,11 +2435,11 @@ def test_with_wav(wav_path: str, persona: str = "moonlight"):
     audio = np.array(struct.unpack(f'<{w.getnframes()}h', frames), dtype=np.int16)
     sr = w.getframerate()
     w.close()
-    
+
     # Resample to 16kHz if needed
-    if sr != 16000:
+    if sr > 0:
         ratio = 16000 / sr
-        n_new = int(len(audio) * ratio)
+        n_new = max(1, int(len(audio) * ratio))
         indices = np.linspace(0, len(audio) - 1, n_new)
         audio = np.interp(indices, np.arange(len(audio)), audio).astype(np.int16)
     

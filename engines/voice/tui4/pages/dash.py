@@ -26,6 +26,18 @@ from ..core import BrailleCore
 from .. import theme
 from ..theme import offline_line
 from ..persona import PERSONA, caption_for
+
+
+def _f(v, default=0.0) -> float:
+    """Coerce a /stats value to float, falling back on None/garbage.
+    Stats dicts are internal but values arrive over HTTP as JSON — one
+    shared lenient reader instead of bare float() at every call site."""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 from .chat import new_events
 
 
@@ -178,11 +190,17 @@ class EventFeed(RichLog):
                 break
         # P10: relative timestamp (now/12s/3m/2h) + severity glyph column
         ts = e.get("timestamp") or 0
-        dt = time.time() - ts if ts else None
-        ago = ("now" if dt is not None and dt < 5
-               else f"{int(dt):>3d}s" if dt is not None and dt < 60
-               else f"{int(dt) // 60:>3d}m" if dt is not None and dt < 3600
-               else f"{int(dt) // 3600:>3d}h" if dt is not None else "  —")
+        try:
+            dt = time.time() - float(ts) if ts else None
+        except (TypeError, ValueError, OverflowError):
+            dt = None
+        try:
+            ago = ("now" if dt is not None and dt < 5
+                   else f"{int(dt):>3d}s" if dt is not None and dt < 60
+                   else f"{int(dt) // 60:>3d}m" if dt is not None and dt < 3600
+                   else f"{int(dt) // 3600:>3d}h" if dt is not None else "  —")
+        except (ValueError, OverflowError):
+            ago = "  —"
         sev = self._SEV_OF.get(name, "info")
         gly, col_name = self._SEV[sev]
         col = getattr(theme, col_name)
@@ -293,8 +311,15 @@ class DashPage(Widget):
             "STARLIGHT_VOICE_MODE", "both")
         ver = (stats.get("verifier") or {}).get("enabled")
         up = stats.get("uptime_s")
-        up_seg = (f"{int(up)//3600}h{int(up)%3600//60:02d}m"
-                  if isinstance(up, (int, float)) else "—")
+        try:
+            up_seg = (f"{int(up)//3600}h{int(up)%3600//60:02d}m"
+                      if isinstance(up, (int, float)) else "—")
+        except (ValueError, OverflowError):
+            up_seg = "—"
+        kvsys = stats.get("kv") or {}
+        kvsys_ctx = kvsys.get("ctx_target")
+        ctx_seg = (f" · [{theme.MUTED}]ctx {kvsys_ctx//1024}k"
+                   f"[/{theme.MUTED}]" if kvsys_ctx is not None else "")
         # /mute is session state — surface it persistently, not just in the
         # one-shot feed ack (the placeholder hint alone is invisible).
         mute_seg = ("" if not getattr(self, "_muted", False) else
@@ -303,7 +328,7 @@ class DashPage(Widget):
             f"  {dots}  ·  {gpu_seg}  ·  [{theme.MUTED}]LLM "
             f"{mode}[/] · [{theme.MUTED}]verify "
             f"{'on' if ver else 'off'}[/] · [{theme.MUTED}]up "
-            f"{up_seg}[/{theme.MUTED}]{mute_seg}")
+            f"{up_seg}[/{theme.MUTED}]{ctx_seg}{mute_seg}")
 
     def _poll(self) -> None:
         stats = safe(ENGINE.stats, None)
@@ -348,7 +373,7 @@ class DashPage(Widget):
         asr = stats.get("live_asr", {})
         bi = stats.get("barge_in") or {}
         cb = stats.get("command_buffer") or {}
-        rms = float(cap.get("rms", 0.0) or 0.0)
+        rms = _f(cap.get("rms"))
         self._rms_hist.append(rms)
         ambient = max(self._rms_hist) or 1.0
         tts = safe(ENGINE.tts_playing, False)
@@ -367,15 +392,15 @@ class DashPage(Widget):
         tel = gate.get("vad_telemetry") or stats.get("vad_telemetry") or {}
         backend = tel.get("backend", "unknown") if isinstance(tel, dict) else "unknown"
         in_speech = bool((gate.get("vad_gate") or {}).get("is_speech"))
-        prob = float((gate.get("vad_gate") or {}).get("prob", 0.0) or 0.0)
-        s_on = float((gate.get("vad_gate") or {}).get("speech_on", 0.5) or 0.5)
-        s_off = float((gate.get("vad_gate") or {}).get("speech_off", 0.2))
+        prob = _f((gate.get("vad_gate") or {}).get("prob"))
+        s_on = _f((gate.get("vad_gate") or {}).get("speech_on"), 0.5)
+        s_off = _f((gate.get("vad_gate") or {}).get("speech_off"), 0.2)
         _gate_present = bool(gate.get("vad_gate") or stats.get("vad_gate"))
         # Gate truth for the listening state machine: the FireRed
         # hysteresis verdict. Legacy /stats VAD-confidence heuristic
         # only when no gate data arrives at all.
         hearing = (in_speech if _gate_present
-                   else float(vad.get("confidence", 0) or 0) > 0.5)
+                   else _f(vad.get("confidence")) > 0.5)
 
         # ── pipeline chips (v1 flow) ────────────────────────────────
         llm_label = "LLM " + {"local": "LOCAL", "omni": "OMNI",
@@ -442,7 +467,7 @@ class DashPage(Widget):
         rms_norm = min(rms / max(ambient, 1e-6), 1.0)
         rms_col = (theme.FAILED if rms_norm > 0.85
                    else theme.HEALTHY if rms_norm > 0.25 else theme.WAITING)
-        rms_vad = float(vad.get("confidence", 0) or 0)
+        rms_vad = _f(vad.get("confidence"))
 
         # ── gate row render (gate truth fetched above the state ─────
         # machine — round-5 item 3: label + core derive from ONE value)
@@ -538,6 +563,23 @@ class DashPage(Widget):
         asr_lat = (f"asr first {fp:.0f}ms · final {fl:.0f}ms"
                    if fp is not None and fl is not None
                    else f"asr partials {asr.get('partial_count', 0)}")
+        # KV governor (2026-09-23): local LLM context budget in the same
+        # panel as the rest of the cognitive stack — voices drive it.
+        kv = stats.get("kv") or {}
+        kv_ctx = kv.get("ctx_target")
+        if kv_ctx is not None:
+            kv_col = (theme.FAILED if kv.get("at_floor")
+                      else theme.HEALTHY if kv.get("full")
+                      else theme.WAITING)
+            kv_note = ("full" if kv.get("full")
+                       else "floor" if kv.get("at_floor") else "downsized")
+            voices = kv.get("voices")
+            kv_line = (f"  [{kv_col}]kv ctx {kv_ctx//1024}k"
+                       f"[/{kv_col}] [{D}]· {kv_note}"
+                       + (f" · {voices} voice{'s' if voices != 1 else ''}"
+                          if voices else "") + "[/{D}]")
+        else:
+            kv_line = f"  [{D}]kv ctx —[/{D}]"
         cognitive.update("\n".join([
             f"  [{M} bold]COGNITIVE[/{M} bold]",
             f"  [{theme.ACCENT}]{state}[/{theme.ACCENT}]"
@@ -549,6 +591,7 @@ class DashPage(Widget):
             f"  🎙 [{theme.ACCENT} italic]{(partial[:40] or '—')}"
             f"[/{theme.ACCENT} italic]",
             f"  [{D}]{asr_lat}[/{D}]",
+            kv_line,
         ]))
 
         # HARDWARE — ports + host sample (nvidia-smi, /proc)
@@ -570,6 +613,12 @@ class DashPage(Widget):
         gpu_t = getattr(app, "_last_gpu_temp", None)
         gs = (f"gpu {gpu_u}% {gpu_t}c"
               if gpu_u is not None and gpu_t is not None else "gpu —")
+        # KV governor: local-LLM context next to the VRAM line it spends.
+        kvh = (stats.get("kv") or {})
+        kvh_ctx = kvh.get("ctx_target")
+        ks = (f"llm ctx {kvh_ctx//1024}k"
+              + (" (floor)" if kvh.get("at_floor") else "")
+              if kvh_ctx is not None else "llm ctx —")
         cpu = getattr(app, "_last_cpu_pct", None)
         ram = getattr(app, "_last_ram_pct", None)
         lat = getattr(app, "_last_latency_ms", None)
@@ -577,6 +626,7 @@ class DashPage(Widget):
             f"  [{M} bold]HARDWARE[/{M} bold]",
             f"  {port_bits}",
             f"  [{D}]{vs} · {gs}[/{D}]",
+            f"  [{D}]{ks}[/{D}]",
             f"  [{D}]cpu {cpu if cpu is not None else '—'}% · "
             f"ram {ram if ram is not None else '—'}% · "
             f"lat {lat if lat is not None else '—'}ms[/{D}]",
@@ -585,12 +635,12 @@ class DashPage(Widget):
         # BIOMETRIC — the room: mic energy, VAD, verifier
         cap_d = stats.get("capture") or {}
         vad = stats.get("vad") or {}
-        rms = float(cap_d.get("rms", 0.0) or 0.0)
+        rms = _f(cap_d.get("rms"))
         rms_norm = min(rms / max(max(self._rms_hist) or 1.0, 1e-6), 1.0)
         rms_col = (theme.FAILED if rms_norm > 0.85
                    else theme.HEALTHY if rms_norm > 0.25 else theme.WAITING)
         ver = "on" if (stats.get("verifier") or {}).get("enabled") else "off"
-        vad_c = float(vad.get("confidence", 0) or 0)
+        vad_c = _f(vad.get("confidence"))
         vad_gly, vad_col = (("*", theme.HEALTHY) if vad.get("is_speaking")
                             else ("·", theme.DIM))
         biometric.update("\n".join([

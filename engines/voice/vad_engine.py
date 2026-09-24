@@ -15,7 +15,10 @@ import numpy as np
 import torch
 import time
 import logging
-from typing import Optional, Callable
+from typing import TYPE_CHECKING, Optional, Callable
+
+if TYPE_CHECKING:  # forward-ref only; the real hook is injected by main.py
+    from semantic_vad import SemanticVAD
 
 logger = logging.getLogger("moonlight.vad")
 
@@ -56,8 +59,8 @@ class VADEngine:
         self.on_speech_detected: Optional[Callable] = None
         self.on_silence_detected: Optional[Callable] = None
 
-        # Semantic VAD hook (Module 6)
-        self.semantic_vad = None
+        # Semantic VAD hook (Module 6); Optional: main.py injects at line 298
+        self.semantic_vad: Optional["SemanticVAD"] = None
 
         # hysteresis buffer for model (Silero needs 512 samples at 16kHz)
         self._buffer = np.array([], dtype=np.float32)
@@ -65,10 +68,10 @@ class VADEngine:
     def load(self):
         """Load Silero VAD model from torch hub."""
         logger.info("[VAD] Loading Silero VAD model...")
-        self.model, _utils = torch.hub.load(
+        self.model, _utils = torch.hub.load(  # pyright: ignore[reportGeneralTypeIssues] — torch stubs type hub.load's return as object, not a tuple
             repo_or_dir="snakers4/silero-vad",
             model="silero_vad",
-            trust_repo=True,
+            trust_repo=True,  # pyright: ignore[reportArgumentType] — torch stubs say str; runtime accepts bool|str
         )
         self.model.eval()
         logger.info("[VAD] Silero VAD loaded (CPU)")
