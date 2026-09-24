@@ -56,14 +56,14 @@ ARCS = ["◔", "◑", "◒", "◓"]  # v1 state ring
 EVENT_ICON = {
     "WakeDetected": "✨",      # Sparkle cluster - magical awakening
     "SpeakerVerified": "🔯",    # Hexagram/magic seal - verification
-    "ASRCompleted": "📜✨",     # Unfurling scroll with sparkle - completed hearing
-    "ASRPartial": "👂💫",       # Ear with idea spark - partial hearing
-    "LLMStarted": "⚗️💫",      # Alembic with swirling potion - processing/thinking
-    "TTSStarted": "📢✨",       # Megaphone with sparkle - beginning to speak
+    "ASRCompleted": "⌇",      # asr family (single-cell)
+    "ASRPartial": "⌇",
+    "LLMStarted": "✧",         # llm family
+    "TTSStarted": "♪",         # tts family
     "TTSFinished": "·",
     "VoiceLoopComplete": "·",
-    "ClapWake": "⚡",           # Lightning bolt - wake word detected
-    "SpeechDetected": "👂",     # Ear listening - speech detected
+    "ClapWake": "✶",           # wake family (single-cell)
+    "SpeechDetected": "⌇",     # asr family
     "CommandReady": "⌨️",       # Keyboard ready - command awaiting input
     "ASRTimeout": "⏳",         # Hourglass - timeout/waiting
     "SilenceDetected": "🌙",    # Crescent moon - silence/peace

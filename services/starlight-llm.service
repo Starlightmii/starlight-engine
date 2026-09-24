@@ -16,11 +16,17 @@ Type=simple
 # Flags per user spec, adapted to llama.cpp build 10433:
 #   --no-cb removed (not a valid flag; context-shift is the modern equivalent)
 #   --cache-prompt is default-on but kept explicit.
+#   One slot, full GPU offload, FlashAttention, and quantized GPU KV are kept:
+#   this fallback is single-user. Batch threads use the P cores (8 threads);
+#   generation threads stay at 6 because token decode is GPU-bound.
 # --parallel 1 REQUIRED: multiple slots split the KV cache and tank tok/s.
 # VRAM budget governor (2026-09-23): context size comes from env file
 # config/llm_ctx.env (written by engines/voice/vram_budget.py). LLAMA_ARG_CTX_SIZE
 # overrides -c. One TTS voice resident → leftover VRAM = big KV (32k);
 # 2nd voice → governor downsizes to the 8192 floor and restarts when idle.
+# Full-budget math: 32,768 * 16,128 B = 528,482,304 B = 504 MiB (~528 MB);
+# 794 MiB base + 504 MiB KV = 1,298 MiB. Policy leftover after ASR and one
+# voice is 5,500 - 1,500 - 2,200 = 1,800 MB, leaving ~502 MiB headroom.
 EnvironmentFile=/home/starlight/Projects/starlight/config/llm_ctx.env
 ExecStart=/usr/bin/llama-server \
   -m "/home/starlight/Projects/starlight/models/Qwen3.5-0.8B-Q4_K_M.gguf" \
