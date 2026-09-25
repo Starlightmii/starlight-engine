@@ -25,7 +25,12 @@ import urllib.request
 #   llama-server 794 MB (weights+CUDA), warm GPT-SoVITS voice ~1500 MB clean,
 #   ASR Parakeet FP16+WS 1322–1504 MB. Budget line: master.yaml 5500 MB.
 log = logging.getLogger("vram_budget")
-TTS_VOICE_MB = 1500     # one warm GPT-SoVITS voice (measured clean ~1500)
+# Clean-boot cost of one warm GPT-SoVITS voice (measured ~1500). Under heavy
+# back-to-back synthesis the process creeps to 2900-3700 MB (torch pool
+# retention); moonlight_server now calls empty_cache() after every synth
+# (D1 fix 2026-09-25), so budget the clean number — the 1-voice + ASR + full
+# 32k KV regime (user policy) depends on it.
+TTS_VOICE_MB = 1500
 ASR_MB = 1400           # Parakeet FP16 + WS server (measured 1322–1504)
 LLM_BASE_MB = 1860      # MiniCPM5-2B Q4_K_M weights + CUDA overhead (measured 2026-09-25)
 KV_BYTES_PER_TOKEN = 12096  # q4_0 KV: 42 layers * 256 embd_gqa * 1.125 B/token
@@ -44,7 +49,7 @@ ENV_FILE = REPO + "/config/llm_ctx.env"
 MASTER_YAML = REPO + "/config/master.yaml"
 LLM_HEALTH = "http://127.0.0.1:8081/health"
 LLM_PROPS = "http://127.0.0.1:8081/props"
-ASR_HEALTH = "http://127.0.0.1:8765/health"
+ASR_HEALTH = "http://127.0.0.1:8766/health"  # admin port — 8765 (WS) 426s /health
 STATE = {"voices": -1, "asr": None, "ctx": None}
 
 

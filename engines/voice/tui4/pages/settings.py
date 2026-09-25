@@ -85,7 +85,40 @@ def _vs() -> dict:
 
 
 def _voice_post(path: str, who: str) -> bool:
-    return _tts(path, {"voice": who})
+    return bool(_tts(path, {"voice": who}))
+
+
+def _voice_count_loaded() -> int:
+    """Resident (GPU-loaded) voice count from :9880 /health — 0 when offline.
+    Distinct from _vs(): 'enabled' is intent, 'voices_loaded' is VRAM cost."""
+    if _FROZEN:
+        return 0
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9880/health", timeout=2) as x:
+            return len(json.loads(x.read()).get("voices_loaded") or [])
+    except Exception:
+        return 0
+
+
+# 2nd-voice confirmation token (user 2026-09-23 policy): enabling voice #2
+# while one is resident costs ~2.9G VRAM → KV ctx drops to the floor.
+CONFIRM_2VOICE = "⚠ confirm"
+
+
+def _voice_toggle(who: str, on: bool, force: bool = False) -> str:
+    """Enable/disable one GPT-SoVITS voice with the single-voice VRAM guard.
+    Without force, enabling a 2nd resident voice returns CONFIRM_2VOICE."""
+    if on and not force:
+        try:
+            kv = (ENGINE.stats() or {}).get("kv") or {}
+            resident = int(kv.get("voices") or 0) or _voice_count_loaded()
+        except Exception:
+            resident = _voice_count_loaded()
+        if resident >= 1:
+            ctx = ((ENGINE.stats() or {}).get("kv") or {}).get("ctx_target")
+            return f"{CONFIRM_2VOICE}|{ctx or 8192}"
+    ok = _voice_post("/voice/enable" if on else "/voice/disable", who)
+    return f"{who} {'on' if on else 'off'} ✓" if ok else "✗ tts offline"
 
 
 def _tts(path: str, payload: dict, timeout: float = 5.0):
@@ -170,6 +203,32 @@ CACHE_TTL = 2.0  # s — palette per-keystroke reads cached registry
 _LIVE: dict = {}  # action key → live /stats readout (refreshed with _CACHE)
 
 
+def _vram_str(s: dict) -> str | None:
+    """VRAM budget line: used/total · LLM base+KV · ASR · resident voices.
+    All from /stats (gpu + kv blocks) + vram_budget constants — zero extra
+    HTTP. Shows the governor's live math the user asked to see."""
+    if not s:
+        return None
+    try:
+        import vram_budget as vb   # engines/voice is the TUI's cwd (moonvoice)
+    except Exception:
+        return None
+    g = s.get("gpu") or {}
+    kv = s.get("kv") or {}
+    vu, vt = g.get("vram_used_gb"), g.get("vram_total_gb")
+    if vu is None:
+        return None
+    voices = int(kv.get("voices") or 0)
+    b = vb.budget(voices)   # the governor's own math — show truth, not a copy
+    over = b['kv_mb'] < 0 or vu * 1024 > b['policy_mb']
+    col = theme.FAILED if over else theme.HEALTHY
+    seg = (f"[{col}]{vu:.1f}/{vt:.1f}G[/] · line {b['policy_mb']}M · "
+           f"llm {b['llm_base_mb']}M + tts {b['tts_mb']}M + "
+           f"asr {b['asr_mb']}M → kv {b['kv_mb']}M "
+           f"= ctx {int(b['ctx_tokens']) // 1024}k · voices {voices}")
+    return seg
+
+
 def _live_vals(s: dict) -> dict:
     """Per-row LIVE readouts from one /stats payload ('—' when absent).
 
@@ -201,7 +260,9 @@ def _live_vals(s: dict) -> dict:
     v = {
         # :9880 = Moonlight TTS (voices + its config), :9881 pocket,
         # :8081 local LLM, :8765 = ASR admin probe (KNOWN_PORTS map).
-        "voice_qiqi": port("9880"), "voice_hutao": port("9880"),
+        "voice_qiqi": port("9880"), "voice_zero_two": port("9880"),
+        "voice_mi": port("9880"),
+        "vram": _vram_str(s),
         "emotion": port("9880"), "tts_half": port("9880"),
         "tts_stream": port("9880"), "tts_voices": port("9880"),
         "pocket": port("9881"), "llm_device": port("8081"),
@@ -276,10 +337,13 @@ def actions(force: bool = False) -> list[tuple[str, str, str, str, str]]:
     # every time = the user-reported dead one-way switch.
     eng_row = "pocket" if cfg.get("tts_engine") == "pocket" else "sovits"
     rows = [
+        ("VOICE", "VRAM budget", "—", "live", "vram"),
         ("VOICE", "Speak · qiqi", "on" if vs.get("qiqi", True) else "off",
          "toggle", "voice_qiqi"),
-        ("VOICE", "Speak · hu_tao", "on" if vs.get("zero_two", True) else "off",
-         "toggle", "voice_hutao"),
+        ("VOICE", "Speak · zero_two", "on" if vs.get("zero_two", True) else "off",
+         "toggle", "voice_zero_two"),
+        ("VOICE", "Speak · mi", "on" if vs.get("mi", True) else "off",
+         "toggle", "voice_mi"),
         ("VOICE", "Auto emotion",
          "on" if tc.get("auto_emotion", True) else "off", "toggle", "emotion"),
         ("VOICE", "TTS fp16",
@@ -410,11 +474,15 @@ def run(key: str, app=None) -> str:
         v = float(cur) + step
         return round(lo, 2) if v > hi else round(v, 2)
 
-    if key in ("voice_qiqi", "voice_hutao"):
-        who = "qiqi" if key == "voice_qiqi" else "hu_tao"
-        on = not (val == "on")
-        ok = _voice_post("/voice/enable" if on else "/voice/disable", who)
-        return f"{who} {'on' if on else 'off'} ✓" if ok else "✗ tts offline"
+    if key in ("voice_qiqi", "voice_zero_two", "voice_mi"):
+        who = {"voice_qiqi": "qiqi", "voice_mi": "mi",
+               "voice_zero_two": "zero_two"}[key]
+        on = val != "on"
+        # app may be None (palette/tests); the confirm force-flag lives on it.
+        force = bool(getattr(app, "_voice_forced", None) == key)
+        if app is not None:
+            setattr(app, "_voice_forced", None)
+        return _voice_toggle(who, on, force=force)
     if key == "emotion":
         on = val != "on"
         r = _tts("/config", {"auto_emotion": on})
@@ -946,6 +1014,12 @@ class SettingsPage(Static):
     def _do_action(self, key: str) -> None:
         from . import settings
         import time as _t
+        # 2ND-VOICE CONFIRM (user policy 2026-09-23): the guard returns
+        # '⚠ confirm|<ctx>' instead of enabling. First Enter arms (warning +
+        # countdown shown in the ack); the NEXT Enter on the same row forces.
+        force = getattr(self, "_confirm_key", None) == key and \
+            _t.time() - getattr(self, "_confirm_t0", 0.0) < 20.0
+        self._confirm_key = None
         # LIVE FEEDBACK: row goes spinner+elapsed-s while the action runs.
         # For background switches (asr/llm device) a JOB WATCHER keeps the
         # progress alive — polling is-active every 2s until the unit is
@@ -954,7 +1028,14 @@ class SettingsPage(Static):
         self._pending = key
         self._pending_t0 = _t.time()
         self.app.call_from_thread(self._paint)
-        ack = settings.run(key, app=self.app)  # blocking POST/systemctl — worker thread
+        if force:
+            setattr(self.app, "_voice_forced", key)  # run(app=...) reads it
+        ack = settings.run(key, app=self.app)  # blocking
+        if isinstance(ack, str) and ack.startswith(settings.CONFIRM_2VOICE):
+            ctx = ack.split("|", 1)[1] if "|" in ack else "?"
+            self._confirm_key, self._confirm_t0 = key, _t.time()
+            ack = (f"⚠ 2nd voice → KV ctx {ctx} floor + LLM restart. "
+                   f"ENTER again within 20s to confirm · any other key cancels")
         # OWNERSHIP: on the watched path the WATCHER owns _pending (the
         # old code cleared it here, and that wipe beat the watcher's set
         # → progress died after ~1s, the "1ms flash" bug). While watching,
@@ -1041,6 +1122,8 @@ class SettingsPage(Static):
         self._paint()
 
     def on_key(self, event) -> None:
+        if event.key != "enter":  # any other key disarms a pending 2-voice confirm
+            self._confirm_key = None
         kmap = {"up": lambda: self._move(-1), "down": lambda: self._move(1),
                 "enter": lambda: self._act("toggle"),
                 "tab": lambda: self._act("cycle"),

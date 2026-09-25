@@ -1210,8 +1210,18 @@ class VoicePipeline:
             from vram_budget import STATE as _kv_state, CTX_BASE, CTX_MIN
             if _kv_state.get("ctx") is not None:
                 ctx = int(_kv_state["ctx"])
+                applied = None
+                try:  # what llama-server ACTUALLY booted with (env file)
+                    for _ln in open("/home/starlight/Projects/starlight/"
+                                    "config/llm_ctx.env"):
+                        if "LLAMA_ARG_CTX_SIZE=" in _ln:
+                            applied = int(_ln.split("=")[1])
+                except Exception:
+                    pass
                 out["kv"] = {
                     "ctx_target": ctx,
+                    "ctx_applied": applied,
+                    "pending": (applied is not None and applied != ctx),
                     "voices": _kv_state.get("voices"),
                     "full": ctx >= CTX_BASE,
                     "at_floor": ctx <= CTX_MIN,
@@ -1227,6 +1237,7 @@ class VoicePipeline:
 PIPELINE: VoicePipeline = None  # pyright: ignore[reportAssignmentType] — built in main() before any HTTP access
 
 
+# pi-lens-ignore: B950
 class DebugHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, data: dict):
         body = json.dumps(data, indent=2, default=str).encode()
@@ -2317,7 +2328,7 @@ def main():
     class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         daemon_threads = True
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), DebugHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), DebugHandler)
     logger.info(f"Debug server on http://0.0.0.0:{port}")
     logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing /thinking")
     logger.info("POST: /tts/playing /transcript /wake/test /chat")

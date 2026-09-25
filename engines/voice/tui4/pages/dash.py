@@ -577,7 +577,7 @@ class DashPage(Widget):
             kv_line = (f"  [{kv_col}]kv ctx {kv_ctx//1024}k"
                        f"[/{kv_col}] [{D}]· {kv_note}"
                        + (f" · {voices} voice{'s' if voices != 1 else ''}"
-                          if voices else "") + "[/{D}]")
+                          if voices else "") + f"[/{D}]")
         else:
             kv_line = f"  [{D}]kv ctx —[/{D}]"
         cognitive.update("\n".join([
