@@ -1223,6 +1223,7 @@ class VoicePipeline:
                     "ctx_applied": applied,
                     "pending": (applied is not None and applied != ctx),
                     "voices": _kv_state.get("voices"),
+                    "asr": _kv_state.get("asr"),
                     "full": ctx >= CTX_BASE,
                     "at_floor": ctx <= CTX_MIN,
                 }
