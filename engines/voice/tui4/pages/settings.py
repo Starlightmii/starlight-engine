@@ -103,6 +103,9 @@ def _voice_count_loaded() -> int:
 # 2nd-voice confirmation token (user 2026-09-23 policy): enabling voice #2
 # while one is resident costs ~2.9G VRAM → KV ctx drops to the floor.
 CONFIRM_2VOICE = "⚠ confirm"
+# Force flag for the confirming Enter (set by SettingsPage._do_action,
+# consumed once by run()). Module-level dict: no app attribute to type.
+_FORCED: dict[str, str] = {"key": ""}  # "" = nothing armed
 
 
 def _voice_toggle(who: str, on: bool, force: bool = False) -> str:
@@ -478,10 +481,8 @@ def run(key: str, app=None) -> str:
         who = {"voice_qiqi": "qiqi", "voice_mi": "mi",
                "voice_zero_two": "zero_two"}[key]
         on = val != "on"
-        # app may be None (palette/tests); the confirm force-flag lives on it.
-        force = bool(getattr(app, "_voice_forced", None) == key)
-        if app is not None:
-            setattr(app, "_voice_forced", None)
+        force = _FORCED["key"] == key
+        _FORCED["key"] = ""
         return _voice_toggle(who, on, force=force)
     if key == "emotion":
         on = val != "on"
@@ -1017,9 +1018,9 @@ class SettingsPage(Static):
         # 2ND-VOICE CONFIRM (user policy 2026-09-23): the guard returns
         # '⚠ confirm|<ctx>' instead of enabling. First Enter arms (warning +
         # countdown shown in the ack); the NEXT Enter on the same row forces.
-        force = getattr(self, "_confirm_key", None) == key and \
+        force = getattr(self, "_confirm_key", "") == key and \
             _t.time() - getattr(self, "_confirm_t0", 0.0) < 20.0
-        self._confirm_key = None
+        self._confirm_key = ""
         # LIVE FEEDBACK: row goes spinner+elapsed-s while the action runs.
         # For background switches (asr/llm device) a JOB WATCHER keeps the
         # progress alive — polling is-active every 2s until the unit is
@@ -1029,7 +1030,7 @@ class SettingsPage(Static):
         self._pending_t0 = _t.time()
         self.app.call_from_thread(self._paint)
         if force:
-            setattr(self.app, "_voice_forced", key)  # run(app=...) reads it
+            settings._FORCED["key"] = key  # consumed once by run()
         ack = settings.run(key, app=self.app)  # blocking
         if isinstance(ack, str) and ack.startswith(settings.CONFIRM_2VOICE):
             ctx = ack.split("|", 1)[1] if "|" in ack else "?"
@@ -1123,7 +1124,7 @@ class SettingsPage(Static):
 
     def on_key(self, event) -> None:
         if event.key != "enter":  # any other key disarms a pending 2-voice confirm
-            self._confirm_key = None
+            self._confirm_key = ""
         kmap = {"up": lambda: self._move(-1), "down": lambda: self._move(1),
                 "enter": lambda: self._act("toggle"),
                 "tab": lambda: self._act("cycle"),

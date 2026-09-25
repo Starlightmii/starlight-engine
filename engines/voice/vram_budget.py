@@ -42,7 +42,8 @@ KV_BYTES_PER_TOKEN = 12096  # q4_0 KV: 42 layers * 256 embd_gqa * 1.125 B/token
 # 16128 B/token, LLM_BASE_MB 794.
 CTX_BASE = 32768        # full-budget context (existing unit flag)
 CTX_MIN = 8192          # floor: offline fallback still needs a few turns
-RESTART_IDLE_S = 60     # only restart llama-server when it's been idle this long
+RESTART_IDLE_S = 60
+UPSCALE_DWELL_S = 25  # only raise ctx after voices settled low for this long     # only restart llama-server when it's been idle this long
 
 REPO = "/home/starlight/Projects/starlight"
 ENV_FILE = REPO + "/config/llm_ctx.env"
@@ -50,7 +51,8 @@ MASTER_YAML = REPO + "/config/master.yaml"
 LLM_HEALTH = "http://127.0.0.1:8081/health"
 LLM_PROPS = "http://127.0.0.1:8081/props"
 ASR_HEALTH = "http://127.0.0.1:8766/health"  # admin port — 8765 (WS) 426s /health
-STATE = {"voices": -1, "asr": None, "ctx": None}
+STATE = {"voices": -1, "asr": None, "ctx": None,
+         "low_t": 0.0, "stable_t": 0.0}
 
 
 def _nvidia_total_mb() -> int:
@@ -187,15 +189,27 @@ def reconcile(voices: int, log_event=None, force: bool = False) -> dict | None:
     if voices == STATE["voices"] and not force:
         return None
     prev_ctx = STATE["ctx"]
-    STATE["voices"] = voices
     b = budget(voices)
     STATE["asr"] = b["asr"]
     if prev_ctx is None:
+        STATE["voices"] = voices
         STATE["ctx"] = b["ctx_tokens"]  # first observation — adopt, no spam
         write_env(b["ctx_tokens"])
         return None
     if b["ctx_tokens"] == prev_ctx and not force:
+        STATE["voices"] = voices
         return None
+    # DWELL GUARD (measured flap 2026-09-25): a lazily-loading 2nd voice made
+    # voice_count read 2→1→2 inside 6s and ctx flip 32k→8k→32k. DOWNSIZE is
+    # safety-critical → apply immediately; UPSCALE only after the lower-voice
+    # state has been stable for UPSCALE_DWELL_S (transient dips are ignored).
+    now = time.time()
+    if b["ctx_tokens"] > prev_ctx:
+        if now - STATE.get("low_t", 0.0) < UPSCALE_DWELL_S and not force:
+            return None          # voices NOT committed: next tick retries upscale
+    else:
+        STATE["low_t"] = now
+    STATE["voices"] = voices
     STATE["ctx"] = b["ctx_tokens"]
     write_env(b["ctx_tokens"])
     ev = {"event": "kv_resize", "ctx_from": prev_ctx, "ctx_to": b["ctx_tokens"],
