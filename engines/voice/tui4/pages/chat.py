@@ -18,6 +18,7 @@ re-fetched or re-rendered; the widget just forgets lines past the cap.
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections import deque
 
@@ -61,6 +62,8 @@ TURNS_SHOWN = 10
 # `E` dump cap — the raw syslog tail, bounded so a long ring can't flood
 # the transcript it is meant to keep clean.
 DEBUG_TAIL = 12
+# Leading-only, per line — mirrors voice_loop._WORKER_TAG_RE (issue #26).
+_VOICE_TAG_RE = re.compile(r"^\s*\[voice:\s*[a-zA-Z_0-9]+\s*\]\s*", re.I)
 
 
 def new_events(events: list, last_id: int, seen: deque | None = None,
@@ -162,6 +165,20 @@ def _idle_turn_line() -> Text:
     return Text("○ listening", style=theme.DIM)
 
 
+def _clean_reply(text: str) -> str:
+    """Strip the engine's per-line `[voice: name]` routing directive from
+    displayed text. The tag is a TTS-routing control line — voice_loop's
+    own docstring: 'stripped and never spoken aloud' — but the engine
+    logs the RAW LLM output in ReplyText / VoiceLoopComplete, so it was
+    leaking into the transcript (live repro: `[voice: Qiqi] telemetry`).
+    Leading-only per line, same shape as voice_loop._WORKER_TAG_RE:
+    mid-sentence brackets are user text, not directives."""
+    if "[voice:" not in text.lower():
+        return text
+    return "\n".join(
+        _VOICE_TAG_RE.sub("", ln) for ln in text.splitlines())
+
+
 def _line(ev: dict, persona_key: str = "moonlight") -> Text:
     """One event → a styled Text row.
 
@@ -181,11 +198,11 @@ def _line(ev: dict, persona_key: str = "moonlight") -> Text:
         # immediately; the later VoiceLoopComplete renders metrics only
         # (see ChatPage._poll) so the text never duplicates.
         p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
-        body = data.get("text") or ""
+        body = _clean_reply(data.get("text") or "")
         return Text.assemble((f"{p.glyph} {p.key}  ", p.accent), (body, ""))
     if name == "VoiceLoopComplete":
         p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
-        body = data.get("response") or data.get("transcript") or ""
+        body = _clean_reply(data.get("response") or data.get("transcript") or "")
         return Text.assemble((f"{p.glyph} {p.key}  ", p.accent), (body, ""))
     if name == "VoiceLoopError":
         return Text.assemble(("✗ ", theme.FAILED),
