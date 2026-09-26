@@ -66,6 +66,9 @@ StarlightApp.compact #context-bar { text-align: left; }
 #living-core { width: 1fr; height: 1fr; }
 #core-caption { height: 1; padding: 0 1; text-style: italic; }
 #core-right { width: 44; }
+/* height:1 pins the state ring so the panels below it are not pushed
+   past the container's clip edge (they rendered blank for weeks). */
+#listen-panel { height: 1; }
 #core-right > .pn {
     height: 1fr;
     padding: 0 1;
@@ -113,6 +116,20 @@ StarlightApp.compact #context-bar { text-align: left; }
 IntroScreen { align: center middle; background: $background; }
 
 /* ── chat ──────────────────────────────────────────────────── */
+/* P1: chat main + right telemetry rail. The rail is fixed-width so the
+   transcript keeps the flexible 1fr; below 100 cols the app's `.narrow`
+   flag hides it rather than crushing the conversation. */
+#chat-body { height: 1fr; }
+#chat-main { width: 1fr; }
+#chat-rail {
+    width: 34;
+    padding: 1 1;
+    background: $surface 40%;
+    border-left: solid $panel;
+}
+#rail-body { height: 1fr; color: $text-muted; }
+#spark-lat, #spark-ttft { height: 3; }
+StarlightApp.narrow #chat-rail { display: none; }
 #chat-log {
     height: 1fr;
     padding: 1 2;

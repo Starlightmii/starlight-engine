@@ -198,6 +198,14 @@ class EngineClient:
     def timeline(self) -> dict:
         return _get("/timeline", self.base)
 
+    def perf(self) -> dict:
+        """Rolling per-turn telemetry: turns[], avg/best/worst, system.
+
+        This is the ONLY endpoint carrying stage_ms (asr/llm_ttft/
+        tts_first/first_audio) — /stats does not expose it, and
+        /resources does not exist (404)."""
+        return _get("/perf", self.base)
+
     def heartbeat(self) -> dict:
         return _get("/heartbeat", self.base)
 

@@ -126,8 +126,13 @@ class TopBar(Horizontal):
             if why:
                 lat_s, lat_col = why.replace(
                     "offline ", ""), theme.ASTRA_ROSE
+        # `core` = the voice engine's own HTTP surface (:8760, ENGINE.BASE) —
+        # this is what /health above probes. `eng` used to read as the same
+        # thing as sysrow's :8771 dot, which is the ORCHESTRATOR (a separate
+        # service). Two ports, two names — they disagreed for weeks because
+        # the frame showed one label over both.
         segs = [
-            f"{theme.STATUS_GLYPH['ok'] if live else theme.STATUS_GLYPH['err']} eng",
+            f"{theme.STATUS_GLYPH['ok'] if live else theme.STATUS_GLYPH['err']} core",
             f"{theme.STATUS_GLYPH['ok'] if asr_up else theme.STATUS_GLYPH['idle']} asr",
             f"[{tts_col}]◉ tts[/{tts_col}]",
             f"[{lat_col}]{lat_s}[/{lat_col}]",
@@ -393,7 +398,38 @@ class StarlightApp(App):
         Binding("escape", "page('dash')", "Dashboard", show=False),
         Binding("ctrl+q", "quit", "Quit", show=False),
         Binding("ctrl+s", "shader", "Shader", show=False),
+        Binding("e", "debug_dump", "Debug", show=False),
     ]
+
+    def action_debug_dump(self) -> None:
+        """P2 escape hatch: dump the raw syslog ring into the chat log.
+
+        Non-conversation events (ASRSwapRestart / SysmonAlert /
+        ASRRecovered / ConfigChanged) are collapsed to one tally line in
+        the transcript, so the measured detail needs a home. `E` writes
+        the last DEBUG_TAIL ring entries verbatim; the transcript stays
+        signal-only without hiding anything. Safe as a bare letter: a
+        focused Input consumes printable keys before bindings see them.
+        """
+        from .pages.chat import DEBUG_TAIL, SYS_NOISE
+        from textual.widgets import RichLog
+        try:
+            log = self.screen_stack[0].query_one("#chat-log", RichLog)
+        except Exception:
+            return          # no chat page mounted (gated boot)
+        try:
+            events = (ENGINE.events() or {}).get("events") or []
+        except Exception:
+            log.write("[dim]engine offline — no ring to dump[/dim]")
+            return
+        rows = [e for e in events if e.get("event") in SYS_NOISE]
+        if not rows:
+            log.write("[dim]no syslog events in the ring[/dim]")
+            return
+        log.write(f"[dim]── raw syslog tail ({len(rows)} of ring) ──[/dim]")
+        for ev in rows[-DEBUG_TAIL:]:
+            data = " ".join(f"{k}={v}" for k, v in (ev.get("data") or {}).items())
+            log.write(f"[dim]{ev.get('event', '?')} {data[:100]}[/dim]")
 
     def action_shader(self) -> None:
         """Cycle the global shader (nebula · aurora · ember · moonpool)

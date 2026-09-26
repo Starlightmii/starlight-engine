@@ -23,6 +23,7 @@ import time
 
 from rich.segment import Segment
 from rich.style import Style
+from textual.strip import Strip
 from textual.widget import Widget
 
 # textual ≥8.2 _apply_opacity calls style.color on every segment — a
@@ -142,10 +143,12 @@ class BrailleCore(Widget):
         cur.ripple = tgt.ripple
         cur.moons = tgt.moons
 
+        # rows are CELL rows, not dot rows: one cell row holds 4 dot rows
+        # (gy>>2), so rows == height. The old `height // 4` divided twice
+        # and squashed the sphere into the top sixth of the widget.
         cols = max(8, self.size.width // 2)
-        rows = max(1, self.size.height // 4)
-        if (cols, rows) != (self._cols, self._rows):
-            self._cols, self._rows = cols, rows
+        rows = max(1, self.size.height)
+        self._cols, self._rows = cols, rows
         self._buf.clear()
 
         # breathing radius + speaking pulse
@@ -224,14 +227,13 @@ class BrailleCore(Widget):
         self.refresh()
 
     # ── paint ─────────────────────────────────────────────────────
-    def render_line(self, y: int) -> "Strip":
-        from textual.strip import Strip
+    def render_line(self, y: int) -> Strip:
         width = self.size.width
-        if y // 4 >= self._rows:
+        if y >= self._rows:
             return Strip([Segment(" " * width, style=_NULL_STYLE)])
         text = []
         for cx in range(min(width // 2, self._cols)):
-            cell = self._buf.get((cx, y // 4))
+            cell = self._buf.get((cx, y))
             if not cell or cell[0] == 0:
                 text.append((" ", _NULL_STYLE))
             else:
@@ -251,16 +253,14 @@ class BrailleCore(Widget):
         pad = width - 2 * len(text)
         if pad > 0:
             out.append(Segment(" " * pad, style=_NULL_STYLE))
-        from textual.strip import Strip
         return Strip(out)
 
     @staticmethod
     def _flush(out: list[Segment], run: list[str], slot: int | None) -> None:
-        from rich.style import Style
         from .persona import PERSONA
         p = PERSONA.colors()
         hexes = {0: p.soft, 1: p.ring, 2: p.accent, 3: p.dim}
-        hx = hexes.get(slot)
+        hx = hexes.get(slot) if slot is not None else None
         # textual ≥8.2 _apply_opacity dereferences style.color on every
         # segment — a style=None segment crashes the render cache when the
         # widget opacity is 0 (2026-09-23 dash boot crash). Never emit None.
