@@ -45,6 +45,10 @@ StarlightApp.compact #hb-right { display: none; }
 StarlightApp.compact TopBar { align: center middle; }
 StarlightApp.compact #context-bar { text-align: left; }
 
+/* P6 (F3): opaque void — every screen cell gets an explicit background so
+ * terminal transparency (kitty background_opacity) can't bleed through. */
+Screen { background: #05070A; }
+
 /* ── dashboard — v1 moonlight deep-purple look ─────────────── */
 #dash-grid { height: 1fr; padding: 0 1; }
 
@@ -160,10 +164,39 @@ StarlightApp.narrow #chat-rail { display: none; }
 }
 
 
-/* ── workers ───────────────────────────────────────────────── */
-#workers-list { padding: 1 2; }
+/* ── workers (F3 rebuild) ──────────────────────────────────── */
+#workers-body { height: 1fr; }
+#workers-left { width: 45%; height: 100%; padding: 0 1; }
+#worker-detail {
+    width: 1fr;
+    height: 100%;
+    padding: 1 2;
+    background: $surface 40%;
+}
+#w-filter { display: none; height: 3; margin-bottom: 1; }
+#workers-list { height: 1fr; }
+.wgroup { height: 1; color: $text-muted; text-style: bold; }
+.wgroup.hidden { display: none; }
 .worker-row { height: 1; }
-#workers-hint { height: 1; padding: 0 2; color: $text-muted; }
+.worker-row.hidden { display: none; }
+#workers-hint { height: 1; padding: 0 1; color: $text-muted; }
+#wd-vitals { padding: 0 1 1 1; }
+#wd-spark { height: 3; margin: 0 1 1 1; }
+#wd-journal { padding: 0 1; }
+/* confirm modal (P3) */
+#confirm-box {
+    width: 60;
+    height: auto;
+    max-height: 9;
+    padding: 1 2;
+    background: $surface;
+    border: round $error;
+}
+#confirm-text { text-style: bold; }
+#confirm-hint { color: $text-muted; margin-top: 1; }
+/* narrow: detail pane folds away, list takes the full width */
+StarlightApp.narrow #worker-detail { display: none; }
+StarlightApp.narrow #workers-left { width: 1fr; }
 
 /* ── mic lab ───────────────────────────────────────────────── */
 #mlab-body { width: 1fr; padding: 1 2; }

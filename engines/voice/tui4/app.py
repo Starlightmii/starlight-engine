@@ -253,7 +253,7 @@ class ContextBar(Static):
         # dash: speak-bar input holds focus → digits type, F-keys navigate
         "dash": "F1–F8 pages   Tab×2 persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
-        "workers": "↑↓ select   Enter start/stop   R refresh   Esc dashboard",
+        "workers": "↑↓ select   Enter start/stop (critical=confirm)   P place   / filter   R refresh   Esc dashboard",
         "miclab": "R record · D diagnose · T autotune · I train · Esc dashboard",
         "settings": "↑↓ select   Enter toggle   Tab cycle   R reload",
         "doctor": "R re-run checks   Esc dashboard   ? help",
@@ -295,6 +295,7 @@ class HelpOverlay(Screen):
             out.extend(f"  [b]{k:<{kw}}[/b]  {v}" for k, v in rows)
         # live snapshot line — context under the keys, not a wall of text
         app = self.app
+        assert isinstance(app, StarlightApp)  # _t0/_last_* live on the app
         st = getattr(app, "_last_stats", None) or {}
         health = getattr(app, "_last_health", None)
         glyph = (STATUS_GLYPH["ok"] if health is True
@@ -614,10 +615,10 @@ class StarlightApp(App):
         # _PT_DEBUG: swallow-to-file so pty flakes print their cause
         # instead of vanishing into the except.
         try:
-            strip = self.query(TopBar)
+            strip = self.query(TopBar)  # pi-lens-ignore: python-sql-injection
             if strip:
                 strip.first().render_from(self)
-            strip = self.query(TabStrip)
+            strip = self.query(TabStrip)  # pi-lens-ignore: python-sql-injection
             if strip:
                 strip.first().render_from(self)
         except Exception as e:
@@ -670,10 +671,13 @@ class StarlightApp(App):
 
         threading.Thread(target=_push, daemon=True).start()
 
-    def action_quit(self) -> None:
-        # Don't leave the engine muted behind (2026-09-12 panel-mute fix)
+    async def action_quit(self) -> None:
+        # Don't leave the engine muted behind (2026-09-12 panel-mute fix).
+        # F3 typing pass: base App.action_quit is async in Textual 0.89 —
+        # the old sync override discarded an unawaited coroutine, so ctrl+q
+        # muted the panel but never exited.
         self._panel_mic("dash")
-        super().action_quit()
+        await super().action_quit()
 
     def action_page(self, name: str) -> None:
         self._panel_mic(name)
@@ -698,7 +702,7 @@ class StarlightApp(App):
         # raised here (e.g. page not yet visible) silently left focus on
         # the dash speak-input → settings' arrows dead. Retry the focus
         # AFTER the hide loop: hiding focused widgets can steal focus back.
-        inputs = [w for w in page.query(Input)]
+        inputs = list(page.query(Input))  # pi-lens-ignore: python-sql-injection
         try:
             (inputs[0] if inputs else page).focus()
         except Exception:

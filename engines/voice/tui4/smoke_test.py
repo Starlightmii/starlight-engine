@@ -4,6 +4,10 @@ Boots StarlightApp with --no-login equivalent, presses keys, asserts page
 switching and the help overlay render. Run from repo root with the
 moonlight venv python.
 """
+# pyright: reportMissingImports=false
+# ^ absolute imports resolve at runtime from repo root (REPO_ROOT sys.path
+# insert below + `python -m` invocation); CLI pyright honours pyrightconfig
+# extraPaths, but editor LSP servers started outside the repo root do not.
 from __future__ import annotations
 
 import sys
@@ -15,7 +19,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 
 def main() -> int:
-    from engines.voice.tui4.app import StarlightApp, TopBar, TabStrip
+    from engines.voice.tui4.app import StarlightApp, TabStrip, TopBar
 
     async def run() -> list:
         import asyncio as _aio
@@ -190,6 +194,7 @@ def main() -> int:
                   any(k == "workers" for k, _l in NAV))
             # P8.3 cadence: F5 row displays live value, cycle advances it
             from engines.voice.tui4 import cadence
+
             # Paged Static (settings PAGER, 15786a3): the renderable is a
             # viewport window — "Refresh interval" sits in the UI section,
             # off-screen at the test size. Assert on the registry rows
@@ -204,21 +209,54 @@ def main() -> int:
             ack = S.run("refresh", app=None)  # no app → value-only branch
             check("cadence cycles 250→500→1000→2000",
                   ack.startswith("ui refresh → ")
-                  and cadence.MS == cadence.next_ms(before),
+                  and cadence.next_ms(before) == cadence.MS,
                   f"{before}→{cadence.MS} ack={ack!r}")
             cadence.MS = before  # restore
             # P8.5 KNOWN_PORTS single source
             from engines.voice.tui4.engine import KNOWN_PORTS
             check("KNOWN_PORTS constant used",
                   KNOWN_PORTS == (8771, 8765, 9880, 9881, 8081, 20128))
-            # P8.6 workers toggle is a thread worker (no UI-thread freeze);
+            # P8.6 workers toggle runs in a thread (no UI-thread freeze);
             # this Textual sets no flag attr on the method (only
-            # __wrapped__), so match the decorator line above the def
+            # __wrapped__), so match the decorator line above the def.
+            # F3: Enter is a sync guard (critical units confirm first);
+            # the thread worker is _toggle_worker.
             import inspect as _insp
+
             from engines.voice.tui4.pages.workers import WorkersPage
-            src = _insp.getsource(WorkersPage.action_toggle_selected)
+            src = _insp.getsource(WorkersPage._toggle_worker)
             check("service toggle is thread worker",
                   "@work(thread=True, exclusive=True)" in src)
+            check("critical units confirm first",
+                  "ConfirmScreen" in _insp.getsource(
+                      WorkersPage.action_toggle_selected))
+            # ── F3 workers surface (real UI, live systemctl — READ-ONLY:
+            # the confirm modal is aborted with "n", nothing is toggled) ──
+            app.action_page("workers")
+            wp = app.query_one(WorkersPage)
+            await _aio.sleep(0.3)
+            wp.focus()
+            await pilot.pause()
+            check("workers panes mount",
+                  wp.query_one("#workers-list") is not None
+                  and wp.query_one("#worker-detail") is not None)
+            check("worker rows rendered", len(wp.query(".worker-row")) > 0)
+            check("detail vitals render",
+                  len(str(wp.query_one("#wd-vitals").renderable)) > 10)
+            check("counts line format",
+                  "running" in str(wp.query_one("#workers-hint").renderable)
+                  and "·" in str(wp.query_one("#workers-hint").renderable))
+            await pilot.press("enter")  # sel 0 = voice loop = critical
+            await pilot.pause()
+            from engines.voice.tui4.pages.workers import ConfirmScreen
+            check("critical Enter pops confirm modal",
+                  isinstance(app.screen, ConfirmScreen))
+            await pilot.press("n")  # NEVER "y" — would stop live services
+            await pilot.pause()
+            check("modal aborts on n",
+                  not isinstance(app.screen, ConfirmScreen))
+            app.action_page("dash")
+            await pilot.pause()
             # P8.7 dedupe unit: overlap dropped, gap kept, wrap resumes
             from engines.voice.tui4.pages.chat import new_events
             evs = [{"id": i, "event": "x"} for i in (3, 4, 5)]
@@ -264,7 +302,7 @@ def main() -> int:
 
     async def gated() -> list:
         """P6: second app instance — login gate + --page deep-link."""
-        from engines.voice.tui4.app import StarlightApp, LoginGate
+        from engines.voice.tui4.app import LoginGate, StarlightApp
 
         fails = []
 
@@ -331,6 +369,7 @@ def main() -> int:
         return ok and ok2 and r3 and ok4
 
     from textual.widgets import Static
+
     from engines.voice.tui4.app import HelpOverlay
     sys.modules.setdefault("__main__", sys.modules[__name__])
     import asyncio
