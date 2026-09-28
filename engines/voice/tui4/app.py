@@ -180,6 +180,13 @@ class TopBar(Horizontal):
                 segs.append(f"[{g_col}]gpu {util}%{t_s}[/{g_col}]")
             elif live:
                 segs.append(f"[{theme.DIM}]vram — gpu —[/{theme.DIM}]")
+            # P7 hot-engine tags from /stats — gpt-sovits voice + omni brain
+            te = stats.get("tts_engine")
+            lm = stats.get("llm_mode")
+            if te:
+                segs.append(f"[{theme.DIM}]tts:{te}[/{theme.DIM}]")
+            if lm:
+                segs.append(f"[{theme.DIM}]llm:{lm}[/{theme.DIM}]")
         left.update("  ".join(segs))
         # ── right flank: persona · alert/info · uptime · clock ──
         # AGI §1: persona name uses live blended color during crossfades
@@ -254,7 +261,7 @@ class ContextBar(Static):
         "dash": "F1–F8 pages   Tab×2 persona   ? help   Ctrl+P commands",
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop (critical=confirm)   P place   / filter   R refresh   Esc dashboard",
-        "miclab": "R record · D diagnose · T autotune · I train · Esc dashboard",
+        "miclab": "R record · I train · D diagnose · T autotune · ? keys · Esc dashboard",
         "settings": "↑↓ select   Enter toggle   Tab cycle   R reload",
         "doctor": "R re-run checks   Esc dashboard   ? help",
         "memory": "R refresh   Esc dashboard   ? help",

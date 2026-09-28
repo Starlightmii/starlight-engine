@@ -198,9 +198,17 @@ StarlightApp.narrow #chat-rail { display: none; }
 StarlightApp.narrow #worker-detail { display: none; }
 StarlightApp.narrow #workers-left { width: 1fr; }
 
-/* ── mic lab ───────────────────────────────────────────────── */
-#mlab-body { width: 1fr; padding: 1 2; }
-#mlab-rail { width: 22; padding: 1 1; background: $surface; }
+/* ── mic lab (F4) — 3-zone: left menu/takes · center scope hero ·
+   right instruments rail; hints bar closes the bottom ────────── */
+#mlab-body { width: 1fr; height: 1fr; }
+#mlab-left { width: 40; min-width: 32; padding: 1 2; }
+#mlab-menu-scroll { height: 1fr; }
+#mlab-takes { height: auto; max-height: 12; padding-top: 1;
+              border-top: solid $surface-lighten-1; }
+#mlab-center { width: 1fr; padding: 1 2; align-vertical: middle; }
+#mlab-scope { width: 100%; padding: 1 2; background: $surface; }
+#mlab-rail-wrap { width: 24; padding: 1 1; background: $surface; }
+#mlab-instruments { width: 100%; }
 #mlab-hints { height: 1; background: $surface; color: $text-muted; padding: 0 1; }
 
 /* ── help overlay (defined in app.py HelpOverlay) ─────────── */

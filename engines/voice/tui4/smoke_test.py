@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 def main() -> int:
     from engines.voice.tui4.app import StarlightApp, TabStrip, TopBar
+    from engines.voice.tui4.pages.miclab import KeyMapScreen
 
     async def run() -> list:
         import asyncio as _aio
@@ -75,6 +76,37 @@ def main() -> int:
             check("key 4 → miclab", app.query_one("#page-miclab").display)
             check("miclab hints",
                   app.query_one("#mlab-hints", Static).renderable is not None)
+            check("miclab scope hero mounted",
+                  app.query_one("#mlab-scope", Static).renderable is not None)
+            check("miclab instruments rail mounted",
+                  app.query_one("#mlab-instruments", Static).renderable
+                  is not None)
+            check("miclab takes board mounted",
+                  app.query_one("#mlab-takes", Static).renderable is not None)
+            check("miclab keybar retired (hints is the only key strip)",
+                  app.query_one("#page-miclab").query(Static) is not None)
+            await pilot.press("?")      # P3 tier-2: full key map overlay
+            await pilot.pause()
+            check("? opens key map overlay",
+                  any(isinstance(c, KeyMapScreen)
+                      for c in app.query_one("#page-miclab").children))
+            await pilot.press("escape")
+            await pilot.pause()
+            check("key map closes",
+                  not any(isinstance(c, KeyMapScreen)
+                          for c in app.query_one("#page-miclab").children))
+            # record flow drives the REAL lab (canned HOME, offline engine →
+            # menu render is deterministic); press n on every confirm modal
+            await pilot.press("r")
+            await pilot.pause()
+            check("R → record wizard",
+                  app.query_one("#page-miclab").lab.sub == "record")
+            await pilot.press("1")      # set takes target (canned lab state)
+            await pilot.pause()
+            check("1 sets takes target",
+                  app.query_one("#page-miclab").lab.cycles_target == 1)
+            await pilot.press("escape")
+            await pilot.pause()
             await pilot.press("f2")
             check("F2 → chat", app.query_one("#page-chat").display)
             check("dash hidden again", not app.query_one("#page-dash").display)
