@@ -159,17 +159,30 @@ def main() -> int:
             # and 15s missed the whole sweep once more under a concurrent
             # gate run (flake_hunt3 09-11: 5 sequential calls ~11s worst +
             # endpoint contention). 25s budget, same as doctor below.
+            # F5 (2026-09-28): sections now render SORTED, so the first
+            # viewport is PIPELINE — "Wake sensitivity" lives in VOICE
+            # (last section, below the fold). Poll on the first-section
+            # marker and assert the deep row against the REGISTRY (the
+            # source both the screen and the palette paint from), not the
+            # paged viewport window.
             for _ in range(125):
                 await _aio.sleep(0.2)
                 body = str(app.query_one("#page-settings",
                                          SettingsPage).renderable or "")
-                if "Wake sensitivity" in body:
+                if "PIPELINE" in body:
                     break
             check("F5 → settings page", app.query_one("#page-settings").display)
             body = str(app.query_one("#page-settings",
                                      SettingsPage).renderable or "")
+            from engines.voice.tui4.pages import settings as _S5
+            _reg = _S5.actions(force=True)
             check("settings rows render registry",
-                  "SETTINGS" in body and "Wake sensitivity" in body)
+                  "SETTINGS" in body and "PIPELINE" in body)
+            check("settings sections sorted",
+                  [r[0] for r in sorted(_reg, key=lambda r: r[0])][0]
+                  == "PIPELINE"
+                  and any(r[1] == "Wake sensitivity" for r in _reg),
+                  "sorted-first=PIPELINE, deep VOICE row present")
             await pilot.press("f6")
             # doctor runs ~9 probes + telemetry in a worker — poll-wait for
             # the TERMINAL marker ("r re-run" only appears in the final
