@@ -19,8 +19,14 @@ sys.path.insert(0, str(REPO_ROOT))
 
 
 def main() -> int:
+    from textual.widgets import Label, OptionList, Static
     from engines.voice.tui4.app import StarlightApp, TabStrip, TopBar
-    from engines.voice.tui4.pages.miclab import KeyMapScreen
+    from engines.voice.tui4.pages.dash import PipeChip
+    from engines.voice.tui4.pages.miclab import KeyMapScreen, MicLabPage
+    from engines.voice.tui4.app import HelpOverlay
+
+    from engines.voice.tui4.pages.settings import SettingsPage
+    from engines.voice.tui4.pages.doctor import DoctorPage
 
     async def run() -> list:
         import asyncio as _aio
@@ -53,11 +59,11 @@ def main() -> int:
             check("footer gone (AGI §0)", len(app.query("Footer")) == 0)
 
             # ── P6: new dash surface renders offline (engine-independent) ──
-            _sys = str(app.query_one("#sysrow").renderable)
+            _sys = str(app.query_one("#sysrow", Static).renderable)
             check("sysrow band renders",
                   ("LLM" in _sys and "·" in _sys) or "unavailable" in _sys,
                   f"got {_sys[:60]!r}")
-            chips = list(app.query("PipeChip"))
+            chips = list(app.query(PipeChip))
             check("7 pipeline chips", len(chips) == 7,
                   f"n={len(chips)}")
             check("chips carry offline glyph", all(
@@ -100,11 +106,13 @@ def main() -> int:
             await pilot.press("r")
             await pilot.pause()
             check("R → record wizard",
-                  app.query_one("#page-miclab").lab.sub == "record")
+                  app.query_one("#page-miclab", MicLabPage).lab.sub
+                  == "record")
             await pilot.press("1")      # set takes target (canned lab state)
             await pilot.pause()
             check("1 sets takes target",
-                  app.query_one("#page-miclab").lab.cycles_target == 1)
+                  app.query_one("#page-miclab", MicLabPage)
+                  .lab.cycles_target == 1)
             await pilot.press("escape")
             await pilot.pause()
             await pilot.press("f2")
@@ -130,7 +138,7 @@ def main() -> int:
 
             # P6: help overlay lists the new pages + palette (stays in sync)
             await pilot.press("?")
-            htext = str(app.query_one("#help-body").renderable or "")
+            htext = str(app.query_one("#help-body", Static).renderable or "")
             check("help covers new surface",
                   all(k in htext for k in ("Doctor", "palette", "Esc")))
             await pilot.press("escape")
@@ -153,11 +161,13 @@ def main() -> int:
             # endpoint contention). 25s budget, same as doctor below.
             for _ in range(125):
                 await _aio.sleep(0.2)
-                body = str(app.query_one("#page-settings").renderable or "")
+                body = str(app.query_one("#page-settings",
+                                         SettingsPage).renderable or "")
                 if "Wake sensitivity" in body:
                     break
             check("F5 → settings page", app.query_one("#page-settings").display)
-            body = str(app.query_one("#page-settings").renderable or "")
+            body = str(app.query_one("#page-settings",
+                                     SettingsPage).renderable or "")
             check("settings rows render registry",
                   "SETTINGS" in body and "Wake sensitivity" in body)
             await pilot.press("f6")
@@ -169,11 +179,13 @@ def main() -> int:
             # past 25s under load (flaked 1/9 on flake_hunt5 09-12).
             for _ in range(200):
                 await _aio.sleep(0.2)
-                dbody = str(app.query_one("#page-doctor").renderable or "")
+                dbody = str(app.query_one("#page-doctor",
+                                          DoctorPage).renderable or "")
                 if "r re-run" in dbody:
                     break
             check("F6 → doctor page", app.query_one("#page-doctor").display)
-            dbody = str(app.query_one("#page-doctor").renderable or "")
+            dbody = str(app.query_one("#page-doctor",
+                                      DoctorPage).renderable or "")
             check("doctor rows render checks",
                   "DOCTOR" in dbody and "voice engine :8760" in dbody,
                   f"got {dbody[:160]!r}")
@@ -186,7 +198,7 @@ def main() -> int:
             check("ctrl+p opens palette", isinstance(app.screen, Palette))
             await pilot.press(*"dash")
             await pilot.pause()
-            ol = app.screen.query_one("#pal-list")
+            ol = app.screen.query_one("#pal-list", OptionList)
             check("palette filters", 0 < ol.option_count <= 12)
             await pilot.press("enter")
             await pilot.pause()
@@ -208,7 +220,7 @@ def main() -> int:
                     if app._last_health is not None:
                         break
                 await pilot.pause()
-            h = str(tb.query_one("#hb-left").renderable)
+            h = str(tb.query_one("#hb-left", Label).renderable)
             # latency chip is a REAL reading: "lat Nms" when the probe
             # succeeded, "lat —" when it didn't ("…" transient pre-render)
             check("topbar health glyph real",
@@ -274,10 +286,13 @@ def main() -> int:
                   and wp.query_one("#worker-detail") is not None)
             check("worker rows rendered", len(wp.query(".worker-row")) > 0)
             check("detail vitals render",
-                  len(str(wp.query_one("#wd-vitals").renderable)) > 10)
+                  len(str(wp.query_one("#wd-vitals",
+                                       Static).renderable)) > 10)
             check("counts line format",
-                  "running" in str(wp.query_one("#workers-hint").renderable)
-                  and "·" in str(wp.query_one("#workers-hint").renderable))
+                  "running" in str(wp.query_one("#workers-hint",
+                                               Static).renderable)
+                  and "·" in str(wp.query_one("#workers-hint",
+                                              Static).renderable))
             await pilot.press("enter")  # sel 0 = voice loop = critical
             await pilot.pause()
             from engines.voice.tui4.pages.workers import ConfirmScreen
@@ -370,7 +385,8 @@ def main() -> int:
             await pilot.pause()
             check("wrong pass rejected",
                   isinstance(app3.screen, LoginGate)
-                  and "✗" in str(gate.query_one("#login-msg").renderable))
+                  and "✗" in str(gate.query_one("#login-msg",
+                                                Label).renderable))
             for _ in range(len("nope")):
                 await pilot.press("backspace")
             await pilot.press(*"starlight")
@@ -400,9 +416,6 @@ def main() -> int:
             ok4 = False
         return ok and ok2 and r3 and ok4
 
-    from textual.widgets import Static
-
-    from engines.voice.tui4.app import HelpOverlay
     sys.modules.setdefault("__main__", sys.modules[__name__])
     import asyncio
     loop = asyncio.get_event_loop()
