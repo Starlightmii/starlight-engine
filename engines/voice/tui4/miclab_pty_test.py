@@ -4,7 +4,12 @@ Boots the real tui4 app on a pty with --page miclab, writes keys, drains
 frames, asserts what's rendered. Ports the v1 repro (miclab_pty_test.py):
 i, i, ESC must land back on the TRAIN menu, not F1.
 """
-import os, pty, re, select, sys, time
+import os
+import pty
+import re
+import select
+import sys
+import time
 
 VENV = "/opt/starlight-venvs/moonlight-v2/bin/python3"
 REPO = os.path.expanduser("~/Projects/starlight")
@@ -67,23 +72,25 @@ try:
           "MIC LAB" in boot and "record" in boot, "no miclab in boot frame")
 
     os.write(fd, b"i")
-    f1 = drain(fd, 1.2)
+    f1 = drain(fd, 2.0)   # F4: 5 Static repaints per 0.3s tick — needs >1.2s
     check("i opens TRAIN", "TRAIN" in f1 and "IMPORT" in f1)
 
     os.write(fd, b"i")
-    f2 = drain(fd, 1.2)
+    f2 = drain(fd, 2.0)
     check("i opens path input", "path" in f2.lower() and "esc" in f2.lower())
 
     # THE BUG: ESC must return to TRAIN, not jump to F1
     os.write(fd, b"\x1b")
-    f3 = drain(fd, 1.2)
+    f3 = drain(fd, 2.0)
     check("ESC from input → TRAIN (the reported bug)",
           "TRAIN" in f3 and "IMPORT" in f3, f3[-400:])
 
     os.write(fd, b"\x1b")
-    f4 = drain(fd, 1.2)
+    f4 = drain(fd, 2.0)
+    # F4 root copy: teacher stepper ("teach her to wake…"), v1's
+    # "pick a section" line was replaced in the F4 redesign
     check("ESC from TRAIN → lab root",
-          "pick a section" in f4 and "MIC LAB" in f4, f4[-300:])
+          "teach her to wake" in f4 and "MIC LAB" in f4, f4[-300:])
 
     # ESC at root → F1 dashboard. Assert on the settled last frame (ghosts).
     # (topbar wordmark is the spaced Astra gradient "S T A R L I G H T" since
@@ -97,7 +104,7 @@ try:
     f5 = settle(fd, drain(fd, 1.5))
     # keep must cover a full F1 frame incl. the braille core repaint
     # (sphere + escape sequences) AND the topbar/panel rows above it
-    tail = last_frame(f5, keep=14000)
+    tail = last_frame(f5, keep=20000)   # F4: core sphere repaint grew — panel rows must stay inside the window
     _moon = "🌙" in tail
     _dash = ("dash" in tail or "F1" in tail
              or "BIOMETRIC" in tail)  # F1 right-column panel (AGI §3)
@@ -119,7 +126,7 @@ try:
           "MIC LAB" in f6 and "esc" in f6.lower())
 
     os.write(fd, b"t")
-    f7 = drain(fd, 3.0)  # panel rebuild + full repaint need ~2s on this box
+    f7 = drain(fd, 3.5)  # panel rebuild + full repaint need ~2s on this box
     check("t opens AUTOTUNE with hints",
           "AUTOTUNE" in f7 and "START" in f7, f7[-300:])
 
