@@ -79,3 +79,46 @@ F3 deviations (deliberate, lazy-ladder): row mini-metrics append dim after the n
 - [known] **Frozen-snapshot caveat** — F4 golden frozen at idle state; live countdown/gate/needle states are dynamic by design and validated via pty gate instead.
 - [fixed] **16 smoke Pyright `reportAttributeAccessIssue`** — untyped `query_one()` (returns `Widget`) accessing `.renderable`/`.lab`/`.option_count`. Fixed with typed queries (`Static`/`Label`/`OptionList`/`PipeChip`/`MicLabPage`/`SettingsPage`/`DoctorPage`), 0 diagnostics after. 2fc6a05.
 - [known] **pty harness calibration drift** — F4 rebuild tripped 4 stale pty asserts: v1 copy (`pick a section`) superseded by the 210ad3a rebrand; 1.2s drains too short for the 0.3s-tick repaint; core-window 14k chars now clips the F1 sphere repaint after F4 (20k). Harness-only, not app bugs.
+
+## F5 Settings rebuild — outcomes (61acbb6)
+
+Receipt wall → three-pane control surface (rail | grouped knobs | detail). Registry untouched:
+all 46 keys still come from `actions()`, every mutation still goes through `run()`.
+- [fixed] **Groups interleaved → duplicate-ID crash** — grouping by *adjacent* section change
+  mounted `#set-g-VOICES` 4× (registry order puts `wake`/`mic` between voice rows), so the first
+  paint raised `MountError: widgets with the same ID`. Fixed with `_grouped()`: one canonical
+  GROUP_ORDER pass, so a group is contiguous and its header mounts exactly once.
+- [fixed] **21/46 rows falsely flagged "cfg≠live"** — the page compared `/stats` to `/config`
+  as if they measured one thing: health `up` vs switch `on` is not drift. Added explicit channels
+  (health / state / reading / value) + `disagrees()`, which only fires inside one channel. Real
+  count on a healthy engine: 3. Gutter = config state, value cell = live channel, never both.
+- [fixed] **`listen-all` butchered to `listen-`** — a mode row appended its wake score, so
+  truncation ate the *config value*. Mode now keeps the room and the reading is dropped
+  (`cfg ▸ reading` only when both fit).
+- [fixed] **P10 `sovit s`** — was not the data (`tts_engine` = "sovits"), it was the 10-col pill
+  slice. Labels are also no longer capped at 18 while the widest is 32; a format spec pads but
+  never clips, so the label now truncates with `…` only when the column is genuinely narrow.
+- [fixed] **P9 pink bleed** — `#set-list` gets an opaque `#05070A`; the nebula shows around the
+  panes, not through the text. Kept in CSS (an earlier inline `set_styles` was both suppressed
+  and redundant). Shader itself untouched: it is an intentional app-wide layer with `ctrl+s`.
+- [known] **Pager replaced, not fixed** — page is now a `Widget` with per-row Statics in a
+  `VerticalScroll` (the F3 recipe), so Textual scrolls the selection into view and the hand-painted
+  `_top`/`_page`/`scroll_visible` block is gone. Cost: there is no blob `.renderable`, so gates read
+  `paint_text()`; smoke's two F5 checks were retargeted (sections → groups) and the context-bar
+  assertion moved from "Enter toggle" to "presets".
+- [known] **Presets are sequential, not atomic** — `p` applies a bundle by calling `run()` per key,
+  skipping keys already at target (re-apply is a no-op, proved by test). A mid-bundle failure leaves
+  a half-applied bundle that is *visible* (↻ marks) rather than rolled back — chosen deliberately:
+  rollback would need a second write path the engine does not expose.
+- [known] **Sliders are read-only position bars** — `run()` steps forward via `cyc()`; there is no
+  reverse POST and no set-to-absolute endpoint, so ←/→ advance rather than drag. The `┊` tick is the
+  engine's own reference value, not a user default.
+- [known] **`_post` ignores `TUI4_FROZEN`** (pre-existing; `_get` honours it). Only bites anything that
+  calls `run()` under the snapshot gate — smoke calls it once for `refresh`, which is local-only. Not
+  fixed here: making `_post` a no-op would silently break the one write-path test. Logged for the
+  engine-side pass.
+- [not-a-bug] **`thr` typo advisories (11×)** — `thr` is this file's threshold variable, not "the".
+- Verification beyond the gates: clip probe at 126/120/90/60/44 cols → 0 clipped lines, no exception;
+  keyboard sweep (collapse 46→35→46, `[`/`]` jump, `v`/`d` panes, `/wake` → 8 matches, `?`, `p`)
+  all land; preset apply + 2-voice-guard abort checked against a stubbed `run()` so no live config
+  was mutated. New `settings_f5_test.py` (7 invariant tests) is now part of the pytest gate.
