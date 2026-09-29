@@ -159,30 +159,29 @@ def main() -> int:
             # and 15s missed the whole sweep once more under a concurrent
             # gate run (flake_hunt3 09-11: 5 sequential calls ~11s worst +
             # endpoint contention). 25s budget, same as doctor below.
-            # F5 (2026-09-28): sections now render SORTED, so the first
-            # viewport is PIPELINE — "Wake sensitivity" lives in VOICE
-            # (last section, below the fold). Poll on the first-section
-            # marker and assert the deep row against the REGISTRY (the
-            # source both the screen and the palette paint from), not the
-            # paged viewport window.
+            # F5 v2 (2026-10-06): the page is a Widget now (rail | grouped
+            # rows | detail pane), so there is no single blob `renderable` to
+            # read — paint_text() dumps every pane the screen actually shows.
+            # Rows render in GROUP order (VOICES first), not registry section
+            # order, so poll on the first group marker.
+            def _f5() -> str:
+                return app.query_one("#page-settings", SettingsPage).paint_text()
             for _ in range(125):
                 await _aio.sleep(0.2)
-                body = str(app.query_one("#page-settings",
-                                         SettingsPage).renderable or "")
-                if "PIPELINE" in body:
+                body = _f5()
+                if "VOICES" in body:
                     break
             check("F5 → settings page", app.query_one("#page-settings").display)
-            body = str(app.query_one("#page-settings",
-                                     SettingsPage).renderable or "")
+            body = _f5()
             from engines.voice.tui4.pages import settings as _S5
             _reg = _S5.actions(force=True)
             check("settings rows render registry",
-                  "SETTINGS" in body and "PIPELINE" in body)
-            check("settings sections sorted",
-                  [r[0] for r in sorted(_reg, key=lambda r: r[0])][0]
-                  == "PIPELINE"
+                  "SETTINGS" in body and "VOICES" in body)
+            check("settings groups ordered",
+                  body.index("VOICES") < body.index("WAKE")
+                  < body.index("INTERFACE")
                   and any(r[1] == "Wake sensitivity" for r in _reg),
-                  "sorted-first=PIPELINE, deep VOICE row present")
+                  "rail order VOICES<WAKE<INTERFACE, deep row present")
             await pilot.press("f6")
             # doctor runs ~9 probes + telemetry in a worker — poll-wait for
             # the TERMINAL marker ("r re-run" only appears in the final
@@ -342,8 +341,11 @@ def main() -> int:
             cb.show_page("settings")
             await pilot.pause()
             h_set = str(cb.renderable)
+            # F5 v2 retitled the hint (the keyboard grew presets/detail/
+            # conflicts), so assert on a token only the settings surface uses
+            # rather than the old "Enter toggle" wording.
             check("context bar is page-aware",
-                  "Enter send" in h_chat and "Enter toggle" in h_set
+                  "Enter send" in h_chat and "presets" in h_set
                   and h_chat != h_set)
             # Esc always returns to dash from any sub-page.
             # (Navigate via action_page: after "1" the dash speak-bar takes

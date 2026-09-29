@@ -212,3 +212,37 @@ StarlightApp.narrow #workers-left { width: 1fr; }
 #mlab-hints { height: 1; background: $surface; color: $text-muted; padding: 0 1; }
 
 /* ── help overlay (defined in app.py HelpOverlay) ─────────── */
+
+/* ── settings (F5 v2 control surface) ────────────────────────── */
+#set-wrap { height: 1fr; padding: 0 1; background: $surface; }
+#set-head { height: 1; padding: 0 1; color: $text; }
+#set-body { height: 1fr; }
+#set-rail { width: 18; padding: 0 1; background: $surface; }
+#set-list-col { width: 50%; min-width: 30; height: 100%; padding: 0 1; }
+#set-list {
+    height: 1fr;
+    background: #05070A;      /* P9: opaque — the nebula must not bleed
+                                 through the rows and wash out the text */
+}
+#set-detail {
+    width: 1fr;
+    min-width: 26;
+    padding: 0 1;
+    background: $surface 40%;
+    border-left: solid $panel;
+}
+#set-filter { display: none; height: 3; margin-bottom: 1; }
+/* auto height: a collapsed header is 1 line, an open one is 2,
+   and the selected knob row grows a sub-hint line under it. */
+.set-grp { height: auto; color: $text-muted; text-style: bold; }
+.set-grp.hidden { display: none; }
+.set-row { height: auto; }
+.set-row.hidden { display: none; }
+#set-foot { height: 2; padding: 0 1; color: $text-muted; }
+/* narrow: the rail folds first, then the detail pane — the list is the
+   only thing that must survive at 44x16 */
+StarlightApp.narrow #set-detail { display: none; }
+StarlightApp.narrow #set-rail { display: none; }
+StarlightApp.narrow #set-list-col { width: 1fr; }
+StarlightApp.compact #set-foot { height: 1; }
+StarlightApp.compact #set-wrap { padding: 0; }

@@ -22,11 +22,15 @@ import time
 import urllib.request
 
 from textual import work
-from textual.widgets import Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.app import ComposeResult
+from textual.widget import Widget
+from textual.widgets import Input, Static
 
 from .. import cadence, theme
 from ..engine import ENGINE
-from ..theme import STATUS_GLYPH, offline_line
+from ..theme import offline_line
 
 # P15 snapshot gate: goldens must not read live HTTP//tmp — actions()
 # would otherwise bake whatever the host is running and drift on every
@@ -56,8 +60,9 @@ def _cadence_ms() -> int:
 # not raise inside actions() — a throw there killed the whole page behind
 # a misleading "engine offline" chip (the reload worker catches everything).
 def _f(x, d: float = 0.0) -> float:
+    """Float a registry/HTTP value, tolerating junk, NaN and the "0.9s" unit."""
     try:
-        v = float(x)
+        v = float(str(x).strip().rstrip("s") if isinstance(x, str) else x)
     except (TypeError, ValueError):
         return d
     return v if v == v else d  # NaN → default
@@ -759,72 +764,494 @@ def run(key: str, app=None) -> str:
     return f"✗ unhandled {key}"
 
 
-class SettingsPage(Static):
-    """F5 — every registry row, enter toggles / cycles, r re-reads.
+# ---------------------------------------------------------------------------
+# F5 v2 — CONTROL SURFACE, not a receipt wall.
+#
+# Everything below the marker is *presentation metadata + renderer*. It never
+# invents an endpoint: every row keeps its registry key, every action still
+# routes through run(), and every value shown is either the engine's /config
+# or its live /stats reading.
+#
+#   P0 groups + index rail, collapsible      P5 preset bundles (p)
+#   P1 sliders / enum pills                  P6 conflict review (v)
+#   P2 status channels + legend              P7 dirty/ack gutter
+#   P3 filter (/)                            P8 config-vs-actual tagging
+#   P4 detail pane (d)                       P10 honest labels + flavour
+# ---------------------------------------------------------------------------
 
-    Selection is INSTANT: cached rows repaint on every arrow key; the
-    (blocking) engine/systemctl reload runs in the background and lands
-    silently. No more arrow-past-the-end or frozen-feeling navigation.
+# Registry key -> group. All 46 keys accounted for (asserted at import).
+GROUP_OF = {
+    # VOICES — who may speak, and how
+    "voice_qiqi": "VOICES", "voice_zero_two": "VOICES", "voice_mi": "VOICES",
+    "emotion": "VOICES", "tts_half": "VOICES", "tts_stream": "VOICES",
+    "tts_engine": "VOICES", "tts_voices": "VOICES", "pocket": "VOICES",
+    "tts_preload": "VOICES", "tts_hush": "VOICES",
+    # WAKE — hearing her name
+    "wake": "WAKE", "wake_sens": "WAKE", "wake_moon": "WAKE", "wake_zt": "WAKE",
+    "clap": "WAKE", "wake_replay": "WAKE",
+    "test_moon": "WAKE", "test_zt": "WAKE",
+    # LISTENING — the capture + segmentation chain
+    "vad_on": "LISTENING", "vad_sil": "LISTENING", "semantic": "LISTENING",
+    "vad_gate_backend": "LISTENING", "mic": "LISTENING",
+    "asr_device": "LISTENING", "asr_stream": "LISTENING",
+    # BARGE-IN — interrupting each other
+    "bi_rms": "BARGE-IN", "backchannel": "BARGE-IN", "aec": "BARGE-IN",
+    "tts_streaming": "BARGE-IN",
+    # ASSISTANT — the loop and its manners
+    "voice_loop": "ASSISTANT", "predict": "ASSISTANT", "heartbeat": "ASSISTANT",
+    "chat_speak": "ASSISTANT", "fast_reply": "ASSISTANT",
+    "speak_test": "ASSISTANT", "speak_sad": "ASSISTANT",
+    # BRAIN — the model and where it runs
+    "llm_mode": "BRAIN", "llm_local_only": "BRAIN", "llm_device": "BRAIN",
+    "llm_stream": "BRAIN", "llm_reasoning": "BRAIN",
+    # IDENTITY — who is in the room
+    "verify_on": "IDENTITY",
+    # MEMORY — where the silicon goes
+    "vram": "MEMORY",
+    # INTERFACE — this shell only
+    "refresh": "INTERFACE", "ui_theme": "INTERFACE",
+}
+GROUP_ORDER = ["VOICES", "WAKE", "LISTENING", "BARGE-IN", "ASSISTANT",
+               "BRAIN", "IDENTITY", "MEMORY", "INTERFACE"]
+GROUP_FLAVOUR = {
+    "VOICES": "who is allowed to speak, and how she sounds doing it",
+    "WAKE": "how clearly she has to hear her name before she answers",
+    "LISTENING": "the raw chain: mic, noise gate, where a sentence ends",
+    "BARGE-IN": "whether you can cut her off, and how loud you must be",
+    "ASSISTANT": "the loop itself — listen, think, answer, stay out of it",
+    "BRAIN": "which model answers, where it runs, how much it may think",
+    "IDENTITY": "recognising the voice in the room before she replies",
+    "MEMORY": "what is resident on the GPU right now",
+    "INTERFACE": "this shell only — nothing here touches the engine",
+}
+
+# P1 sliders: lo, hi, step (read from run()), plus a reference tick.
+SLIDERS = {
+    "wake_moon": (0.10, 0.60, 0.05, 0.30),
+    "wake_zt": (0.10, 0.60, 0.05, 0.15),
+    "vad_sil": (0.3, 3.0, 0.1, 0.9),
+    "bi_rms": (0.02, 0.20, 0.01, 0.06),
+}
+# P1 pills: the exact cycle walk() each key takes (from run()).
+PILLS = {
+    "wake_sens": ["high", "normal", "strict"],
+    "tts_engine": ["sovits", "pocket"],
+    "llm_mode": ["omni", "local", "both"],
+    "asr_device": ["gpu", "cpu", "off"],
+    "llm_device": ["gpu", "cpu", "off"],
+    "mic": ["default", "analog"],
+    # refresh / ui_theme derive their options from cadence.CYCLE and
+    # theme.ALL_THEMES at paint time — hardcoding here went stale once already.
+
+}
+
+# P4 detail prose — what it does / touch when / what it costs / related.
+DOCS = {
+    "voice_qiqi": ("Park or unpark Qiqi in VRAM — the voice you hear by default.",
+                   "She is silent and the GPU has the room for something else.",
+                   "A model load. She will not answer for a few seconds.",
+                   "voice_zero_two · voice_mi · tts_preload"),
+    "voice_zero_two": ("Park or unpark Zero Two in VRAM.",
+                       "You want her available before a session starts.",
+                       "A model load, plus one more resident model.",
+                       "voice_qiqi · voice_mi"),
+    "voice_mi": ("Park or unpark Mi in VRAM.",
+                 "You want her available before a session starts.",
+                 "A model load, plus one more resident model.",
+                 "voice_qiqi · voice_zero_two"),
+    "emotion": ("CosyVoice reads [laughing] / [sighing] / [panic] tags in the reply.",
+                "Replies sound flat, or every tag sings when it should not.",
+                "Nothing — this is a text rule, hot.",
+                "voice_qiqi · llm_reasoning"),
+    "tts_half": ("fp16 weights for synthesis.",
+                 "It is off and speech is slow.",
+                 "A little accuracy in the audio. Usually free.",
+                 "tts_engine · tts_preload"),
+    "tts_stream": ("Send audio as it is synthesised instead of at the end.",
+                   "Barge-in feels dead — you cannot interrupt a finished clip.",
+                   "Nothing. This is the good setting.",
+                   "bi_rms · backchannel · tts_streaming"),
+    "tts_engine": ("Which engine speaks. Sovits carries the anime personas.",
+                   "Sovits is at 100% and you still hear nothing — try pocket.",
+                   "Nothing hot. The personas only exist on sovits.",
+                   "pocket · voice_qiqi · tts_voices"),
+    "tts_voices": ("Restart or stop the moonlight-tts service (port 9880).",
+                   "Voices are unresponsive, or you need the ~3GB back.",
+                   "Restart takes ~60s; every voice unloads and reloads.",
+                   "pocket · tts_preload"),
+    "pocket": ("Start or stop the pocket CPU workers (port 9881).",
+               "You want synthesis off the GPU entirely.",
+               "Slower, but it costs no VRAM.",
+               "tts_engine · llm_device"),
+    "tts_preload": ("Warm both voices into VRAM so the first reply is instant.",
+                    "The first answer of a session is slow.",
+                    "A load pass. Nothing toggles.",
+                    "voice_qiqi · tts_half"),
+    "tts_hush": ("Stop whatever is being synthesised right now.",
+                 "She is talking and you want it to end.",
+                 "Nothing. Pure control call.",
+                 "bi_rms · tts_stream"),
+    "wake": ("gated = one wake voice answers. listen-all = every armed voice.",
+             "Two people share the desk, or she answers to the wrong name.",
+             "Nothing. Hot.",
+             "wake_sens · verify_on"),
+    "wake_sens": ("How eager the matcher is. Sets both per-voice thresholds at once.",
+                  "Reach for this before the per-voice sliders.",
+                  "Nothing. Hot.",
+                  "wake_moon · wake_zt"),
+    "wake_moon": ("Wake threshold for Moonlight. Lower answers to a whisper.",
+                  "She ignores you across the room, or wakes to the television.",
+                  "Nothing. Hot.",
+                  "wake_sens · wake_zt"),
+    "wake_zt": ("Wake threshold for Zero Two.", "Same trade as Moonlight, for her.",
+                "Nothing. Hot.", "wake_sens · wake_moon"),
+    "clap": ("A clap can wake her, no words needed.",
+             "You want a hands-free attention signal.",
+             "Nothing. Hot.", "wake · test_moon"),
+    "wake_replay": ("Re-fire the last wake event so you can see what it did.",
+                    "A wake fired and you want to know how it scored.",
+                    "Nothing. Control call.", "test_moon · test_zt"),
+    "test_moon": ("Fire Moonlight's wake path and listen for her answer.",
+                  "You changed a threshold and want proof it took.",
+                  "A couple of seconds. Makes noise.", "wake_moon · test_zt"),
+    "test_zt": ("Fire Zero Two's wake path.", "Same check, for her voice.",
+                "A couple of seconds. Makes noise.", "wake_zt · test_moon"),
+    "vad_on": ("Speech detection itself. Off means no listening at all.",
+               "You want the microphone properly shut, not merely ignored.",
+               "Nothing. Hot.", "voice_loop · vad_gate_backend"),
+    "vad_sil": ("How long silence must last before a sentence counts as finished.",
+                "She cuts you off mid-thought, or waits far too long.",
+                "Nothing. Hot.", "semantic · voice_loop"),
+    "semantic": ("Sentence boundary taken from meaning, not just silence.",
+                 "She ends sentences too early on long thoughts.",
+                 "Nothing. Hot.", "vad_sil"),
+    "tts_streaming": ("The engine's own stream flag (:8760) — chunks audio to the loop as it is made.",
+                      "Latency feels high, or a chunk boundary clips a word.",
+                      "Nothing. Hot.", "tts_stream · bi_rms"),
+    "vad_gate_backend": ("Read-only: which VAD the engine chose when it booted.",
+                         "You want to know what is actually driving the gate.",
+                         "Nothing to change here — boot-time decision.",
+                         "vad_on"),
+    "mic": ("Which capture pipewire opens.",
+            "default = the device you last used, analog = the raw line-in.",
+            "The voice loop restarts, so it drops a few seconds of audio.",
+            "aec · vad_on"),
+    "asr_device": ("Where recognition runs: gpu, cpu, or switched off.",
+                   "The GPU is out of room, or recognition is too slow.",
+                   "MODEL LOAD — several seconds while the unit comes up.",
+                   "llm_device · vram"),
+    "asr_stream": ("Emit partial transcripts while you are still talking.",
+                   "The caption box sits blank until you finish.",
+                   "Nothing. Hot.", "vad_sil · llm_stream"),
+    "bi_rms": ("How loud you must be for barge-in to interrupt her.",
+               "You cannot cut in — or a fan note cuts her off.",
+               "Nothing. Hot. The engine adapts on top of this.",
+               "backchannel · tts_stream"),
+    "backchannel": ("Small earcons (mm-hm) while you speak, so you know she is listening.",
+                    "The room feels dead while you are talking.",
+                    "A little more noise on the channel.", "predict · bi_rms"),
+    "aec": ("Echo cancellation — stops her hearing her own voice.",
+            "She interrupts herself, or answers her own playback.",
+            "Some CPU. Already cheap.", "mic · bi_rms"),
+    "voice_loop": ("THE MASTER SWITCH. Off = she hears you and never answers.",
+                   "You want a quiet house without killing the engine.",
+                   "Nothing. Hot.", "predict · vad_on · chat_speak"),
+    "predict": ("She may speak without being asked.",
+                 "You do not want to be interrupted mid-task.",
+                 "Nothing. Hot.", "heartbeat · backchannel"),
+    "heartbeat": ("Periodic check-in when the room has been idle.",
+                  "Silence feels like she has gone away.",
+                  "Nothing. Hot.", "predict"),
+    "chat_speak": ("Whether chat-mode replies are spoken aloud.",
+                   "You want chat captions on screen but quiet.",
+                   "Nothing. Hot.", "voice_loop · tts_stream"),
+    "fast_reply": ("Answer from a template instead of the LLM on obvious inputs.",
+                   "Replies feel slow on things she always says the same way.",
+                   "Less varied answers. Latency drops.", "llm_reasoning"),
+    "speak_test": ("Say a test line in Qiqi's voice.",
+                   "You want to confirm synthesis works right now.",
+                   "A few seconds of audio.", "speak_sad · tts_hush"),
+    "speak_sad": ("Say the sad line — the emotion-tagging demo.",
+                  "You want to see the emotion path working.",
+                  "A few seconds of audio.", "emotion · speak_test"),
+    "llm_mode": ("Which brain answers: omni, local, or both.",
+                 "Omniroute routes by model name, so this re-points it.",
+                 "Nothing hot. First token may be slower on local.",
+                 "llm_device · llm_local_only"),
+    "llm_local_only": ("Refuse the cloud model and fall back between local and omni.",
+                       "You want nothing leaving the machine.",
+                       "Nothing. Hot.", "llm_mode · llm_device"),
+    "llm_device": ("Where the language model runs: gpu, cpu, or off.",
+                   "You need VRAM back for a voice, or want more speed.",
+                   "MODEL LOAD — several seconds.", "asr_device · vram"),
+    "llm_stream": ("Stream tokens into the caption box as they arrive.",
+                   "Captions land in one block at the end.",
+                   "Nothing. Hot.", "llm_reasoning · chat_speak"),
+    "llm_reasoning": ("Let the brain think before it answers.",
+                      "Hard questions. Costs seconds, buys quality.",
+                      "Noticeable delay before the first token.", "llm_stream · fast_reply"),
+    "verify_on": ("Speaker verification: check the voice against the enrolled profile.",
+                  "Two people share the room and she answers whoever speaks.",
+                  "A little inference per utterance.", "wake · face"),
+    "vram": ("The live VRAM map. Read-only here.",
+             "You want to see what is resident and how much room is left.",
+             "Opens nothing on its own — F1 carries the full budget view.",
+             "asr_device · llm_device · tts_voices"),
+    "refresh": ("How often the shell repaints.",
+                "High ambient noise makes you want a steadier frame.",
+                "Faster cadence costs CPU on the sphere repaint.", "ui_theme"),
+    "ui_theme": ("Colour scheme for the whole shell.", "Preference only.",
+                 "Nothing.", "refresh"),
+}
+
+# P5 bundles. (key, target value or None for a plain toggle-on, max cycles).
+# None target = just make sure it is on. Every entry is a real registry key.
+PRESET_BUNDLES = {
+    "night": [("voice_loop", "on", 0), ("predict", "off", 0),
+              ("backchannel", "off", 0), ("heartbeat", "off", 0),
+              ("chat_speak", "off", 0)],
+    "focus": [("predict", "off", 0), ("backchannel", "off", 0),
+              ("llm_reasoning", "on", 0), ("clap", "off", 0)],
+    "shared": [("wake", "listen-all", 1), ("verify_on", "on", 0),
+               ("voice_qiqi", "on", 0), ("voice_zero_two", "on", 0)],
+    "lab": [("aec", "off", 0), ("asr_stream", "on", 0),
+            ("vad_on", "on", 0), ("semantic", "off", 0)],
+}
+PRESET_DESC = {
+    "night": "she listens, never speaks unprompted, no earcons",
+    "focus": "reasoning on, proactive and clap wake silenced",
+    "shared": "both voices armed, every wake voice trusted, verification on",
+    "lab": "clean capture path for the mic lab",
+}
+
+def _num(v, lo: float = 0.0) -> float:
+    return _f(v, lo)        # one parser, kept under the name the page uses
+
+
+def _wrap(s: str, w: int) -> list[str]:
+    """Greedy word wrap for the detail pane (no textwrap import needed)."""
+    w = max(12, _i(w, 12, 400))     # clamped int, no throwing conversion
+    out, line = [], ""
+    for word in str(s).split():
+        if len(line) + len(word) + 1 > w:
+            out.append(line)
+            line = word
+        else:
+            line = f"{line} {word}".strip()
+    if line:
+        out.append(line)
+    return out or [""]
+
+
+# P2 STATUS CHANNELS. /stats answers a different question to /config, and the
+# old page compared them as if they were the same quantity — which flagged 21
+# of 46 rows as "cfg != live" nonsense (config "on" vs port health "up"). Each
+# live reading now declares WHICH channel it belongs to, and a row only shows
+# a mismatch when both sides measure the same kind of thing:
+#
+#   health   up / down             — the port answers, or it does not
+#   state    idle / live / speak   — what the engine is doing right now
+#   reading  rms, score, level     — a measurement, config has no counterpart
+#   value    number/enum config also sets — genuinely comparable
+HEALTH, STATES = ("up", "down"), ("idle", "live", "quiet", "speak")
+
+
+def _num_or_none(x):
+    """None, not a default, when the value is not a number (channel tests)."""
+    try:
+        float(x if not isinstance(x, str) else x.strip().rstrip("s"))
+    except (TypeError, ValueError):
+        return None
+    return _f(x, 0.0)
+
+
+def live_channel(cfg: str, live: str) -> str:
+    if not live or live == "—":
+        return "none"
+    lv = live.lower()
+    if lv in HEALTH:
+        return "health"
+    if lv in STATES:
+        return "state"
+    if _num_or_none(cfg) is not None and _num_or_none(live) is not None:
+        return "value"
+    if _num_or_none(live) is not None:
+        return "reading"
+    return "value" if lv != cfg.lower() else "agree"
+
+
+def disagrees(cfg: str, live: str) -> bool:
+    """P8 — only when both sides are the same kind of quantity."""
+    if live_channel(cfg, live) != "value":
+        return False
+    a, b = _num_or_none(cfg), _num_or_none(live)
+    if a is not None and b is not None:
+        return abs(a - b) > 0.005
+    return cfg.strip().lower() != live.strip().lower()
+
+
+def validate(rows: list) -> list[tuple]:
+    """P6 — conflicts derived from the registry values themselves.
+
+    Rules are behavioural, not stylistic: each one is a combination that
+    makes the engine silently do nothing, all read from actions().
+    """
+    val = {k: v for _s, _l, v, _k, k in rows}
+    def on(k):
+        return str(val.get(k, "")).lower() in ("on", "up", "true")
+    out = []
+    if not on("voice_loop") and on("predict"):
+        out.append(("warn", "proactive is on while the voice loop is off — "
+                           "it can never fire"))
+    if not on("vad_on") and on("voice_loop"):
+        out.append(("warn", "speech detection is off, so the loop is armed "
+                           "but deaf"))
+    if not any(val.get(k) == "on" for k in ("voice_qiqi", "voice_zero_two",
+                                            "voice_mi")):
+        out.append(("warn", "no persona is loaded — she can think but not speak"))
+    if _num(val.get("wake_moon"), 0.3) < 0.15 or _num(val.get("wake_zt"), 0.3) < 0.15:
+        out.append(("warn", "wake threshold below 0.15 — the television will "
+                           "wake her"))
+    if _num(val.get("vad_sil"), 0.9) < 0.4:
+        out.append(("warn", "a sentence ends on <0.4s of silence — she will "
+                           "interrupt you"))
+    if not on("aec"):
+        out.append(("bad", "echo cancellation off — she can hear her own voice "
+                           "and interrupt herself"))
+    if not on("tts_stream") and on("tts_streaming"):
+        out.append(("warn", "engine streaming is on but the TTS output is not "
+                           "— barge-in cannot work"))
+    if on("verify_on") and val.get("wake") == "listen-all":
+        out.append(("warn", "listen-all trusts every armed wake voice while "
+                           "speaker verification is on"))
+    return out
+
+
+def bundle_plan(name: str, rows: list) -> list[tuple]:
+    """P5 — the keys a bundle still has to run to land its targets.
+
+    Only keys whose current value already differs are returned, so applying
+    a second time is a no-op instead of a pointless POST storm.
+    """
+    val = {k: v for _s, _l, v, _k, k in rows}
+    plan = []
+    for key, want, _cyc in PRESET_BUNDLES.get(name, []):
+        cur = str(val.get(key, "")).lower()
+        if want is None:
+            if cur in ("on", "up"):
+                continue
+        elif cur == str(want).lower():
+            continue
+        plan.append((key, want))
+    return plan
+
+
+class PresetScreen(ModalScreen[str]):
+    """P5 — the four bundles, with what each one is changing right now."""
+
+    DEFAULT_CSS = """
+    PresetScreen { align: center middle; }
+    #preset-box {
+        width: 62; height: auto; max-height: 20;
+        padding: 1 2; background: $surface; border: round $accent;
+    }
+    """
+
+    def __init__(self, rows: list) -> None:
+        super().__init__()
+        self._rows = rows
+
+    def compose(self) -> ComposeResult:
+        lines = ["[b]PRESETS[/]  [dim]enter apply · esc cancel[/]", ""]
+        for name, desc in PRESET_DESC.items():
+            pend = bundle_plan(name, self._rows)
+            tag = (f"[{theme.ACCENT}]{len(pend)} to change[/]" if pend
+                   else f"[{theme.HEALTHY}]already there[/]")
+            lines.append(f"[bold {theme.NOVA}]{name:<7}[/] {desc[:34]}")
+            lines.append(f"   {tag} [dim]{', '.join(k for k, _ in pend)[:46]}[/]")
+        lines.append("")
+        lines.append(f"[{theme.DIM}]a bundle only runs keys that differ; the "
+                     f"2nd-voice guard still asks first[/]")
+        yield Static("\n".join(lines), id="preset-box")
+
+    def on_key(self, ev) -> None:
+        if ev.key == "escape":
+            self.dismiss(None)
+            ev.stop()
+            return
+        low = ev.key.lower()
+        if ev.key == "enter":
+            names = list(PRESET_BUNDLES)
+            pend = [n for n in names if bundle_plan(n, self._rows)]
+            self.dismiss((pend or names)[0])
+            ev.stop()
+            return
+        idx = {"1": 0, "2": 1, "3": 2, "4": 3}.get(low)
+        if idx is None and low in PRESET_DESC:
+            idx = list(PRESET_DESC).index(low)
+        if idx is not None and idx < len(PRESET_BUNDLES):
+            self.dismiss(list(PRESET_BUNDLES)[idx])
+            ev.stop()
+
+
+class SetKeyMapScreen(ModalScreen[None]):
+    """The whole keyboard on screen (? overlay) — real modal, esc to close."""
+
+    DEFAULT_CSS = """
+    SetKeyMapScreen { align: center middle; }
+    #set-keys {
+        width: 74; height: auto; max-height: 100%;
+        padding: 1 2; background: $surface; border: round $accent;
+    }
+    """
+
+    KEYS = [
+        ("↑↓", "move between knobs"),
+        ("enter", "act on the marked row"),
+        ("tab", "cycle its value"),
+        ("←→", "step a slider / pill forward"),
+        ("c", "collapse or open this group"),
+        ("[  ]", "jump to the previous / next group"),
+        ("/", "filter — type to narrow the whole surface"),
+        ("d", "detail: what a knob does, when to touch, what it costs"),
+        ("v", "conflicts: values that fight each other"),
+        ("p", "presets — night / focus / shared / lab"),
+        ("r", "reload from the engine, clears the ↻ marks"),
+        ("?", "this list"),
+        ("esc", "clear the filter, or back to the dashboard"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        rows = "\n".join(f"[b]{k:<8}[/]{d}" for k, d in self.KEYS)
+        yield Static(f"[b]SETTINGS KEYS[/]\n{rows}\n"
+                     f"[dim]esc close[/dim]", id="set-keys")
+
+    def on_key(self, ev) -> None:
+        if ev.key in ("escape", "question_mark"):
+            self.dismiss(None)
+            ev.stop()
+
+
+class SettingsPage(Widget):
+    """F5 v2 — a control surface, not a receipt wall.
+
+    rail (P0 group index) | grouped collapsible rows (P1 sliders/pills) |
+    detail + conflicts (P4/P6). One Static per row inside a VerticalScroll —
+    the F3 recipe — so Textual scrolls the selection into view for us. The
+    old page hand-painted one blob and needed a whole _top/_page pager to
+    fake that; the pager is gone.
+
+    Nothing here invents a control: every row keeps its registry key, every
+    action still routes through run(), and every number shown is either the
+    engine's /config value or its live /stats reading.
     """
 
     can_focus = True
 
-    def __init__(self, **kw) -> None:
-        super().__init__("[b]SETTINGS[/b]\n\n  ◌ Loading live configuration…", **kw)
-        self._sel = 0
-        self._rows: list = []
-        self._pending: str | None = None   # key running right now
-        self._pending_t0: float = 0.0
-        self._spinner = 0
-        self._top = 0  # PAGER: first visible line (Static can't scroll)
-        if os.environ.get("TUI4_FROZEN") != "1":
-            self._live = self.set_interval(0.4, self._tick_pending)
-
-    def on_show(self) -> None:
-        # FOCUS FIX (2026-09-11): action_page focuses the new page, but a
-        # boot race can leave focus on the dash speak-input — then ↑↓/Enter
-        # type into a hidden text field and the settings list "can't be
-        # selected". The page claims focus explicitly when shown.
-        with contextlib.suppress(Exception):
-            self.focus()
-        _ui_theme(getattr(self.app, "theme", None) or None)  # row tracks app
-        self.refresh_rows()
-
-    def refresh_rows(self) -> None:
-        if self._rows:  # instant: cached rows repaint now, reload in bg
-            self._paint()
-        self._reload()
-
-    @work(thread=True, exclusive=True)
-    def _reload(self) -> None:
-        try:
-            rows = actions(force=True)  # blocking /config + systemctl — worker thread
-        except Exception:  # engine down / systemd timeout — show dead chip
-            if not self._rows:
-                # ROUND-3 (spec C, audit item 1c): offline first-paint used
-                # to hang on "◌ Loading…" when actions() raised; now renders
-                # the shared dead-state chip + retry path.
-                self.app.call_from_thread(
-                    self.update,
-                    "[b]SETTINGS[/b]\n\n  "
-                    + offline_line("engine :8760")
-                    + "\n\n  Press R to retry · Esc for dashboard")
-            return
-        with self._lock:
-            self._rows = rows or []
-        if self._rows:
-            self.app.call_from_thread(self._paint)
-        else:
-            self.app.call_from_thread(
-                self.update,
-                "[b]SETTINGS[/b]\n\n  "
-                + offline_line("no settings returned")
-                + "\n\n  Press R to retry · Esc for dashboard")
-
     SPIN = "◐◑◒◓"
-    # STAGE TEXT per action key (MOONLIGHT SPEC #8, 2026-09-28): what the
-    # pending spinner is actually doing. Long stages are the systemd/model
-    # work; a plain engine POST falls back to "engine call".
+    # STAGE TEXT per action key (MOONLIGHT SPEC #8): what the pending spinner
+    # is actually doing. Long stages are systemd/model work; a plain engine
+    # POST falls back to "engine call".
     STAGES = {
         "asr_device": "swapping parakeet unit · model load",
         "llm_device": "swapping llm unit · model load",
@@ -841,221 +1268,128 @@ class SettingsPage(Static):
         "test_zt": "firing wake gate",
         "wake_replay": "replaying last wake",
     }
-    # THREAD SAFETY (2026-09-11): _reload runs on a Textual worker while
-    # the ack path + 400ms UI tick mutate _pending from other threads.
-    # A lock guard (RMW pairs aren't atomic under the GIL) removes the
-    # torn-render flake where the arrow vanished mid-paint.
+    # THREAD SAFETY (2026-09-11): _reload runs on a Textual worker while the
+    # ack path and the 400ms tick mutate _pending from other threads. A lock
+    # guard (RMW pairs are not atomic under the GIL) removes the torn-render
+    # flake where the marker vanished mid-paint.
     _lock = threading.Lock()
 
-    def _paint(self) -> None:
-        """Render from self._rows — selection updates are instant.
+    BINDINGS = [
+        ("up", "move(-1)", "up"),
+        ("down", "move(1)", "down"),
+        ("enter", "act", "act"),
+        ("tab", "act", "cycle"),
+        ("left", "act", "−"),
+        ("right", "act", "+"),
+        ("c", "collapse", "collapse"),
+        ("open_square_bracket", "jump_group(-1)", "prev group"),
+        ("close_square_bracket", "jump_group(1)", "next group"),
+        ("d", "pane('detail')", "detail"),
+        ("v", "pane('review')", "conflicts"),
+        ("p", "presets", "presets"),
+        ("r", "reload", "reload"),
+        ("question_mark", "keymap", "keys"),
+        ("slash", "filter", "filter"),
+        ("escape", "esc", "back"),
+    ]
 
-        SINGLE SELECTION MODEL: _sel indexes selectable rows only
-        (toggle/cycle/action); section headers and the pending spinner
-        can no longer disagree about which row the arrow is on (the
-        2026-09-11 F5 bug: arrow pointed at nothing after a reload
-        shifted the index space).
-        """
-        with self._lock:
-            rows = list(self._rows)
-            pending, t0 = self._pending, self._pending_t0
-            spinner = self._spinner
-        if not rows:
-            return
-        # MOONLIGHT SPEC #6 v3 (2026-09-28): sections render in stable
-        # alphabetical order, not registry-dict order — the old order
-        # jumped around as new sections were added. sorted() is stable
-        # so rows inside a section keep their registry order; goldens
-        # stay deterministic (frozen mode + fixed key order).
-        rows = sorted(rows, key=lambda r: r[0])
-        selectable = [r for r in rows if r[3] in ("toggle", "cycle", "action")]
-        if not selectable:
-            return
-        # SELECTION BY KEY (v3): _sel is an index into the (now-sorted)
-        # selectable list; re-anchor to the previously-selected key when
-        # it still exists so an off-screen reload or a re-sort can no
-        # longer drop the arrow onto an unrelated row. Falls back to clamp.
-        _keys = [r[4] for r in selectable]
-        _prev = getattr(self, "_sel_key", "")
-        if _prev in _keys:
-            self._sel = _keys.index(_prev)
-        elif self._sel >= len(selectable) or self._sel < 0:
-            self._sel = max(0, min(len(selectable) - 1, self._sel))
-        sel_key = selectable[self._sel][4]  # identity by action key
-        self._sel_key = sel_key  # remembered for the next paint
-        out = ["[b]SETTINGS[/b] — enter toggle · tab cycle · PgUp/Dn scroll", ""]
-        sec = None
-        # DYNAMIC LABEL COLUMN (2026-09-21): 26 was hardcoded; the wake-switch
-        # label ("Wake switch (gated ↔ listen-all)", 31 chars) overflowed it and
-        # pushed that row's value/live columns right — the grid read ragged.
-        # Width now tracks the longest label, so any future long row stays aligned.
-        lbl_w = max([len(r[1]) for r in rows] + [26])
-        _pend_idx = None  # row index of the pending spinner (footer anchor)
-        # MOONLIGHT SPEC #9 (2026-09-28): row-state counters for the
-        # always-on footer. on/off come from the configured value (what
-        # the row is set to), live from rows showing a live reading.
-        _n_on = _n_off = _n_live = 0
-        for s, lbl, val, kind, key in rows:
-            if s != sec:
-                if sec is not None:
-                    out.append("")            # dim break between groups
-                    # MOONLIGHT SPEC #3 v2 (2026-09-21): rule derives from
-                    # the grid itself — lbl_w + pill(10) + gutters(4), capped
-                    # 60 — NOT a terminal query. Same number every render
-                    # incl. frozen mode (goldens deterministic); matches the
-                    # widest row's real extent by construction.
-                    rule_w = min(60, lbl_w + 14)
-                    out.append(f"[{theme.DIM}]{'─' * rule_w}[/{theme.DIM}]")
-                sec = s
-                out.append(f"[{theme.DIM}]{s}[/{theme.DIM}]")
-            if kind not in ("toggle", "cycle", "action"):
-                continue  # section-header pseudo rows get no arrow
-            cur = "▸ " if key == sel_key else "  "
-            # SWITCH STYLE (2026-09-11): kind-colored pills. toggle =
-            # green/red live state, cycle = violet value, action = cyan →,
-            # device rows get gpu=green cpu=amber off=dim so the trio reads
-            # apart at a glance.
-            # MOONLIGHT SPEC #2 v2 (2026-09-21): cycle rows glow ◆ in NOVA
-            # ONLY when the user deviated from the default (held choice =
-            # a decision, not ambient state); at-default cycles sit DIM "·".
-            # Unmapped cycle keys stay DIM by design — thresholds deviate by
-            # purpose, they should never look "selected". ◉/✗ stay binary;
-            # device rows keep their gpu/cpu/off trio.
-            _CYCLE_DEFAULTS = {"tts_engine": "sovits", "llm_mode": "omni",
-                               "wake_sens": "high", "asr_device": "gpu",
-                               "llm_device": "gpu", "pocket": "gpu"}
-            if kind == "cycle":
-                # v2.1 (Moonlight self-catch): unmapped cycle keys (the
-                # threshold rows) must stay DIM "·" — .get(key) returned
-                # None for them, so "val != None" was always True and every
-                # threshold row glowed ◆ as a held choice. Only keys IN the
-                # map can deviate; unknown keys are dim by definition.
-                glyph = ("◆" if (key in _CYCLE_DEFAULTS
-                                 and str(val) != _CYCLE_DEFAULTS[key])
-                         else "·")
-            else:
-                glyph = (STATUS_GLYPH["ok"]
-                         if val in ("on", "high", "gpu") else
-                         STATUS_GLYPH["err"] if val in ("off", "strict")
-                         else "·")
-            gcol = (theme.HEALTHY if glyph == STATUS_GLYPH["ok"] else
-                    theme.FAILED if glyph == STATUS_GLYPH["err"] else
-                    theme.NOVA if glyph == "◆" else
-                    theme.MUTED)
-            if kind == "toggle" and val == "on":
-                _n_on += 1
-            elif kind == "toggle" and val == "off":
-                _n_off += 1
-            if kind == "action":
-                vcol, vtxt = theme.ACCENT, "→  run"
-            elif val in ("gpu", "cpu", "off"):
-                vcol = {"gpu": theme.HEALTHY, "cpu": theme.SOLAR,
-                        "off": theme.DIM}[val]
-                vtxt = val
-            elif val in ("on", "high"):
-                vcol, vtxt = theme.HEALTHY, val
-            elif val in ("off", "strict"):
-                vcol, vtxt = theme.FAILED, val
-            elif kind == "cycle":
-                vcol, vtxt = theme.NOVA, val
-            else:
-                vcol, vtxt = theme.MUTED, val
-            # MOONLIGHT SPEC #6 v3 (2026-09-28): single arrow for action
-            # rows — the pill already reads "→  run", the old extra mark
-            # column drew a second arrow on the same row.
-            mark = {"toggle": " ", "cycle": f"[{theme.NOVA}]⟳[/{theme.NOVA}]",
-                    "action": ""}[kind]
-            # LIVE-PRIMARY VALUE (MOONLIGHT SPEC #7, 2026-09-28): the pill
-            # shows what the engine is DOING right now (from /stats, see
-            # _live_vals); the configured value demotes to a dim "cfg"
-            # suffix. Live wins; with no live reading the config value
-            # stays the pill. Long readouts (the VRAM budget strip) keep
-            # the trailing column — they would break the 10-wide grid.
-            lv = _LIVE.get(key, "—")
-            lv_s = ""
-            if lv != "—" and len(lv) <= 10 and kind != "live":
-                vcol, vtxt = theme.MUTED, lv
-                if str(val) != lv:
-                    lv_s = f"[{theme.DIM}]· cfg {val}[/{theme.DIM}]"
-                elif kind in ("toggle", "cycle", "action"):
-                    _n_live += 1
-            elif lv != "—":
-                # PHANTOM GUTTER FIX (2026-09-21, Moonlight spec #1): the
-                # old dim "— " placeholder rendered even when a row had no
-                # live value, adding a trailing gutter — rows with live
-                # data sat at a different right edge than rows without.
-                lv_s = f"[{theme.MUTED}]· {lv}[/{theme.DIM}]"
-            # MOONLIGHT SPEC #5 (2026-09-21): selected row's label bold —
-            # bold markup is zero-width in Rich, and the pad is computed
-            # on the VISIBLE length so the label column stays exact.
-            lbl_txt = f"[b]{lbl}[/b]" if key == sel_key else lbl
-            pad = " " * max(0, lbl_w - len(lbl))
-            line = (f"{cur}[{gcol}]{glyph}[/{gcol}] {lbl_txt}{pad} "
-                    f" [{vcol}]{vtxt:>10}[/{vcol}]  {mark}{lv_s}")
-            if pending == key:  # LIVE ACTION FEEDBACK
-                sp = self.SPIN[spinner % len(self.SPIN)]
-                dt = time.time() - t0
-                # STAGE TEXT (MOONLIGHT SPEC #8, 2026-09-28): a bare
-                # "⏳ 43s" never said WHAT was happening; the stage map
-                # names the work (unit swap, model load, VRAM warm).
-                stage = self.STAGES.get(key, "engine call")
-                line = (f"{cur}[{theme.SOLAR}]{sp} {lbl:<{lbl_w}} {val:>10}"
-                        f"  {stage} ⏳ {dt:.0f}s[/{theme.SOLAR}]")
-            out.append(line)
-            if pending == key:
-                _pend_idx = len(out) - 1   # for off-screen pending footer
-        if pending:
-            if pending in ("asr_device", "llm_device", "tts_voices"):
-                out.append("")
-                out.append(f"  [{theme.DIM}]systemd job running — swap "
-                           f"completes in background, GPU state refreshes "
-                           f"on next R[/{theme.DIM}]")
-            elif time.time() - t0 > 3:
-                out.append("")
-                out.append(f"  [{theme.DIM}]waiting on engine :8760 …"
-                           f"[/{theme.DIM}]")
-        # PAGER WINDOWING (2026-09-13): a Static reports max_scroll_y==0,
-        # so the old full-blob render clipped the bottom rows off-screen
-        # (user could never reach the tail of the list). Draw ONE viewport
-        # of lines, keep the ▸ cursor inside it, PgUp/PgDn/Home/End page.
+    def __init__(self, **kw) -> None:
+        super().__init__(**kw)
+        self._rows: list = []
+        self._sel_keys: list = []
+        self._sel = 0
+        self._sel_key = ""
+        self._pending: str | None = None
+        self._pending_t0: float = 0.0
+        self._spinner = 0
+        self._tick_n = 0
+        self._alive = True
+        self._sig: tuple = ()
+        self._n = {"on": 0, "off": 0, "lag": 0, "vis": 0, "tot": 0}
+        self._shut: set = set()          # P0 collapsed groups (not _closed: MessagePump owns that)
+        self._filter = ""                  # P3 search text
+        self._pane = "detail"              # P4 detail | P6 review
+        self._applied: dict = {}           # P7 key -> when you changed it
+        self._preset = ""                  # P5 last bundle named
+        self._confirm_key = ""             # 2nd-voice arm (policy unchanged)
+        self._confirm_t0 = 0.0
+
+    # -- layout ---------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        with Vertical(id="set-wrap"):
+            yield Static("", id="set-head")
+            with Horizontal(id="set-body"):
+                with Vertical(id="set-rail"):
+                    yield Static("", id="set-rail-in")
+                with Vertical(id="set-list-col"):
+                    yield Input(placeholder="/ filter knobs", id="set-filter")
+                    with VerticalScroll(id="set-list"):
+                        pass                    # filled by _sync_rows()
+                with Vertical(id="set-detail"):
+                    yield Static("", id="set-doc")
+            yield Static("", id="set-foot")
+
+    def on_mount(self) -> None:
+        # P9 opacity is CSS (#set-list background), not an inline override.
+        if os.environ.get("TUI4_FROZEN") != "1":
+            self.set_interval(0.4, self._tick_pending)
+
+    def on_show(self) -> None:
+        # FOCUS FIX (2026-09-11): action_page focuses the new page, but a boot
+        # race can leave focus on the dash speak-input - then arrows/Enter type
+        # into a hidden text field and the list "cannot be selected". The page
+        # claims focus explicitly whenever it is shown.
+        self._alive = True
+        with contextlib.suppress(Exception):
+            self.focus()
+        _ui_theme(getattr(self.app, "theme", None) or None)   # row tracks app
+        self.refresh_rows()
+
+    def on_hide(self) -> None:
+        self._alive = False
+
+    def refresh_rows(self) -> None:
+        if self._rows:      # instant: cached rows repaint now, reload in bg
+            self._paint()
+        self._reload()
+
+    @work(thread=True, exclusive=True)
+    def _reload(self) -> None:
         try:
-            vh = self.parent.content_region.height
-        except Exception:
-            vh = 40
-        h = max(6, vh - 3)   # -3: the counts footer is ALWAYS on screen now
-        sel = next((i for i, ln in enumerate(out) if ln.startswith("▸")), 0)
-        if sel < self._top:
-            self._top = sel
-        elif sel >= self._top + h:
-            self._top = sel - h + 1
-        self._top = max(0, min(self._top, max(0, len(out) - h)))
-        head, tail = out[:self._top], out[self._top + h:]
-        page = "\n".join(out[self._top:self._top + h])
-        # MOONLIGHT SPEC #9 (2026-09-28): the counts footer is always on
-        # screen (F3-style), not just when scrolled — the page state you
-        # want without paging. Arrows stay conditional; the pending count
-        # rides along when the spinner row itself is off-screen.
-        _parts = [f"{_n_on} on", f"{_n_off} off", f"{_n_live} live"]
-        if head:
-            _parts.append(f"▲{len(head)}")
-        if tail:
-            _parts.append(f"▼{len(tail)}")
-        if pending and _pend_idx is not None and not (
-                self._top <= _pend_idx < self._top + h):
-            _parts.append("⟳ swap running")
-        page += (f"\n[{theme.DIM}]{' · '.join(_parts)} · "
-                 f"PgUp/PgDn · Home/End[/{theme.DIM}]")
-        self.update(page)
+            rows = actions(force=True)   # blocking /config + systemctl, worker
+        except Exception:                 # engine down / systemd timeout
+            if not self._rows:            # ROUND-3: offline first-paint used to
+                self.app.call_from_thread(
+                    self._dead, "engine :8760")   # hang on "Loading..."
+            return
+        with self._lock:
+            self._rows = rows or []
+        if self._rows:
+            self.app.call_from_thread(self._paint)
+        else:
+            self.app.call_from_thread(self._dead, "no settings returned")
 
+    def _dead(self, why: str) -> None:
+        """Offline state: the shared dead chip, in place of the list."""
+        with contextlib.suppress(Exception):
+            self.query("#set-row").remove()
+            self.query("#set-grp").remove()
+            self._sig = ()
+            self.query_one("#set-list", VerticalScroll).mount(
+                Static(offline_line(why)))
+            self.query_one("#set-foot", Static).update(
+                f"[{theme.FAILED}]x[/] {why} - r retry - Esc dashboard")
+
+    # -- the 0.4s heartbeat ---------------------------------------------
     def _tick_pending(self) -> None:
-        if self._pending:  # keep elapsed-s / spinner alive while an action runs
+        if self._pending:      # keep elapsed-s / spinner alive while it runs
             self._spinner += 1
             self._paint()
         else:
-            # LIVE COLUMN: refresh /stats readouts every ~2s (the tick is
-            # 0.4s). Repaint from the SAME rows — no /config, no systemctl,
-            # no row-count change (selection can't jump under the arrow).
-            self._tick_n = getattr(self, "_tick_n", 0) + 1
+            # LIVE COLUMN: /stats readouts every ~2s (the tick is 0.4s).
+            # Repaint from the SAME rows - no /config, no systemctl, no row
+            # count change, so selection can never jump under the arrow.
+            self._tick_n += 1
             if self._tick_n % 5 == 0:
                 self._stats_refresh()
 
@@ -1069,36 +1403,375 @@ class SettingsPage(Static):
             return
         _LIVE.clear()
         _LIVE.update(live)
-        self.app.call_from_thread(self._paint)
+        with contextlib.suppress(Exception):
+            self.app.call_from_thread(self._paint)
 
-    def _move(self, d: int) -> None:
-        with self._lock:
-            n = len([1 for r in self._rows
-                     if r[3] in ("toggle", "cycle", "action")])
-        if not n:
+    # -- P1 value rendering ---------------------------------------------
+    @staticmethod
+    def _strip(s) -> str:
+        return str(s).split("\n", 1)[0].strip()
+
+    def _opts(self, key: str) -> list[str]:
+        """Pill vocabulary taken from the real cycle source, never guessed."""
+        if key in PILLS:
+            return PILLS[key]
+        if key == "refresh":
+            return [f"{m}ms" for m in cadence.CYCLE]
+        if key == "ui_theme":
+            return [t.name.replace("-", " ") for t in theme.ALL_THEMES]
+        if key == "wake":
+            return ["gated", "listen-all"]
+        return []
+
+    def _slider(self, key: str, val: str) -> str:
+        """Position bar with a tick at the engine's own reference value.
+
+        Forward-only by design: run() steps through cyc() and there is no
+        reverse POST, so the bar shows where a value sits in its range rather
+        than pretending to be draggable.
+        """
+        lo, hi, _stp, ref = SLIDERS[key]
+        v = _num(val, lo)
+        cells = 10
+        pos = max(0, min(cells - 1, round((v - lo) / (hi - lo) * (cells - 1))))
+        tick = max(0, min(cells - 1, round((ref - lo) / (hi - lo) * (cells - 1))))
+        bar = "".join("┊" if i == tick and i != pos else
+                      ("█" if i <= pos else "░") for i in range(cells))
+        return f"[{theme.ACCENT}]{bar}[/] {val}"
+
+    def _pills(self, key: str, val: str, on: bool, width: int) -> str:
+        """Full option strip when it fits; 'current → next' when it does not.
+
+        Seven theme names do not fit a 55-col list, and a clipped row is worse
+        than a short one — the full vocabulary is still one Tab away and is
+        listed in the detail pane.
+        """
+        opts = self._opts(key)
+        cur = self._strip(val).lower().replace("-", " ")
+        def hit_of(o):
+            ol = o.lower()
+            return ol == cur or cur.startswith(ol) or ol.startswith(cur)
+        seg = []
+        for o in opts:
+            col = (theme.ACCENT if on else theme.NOVA) if hit_of(o) else theme.DIM
+            seg.append(f"[{'bold ' if hit_of(o) else ''}{col}]{o}[/]")
+        if sum(len(o) + 1 for o in opts) <= max(0, width):
+            return " ".join(seg)
+        names = list(opts)
+        i = next((j for j, o in enumerate(names) if hit_of(o)), 0)
+        cur_o, nxt = names[i], names[(i + 1) % len(names)]
+        room = max(0, width - len(cur_o) - 2)
+        if len(nxt) > room:                # drop the preview before the count
+            return f"[{'bold ' if on else ''}{theme.NOVA}]{cur_o}[/]"
+        return (f"[{'bold ' if on else ''}{theme.NOVA}]{cur_o}[/]"
+                f" [{theme.DIM}]→ {nxt[:room]} {len(names)}[/]")
+
+    def _gutter(self, row, live: dict) -> str:
+        """P2/P7/P8 - one glyph carries the whole status story."""
+        _sec, _lbl, val, act, key = row
+        ago = self._applied.get(key)
+        if ago is not None and time.time() - ago > 120:
+            self._applied.pop(key, None)               # P7: the mark expires
+            ago = None
+        cfg = self._strip(val)
+        lv = self._strip(live.get(key, "")) if live.get(key) else ""
+        if act == "live":
+            return f"[{theme.DIM}]·[/]"
+        if key == self._pending:
+            return f"[{theme.SOLAR}]~[/]"
+        # P2: the gutter is the CONFIG channel. Port health and readings
+        # live in the value cell — two glyphs on one row must never mean the
+        # same thing twice (✗ as both "switch off" and "port down" read as a
+        # contradiction on every voice row while TTS was cold).
+        if disagrees(cfg, lv):
+            return f"[{theme.SOLAR}]○[/]"              # P8 same channel, differ
+        if ago is not None:
+            return f"[{theme.ACCENT}]↻[/]"             # P7 you changed this
+        if cfg in ("on", "up", "ok", "gpu", "high"):
+            return f"[{theme.HEALTHY}]●[/]"
+        if cfg in ("off", "down", "dead", "strict"):
+            return f"[{theme.FAILED}]✗[/]"
+        return f"[{theme.DIM}]◆[/]"
+
+    def _value_cell(self, row, live: dict, on: bool, width: int) -> str:
+        """Live reading owns the cell; the configured value rides behind it."""
+        _sec, _lbl, val, act, key = row
+        cfg = self._strip(val)
+        if act == "cycle" and key in SLIDERS:
+            return self._slider(key, cfg)
+        if act == "cycle" and self._opts(key):
+            return self._pills(key, cfg, on, width)
+        if act == "live":
+            return f"[{theme.MUTED}]{cfg[:max(8, width)]}[/]"
+        raw = live.get(key, "")
+        lv = self._strip(raw)
+        if lv and lv != "—":
+            if "\n" in str(raw) or len(lv) > 12:       # the VRAM strip
+                return f"[{theme.MUTED}]{lv[:max(12, width - 8)]}[/]"
+            room = max(4, width - len(lv) - 6)
+            ch = live_channel(cfg, lv)
+            if ch == "health":
+                col = theme.HEALTHY if lv.lower() == "up" else theme.FAILED
+                return f"[{col}]{lv}[/] [{theme.DIM}]· cfg {cfg[:room]}[/]"
+            if ch == "state":
+                return f"[{theme.MUTED}]{lv}[/] [{theme.DIM}]· cfg {cfg[:room]}[/]"
+            if ch == "reading" and _num_or_none(cfg) is None:
+                # mode row + a measurement: the mode is the config, so it gets
+                # the room and the reading is dropped rather than truncating
+                # "listen-all" down to a meaningless "listen-".
+                if len(cfg) + len(lv) + 3 <= width:
+                    return f"[{theme.MUTED}]{cfg}[/] [{theme.DIM}]▸ {lv}[/]"
+                return f"[{theme.MUTED}]{cfg[:width]}[/]"
+            return f"[{theme.MUTED}]{lv}[/]" + (
+                f" [{theme.SOLAR}]· cfg {cfg[:room]}[/]"
+                if disagrees(cfg, lv) else "")
+        if act == "action":
+            return f"[{theme.ACCENT}]→  run[/]"
+        col = (theme.HEALTHY if cfg in ("on", "gpu", "up") else
+               theme.FAILED if cfg in ("off", "strict") else
+               theme.SOLAR if cfg in ("cpu", "listen-all") else theme.MUTED)
+        return f"[{col}]{cfg[:max(8, width)]}[/]"
+    # -- P0 index rail --------------------------------------------------
+    def _paint_rail(self, rows: list) -> None:
+        n = self._n
+        lines = [f"[b {theme.NOVA}]GROUPS[/]", f"[{theme.DIM}][ ] jump[/]"]
+        for g in GROUP_ORDER:
+            cnt = sum(1 for r in rows if GROUP_OF.get(r[4], "") == g)
+            if not cnt:
+                continue
+            here = GROUP_OF.get(self._sel_key, "") == g
+            a = "▸" if g in self._shut else "▾"
+            lbl = f"{a} {g[:10]:<10}"          # 12 + count(2) + space = 15 < 16
+            lines.append(f"[bold {theme.ACCENT}] {lbl} [/]" if here
+                         else f"[{theme.DIM}]{lbl} {cnt}[/]")
+        lines += ["", f"[{theme.HEALTHY}]●[/] {n['on']} on",
+                  f"[{theme.FAILED}]✗[/] {n['off']} off",
+                  f"[{theme.SOLAR}]○[/] {n['lag']} cfg≠live",
+                  f"[{theme.ACCENT}]↻[/] {len(self._applied)} changed"]
+        if self._preset:
+            lines += ["", f"[{theme.NOVA}]preset[/]",
+                      f"[{theme.MUTED}]{self._preset}[/]"]
+        self.query_one("#set-rail-in", Static).update("\n".join(lines))
+
+    # -- P4/P6 detail + conflicts ---------------------------------------
+    def _paint_detail(self, rows: list) -> None:
+        w = 36
+        if self._pane == "review":
+            conf = validate(rows)
+            out = [f"[b {theme.FAILED}]CONFLICTS[/]  "
+                   f"[{theme.DIM}]d = settings[/]", ""]
+            if not conf:
+                out.append(f"[{theme.HEALTHY}]nothing conflicts[/]")
+                out.append(f"[{theme.DIM}]every live value agrees with its "
+                           f"config and with the other rows[/]")
+            for sev, msg in conf:
+                col = theme.FAILED if sev == "bad" else theme.SOLAR
+                out.append(f"[{col}]•[/] " + "\n  ".join(_wrap(msg, w - 3)))
+        else:
+            d = DOCS.get(self._sel_key)
+            lbl = next((self._strip(r[1]) for r in rows
+                        if r[4] == self._sel_key), self._sel_key)
+            grp = GROUP_OF.get(self._sel_key, "").lower()
+            out = [f"[b]{lbl}[/]", f"[{theme.DIM}]{grp} · v conflicts[/]", ""]
+            if not d:
+                out.append(f"[{theme.DIM}]no notes for this row[/]")
+            else:
+                for line in _wrap(d[0], w):
+                    out.append(f"[{theme.MUTED}]{line}[/]")
+                out.append(f"[{theme.DIM}]touch when[/]")
+                for line in _wrap(d[1], w - 2):
+                    out.append(f" [{theme.MUTED}]{line}[/]")
+                out.append(f"[{theme.DIM}]costs[/]")
+                for line in _wrap(d[2], w - 2):
+                    out.append(f" [{theme.SOLAR}]{line}[/]")
+                if d[3]:
+                    out.append(f"[{theme.DIM}]related[/]")
+                    out.append(f" [{theme.ACCENT}]{d[3][:w - 2]}[/]")
+        self.query_one("#set-doc", Static).update("\n".join(out))
+
+    # -- the list -------------------------------------------------------
+    def _sync_rows(self, rows: list) -> None:
+        """One Static per row + one per group header, remounted only when the
+        key set actually changed - a reload repaints, it does not rebuild."""
+        rows = self._grouped(rows)
+        sig = tuple(r[4] for r in rows)
+        if sig == self._sig:
             return
-        self._sel = max(0, min(n - 1, self._sel + d))
-        if self._rows:
-            self._paint()  # instant, no reload
+        self.query("#set-row").remove()
+        self.query("#set-grp").remove()
+        host = self.query_one("#set-list", VerticalScroll)
+        kids: list = []
+        cur = None
+        for r in rows:
+            g = GROUP_OF.get(r[4], "")
+            if g != cur:
+                cur = g
+                kids.append(Static("", classes="set-grp", id=f"set-g-{g}"))
+            kids.append(Static("", classes="set-row", id=self._rid(r[4])))
+        host.mount(*kids)
+        self._sig = sig
 
-    def _page(self, d: int) -> None:
-        try:
-            n = max(6, self.parent.content_region.height - 6)
-        except Exception:
-            n = 24
-        self._top = max(0, self._top + d * n)
-        self._paint()
+    @staticmethod
+    def _grouped(rows: list) -> list:
+        """Registry rows in canonical group order (stable inside a group).
 
-    def _act(self, kind_hint: str) -> None:
+        Derived from GROUP_ORDER, not from the registry's own section order,
+        so a group is contiguous and its header is mounted exactly once.
+        """
+        rank = {g: i for i, g in enumerate(GROUP_ORDER)}
+        return sorted(rows, key=lambda r: rank.get(GROUP_OF.get(r[4], ""), 99))
+
+    @staticmethod
+    def _rid(key: str) -> str:
+        return "set-r-" + key.replace("_", "-")
+
+    def _rows_view(self) -> list:
         with self._lock:
-            rows = list(self._rows)
+            return list(self._rows)
+
+    def _paint(self) -> None:
+        rows = self._rows_view()
         if not rows:
             return
-        selectable = [r for r in rows if r[3] in ("toggle", "cycle", "action")]
-        if self._sel >= len(selectable):
+        self._sync_rows(rows)
+        rows = self._grouped(rows)
+        live = dict(_LIVE)
+        f = self._filter.strip().lower()
+        # SELECTION BY KEY, never by index: an off-screen reload or a collapse
+        # can no longer drop the marker onto an unrelated row.
+        self._sel_keys = [r[4] for r in rows
+                          if r[3] in ("toggle", "cycle", "action")]
+        if not self._sel_keys:
             return
-        _s, _l, _v, kind, key = selectable[self._sel]
-        kind = kind if kind in ("toggle", "cycle") else kind_hint
+        if self._sel_key not in self._sel_keys:
+            self._sel_key = self._sel_keys[min(self._sel, len(self._sel_keys) - 1)]
+        self._sel = self._sel_keys.index(self._sel_key)
+
+        n = {"on": 0, "off": 0, "lag": 0, "vis": 0, "tot": len(rows)}
+        hidden: dict = {}
+        try:
+            avail = self.query_one("#set-list", VerticalScroll).content_region.width
+        except Exception:
+            avail = 58
+        widest = max(len(self._strip(r[1])) for r in rows)
+        lbl_w = max(12, min(32, widest, avail - 22))
+        val_w = max(8, avail - lbl_w - 8)    # gutter+marker+3 gaps+1 spare
+        for r in rows:
+            _sec, lbl, val, act, key = r
+            g = GROUP_OF.get(key, "")
+            if act == "toggle":
+                n["on" if val == "on" else "off"] += 1
+            lv = self._strip(live.get(key, "")) if live.get(key) else ""
+            if lv and lv != "—" and act != "live" \
+                    and disagrees(self._strip(val), lv):
+                n["lag"] += 1
+            hay = f"{self._strip(lbl)} {g} {key} {self._strip(val)}".lower()
+            off = (g in self._shut and not f) or bool(f and f not in hay)
+            hidden[key] = off
+            w = self.query_one(f"#{self._rid(key)}", Static)
+            if off:
+                w.add_class("hidden")
+                continue
+            w.remove_class("hidden")
+            n["vis"] += 1
+            on = key == self._sel_key
+            if key == self._pending:
+                sp = self.SPIN[self._spinner % 4]
+                secs = max(0, round(time.time() - self._pending_t0))
+                w.update(f"[{theme.SOLAR}]{sp} "
+                         f"{self.STAGES.get(key, 'engine call')} · {secs}s …[/]")
+                continue
+            gut = self._gutter(r, live)
+            mk = {"toggle": " ", "cycle": "⟳", "action": "", "live": "·"}[act]
+            nm = self._strip(lbl)
+            if len(nm) > lbl_w:            # a format spec pads, never clips
+                nm = nm[:max(3, lbl_w - 1)] + "…"
+            nm = f"[bold]{nm}[/]" if on else nm
+            line = (f"{gut} [{theme.NOVA}]{mk}[/] {nm:<{lbl_w}} "
+                    f"{self._value_cell(r, live, on, val_w)}")
+            if on:
+                sub = self.STAGES.get(key) or {
+                    "toggle": "enter flips it",
+                    "cycle": "tab or ←→ steps it",
+                    "action": "enter runs it",
+                    "live": "read-only telemetry"}[act]
+                line += f"\n [{theme.DIM}]▸ {sub}[/]"
+            w.update(line)
+
+        # Walk the headers that were actually mounted instead of querying one
+        # guessed id per group (NoMatches on an empty group used to be swallowed
+        # by except/continue, which hid real mount failures).
+        for h in self.query(".set-grp"):
+            g = h.id.split("set-g-", 1)[1]
+            keys = [r[4] for r in rows if GROUP_OF.get(r[4], "") == g]
+            vis = sum(1 for k in keys if not hidden.get(k, True))
+            if not vis:
+                h.add_class("hidden")
+                continue
+            h.remove_class("hidden")
+            closed = g in self._shut and not f
+            a = "▸" if closed else "▾"
+            here = GROUP_OF.get(self._sel_key, "") == g
+            head = (f"[bold {theme.NOVA}]{a} {g}[/]" if here
+                    else f"[{theme.NOVA}]{a} {g}[/]")
+            head += f" [{theme.DIM}]{vis}/{len(keys)}[/]"
+            flavour = GROUP_FLAVOUR.get(g, "")
+            h.update(head if closed else
+                     head + f"\n [{theme.DIM}]{flavour[:max(0, avail - 2)]}[/]")
+
+        conf = validate(rows)
+        self._n = n
+        self._paint_rail(rows)
+        self._paint_detail(rows)
+        head = (f"[b]SETTINGS[/]  [{theme.HEALTHY}]●[/] on  "
+                f"[{theme.FAILED}]✗[/] off  [{theme.SOLAR}]○[/] cfg≠live  "
+                f"[{theme.ACCENT}]↻[/] changed  [{theme.SOLAR}]~[/] in flight")
+        if conf:
+            head += (f"  [{theme.FAILED}]⚠ {len(conf)} conflict"
+                     f"{'s' if len(conf) > 1 else ''}[/] [dim]v[/]")
+        if self._preset:
+            head += f"  [{theme.NOVA}]preset {self._preset}[/]"
+        if f:
+            head += f"  [{theme.ACCENT}]/{f}[/] [dim]{n['vis']} match[/]"
+        if self._alive:
+            self.query_one("#set-head", Static).update(head)
+            self.query_one("#set-foot", Static).update(
+                f"[{theme.DIM}]{n['vis']} shown · {n['on']} on · {n['off']} off · "
+                f"{n['lag']} cfg≠live · {len(self._shut)} collapsed[/]   "
+                f"[{theme.DIM}]? for every key[/]")
+        with contextlib.suppress(Exception):
+            self.query_one(f"#{self._rid(self._sel_key)}",
+                           Static).scroll_visible()
+
+    def paint_text(self) -> str:
+        """Flat dump of every painted line - the smoke/snapshot probe.
+
+        The page is a Widget now (three panes of per-row Statics, so Textual
+        can scroll the selection), which means there is no single `renderable`
+        blob to read. This is the one accessor that gives the whole surface as
+        text, and it reads the widgets themselves - nothing is re-derived, so
+        what the gate asserts is what the screen shows.
+        """
+        with contextlib.suppress(Exception):
+            self._paint()
+        parts = []
+        for wid in ("#set-head", "#set-rail-in", "#set-doc", "#set-foot"):
+            with contextlib.suppress(Exception):
+                parts.append(str(self.query_one(  # pi-lens-ignore: python-sql-injection
+                    wid, Static).renderable))
+        for w in self.query(Static):  # pi-lens-ignore: python-sql-injection
+            if w.has_class("set-row") or w.has_class("set-grp"):
+                parts.append(str(w.renderable))
+        return "\n".join(p for p in parts if p and p != "None")
+
+    # -- the action path ------------------------------------------------
+    def _act(self, key: str) -> None:
+        row = next((r for r in self._rows_view() if r[4] == key), None)
+        if not row:
+            return
+        if row[3] == "live":
+            self._clear_pending(f"{key} is read-only telemetry")
+            return
         self._do_action(key)
 
     @work(thread=True, exclusive=True)
@@ -1108,35 +1781,31 @@ class SettingsPage(Static):
         from . import settings
         # 2ND-VOICE CONFIRM (user policy 2026-09-23): the guard returns
         # '⚠ confirm|<ctx>' instead of enabling. First Enter arms (warning +
-        # countdown shown in the ack); the NEXT Enter on the same row forces.
+        # countdown in the ack); the NEXT Enter on the same row forces.
         force = getattr(self, "_confirm_key", "") == key and \
             _t.time() - getattr(self, "_confirm_t0", 0.0) < 20.0
         self._confirm_key = ""
-        # LIVE FEEDBACK: row goes spinner+elapsed-s while the action runs.
-        # For background switches (asr/llm device) a JOB WATCHER keeps the
-        # progress alive — polling is-active every 2s until the unit is
-        # genuinely 'active' (or 180s cap) — so the panel shows the real
-        # swap progressing instead of a 1ms flash then a stale row.
+        # LIVE FEEDBACK: the row goes spinner+elapsed-s while it runs.
         self._pending = key
         self._pending_t0 = _t.time()
-        self.app.call_from_thread(self._paint)
+        with contextlib.suppress(Exception):
+            self.app.call_from_thread(self._paint)
         if force:
-            settings._FORCED["key"] = key  # consumed once by run()
-        ack = settings.run(key, app=self.app)  # blocking
+            settings._FORCED["key"] = key          # consumed once by run()
+        ack = settings.run(key, app=self.app)      # blocking
         if isinstance(ack, str) and ack.startswith(settings.CONFIRM_2VOICE):
             ctx = ack.split("|", 1)[1] if "|" in ack else "?"
             self._confirm_key, self._confirm_t0 = key, _t.time()
             ack = (f"⚠ 2nd voice → KV ctx {ctx} floor + LLM restart. "
                    f"ENTER again within 20s to confirm · any other key cancels")
-        # OWNERSHIP: on the watched path the WATCHER owns _pending (the
-        # old code cleared it here, and that wipe beat the watcher's set
-        # → progress died after ~1s, the "1ms flash" bug). While watching,
-        # skip refresh_rows(): _reload is an exclusive worker that would
-        # kill this one mid-watch.
-        # Readiness = the service's OWN health endpoint, not systemctl
-        # state (Type=simple units read 'active' the moment the process
-        # spawns — the model is still loading for ~100s GPU / ~5s CPU).
-        # Poll health until ok, painting live progress the whole way.
+        # OWNERSHIP: on the watched path the WATCHER owns _pending (the old
+        # code cleared it here, and that wipe beat the watcher's set ->
+        # progress died after ~1s, the "1ms flash" bug). While watching, skip
+        # refresh_rows(): _reload is an exclusive worker that would kill this
+        # one mid-watch.
+        # Readiness = the service's OWN health endpoint, not systemctl state
+        # (Type=simple units read 'active' the moment the process spawns - the
+        # model is still loading for ~100s GPU / ~5s CPU).
         targets = {"asr_device": {"GPU": ("http://127.0.0.1:8766/health",
                                           "parakeet-asr"),
                                   "CPU": ("http://127.0.0.1:8766/health",
@@ -1153,14 +1822,14 @@ class SettingsPage(Static):
                 self._watch_health(url, unit, target, key)
                 return
         self._pending = None
+        if isinstance(ack, str) and not ack.startswith("✗") and "confirm" not in ack:
+            self._applied[key] = _t.time()          # P7 dirty mark
         self.app.call_from_thread(self._clear_pending, ack[:60])
         self.refresh_rows()
 
     def _watch_health(self, url: str, unit: str, target: str,
                       key: str) -> None:
-        """Hold the row in live-progress until the engine's health
-        endpoint answers ok — the REAL 'model loaded' signal (systemd
-        'active' fires at process spawn, long before weights are up)."""
+        """Poll the unit's own health endpoint until it answers."""
         import json as _json
         import time as _t
         import urllib.request as _ur
@@ -1170,8 +1839,11 @@ class SettingsPage(Static):
         who = key.split("_")[0]
         set_alert(who, target, "loading")
         deadline = _t.time() + 300
+        if not url.startswith(("http://127.0.0.1:", "http://localhost:")):
+            return                       # loopback health probes only, by design
         while _t.time() < deadline:
             ok = False
+            # pi-lens-ignore: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
             try:
                 with _ur.urlopen(url, timeout=2) as r:
                     ok = _json.loads(r.read()).get("status") == "ok"
@@ -1179,15 +1851,16 @@ class SettingsPage(Static):
                 ok = False
             if ok:
                 self._pending = None
+                self._applied[key] = _t.time()
                 self.app.call_from_thread(self._settle_alert,
                                           f"{target} {who} ready ✓")
                 return
             self._paint_async()
             _t.sleep(1)
         self._pending = None
-        clear_alert()   # imported once at the top of this method
+        clear_alert()
         self.app.call_from_thread(
-            self._flash_and_paint,
+            self._clear_pending,
             f"⏳ {target} still loading after 5min — check F3/F6")
 
     def _paint_async(self) -> None:
@@ -1195,33 +1868,137 @@ class SettingsPage(Static):
             self.app.call_from_thread(self._paint)
 
     def _settle_alert(self, ack: str) -> None:
-        from ..engine import clear_alert
-        clear_alert()
-        self.app.flash(ack)
+        self._clear_pending(ack)
         self.refresh_rows()
-
-    def _flash_and_paint(self, ack: str) -> None:
-        self.app.flash(ack)
-        self.refresh_rows()  # safe here: the watcher worker is finishing
 
     def _clear_pending(self, ack: str) -> None:
         self._pending = None
-        self.app.flash(ack)
+        with contextlib.suppress(Exception):
+            self.app.flash(ack)
         self._paint()
 
-    def on_key(self, event) -> None:
-        if event.key != "enter":  # any other key disarms a pending 2-voice confirm
+    # -- keyboard -------------------------------------------------------
+    def action_move(self, step: int) -> None:
+        if not self._sel_keys:
+            return
+        self._sel = max(0, min(len(self._sel_keys) - 1, self._sel + step))
+        self._sel_key = self._sel_keys[self._sel]
+        self._paint()                     # instant - no reload on an arrow
+
+    def action_act(self) -> None:
+        self._act(self._sel_key)
+
+    def action_collapse(self) -> None:
+        g = GROUP_OF.get(self._sel_key, "")
+        if g:
+            (self._shut.discard if g in self._shut
+             else self._shut.add)(g)
+            self._paint()
+
+    def action_jump_group(self, step: int) -> None:
+        gs = [g for g in GROUP_ORDER
+              if any(GROUP_OF.get(k, "") == g for k in self._sel_keys)]
+        if not gs:
+            return
+        cur = GROUP_OF.get(self._sel_key, gs[0])
+        tgt = gs[((gs.index(cur) if cur in gs else 0) + step) % len(gs)]
+        self._shut.discard(tgt)
+        nxt = next((k for k in self._sel_keys if GROUP_OF.get(k, "") == tgt), "")
+        if nxt:
+            self._sel_key = nxt
+            self._sel = self._sel_keys.index(nxt)
+            self._paint()
+
+    def action_pane(self, which: str) -> None:
+        self._pane = which if self._pane != which else "detail"
+        self._paint()
+
+    def action_reload(self) -> None:
+        self._applied.clear()             # P7: r = tell me the truth again
+        self.refresh_rows()
+
+    def action_filter(self) -> None:
+        inp = self.query_one("#set-filter", Input)
+        inp.display = True
+        inp.focus()
+
+    def on_input_changed(self, ev: Input.Changed) -> None:
+        if ev.input.id != "set-filter":
+            return
+        self._filter = ev.value
+        self._paint()
+
+    def on_input_submitted(self, ev: Input.Submitted) -> None:
+        if ev.input.id != "set-filter":
+            return
+        ev.input.display = False
+        self.focus()
+        self._paint()
+
+    def action_esc(self) -> None:
+        inp = self.query_one("#set-filter", Input)
+        if self._filter or inp.display:   # / first clears, then leaves
+            self._filter = ""
+            inp.value = ""
+            inp.display = False
+            self.focus()
+            self._paint()
+            return
+        self._confirm_key = ""            # leaving cancels a pending arm
+        self.app.action_page("dash")
+
+    def action_keymap(self) -> None:
+        # ModalScreen (not a mounted child): `?` is bound app-wide to help,
+        # so it has to be pushed as a screen the page can shadow.
+        if not isinstance(self.app.screen, ModalScreen):
+            self.app.push_screen(SetKeyMapScreen())
+
+    def on_key(self, ev) -> None:
+        if ev.key != "enter":             # any other key disarms a 2-voice arm
             self._confirm_key = ""
-        kmap = {"up": lambda: self._move(-1), "down": lambda: self._move(1),
-                "enter": lambda: self._act("toggle"),
-                "tab": lambda: self._act("cycle"),
-                "r": lambda: self.refresh_rows(),
-                "pageup": lambda: self._page(-1),
-                "pagedown": lambda: self._page(1),
-                "home": lambda: setattr(self, "_top", 0) or self._paint(),
-                "end": lambda: setattr(self, "_top", 9_999_999) or self._paint(),
-                "escape": lambda: self.app.action_page("dash")}
-        fn = kmap.get(event.key)
-        if fn:
-            fn()
-            event.prevent_default()
+
+    # -- P5 presets -----------------------------------------------------
+    def action_presets(self) -> None:
+        self.app.push_screen(PresetScreen(self._rows_view()), self._pick_preset)
+
+    def _pick_preset(self, name) -> None:
+        if not name:
+            return
+        self._preset = name
+        plan = bundle_plan(name, self._rows_view())
+        if not plan:
+            self._clear_pending(f"preset {name} already active")
+            return
+        self._run_preset([k for k, _ in plan])
+
+    @work(thread=True, exclusive=True)
+    def _run_preset(self, keys: list) -> None:
+        """Apply a bundle through run(), one key at a time.
+
+        Deliberately sequential and deliberately not atomic: each key posts
+        the same endpoint Enter would, so a half-applied bundle is a bundle
+        you can see the rest of, not a rolled-back mystery. The 2nd-voice
+        guard still fires on its own row - a preset never overrides it.
+        """
+        import time as _t
+
+        from . import settings
+        for key in keys:
+            self._pending = key
+            self._pending_t0 = _t.time()
+            with contextlib.suppress(Exception):
+                self.app.call_from_thread(self._paint)
+            ack = settings.run(key, app=self.app)
+            if isinstance(ack, str) and ack.startswith(settings.CONFIRM_2VOICE):
+                self._pending = None
+                self.app.call_from_thread(
+                    self._clear_pending,
+                    "⚠ preset stopped — a voice needs your confirm on its row")
+                self.refresh_rows()
+                return
+            self._pending = None
+            if isinstance(ack, str) and not ack.startswith("✗"):
+                self._applied[key] = _t.time()
+        self.app.call_from_thread(self._clear_pending,
+                                  f"preset {self._preset} applied")
+        self.refresh_rows()

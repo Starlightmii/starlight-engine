@@ -262,7 +262,7 @@ class ContextBar(Static):
         "chat": "Enter send   / commands   Esc dashboard   ? help",
         "workers": "↑↓ select   Enter start/stop (critical=confirm)   P place   / filter   R refresh   Esc dashboard",
         "miclab": "R record · I train · D diagnose · T autotune · ? keys · Esc dashboard",
-        "settings": "↑↓ select   Enter toggle   Tab cycle   R reload",
+        "settings": "↑↓ knob   Enter act   ←→ nudge   / filter   d detail   v conflicts   p presets   ? keys",
         "doctor": "R re-run checks   Esc dashboard   ? help",
         "memory": "R refresh   Esc dashboard   ? help",
         "stt": "P pause mic   C clear   Esc dashboard   ? help",
