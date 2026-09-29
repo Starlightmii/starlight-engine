@@ -233,12 +233,14 @@ def main() -> int:
                         break
                 await pilot.pause()
             h = str(tb.query_one("#hb-left", Label).renderable)
-            # latency chip is a REAL reading: "lat Nms" when the probe
+            # api chip is a REAL reading: "api Nms" when the :8760 probe
+            # (F6 renamed lat->api: it is the health round-trip, NOT
+            # end-to-end voice latency -- reading it as such was report #9)
             # succeeded, "lat —" when it didn't ("…" transient pre-render)
             check("topbar health glyph real",
-                  "lat" in h and app._last_health is not None,
+                  "api" in h and app._last_health is not None,
                   f"got {h!r}, state={app._last_health!r}")
-            check("latency chip matches probe state",
+            check("api chip matches probe state",
                   (("ms" in h) if app._last_health is True
                    else ("—" in h or "…" in h)),
                   f"got {h!r}, state={app._last_health!r}")

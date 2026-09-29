@@ -109,18 +109,34 @@ class TopBar(Horizontal):
         ports = stats.get("ports") or {}
         asr_up = ports.get("8765")
         tts_up = ports.get("9880") or ports.get("9890")
+        # publish what the triad CLAIMS so F6 can check it instead of
+        # re-deriving the same three booleans a second way (the recurring
+        # header-vs-body disagreement). One writer, here — and it only
+        # claims what rests on data: before the first poll lands this frame
+        # would say "all down" and the doctor would flag a phantom conflict.
+        tri: dict[str, bool] = {}
+        if app._last_health is not None:
+            tri["core"] = live
+        if ports:
+            tri["asr"] = bool(asr_up)
+            tri["tts"] = bool(tts_up)
+        app._last_triad = tri
         tts_col = theme.SOLAR if tts_up else theme.DIM
+        # `api`, not `lat`: this is the :8760 /health round-trip (~1ms on
+        # loopback), and reading it as end-to-end voice latency was a
+        # standing lie — F6 report #9. A real turn latency needs the voice
+        # loop to publish it; see known issue.
         lat = app._last_latency_ms
         if lat is None:
-            lat_s, lat_col = "lat —", theme.DIM
+            lat_s, lat_col = "api —", theme.DIM
         elif lat < 120:
-            lat_s, lat_col = f"lat {lat}ms", theme.QUANTA
+            lat_s, lat_col = f"api {lat}ms", theme.QUANTA
         elif lat < 400:
-            lat_s, lat_col = f"lat {lat}ms", theme.SOLAR
+            lat_s, lat_col = f"api {lat}ms", theme.SOLAR
         else:
-            lat_s, lat_col = f"lat {lat}ms", theme.ASTRA_ROSE
+            lat_s, lat_col = f"api {lat}ms", theme.ASTRA_ROSE
         # when offline, the why beats latency — "(2.0s /health)" says
-        # timeout vs refused instantly; "lat —" says nothing
+        # timeout vs refused instantly; "api —" says nothing
         if not live:
             why = getattr(app, "_last_offline_why", "")
             if why:
@@ -263,7 +279,8 @@ class ContextBar(Static):
         "workers": "↑↓ select   Enter start/stop (critical=confirm)   P place   / filter   R refresh   Esc dashboard",
         "miclab": "R record · I train · D diagnose · T autotune · ? keys · Esc dashboard",
         "settings": "↑↓ knob   Enter act   ←→ nudge   / filter   d detail   v conflicts   p presets   ? keys",
-        "doctor": "R re-run checks   Esc dashboard   ? help",
+        "doctor": "↑↓ check   Enter restart (confirm)   R re-run   W watch   "
+                  "D detail   X report",
         "memory": "R refresh   Esc dashboard   ? help",
         "stt": "P pause mic   C clear   Esc dashboard   ? help",
     }
@@ -533,7 +550,7 @@ class StarlightApp(App):
         # HTTP probe must never block the UI loop. Renders via _tick.
         t0 = time.perf_counter()
         try:
-            payload = ENGINE.health()
+            ENGINE.health()          # raises EngineOffline when unreachable
             self._last_health = True
             self._last_latency_ms = int((time.perf_counter() - t0) * 1000)
             self._last_offline_why = ""  # stale diag cleared on recovery
