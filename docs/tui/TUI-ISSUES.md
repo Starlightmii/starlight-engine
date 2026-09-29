@@ -122,3 +122,48 @@ all 46 keys still come from `actions()`, every mutation still goes through `run(
   keyboard sweep (collapse 46→35→46, `[`/`]` jump, `v`/`d` panes, `/wake` → 8 matches, `?`, `p`)
   all land; preset apply + 2-voice-guard abort checked against a stubbed `run()` so no live config
   was mutated. New `settings_f5_test.py` (7 invariant tests) is now part of the pytest gate.
+
+## F6 Doctor rebuild — outcomes (12d7522)
+
+Contradicting receipt wall → one-truth diagnostic surface. Part B P0–P6 shipped; P3 starfield
+declined (see below).
+- [fixed] **The headline contradiction (ASR ◉ up + "crit: parakeet-asr is down" on one screen)** —
+  not two live readings disagreeing: `/sysmon` holds *historical* events, 24 and 60 min old, on a
+  service that is up now (unit active, :8766 answers). The old page printed `alerts[-6:]` raw: no
+  age, no reconciliation. Now `reconcile()` compares probe vs event through the engine's OWN
+  re-alert cadence (`ALERT_COOLDOWN_S`, system_monitor.py): a live fault re-shouts every 300 s, so
+  fresh-down-event + probe-up = **⚠ flap**, older-than-cooldown + probe-up = **○ recovered**, and
+  `live_alerts()` drops it from LOG entirely. Rows and log share ONE constant — they cannot drift
+  apart again. 11 pure invariant tests in `doctor_f6_test.py` (flap decay, idempotent re-reconcile,
+  probe arity, unit table).
+- [fixed] **Header triad vs body (recurring F2–F6 bug)** — two causes: (a) the triad published
+  "all down" before the first poll landed, manufacturing a phantom conflict; it now claims only
+  what rests on data. (b) the doctor asserts triad-vs-fresh-probes *in-render* and, if they ever
+  disagree, names both sources ("header = 5s cache, rows = fresh probes") instead of silently
+  showing two greens.
+- [fixed] **"lat 0ms is a lie"** — it was never a lie, it was mislabelled: it's the :8760 /health
+  loopback round-trip (legitimately ~1 ms), positioned where it reads as end-to-end voice latency.
+  Renamed `api 1ms` across the flank (all 8 goldens re-stamped; 7 differ by that one word only).
+- [fixed] **No remediation** — `enter` restarts the row's unit through the proven F3
+  `ConfirmScreen` (`y` only). Proved with an intercepted `subprocess.run`: `n` issues 0 restarts,
+  `y` issues exactly `systemctl --user restart parakeet-asr.service`. Uninstall-safe: unknown units
+  hide the affordance.
+- [fixed] **No history / severity ordering / detail** — `w` watch (20 s, auto-off when hidden)
+  builds per-row verdict sparkline + flip count; rows sort fail→warn→ok; `d` detail explains every
+  probe + its restart target; `x` saves a report. `moon ? / zt ?` → real keys (`moonlight`/`zero_two`).
+- [known] **"bus down ⇒ everything blind" is FALSE** — verified against unit deps
+  (`After=` only, no `Requires=`) and live :8760/events: orchestrator :8771 down blinds the
+  holo-deck/web HUDs, NOT the voice loop. The doctor now says exactly that instead of implying a
+  cascade that doesn't exist.
+- [known] **P3 starfield-as-health declined** — the field is `fx.NebulaShader`, one app-wide ANSI
+  environment shared by all 8 pages + login; there is no per-page starfield to wire. Painting
+  health into it means a new F6-owned layer over the void and repaints every golden. Same class of
+  decision as F5's P9 (opaque panes over shader surgery). Needs an explicit call, not a default.
+- [known] **`r` no longer collapses the raw block** — the LOG section is short now (stale events
+  filtered), so a collapse toggle would be ceremony. Raw ports/gpu/llm/heart stay visible under
+  their header. Original P8 ask ("collapse") superseded, not ignored.
+- [not-a-bug] **pty flake (1/4)** — "ESC at lab root → F1" failed once under three concurrent gate
+  runs hammering the live engine; passes clean isolated and repeated. miclab code untouched by F6.
+- Verification beyond gates: live render on the real engine (1 warn, ASR recovered, 0 stale crits,
+  triad silent when agreeing), frames at 126/120/96/76/52 cols with no garbling, interaction sweep
+  (move/detail/report/watch/esc→dash + watch auto-off), 0 restarts issued by any test.
