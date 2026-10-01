@@ -20,6 +20,7 @@ Regenerate AFTER eyeballing the HTML report (snapshot_report.html):
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 
@@ -28,10 +29,8 @@ import pytest
 # must be set BEFORE StarlightApp construction (read at on_mount)
 os.environ.setdefault("TUI4_FROZEN", "1")
 
-from engines.voice.tui4.app import StarlightApp  # noqa: E402
 from engines.voice.tui4 import engine as engine_mod  # noqa: E402
-
-from pytest_textual_snapshot import snap_compare  # noqa: E402
+from engines.voice.tui4.app import StarlightApp  # noqa: E402
 
 PAGES = [
     ("dash", "f1"),
@@ -70,9 +69,55 @@ _CANNED = {
         {"event": "asr_partial", "timestamp": 1, "data": {"text": "hi"}},
         {"event": "tts_start", "timestamp": 2, "data": {"chars": 12}},
     ], "count": 3},
-    "memory": {"facts": [{"k": "name", "v": "Starlight"}], "count": 1},
+    # real /memory shape (verified :8760) — turns_per_persona actually
+    # counts MESSAGES (voice_loop._SHARED_HISTORY), the key name lies.
+    "memory": {"loaded": True,
+               "turns_per_persona": {"moonlight": 52, "zero_two": 23},
+               "total_msgs": 75, "log_entries": 2045},
+    # F7 canned bus payloads — shapes verified against live :8771 so the
+    # golden exercises the real code paths without reading the real vault.
+    "bus_graph": {"nodes": [
+        {"id": "Wiki/Projects/moonlight-tts", "title": "moonlight-tts",
+         "region": "Projects", "links": 7, "indeg": 11, "mtime": _T0},
+        {"id": "Wiki/Memories/user-prefs", "title": "user-prefs",
+         "region": "Memories", "links": 3, "indeg": 5, "mtime": _T0},
+        {"id": "Wiki/Concepts/vad-state-truth",
+         "title": "vad-state-truth", "region": "Concepts", "links": 2,
+         "indeg": 2, "mtime": _T0}],
+        "edges": [{"source": "Wiki/log",
+                   "target": "Wiki/Projects/moonlight-tts"}]},
+    "bus_recent": {"count": 2, "entries": [
+        {"ts": "2026-09-24 01:22", "title": "Fixed: Falling Star vault",
+         "desc": "five root causes on the homepage animation"},
+        {"ts": "2026-09-20 18:05", "title": "TUI4 F6 doctor rebuild",
+         "desc": "single source of truth for flap/recovered"}]},
+    "bus_search": ("→ Voice Loop Build 2026 08 09 (log) — "
+                   "Wiki/Logs/voice-loop-build-2026-08-09.md\n"
+                   "  → Moonlight Platform Architecture (concept) — "
+                   "Wiki/Concepts/moonlight-platform-architecture.md"),
+    # Only F7 reads ENGINE.timeline (verified by grep), so this payload is
+    # the golden for turn-grouping + burst-collapse: one full turn
+    # (wake→start→verify→command→complete, transcript+response+latency),
+    # then a 4× WakeDetected burst that must render as one ×4 row.
     "timeline": {"timeline": [
-        {"ts": _T0, "event": "boot"}, {"ts": _T0 + 1, "event": "wake"}]},
+        {"ts": _T0, "event": "WakeDetected",
+         "data": {"persona": "moonlight", "confidence": 0.5}},
+        {"ts": _T0 + 1, "event": "VoiceLoopStart",
+         "data": {"persona": "moonlight", "audio_duration": 2.1}},
+        {"ts": _T0 + 2, "event": "SpeakerVerified",
+         "data": {"score": 0.8869101405143738, "cached": True}},
+        {"ts": _T0 + 3, "event": "CommandReady", "data": {"duration": 2.0}},
+        {"ts": _T0 + 4, "event": "VoiceLoopComplete",
+         "data": {"transcript": "are you awake",
+                  "response": "always, darling",
+                  "latency": 5.207,
+                  "stage_ms": {"asr_ms": 540, "llm_ttft_ms": 4022}}},
+        {"ts": _T0 + 5, "event": "WakeDetected",
+         "data": {"persona": "moonlight", "confidence": 0.6}},
+        {"ts": _T0 + 6, "event": "WakeDetected",
+         "data": {"persona": "moonlight", "confidence": 0.7}},
+        {"ts": _T0 + 7, "event": "WakeDetected",
+         "data": {"persona": "moonlight", "confidence": 0.8}}]},
     "whoami": {"persona": "moonlight"},
     "sysmon": {"cpu": 12, "ram": 40, "vram": 3.1},
     "heartbeat": {"beat": 1},
@@ -133,6 +178,9 @@ class _CannedEngine(engine_mod.EngineClient):
     def chat(self, *a, **k) -> dict:
         raise engine_mod.EngineOffline("canned engine")
 
+    # F7 reads the orchestrator through bus.py, not ENGINE — patch that
+    # module's transport instead (see _canned_engine fixture).
+
 
 @pytest.fixture(autouse=True)
 def _canned_engine(monkeypatch):
@@ -141,6 +189,7 @@ def _canned_engine(monkeypatch):
     # patching engine_mod.ENGINE alone would leave every page live.
     # doctor's late inside-function import resolves via engine_mod.
     import engines.voice.tui4.app as _app
+    import engines.voice.tui4.bus as _bus
     import engines.voice.tui4.pages.chat as _chat
     import engines.voice.tui4.pages.dash as _dash
     import engines.voice.tui4.pages.memory as _memory
@@ -150,6 +199,16 @@ def _canned_engine(monkeypatch):
     for mod in (_app, _chat, _dash, _memory, _miclab, _settings, _workers,
                 engine_mod):
         monkeypatch.setattr(mod, "ENGINE", canned, raising=False)
+    # F7 reads the orchestrator (:8771) through bus.py — stub its three
+    # transports with canned payloads so the golden exercises the real
+    # parse/layout code without touching the live vault.
+    monkeypatch.setattr(_bus, "graph",
+                        lambda: dict(_CANNED["bus_graph"]))
+    monkeypatch.setattr(_bus, "recent",
+                        lambda limit=12: dict(_CANNED["bus_recent"]))
+    monkeypatch.setattr(_bus, "search",
+                        lambda q: {"query": q,
+                                   "results": _CANNED["bus_search"]})
     # memory/workers rows embed LIVE `systemctl --user is-active` state —
     # any unit changing on the host (e.g. a device-switch test) re-broke
     # those goldens. Freeze them: every unit reads "active" in frozen mode.
@@ -186,17 +245,13 @@ def _pre_freeze(pilot) -> None:
     clock), so it puts the live-looking gate row under golden protection
     without adding flake.
     """
-    try:
+    with contextlib.suppress(Exception):  # poll must never break the frame
         pilot.app.query_one("#page-dash")._poll()
-    except Exception:  # pragma: no cover — poll must never break the frame
-        pass
     # Item-1: chat's live turn-state line (#chat-turn) also renders only
     # inside _poll(); one canned-engine poll puts it under golden
     # protection the same way (fixed payloads + frozen clock = stable).
-    try:
+    with contextlib.suppress(Exception):
         pilot.app.query_one("#page-chat")._poll()
-    except Exception:  # pragma: no cover — poll must never break the frame
-        pass
     _freeze(pilot.app)
 
 
