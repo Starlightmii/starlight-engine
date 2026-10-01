@@ -167,3 +167,84 @@ declined (see below).
 - Verification beyond gates: live render on the real engine (1 warn, ASR recovered, 0 stale crits,
   triad silent when agreeing), frames at 126/120/96/76/52 cols with no garbling, interaction sweep
   (move/detail/report/watch/esc→dash + watch auto-off), 0 restarts issued by any test.
+
+## F7 Memory rebuild — outcomes (3623539)
+
+Scope change map (client-side only; the engine was not touched):
+
+| was | now | where it went |
+| --- | --- | --- |
+| `GET :8760/timeline` wall = the whole right pane | memory surface: constellation + recall + archive | right pane |
+| same events, ungrouped | TURNS (VoiceLoopStart→VoiceLoopComplete) | right pane lower |
+| — | raw event ring | behind `e` (debug overlay) |
+
+- [fixed] **F7 showed the event bus under a MEMORY nameplate** — the page
+ named for the vision's centerpiece rendered pipeline telemetry (the same
+ wall F6 owns) and not one row of remembered content. Now: constellation
+ from `GET :8771/memory/graph`, recall from `/memory/search?q=`, archive
+ from `/memory/recent`, plus turn-grouped history. Live: 990 vault pages,
+ 10 recent entries, 100 events → 9 turns, recall → "Moonlight Engine
+ Architecture".
+- [fixed] **the 52+23=75 identity was a real unit lie, at the source** —
+ `engines/voice/main.py` builds `turns_per_persona` from
+ `len(_SHARED_HISTORY[p])`, which is a list of `{role, content}` MESSAGES,
+ and then sets `total_msgs = sum(per.values())`. So the two labels were
+ always the same number counting one thing. The engine key name is wrong
+ and is read-only, so F7 stops repeating it: per-persona rows say "msgs in
+ context", and the working set (live in prompt) is separated from the
+ archive (on disk, 2274 lines) so the sum can no longer be read as turns.
+- [fixed] **"100 events · last 60 min"** — two unrelated facts fused. The
+ ring is `maxlen=100`; at 22:00 it held 100 events spanning 4.5 min, so
+ the window label was false most of the day. The wall now states the cap.
+- [fixed] **16-decimal confidence** (`0.5696610808372498`) → 2dp. Applies
+ to confidence, speaker `score`, and `latency`.
+- [fixed] **burst spam** — the old collapse only folded `ConfigChanged`;
+ four stacked `✨ WakeDetected` rows survived. Collapse is now general:
+ any same-name run renders once as `×N (first–last)`.
+- [fixed] **stray trailing source labels** removed from the stats rows;
+ the vault/bus line names its service instead of implying a cascade.
+- [fixed] **recall search** — `⌕` typed query, results parsed from the
+ bus's single multi-line string (the orchestrator returns `results: str`,
+ not rows), then the constellation animates the recall: pulse → ring →
+ candidates light in sequence → winner → lit path → decay. Scalar-only,
+ 15fps, stops on hide, terminates (asserted).
+- [fixed] **turn grouping** — 45 flat rows were ~8 exchanges. Each turn is
+ one row `[time] [persona glyph] you→her [⏱latency] [✓/✗]`, expandable to
+ nest that turn's own pipeline events. `VoiceLoopComplete` already carries
+ `transcript`/`response`/`latency`/`stage_ms`, so nothing was invented.
+- [fixed] **bus down is named, not empty** — the sky says
+ "bus :8771 down — the sky is dark, not empty" plus the start command.
+ Verified live: with `starlight-engine` stopped, F7 degraded correctly and
+ turn history kept working from `:8760`.
+- [known] **`api 0ms` needs one line in `app.py`, deferred** — root cause
+ is `int((perf_counter - t0) * 1000)` truncating sub-millisecond loopback
+ `/health` RTT to `0`, which reads as "unmeasured/bus down" (the F6
+ misread again). Fix is `f"api {'<1' if lat < 1 else lat}ms"` at
+ `app.py:132`. Deferred because HEAD's `app.py` resolves to **0 active
+ diagnostics** (12 findings are already suppressed by `.pi-lens.json` /
+ inline ignores) while the edit gate reports the *raw* 25 — any insertion
+ re-anchors those suppressions and the gate blocks the edit. Applying it
+ means either a line-neutral edit or clearing 25 unrelated findings in a
+ shared file. Recorded with the exact diff pending that call.
+- [known] **F7 context-bar hint still lists the old keys** — same
+ `app.py` blocker (`"memory": "R refresh   Esc dashboard   ? help"` should
+ become `type ⌕ search / ↑↓ star / Enter recall / E raw events`). The page
+ footer and BINDINGS already document the real keys, so the stale hint
+ understates rather than lies.
+- [known] **`dash.py:632` still prints `lat Nms`** — the F6 `lat`→`api`
+ rename reached the topbar but not the F1 HARDWARE block, which renders
+ the same `_last_latency_ms`. Same gate class (23 raw findings at HEAD).
+- [not-a-bug] **pty "ESC at lab root → F1 page"** — reproduced with the
+ F7 changes stashed, so it is not F7. It is live-engine contention: my own
+ F6 doctor window polling `:8760` at 5s while the pty gate ran. Killed the
+ window, pty passes 8/8 repeatedly.
+- [not-a-bug] **engine.py findings** — 6 `unchecked-throwing-call` /
+ `no-boolean-in-except` / urllib-audit findings on lines the F7 change
+ never touched. Proved pre-existing by writing HEAD's content to a probe
+ file and re-scanning (identical findings at the same sites). That is why
+ `bus.py` owns the `:8771` transport instead: engine.py's HTTP surface
+ stays one audited site and its legacy findings stay untouched.
+- Verification beyond gates: live run against the real bus (990 nodes, 10
+ recent, 100 events → 9 turns, 1 real recall hit), live bus-down degrade,
+ frozen golden diff inspected line-by-line (raw TIMELINE wall gone,
+ CONSTELLATION/HISTORY/banks present), pytest 44, smoke 68, pty 8.
