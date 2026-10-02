@@ -3,11 +3,16 @@
 The realtime transcription terminal, native to the dashboard shell:
   · status chip line — PAUSED/LINKING/HEARING/LISTENING, each a distinct
     glyph+color, followed by the rolling partial (updates in place)
-  · VU meter + per-partial latency sparkline (0..2s scale)
-  · session stats: utts, words, p50/p95 partial latency, session clock
+  · viz band — rolling rms waveform (▁▂▃…█, 12s window) over a VAD
+    gate band (speech vs room tone, colored by the adaptive threshold)
+  · config strip — backend · 16k · chunk · mic device · gate · legend
+  · session stats: utts, words, w/min, p50/p95 partial latency
+    ("n/a (0 utts)" until samples exist — never 0ms), session clock
   · finals scrollback in one RichLog: dim mm:ss timestamp column,
-    green text, speaker-label tinting when the ASR emits diarization
-    tags (Speaker 0: / [S1] / spk2:), red lines for ws errors
+    green text, per-utt latency + words chip, speaker-label tinting
+    when the ASR emits diarization tags, red lines for ws errors
+  · keys: P pause · C clear · B gpu↔cpu swap (F3/F5's asr_device
+    cycle, confirm-guarded) · X export bench log
 
 Threads ported 1:1 from live_stt_terminal.py: MicCapture (arecord
 pipewire → PCM16) + ASRClient (WS ws://127.0.0.1:8765/ws →
@@ -30,6 +35,8 @@ import time
 import urllib.request
 from collections import deque
 
+from typing import TYPE_CHECKING, cast
+
 from rich.markup import escape
 from rich.text import Text
 
@@ -39,6 +46,10 @@ from textual.widget import Widget
 from textual.widgets import RichLog, Sparkline, Static
 
 from .. import theme
+from ..engine import ENGINE
+from . import settings as _settings
+if TYPE_CHECKING:                      # app owns flash (cast gate)
+    from ..app import StarlightApp
 
 WS_URI = "ws://127.0.0.1:8765/ws"
 ADMIN = "http://127.0.0.1:8766/health"
@@ -118,6 +129,7 @@ class _State:
         self.quiet: deque = deque(maxlen=100)   # room-tone rms → adaptive
         # end-of-utterance threshold (18k-RMS ambient room: fixed thresholds
         # either never fire or always fire — see _quiet_thr)
+        self.ring: deque = deque(maxlen=120)    # display rms (0..1), 12s
         self.utts = 0
         self.words = 0
         # monotonic totals — len(deque) PINS at maxlen once it wraps, so
@@ -155,6 +167,12 @@ class MicCapture(threading.Thread):
                     if arr.size:
                         self.st.rms = float(
                             (arr.astype(np.float32) ** 2).mean() ** 0.5)
+                        # display scale 0..1 (rel 28k int16 ≈ loud speech);
+                        # the F4/F8 unit fight: raw int16 rms read 284
+                        # here and 0.072 on F4's /stats — same word, two
+                        # scales. Normalize at the door, once.
+                        self.st.ring.append(
+                            min(self.st.rms / VU_HI, 1.0))
                     try:
                         self.q.put_nowait(data)
                     except queue.Full:
@@ -361,7 +379,9 @@ class SttPage(Widget):
     """Live transcription session. Keys: P pause · C clear."""
 
     BINDINGS = [("p", "pause", "Pause mic"),
-                ("c", "clear", "Clear")]
+                ("c", "clear", "Clear"),
+                ("b", "ab", "Swap gpu/cpu"),
+                ("x", "export", "Export log")]
 
     def __init__(self, **kw) -> None:
         super().__init__(**kw)
@@ -379,7 +399,9 @@ class SttPage(Widget):
     def compose(self) -> ComposeResult:
         with Vertical(id="stt-grid"):
             yield Static(" ✦ LIVE STT · :8765 ✦", id="stt-head")
+            yield Static("", id="stt-cfg")
             yield Static("", id="stt-partial")
+            yield Static("", id="stt-viz")
             yield Static("", id="stt-vu")
             yield Sparkline([], id="stt-spark", max_color=theme.ACCENT)
             yield Static("", id="stt-stats")
@@ -389,10 +411,14 @@ class SttPage(Widget):
     def on_mount(self) -> None:
         if os.environ.get("TUI4_FROZEN") == "1":
             # golden frame: no threads, no timers, deterministic body
+            self.query_one("#stt-cfg", Static).update(
+                "  [dim]— frozen golden frame —[/dim]")
             self.query_one("#stt-partial", Static).update(
                 "  🎙 " + "—" * 52)
+            self.query_one("#stt-viz", Static).update(
+                "  " + theme.bar(0.0, 24, theme.DIM))
             self.query_one("#stt-vu", Static).update(
-                "  " + theme.bar(0.0, 24, theme.DIM) + "  0.0")
+                "  " + theme.bar(0.0, 24, theme.DIM) + "  0.0 rms (0–1)")
             self.query_one("#stt-stats", Static).update(
                 f"  [{theme.DIM}]asr idle — frozen golden frame"
                 f"[/{theme.DIM}]")
@@ -447,7 +473,9 @@ class SttPage(Widget):
         threading.Thread(target=loop, daemon=True).start()
 
     def _final_line(self, text: str, ms: float) -> Text:
-        """RichLog line: HH:MM:SS wall clock · speaker tint · text · +latency."""
+        """RichLog line: HH:MM:SS wall clock · speaker tint · text ·
+        per-utt chip (latency + words) — the bench numbers ride the
+        utterance row itself."""
         at = time.strftime("%H:%M:%S")
         line = Text(f"  {at} ", style=theme.DIM)
         m = _SPK_RE.match(text)
@@ -457,7 +485,8 @@ class SttPage(Widget):
             line.append(text[m.end():][:70], style=hue)
         else:
             line.append(text[:70], style=theme.HEALTHY)
-        line.append(f"  +{ms:.0f}ms", style=theme.DIM)
+        words = len(text.split())
+        line.append(f"  +{ms:.0f}ms · {words}w", style=theme.DIM)
         return line
 
     def _status_chip(self, s: _State) -> tuple[str, str, str]:
@@ -470,7 +499,6 @@ class SttPage(Widget):
         if s.partial:
             return "…", theme.ACCENT, "HEARING"
         return "●", theme.HEALTHY, "LISTENING"
-
     def _paint(self) -> None:
         s = self._st
         # drain new log lines (threads never touch widgets directly).
@@ -504,20 +532,79 @@ class SttPage(Widget):
             f"  {mark} [{style} b]{label}{_lp}[/] "
             f"[{style} italic]{escape(s.partial[:48]):<48}"
             f"[/{style} italic]")
+        # viz band: rolling rms waveform + VAD gate row — the 12s window
+        # is the ring the MicCapture thread fills at ~10 chunks/s. Fixed
+        # 72-col width; the bar chars are chosen per sample, no allocs
+        # beyond the render string.
+        # ponytail: 5Hz redraw of one string, not a 20fps canvas — the
+        # partial line at 5Hz already reads as live; bump the timer if
+        # the waveform ever feels stuttery.
+        wave = list(s.ring)[-72:]
+        if wave:
+            chars = "▁▂▃▄▅▆▇█"
+            wtxt = "".join(chars[min(int(v * 8), 7)] for v in wave)
+            wcol = (theme.ACCENT if s.partial
+                    else theme.HEALTHY if max(wave) > 0.15
+                    else theme.MUTED)
+            thr = _quiet_thr(s.quiet) / VU_HI
+            gate = "".join("█" if v >= thr else "·" for v in wave)
+            gcol = theme.HEALTHY if s.partial else theme.MUTED
+            self.query_one("#stt-viz", Static).update(
+                f"  [{wcol}]{wtxt}[/{wcol}]\n"
+                f"  [{gcol}]{gate}[/{gcol}] "
+                f"[{theme.MUTED}]gate {('open' if s.partial else 'closed')}"
+                f"[/{theme.MUTED}]")
+        else:
+            self.query_one("#stt-viz", Static).update(
+                f"  [{theme.DIM}]— no mic audio yet —" if s.connected
+                else f"  [{theme.DIM}]— mic idle —")
         # VU
         norm = min(s.rms / VU_HI, 1.0)
         col = (theme.FAILED if norm > 0.85
                else theme.HEALTHY if norm > 0.25 else theme.WAITING)
         self.query_one("#stt-vu", Static).update(
             "  " + theme.bar(norm, 24, col) + f"  [{theme.MUTED}]"
-            f"{s.rms:7.0f} rms[/{theme.MUTED}]")
+            f"{norm:.2f} rms (0-1)[/{theme.MUTED}]")
         self.query_one("#stt-spark", Sparkline).data = list(s.lat)
+        # P6/P8 config + legend strip — the bench must be reproducible:
+        # backend identity rides the own probe, mic device + gate ride
+        # the engine stats (same accessors F4 uses), rms scale is stated.
+        # legend: the glyphs this page (and the triad) use, one dim line.
+        try:
+            stats = ENGINE.stats()
+            mic_dev = (stats.get("mic") or {}).get("current") or \
+                      (stats.get("capture") or {}).get("device_label")
+            gate = "open" if (stats.get("vad") or {}).get("is_speaking") \
+                   else ("armed" if (stats.get("vad") or {}).get("enabled")
+                         else "off")
+        except Exception:
+            mic_dev, gate = None, "?"
+        cfg = (f"  [{theme.MUTED}]{self._backend or 'asr ?'} · "
+               f"{SAMPLE_RATE // 1000}k · chunk {CHUNK_BYTES // 2} samples"
+               f" · mic {mic_dev or '?'} · gate {gate}"
+               f" · rms 0-1 (rel 28k int16)[/{theme.MUTED}]\n"
+               f"  [{theme.DIM}]● live  ○ idle  ✗ down  ◌ linking  "
+               f"⏸ paused  … hearing — {'|'} = speech, · = room tone"
+               f"[/{theme.DIM}]")
+        self.query_one("#stt-cfg", Static).update(cfg)
         # stats + header health — fixed-width fields. ROUND-3 (spec C):
         # dead states use the shared offline_line; the FAILED action hint
         # (start it in F5) stays — it's guidance, not furniture.
-        if self._backend:
+        # P0: the DOT is triad truth — app.py's poll owns ports["8765"]
+        # (which is the 8766 probe remapped) and paints the header ○/●
+        # from it; the body chip reads the SAME triad so one metric can
+        # no longer show two glyphs. The backend STRING stays the own
+        # /health probe — that's identity (GPU parakeet vs CPU sherpa),
+        # not up/down, and is only shown when the triad says up.
+        tri = getattr(self.app, "_last_triad", {}) or {}
+        asr_up = tri.get("asr")
+        if asr_up is None:
+            asr_up = self._backend is not None   # pre-poll fallback
+        if asr_up and self._backend:
             head = (f"  [{theme.HEALTHY}]● asr {self._backend}"
                     f"[/{theme.HEALTHY}]")
+        elif asr_up:
+            head = f"  [{theme.HEALTHY}]● asr[/{theme.HEALTHY}]"
         else:
             head = ("  " + theme.offline_line("asr :8765 — start it in "
                                               "F5 ▸ ASR device (or F3)"))
@@ -530,17 +617,58 @@ class SttPage(Widget):
             stats = "  " + theme.offline_line(":8765 — retrying")
         else:
             lat = list(s.lat)
+            mins = max((time.monotonic() - s.t0) / 60, 1 / 60)
+            p50 = (f"{_pctl(lat, .5):.0f}ms" if lat else "n/a")
+            p95 = (f"{_pctl(lat, .95):.0f}ms" if lat else "n/a (0 utts)")
             stats = (f"  [{theme.MUTED}]⏱ {_fmt_mmss(time.monotonic() - s.t0)}"
                      f"  utts {s.utts:<4} words {s.words:<6}"
-                     f"p50 {_pctl(lat, .5):6.0f}ms  "
-                     f"p95 {_pctl(lat, .95):6.0f}ms[/{theme.MUTED}]")
+                     f"{s.words / mins:5.0f} w/min  "
+                     f"p50 {p50:>11}  p95 {p95}[/{theme.MUTED}]")
+            # P0: 0 samples must never render as 0ms — "instant" reads
+            # as measured-fast; n/a states plainly that nothing landed yet.
         self.query_one("#stt-head", Static).update(
             " ✦ LIVE STT ✦ " + head)
         self.query_one("#stt-stats", Static).update(stats)
 
     def action_pause(self) -> None:
         self._st.paused = not self._st.paused
-        self.app.flash(f"stt mic {'paused' if self._st.paused else 'live'}")
+        cast("StarlightApp", self.app).flash(
+            f"stt mic {'paused' if self._st.paused else 'live'}")
+
+    def action_ab(self) -> None:
+        """P5: gpu↔cpu bench swap — F3/F5's asr_device cycle is THE
+        service-control path (systemctl --user stop/start of the two
+        mutually-exclusive parakeet units); no new endpoint invented.
+        Confirm-guarded: first press arms, second within 10s swaps —
+        a model load is 90s of downtime, not a toggle to trip over."""
+        app = cast("StarlightApp", self.app)
+        now = time.monotonic()
+        if getattr(self, "_arm_t", 0.0) and now - self._arm_t < 10.0:
+            self._arm_t = 0.0
+            ack = _settings.run("asr_device")
+            app.flash(f"asr swap: {ack}")
+        else:
+            self._arm_t = now
+            app.flash("press B again within 10s to swap "
+                      "parakeet gpu↔cpu (model reload ~90s)")
+
+    def action_export(self) -> None:
+        """P7: append the session's finals to the bench log — same
+        convention as the doctor report (~/.local/state/starlight/tui)."""
+        app = cast("StarlightApp", self.app)
+        path = os.path.expanduser(
+            "~/.local/state/starlight/tui/stt-bench.log")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"# session {time.strftime('%F %T')} "
+                        f"backend={self._backend} utts={self._st.utts}\n")
+                for text, ms in self._st.finals:
+                    f.write(f"{time.strftime('%H:%M:%S')}  +{ms:.0f}ms  "
+                            f"{len(text.split())}w  {text}\n")
+            app.flash(f"bench log → {path}")
+        except OSError as e:
+            app.flash(f"export failed: {e}")
 
     def action_clear(self) -> None:
         s = self._st
