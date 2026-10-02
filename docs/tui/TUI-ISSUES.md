@@ -248,3 +248,58 @@ Scope change map (client-side only; the engine was not touched):
  recent, 100 events → 9 turns, 1 real recall hit), live bus-down degrade,
  frozen golden diff inspected line-by-line (raw TIMELINE wall gone,
  CONSTELLATION/HISTORY/banks present), pytest 44, smoke 68, pty 8.
+
+## F8 STT rebuild — outcomes (5f54473)
+
+- [fixed] **header ○ vs body ● on one metric** — F8's body probed
+ :8766/health itself while the header's triad read ports["8765"] from
+ app.py's poll; two probes, two moments, two glyphs. The body chip now
+ reads `app._last_triad["asr"]` (main.py remaps 8765←8766, so it IS the
+ same TCP probe — one writer) and the own probe survives only as the
+ identity string (GPU parakeet / CPU sherpa), shown only when the triad
+ says up. Live-checked: triad-down forces the offline line even with a
+ stale in-memory backend.
+- [fixed] **"p50 0ms / p95 0ms" unmeasured-as-instant** — no samples now
+ renders `n/a (0 utts)`. Same disease as F6 `lat 0ms` / F7 conf 16dp.
+- [fixed] **rms meant two numbers** — F8 showed raw int16 RMS ("284")
+ while F4's /stats shows a 0–1 float. Normalize at the door: ring + VU
+ carry `rms/28000`, displayed `0.51 rms (0–1)`, scale stated on the
+ config strip. Detector internals unchanged (thresholds stay raw).
+- [fixed] **dead hero box** — viz band: rolling waveform
+ (▁▂▃▄▅▆▇█, 12s ring from the existing MicCapture chunks) over a VAD
+ gate band (█ speech / · room tone via the adaptive _quiet_thr), state
+ labeled. Bounded redraw, pauses when hidden (existing 5Hz timer).
+- [fixed] **stats were dead text** — words/min added; latency sparkline
+ kept; per-utt rows now carry `+{ms}ms · {n}w`.
+- [fixed] **no A/B placement compare** — `B` arms / confirms (10s), then
+ runs F3/F5's exact `asr_device` cycle (settings.run — systemctl
+ stop/start of the two mutually-exclusive parakeet units). NO new
+ endpoint; confirm-guard because a model load is ~90s.
+- [fixed] **no config/device strip** — one dim line: backend · 16k ·
+ chunk 1600 samples · mic {engine stats mic.current} · gate {vad
+ state} · rms scale; plus a glyph legend (● live ○ idle ✗ down ◌
+ linking ⏸ paused … hearing, | speech · room tone).
+- [fixed] **no export** — `X` appends the session to
+ `~/.local/state/starlight/tui/stt-bench.log` (doctor-report convention):
+ session header + per-utt rows (time · +ms · words · text).
+- [known] **P9 pink bleed unchanged** — the pink photo-bleed is
+ `fx.NebulaShader`, one app-wide environment shared by all pages;
+ F8's dark band is already void-correct but the shader is not
+ page-scoped. Same declined call as F6/F7: needs an explicit decision,
+ not a default (repaints every golden).
+- [known] **word-confidence tint omitted (P3 optional)** — the
+ parakeet WS payload carries {"partial"|"final"} only; no per-word
+ confidence exists to tint. Would need an engine-side change (out of
+ TUI scope).
+- [known] **A/B delta column omitted** — the brief's "GPU 41ms vs CPU
+ 180ms" needs latency samples from the unit that is NOT running; honest
+ option is a per-backend history persisted across swaps, which is a
+ bigger feature than one session should smuggle in. The swap + placement
+ tag + per-utt latency all exist; the delta rides on top later.
+- [not-a-bug] **pty "ESC at lab root → F1" fail** — same live-engine
+ contention flake as F7 (passes clean on immediate rerun, 8/8).
+- Verification: ruff clean; pytest 44 (stt golden regenerated — frozen
+ branch renders the new cfg/viz deterministically); smoke ALL PASS; pty
+ 8/8; live drive 11/11 (cfg strip fields, legend, waveform+gate bars,
+ 0–1 vu, w/min, n/a at 0 utts, triad-reconciled head incl.
+ down-overrides-stale-probe, HEARING chip).
