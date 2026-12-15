@@ -79,6 +79,19 @@ def load_model():
             print(f"[ASR] validation_ds patch skipped: {e}", flush=True)
         device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.float16 if device == "cuda" else torch.float32
+        if device == "cuda":
+            # Wait for headroom instead of OOM-crashing into systemd's restart loop
+            # (48 restarts in one session: the card was full when ASR loaded).
+            need_mib = int(os.environ.get("ASR_MIN_FREE_MIB", "1700"))
+            deadline = time.time() + float(os.environ.get("ASR_VRAM_WAIT_S", "600"))
+            while True:
+                free_mib = torch.cuda.mem_get_info()[0] // (1024 * 1024)
+                if free_mib >= need_mib:
+                    break
+                if time.time() >= deadline:
+                    raise RuntimeError(f"ASR needs {need_mib} MiB free VRAM, only {free_mib} MiB after wait")
+                print(f"[ASR] waiting for VRAM: {free_mib} MiB free < {need_mib} MiB", flush=True)
+                time.sleep(10)
         asr = asr.to(device=device, dtype=dtype).eval()
         MODEL = asr
         ADMIN_STATE = "loaded"

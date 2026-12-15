@@ -9,12 +9,13 @@ PERSONA.colors() / PERSONA.name. No widget keeps its own palette copy.
 """
 from __future__ import annotations
 
-import json
 import os
 import time
 
+from ..persona_preference import preference_path, preferred_persona, set_preferred_persona
+
 FADE_MS = 150
-PERSIST = "/tmp/starlight_persona"
+PERSIST = str(preference_path())
 
 
 def _hx(rgb: tuple[int, int, int]) -> str:
@@ -64,7 +65,7 @@ MOONLIGHT = Persona(
 ZERO_TWO = Persona(
     "zero_two", "ZERO TWO", "♛",
     "zero two on the horn — darling, say the word",
-    accent="#F472B6", ring="#EC4899", glow="#DB2777",
+    accent="#FF8FC7", ring="#EC4899", glow="#DB2777",
     soft="#FCE7F3", dim="#9D5C74")
 
 PERSONAS = {"moonlight": MOONLIGHT, "zero_two": ZERO_TWO}
@@ -137,20 +138,19 @@ class PersonaEngine:
             key = "zero_two"
         elif key in ("/m", "/moonlight", "moonlight"):
             key = "moonlight"
-        if key not in PERSONAS or key == self.current.key:
+        if key not in PERSONAS:
             return False
-        self._fade_from = self.current
-        self._fade_t0 = time.monotonic()
-        self.current = PERSONAS[key]
-        try:
-            with open(PERSIST, "w") as f:
-                json.dump({"persona": key, "ts": time.time()}, f)
-        except OSError:
-            pass
+        set_preferred_persona(key, path=PERSIST)
+        changed = key != self.current.key
+        if changed:
+            self._fade_from = self.current
+            self._fade_t0 = time.monotonic()
+            self.current = PERSONAS[key]
         if notify_engine:
             self._push_engine(key)
-        self._emit()
-        return True
+        if changed:
+            self._emit()
+        return changed
 
     def toggle(self) -> str:
         other = "zero_two" if self.current.key == "moonlight" else "moonlight"
@@ -159,24 +159,19 @@ class PersonaEngine:
 
     @staticmethod
     def _push_engine(key: str) -> None:
-        import urllib.request
         try:
-            req = urllib.request.Request(
-                "http://127.0.0.1:8760/config",
-                data=json.dumps({"persona": key}).encode(),
-                headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=2)
+            try:
+                from ..runtime_control import post_config
+            except ImportError:
+                from runtime_control import post_config
+            post_config({"persona": key}, timeout=2)
         except Exception:
             pass  # offline — persona still swaps locally
 
     def load_saved(self) -> None:
-        try:
-            with open(PERSIST) as f:
-                key = json.load(f).get("persona")
-            if key in PERSONAS:
-                self.current = PERSONAS[key]
-        except Exception:
-            pass
+        key = preferred_persona(PERSIST, valid=PERSONAS)
+        if key:
+            self.current = PERSONAS[key]
 
 
 PERSONA = PersonaEngine()

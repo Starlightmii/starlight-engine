@@ -1,3 +1,12 @@
+# Changelog
+
+## 2026-12-15 — development snapshot
+
+- Natural turn-scoped feedback, verified milestones and durable encrypted typed-chat recovery.
+- Native AEC route safeguards and improved trace/storage handling.
+- Source-only release checkout, Orbit 2.9, real installer cues, portable systemd rendering, pinned model retrieval and private Hugging Face source mirror helper.
+- See [release evidence and limitations](docs/RELEASE.md).
+
 # 📜 Changelog
 
 All notable changes to **Starlight Engine** 🌙

@@ -5,10 +5,28 @@ import { createServer, request as httpRequest } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connect as netConnect } from "node:net";
+import { connect as netConnect, isIP } from "node:net";
 
 const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "dist");
 const PORT = Number(process.env.HOLO_PORT || 5174);
+const LOOP_PORT = Number(process.env.HOLO_LOOP_PORT || 8760);
+if (!Number.isInteger(LOOP_PORT) || LOOP_PORT < 1 || LOOP_PORT > 65535) {
+  throw new Error("HOLO_LOOP_PORT must be a valid local port");
+}
+
+// The upstream Host is rewritten below. Validate the browser's original Host
+// here so that rewrite cannot hide a non-local authority from the engine.
+function localHost(value) {
+  if (typeof value !== "string" || !value || /[\s\\/@?#]/.test(value) || value.endsWith(":")) return false;
+  try {
+    const parsed = new URL("http://" + value);
+    const name = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return name === "localhost" || name === "::1" || isIP(name) === 4 && name.startsWith("127.");
+  } catch {
+    return false;
+  }
+}
+
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -29,7 +47,7 @@ const PROXY = {
   "/fast":   { host: "127.0.0.1", port: 9881 },
   "/asr":    { host: "127.0.0.1", port: 8765 },
   "/router": { host: "127.0.0.1", port: 20128 },
-  "/loop":   { host: "127.0.0.1", port: 8760 },
+  "/loop":   { host: "127.0.0.1", port: LOOP_PORT },
 };
 
 function matchProxy(pathname) {
@@ -45,6 +63,11 @@ const server = createServer(async (req, res) => {
   try {
     const u = new URL(req.url, "http://x");
     const hit = matchProxy(u.pathname);
+    if (hit?.prefix === "/loop" && !localHost(req.headers.host)) {
+      res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ error: "Local engine controls require a loopback Host." }));
+      return;
+    }
 
     // ── proxy: forward to the engine service, stream back (SSE-safe) ──
     if (hit) {
@@ -93,6 +116,10 @@ server.on("upgrade", (req, clientSocket, head) => {
   const u = new URL(req.url, "http://x");
   const hit = matchProxy(u.pathname);
   if (!hit) { clientSocket.destroy(); return; }
+  if (hit.prefix === "/loop" && !localHost(req.headers.host)) {
+    clientSocket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    return;
+  }
 
   const upstream = netConnect(hit.target.port, hit.target.host, () => {
     const rawHeaders = [

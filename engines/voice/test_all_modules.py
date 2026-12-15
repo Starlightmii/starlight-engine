@@ -54,31 +54,38 @@ except Exception as e:
     print(results["2.aec"])
 
 # ── 3. VAD ENGINE ──────────────────────────────
-print("\n── 3. VAD ENGINE (Silero) ──")
+print("\n── 3. VAD ENGINE (FireRed-driven timing) ──")
 try:
     from vad_engine import VADEngine
     vad = VADEngine()
-    vad.load()
-    
-    # Feed silence (zeros)
-    silence = np.zeros(CHUNK, dtype=np.int16)
+    fired = {"speech": 0, "silence": 0}
+    vad.on_speech_detected = lambda d: fired.__setitem__("speech", fired["speech"] + 1)
+    vad.on_silence_detected = lambda d: fired.__setitem__("silence", fired["silence"] + 1)
+
+    # Silence verdicts first — nothing fires
     vad.reset()
-    for i in range(20):  # 1.6s of silence
-        vad.process_chunk(silence)
+    for i in range(20):  # 1.6s of silence verdicts
+        vad.feed(False, 0.01)
     silence_result = vad.stats()
-    
-    # Feed speech (moonlight audio)
+
+    # Speech verdicts — onset fires exactly once
     vad.reset()
     speech_detected = False
-    for i in range(50):  # 4s of speech
-        chunk = ml_data[i*CHUNK:(i+1)*CHUNK]
-        result = vad.process_chunk(chunk)
-        if isinstance(result, dict) and result.get("is_speech"):
+    for i in range(50):  # 4s of speech verdicts
+        result = vad.feed(True, 0.9)
+        if result.get("is_speech"):
             speech_detected = True
-            break
+    # Then a long silence run closes the turn (default threshold 0.7s)
+    time.sleep(0.75)
+    vad.feed(False, 0.02)
     speech_result = vad.stats()
-    
-    results["3.vad"] = f"PASS ✅ (silence→is_speaking={silence_result['is_speaking']}, speech→detected={speech_detected})"
+
+    ok = (not silence_result["is_speaking"] and speech_detected
+          and fired["speech"] == 1 and fired["silence"] == 1
+          and not speech_result["is_speaking"])
+    if not ok:
+        raise AssertionError(f"unexpected: fired={fired} stats={speech_result}")
+    results["3.vad"] = f"PASS ✅ (silence→is_speaking={silence_result['is_speaking']}, speech→detected={speech_detected}, fired={fired})"
     print(results["3.vad"])
 except Exception as e:
     results["3.vad"] = f"FAIL ❌ {e}"
@@ -230,7 +237,7 @@ try:
     env = {**os.environ, "PYTHONPATH": ""}
     env["XDG_RUNTIME_DIR"] = env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     proc = subprocess.run(
-        [os.path.expanduser("~/.hermes/moonlight-tts/.venv/bin/python3"), "main.py", "--test-mic", "--seconds", "3"],
+        ["/opt/starlight-venvs/moonlight-v2/bin/python3", "main.py", "--test-mic", "--seconds", "3"],
         env=env,
         capture_output=True, text=True, timeout=15, cwd=BASE,
     )

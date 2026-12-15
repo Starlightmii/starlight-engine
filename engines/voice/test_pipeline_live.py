@@ -44,8 +44,8 @@ def run_test(duration=30):
     pipeline = VoicePipeline()
 
     # Init modules (same as pipeline.start() but without HTTP server)
-    logger.info("[INIT] Loading VAD...")
-    pipeline.vad.load()
+    # VADEngine is now a pure timing machine over the FireRed gate (its own
+    # model was removed 2026-10-18) — nothing to load.
     logger.info(f"[INIT] VAD loaded: {pipeline.vad.stats()['loaded']}")
 
     logger.info("[INIT] Loading wake word models...")

@@ -1,19 +1,19 @@
 # Starlight Engine TTS Config
-# 2026-08-31: TWO engines only — GPT-SoVITS (primary) + Pocket TTS (CPU fallback).
-#   - GPT-SoVITS :9880 (moonlight-tts.service) — trained voices qiqi + mi (Hu Tao).
-#     zero_two persona borrows the mi engine (placeholder until a real Zero Two ckpt).
-#   - Pocket TTS :9890 (pocket-tts.service, quantized, CPU) — 26 built-in voices + cloning.
-#   - Persona adapter :9881 (pocket-persona-adapter.service) — persona-aware fallback
-#     for the voice loop (qiqi clone / mi=builtin-lola / zero_two clone).
-# OmniVoice RETIRED Aug-30 (archived to HF pankajis95/omnivoice-trained-models).
-# Kokoro retired — superseded by Pocket TTS.
+# 2026-10-19: GSV-Lite is the ONLY TTS engine — GPT-SoVITS was retired and purged
+# (server, venvs, models, rollback backups). See docs/GSV-TTS-LITE-MIGRATION.md.
+#   - GSV-Lite :9880 (gsv-lite-tts.service, engines/tts/lite_server.py) —
+#     trained voices moonlight (qiqi ckpt) + zero_two (hu_tao ckpt).
+#   - Pocket TTS :9890 (pocket-tts.service, quantized, CPU) — fallback chain.
+#   - Persona adapter :9881 (pocket-persona-adapter.service) — persona-aware
+#     fallback for the voice loop.
+# OmniVoice RETIRED Aug-30. Kokoro retired — superseded by Pocket TTS.
 
-engine: gpt_sovits          # gpt_sovits (primary) | pocket (fallback chain via :9881 adapter)
+engine: gsv_lite            # gsv_lite (only engine) | pocket (fallback chain via :9881)
 
-gpt_sovits:
+gsv_lite:
   port: 9880
-  voices: [qiqi, mi, zero_two]   # zero_two borrows mi engine (registry: voices.yaml)
-  max_loaded: 2                   # 6GB VRAM budget with ASR resident
+  voices: [moonlight, zero_two]  # registry: ~/.hermes/moonlight-tts/voices.yaml
+  max_loaded: 2                  # 6GB VRAM budget with ASR resident
 
 pocket:
   port: 9890

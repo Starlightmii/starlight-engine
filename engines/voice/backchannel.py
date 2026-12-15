@@ -18,7 +18,6 @@ import os
 import random
 import time
 import logging
-from typing import Optional
 
 logger = logging.getLogger("moonlight.backchannel")
 
@@ -129,8 +128,11 @@ class BackchannelPlayer:
 
         self._count += 1
         self._last_play = now
-        # Mute mic→buffer for the ack's duration (+150ms speaker ring-out).
-        self._mute_until = now + duration + 0.15
+        # Mute mic→buffer for the ack's duration + 450ms of speaker/room
+        # ring-out. 150ms was measurably too short: the tail landed in the
+        # command buffer and ASR transcribed the ack itself ('yeah',
+        # 'mm-hmm') as part of the user's command.
+        self._mute_until = now + duration + 0.45
         logger.info(
             f"[BACKCHANNEL] ack #{self._count} '{os.path.basename(path)}' "
             f"(pause={silence_duration:.2f}s, spoken={self._speech_elapsed:.1f}s)"
@@ -164,7 +166,7 @@ class BackchannelPlayer:
             return False
         now = time.time()
         self._last_play = now
-        self._mute_until = now + duration + 0.15
+        self._mute_until = now + duration + 0.45
         logger.info(f"[BACKCHANNEL] presence ack '{os.path.basename(path)}' (wake)")
         return True
 

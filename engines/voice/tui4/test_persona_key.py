@@ -14,7 +14,10 @@ def test_persona_keys():
     assert keys.get("ctrl+alt+p") == "persona"
     assert keys.get("ctrl+p") == "palette"
     assert "ctrl+shift+p" not in keys and "tab" not in keys
-    assert "ctrl+tab" not in keys and "p" not in keys and "f9" not in keys
+    assert "ctrl+tab" not in keys and "p" not in keys
+    # Changing the visual theme and opening activity leave the voice alone.
+    assert keys.get("ctrl+t") == "theme"
+    assert keys.get("f9") == "activity_console"
     assert StarlightApp._TAB2_WINDOW_MS == 350
 
 

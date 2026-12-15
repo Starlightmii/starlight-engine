@@ -1,7 +1,7 @@
 """Moonlight OS v2 — the app. A quiet presence.
 
 Architecture:
-    Poller/SpectrumFeed (tui3.data)  ->  snapshot
+    Poller/SpectrumFeed (ui_data)  ->  snapshot
     snapshot -> state machine (cockpit.state.AppState)
     Moon -> DotBuffer -> diff -> terminal (only changed cells)
 
@@ -16,7 +16,7 @@ import curses
 import math
 import time
 
-from ..tui3.data import Poller, SpectrumFeed
+from ..ui_data import Poller, SpectrumFeed
 from ..cockpit.state import AppState, Persona, State
 from . import chrome, load_persona, save_persona
 from .moon import DotBuffer, Moon, phase_name

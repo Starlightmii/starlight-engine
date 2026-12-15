@@ -28,7 +28,7 @@ from ..cockpit.state import AppState, Persona, State
 from ..moon.app import Win, circadian_rgb, moon_extinction_rgb, PERSONA_RGB
 from ..moon.moon import DotBuffer, Moon, phase_name
 from ..moon.weather import WeatherFeed
-from ..tui3.data import SpectrumFeed
+from ..ui_data import SpectrumFeed
 from .data import Poller, EventFeed, UNITS
 from . import control as C
 from . import panels as P

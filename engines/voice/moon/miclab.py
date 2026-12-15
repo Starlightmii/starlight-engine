@@ -67,6 +67,12 @@ def _post(url, body, timeout=3.0):
     import json
     import urllib.request
     try:
+        if url == ENGINE + "/config":
+            try:
+                from ..runtime_control import post_config
+            except ImportError:
+                from runtime_control import post_config
+            return post_config(body, timeout=timeout, base_url=ENGINE)
         req = urllib.request.Request(
             url, data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"})

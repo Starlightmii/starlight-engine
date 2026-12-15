@@ -29,7 +29,7 @@ from shlex import quote as shell_quote
 
 SERVICES = {
     # ─── Core TTS Engine ───
-    "moonlight-tts": {
+    "gsv-lite-tts": {
         "description": "Moonlight TTS engine (Qiqi + Mi voices, :9880)",
         "type": "service",
         "enabled": True,
@@ -44,7 +44,7 @@ SERVICES = {
         "description": "Moonlight TTS guardian — restart engine if :9880 goes down",
         "type": "timer",
         "enabled": True,
-        "deps": ["moonlight-tts"],
+        "deps": ["gsv-lite-tts"],
         "critical": False,
         "health_cmd": True,  # always OK if timer is active
     },
@@ -54,7 +54,7 @@ SERVICES = {
         "description": "Voice wake loop (ONNX wakeword → ASR → LLM → TTS)",
         "type": "service",
         "enabled": True,
-        "deps": ["moonlight-tts"],
+        "deps": ["gsv-lite-tts"],
         "critical": True,
     },
 
@@ -63,17 +63,27 @@ SERVICES = {
         "description": "GPU VRAM manager — keeps Qiqi+Mi resident",
         "type": "timer",
         "enabled": True,
-        "deps": ["moonlight-tts"],
+        "deps": ["gsv-lite-tts"],
         "critical": False,
     },
 
-    # ─── ASR WebSocket Server ───
-    "parakeet-asr": {
-        "description": "Parakeet-Unified EN 0.6B ASR WebSocket Server (:8765, GPU FP16)",
+    # ─── ASR Service (primary since 2026-10-16 wiring) ───
+    "starlight-asr": {
+        "description": "Starlight ASR service (:8780, buffered streaming, GPU FP16)",
         "type": "service",
         "enabled": True,
-        "deps": ["moonlight-tts"],
+        "deps": ["gsv-lite-tts"],
         "critical": True,
+        "health_url": "http://127.0.0.1:8780/health/ready",
+    },
+
+    # ─── Legacy ASR WebSocket Server (standby; ASR_BACKEND=legacy) ───
+    "parakeet-asr": {
+        "description": "Parakeet-Unified EN 0.6B legacy ASR WS (:8765/:8766, GPU FP16)",
+        "type": "service",
+        "enabled": False,
+        "deps": ["gsv-lite-tts"],
+        "critical": False,
         "health_url": "http://127.0.0.1:8766/health",
         "health_cmd": "ss -tlnp 2>/dev/null | grep ':8765' && curl -sf http://127.0.0.1:8766/health",
     },
@@ -83,7 +93,7 @@ SERVICES = {
         "description": "Starlight Engine Core Orchestrator (:8771, REST/WS/SSE)",
         "type": "service",
         "enabled": True,
-        "deps": ["moonlight-tts", "parakeet-asr", "starlight-llm"],
+        "deps": ["gsv-lite-tts", "starlight-asr", "starlight-llm"],
         "critical": True,
         "health_url": "http://127.0.0.1:8771/health",
     },
@@ -93,7 +103,7 @@ SERVICES = {
         "description": "Kokoro Fast TTS wrapper (:9881, CPU fast path)",
         "type": "service",
         "enabled": True,
-        "deps": ["moonlight-tts"],
+        "deps": ["gsv-lite-tts"],
         "critical": False,
         "health_url": "http://127.0.0.1:9881/health",
     },
@@ -117,9 +127,9 @@ SERVICES = {
         "critical": False,
     },
 
-    # ─── LLM Server (Qwen2.5-3B) ───
+    # ─── Configured Local LLM Server ───
     "starlight-llm": {
-        "description": "Qwen3.5-0.8B LLM Server (llama.cpp :8081, short-turn fast path + offline fallback)",
+        "description": "Configured local LLM Server (llama.cpp :8081; see provider status for loaded model)",
         "type": "service",
         "enabled": True,
         "deps": [],
@@ -142,7 +152,7 @@ SERVICES = {
         "description": "Moonlight Memory Sync (journal → tts-utterances.md)",
         "type": "timer",
         "enabled": True,
-        "deps": ["moonlight-tts"],
+        "deps": ["gsv-lite-tts"],
         "critical": False,
         "fix_note": "Relies on moonlight-tts journal. OK if TTS is running.",
     },
@@ -152,7 +162,7 @@ SERVICES = {
         "description": "Telegram Companion bot (Moonlight, single poller)",
         "type": "service",
         "enabled": True,
-        "deps": ["moonlight-tts"],
+        "deps": ["gsv-lite-tts"],
         "critical": False,
     },
 
@@ -282,6 +292,16 @@ SERVICES = {
 }
 
 
+def _asr_cfg():
+    """Read the current saved ASR registry; invalid storage stays an error."""
+    voice = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "engines", "voice")
+    if voice not in sys.path:
+        sys.path.insert(0, voice)
+    from live_asr import get_asr_config
+    return get_asr_config()
+
+
 class Switchboard:
     COLOR_HEALTHY = "\033[92m"   # green
     COLOR_RUNNING = "\033[96m"   # cyan
@@ -293,35 +313,58 @@ class Switchboard:
     def __init__(self):
         self.services = SERVICES
         self.systemd_dir = os.path.expanduser("~/.config/systemd/user")
-        self.project_root = "/home/starlight/Projects/starlight"
+        self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     def _run(self, cmd, timeout=10):
-        """Run a shell command, return (stdout, exit_code)."""
+        """Run a shell command, returning stdout, stderr and the actual outcome."""
         try:
             r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
             return r.stdout.strip(), r.stderr.strip(), r.returncode
         except subprocess.TimeoutExpired:
             return "", "TIMEOUT", -1
+        except OSError as exc:
+            return "", str(exc), 127
+
+    def _service_unit(self, name):
+        info = self.services.get(name, {})
+        return name if name.endswith((".service", ".timer")) else name + (
+            ".timer" if info.get("type") == "timer" else ".service")
+
+    def _unit_status(self, unit):
+        fields = ("LoadState", "ActiveState", "SubState", "UnitFileState",
+                  "FragmentPath", "Type", "Result", "ExecMainStatus")
+        properties = " ".join("-p " + field for field in fields)
+        out, err, rc = self._run(
+            f"systemctl --user show {shell_quote(unit)} {properties}")
+        data = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        loaded = data.get("LoadState", "unknown")
+        if rc and loaded != "not-found":
+            data = {}
+            loaded = "unknown"
+        return {
+            "unit": unit, "active": data.get("ActiveState", "unknown"),
+            "sub": data.get("SubState", "unknown"),
+            "enabled": data.get("UnitFileState", "unknown") or "unknown",
+            "fragment": data.get("FragmentPath") or "(missing)",
+            "exists": "YES" if loaded in ("loaded", "masked") else "NO",
+            "loaded": loaded, "type": data.get("Type"),
+            "result": data.get("Result"), "exit_status": data.get("ExecMainStatus"),
+            "query_code": rc, "query_error": err,
+        }
 
     def _service_status(self, name):
-        """Get service status from systemd."""
-        out, err, rc = self._run(f"systemctl --user is-active {name} 2>/dev/null")
-        active_state = out if out in ("active", "inactive", "failed", "activating") else "unknown"
-        
-        out2, err2, rc2 = self._run(f"systemctl --user is-enabled {name} 2>/dev/null")
-        enabled_state = out2 if out2 in ("enabled", "disabled", "static") else "unknown"
-        
-        # Get fragment path to confirm it exists
-        out3, _, _ = self._run(f"systemctl --user show {name} -p FragmentPath --value 2>/dev/null")
-        fragment = out3 or ""
-        exists = "YES" if fragment else "NO"
-        
-        return {
-            "active": active_state,
-            "enabled": enabled_state,
-            "fragment": fragment or "(missing)",
-            "exists": exists,
-        }
+        """Timers are inspected as timers, not their last triggered service."""
+        return self._unit_status(self._service_unit(name))
+
+    @staticmethod
+    def _combine_outcomes(outcomes):
+        return 4 if 4 in outcomes else 3 if 3 in outcomes else 1 if any(outcomes) else 0
+
+    def _control_error(self, action, unit, out, err, rc):
+        uncertain = rc == -1
+        label = "outcome unconfirmed; command was not repeated" if uncertain else "failed"
+        print(f"  {self.COLOR_FAILED}✗ {action} {unit}: {label}: {err or out or rc}{self.COLOR_RESET}")
+        return 4 if uncertain else 1
 
     def _colorize(self, state):
         colors = {
@@ -333,39 +376,40 @@ class Switchboard:
         }
         return colors.get(state, self.COLOR_RESET)
 
-    def _pipeline_overview(self):
+    def _pipeline_overview(self, provider_info=None):
         """Live snapshot of the voice pipeline: personas, voices, memory, VRAM.
 
         Pulled from the running services so `switchboard status` shows what's
         actually loaded right now, not just which units are active.
         """
+        from cli.backend_health import probe_json, selected_backend_health
+        from cli.runtime import api_url
+
         def _get(url, timeout=3):
-            out, _, _ = self._run(f"curl -sf {url} --max-time {timeout}", timeout=timeout + 2)
-            if out:
-                try:
-                    return json.loads(out)
-                except Exception:
-                    return None
-            return None
+            try:
+                return probe_json(url, timeout=timeout)
+            except Exception:
+                return None
 
         lines = []
         lines.append(f"  {'─'*76}")
         lines.append(f"  {self.COLOR_RUNNING}LIVE PIPELINE{self.COLOR_RESET}")
 
-        # Personas + voices (TTS :9880)
-        tts = _get("http://127.0.0.1:9880/health")
-        if tts:
-            voices = tts.get("voices_loaded", [])
-            q = "●" if "qiqi" in voices else "○"
-            m = "●" if "mi" in voices else "○"
-            qc = self.COLOR_HEALTHY if "qiqi" in voices else self.COLOR_DISABLED
-            mc = self.COLOR_HEALTHY if "mi" in voices else self.COLOR_DISABLED
-            lines.append(f"    Voices   {qc}{q} qiqi (Moonlight){self.COLOR_RESET}   {mc}{m} mi (Zero Two){self.COLOR_RESET}")
-        else:
-            lines.append(f"    Voices   {self.COLOR_FAILED}TTS unreachable{self.COLOR_RESET}")
+        for entry in selected_backend_health():
+            marker = "healthy" if entry["healthy"] else entry["error"]
+            endpoint = entry["url"] or "unavailable"
+            lines.append(f"    Selected {entry['kind']}   {endpoint} · {marker}")
+            if entry["kind"] == "TTS" and type(entry["data"]) is dict:
+                data = entry["data"]
+                voices = data.get("voices_loaded", data.get("voices"))
+                if isinstance(voices, (list, dict)):
+                    names = [str(name)[:80] for name in voices if isinstance(name, str)][:12]
+                    lines.append("    Voices   " + (", ".join(names) if names else "none reported loaded"))
+                else:
+                    lines.append("    Voices   not reported by the selected endpoint")
 
         # Memory (voice loop :8760/memory)
-        mem = _get("http://127.0.0.1:8760/memory")
+        mem = _get(api_url() + "/memory")
         if mem and mem.get("loaded"):
             per = mem.get("turns_per_persona", {})
             total = mem.get("total_msgs", 0)
@@ -374,49 +418,46 @@ class Switchboard:
         else:
             lines.append(f"    Memory   {self.COLOR_DISABLED}not loaded{self.COLOR_RESET}")
 
-        # LLM mode + backend
-        try:
-            with open(os.path.expanduser("~/.hermes/moonlight-voice/llm_mode")) as f:
-                mode = f.read().strip() or "both"
-        except Exception:
-            mode = "both"
-        llm_local = _get("http://127.0.0.1:8081/health") is not None
-        omni = _get("http://127.0.0.1:20128/v1/models") is not None
-        mode_label = {"local": "LOCAL", "omni": "CLOUD", "both": "LOCAL+CLOUD"}.get(mode, mode.upper())
-        backend = "cloud Fastest" if (mode == "omni" and omni) else ("local Qwen2.5-3B" if llm_local else ("cloud Fastest" if omni else "none"))
-        bc = self.COLOR_HEALTHY if backend != "none" else self.COLOR_FAILED
-        lines.append(f"    LLM      {self.COLOR_RUNNING}{mode_label}{self.COLOR_RESET} → {bc}{backend}{self.COLOR_RESET}")
+        # Provider configuration and test evidence come from the running engine.
+        if provider_info is not None:
+            from cli.provider_commands import status_lines
+            lines.extend("    " + line for line in status_lines(provider_info))
+        else:
+            lines.append("    Provider status unavailable; no model readiness is implied.")
 
         # VRAM
         out, _, _ = self._run("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits", timeout=4)
-        if out and "," in out:
-            used, total = [int(x.strip()) for x in out.split(",")[:2]]
+        try:
+            used, total = [int(x.strip()) for x in out.splitlines()[0].split(",")[:2]]
             pct = used / total * 100 if total else 0
             vc = self.COLOR_HEALTHY if pct < 80 else (self.COLOR_WAITING if pct < 92 else self.COLOR_FAILED)
-            lines.append(f"    VRAM     {vc}{used:,}/{total:,} MB ({pct:.0f}%){self.COLOR_RESET}")
-
-        # Last turn (voice loop :8760/last_result)
-        last = _get("http://127.0.0.1:8760/last_result")
-        if last and (last.get("transcript") or last.get("response")):
-            persona = last.get("persona", "")
-            pc = self.COLOR_RUNNING if persona == "moonlight" else self.COLOR_WAITING
-            lines.append(f"    Last     {pc}{persona}{self.COLOR_RESET}: “{(last.get('response') or '')[:52]}”")
+            lines.append(f"    GPU 0 VRAM   {vc}{used:,}/{total:,} MiB ({pct:.0f}%){self.COLOR_RESET}")
+        except (IndexError, TypeError, ValueError):
+            lines.append("    VRAM     current sample unavailable")
 
         lines.append(f"  {'─'*76}")
         return "\n".join(lines)
 
     def status(self):
-        """Print full service status table."""
+        """Print runtime provider evidence and service state without conversation text."""
+        from cli.provider_commands import snapshot, status_exit
+        from cli.runtime import CLIError
+        provider_info = None
+        result = 1
+        try:
+            provider_info = snapshot()
+            result = status_exit(provider_info)
+        except CLIError as exc:
+            print(str(exc), file=sys.stderr)
         print(f"\n{'='*80}")
         print("  🌙 STARLIGHT SWITCHBOARD — Service Status")
         print(f"{'='*80}")
-        print(f"  Active Provider: custom:local-(localhost:20128)  |  Model: alive")
         print(f"  Project: {self.project_root}")
         print(f"{'='*80}\n")
 
         # Live pipeline snapshot (personas, voices, memory, VRAM, LLM)
         try:
-            print(self._pipeline_overview())
+            print(self._pipeline_overview(provider_info))
             print()
         except Exception:
             pass
@@ -452,50 +493,33 @@ class Switchboard:
         print(f"\n  {self.COLOR_HEALTHY}✓ Legend:{self.COLOR_RESET} green=running  red=failed  yellow=waiting  gray=inactive/disabled  cyan=active")
         print(f"  {self.COLOR_RUNNING}🔧 Commands: switchboard {self.COLOR_RESET}(status|start|stop|restart|logs <svc|all>|health|fix|watch)")
         print()
+        return result
 
     def health(self):
-        """Run health checks on critical services."""
+        """Read service health and selected-provider evidence; never call a model."""
+        problems = 0
         print(f"\n{'='*80}")
         print("  🌡 STARLIGHT HEALTH CHECK")
         print(f"{'='*80}\n")
 
-        # Check TTS engine
-        out, err, rc = self._run("curl -sf http://127.0.0.1:9880/health", timeout=5)
-        if out:
-            try:
-                data = json.loads(out)
-                voices = data.get("voices_loaded", data.get("voices", []))
-                print(f"  TTS Engine (:9880):     {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
-                print(f"    Voices loaded: {', '.join(voices) if voices else 'none'}")
-                print(f"    VRAM usage: {data.get('vram_mb', '?')}MB")
-            except:
-                print(f"  TTS Engine (:9880):     {self.COLOR_HEALTHY}✓ RUNNING (raw response){self.COLOR_RESET}")
-                print(f"    Response: {out[:100]}")
-        else:
-            print(f"  TTS Engine (:9880):     {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
-            print(f"    Fix: switchboard start moonlight-tts")
+        from cli.backend_health import selected_backend_health
+        for entry in selected_backend_health():
+            label = "healthy" if entry["healthy"] else entry["error"]
+            print(f"  Selected {entry['kind']}: {entry['url'] or 'settings unavailable'}")
+            print(f"    {label}")
+            if not entry["healthy"]:
+                problems += 1
 
-        # Check ASR WebSocket (it's a ws-only server — 426 on HTTP, so check port)
-        out2, _, _ = self._run("ss -tlnp 2>/dev/null | grep ':8765' | head -1", timeout=3)
-        if out2 and "127.0.0.1:8765" in out2:
-            print(f"  ASR WebSocket (:8765):  {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
-        else:
-            print(f"  ASR WebSocket (:8765):  {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
-
-        # Check OmniRouter
-        out3, _, _ = self._run("curl -sf http://127.0.0.1:20128/v1/models 2>/dev/null", timeout=3)
-        if out3:
-            print(f"  OmniRouter (:20128):   {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
-        else:
-            print(f"  OmniRouter (:20128):   {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
-
-        # Check Local LLM (Qwen2.5-3B on llama.cpp :8081)
-        out3b, _, _ = self._run("curl -sf http://127.0.0.1:8081/health 2>/dev/null", timeout=3)
-        if out3b:
-            print(f"  Local LLM (:8081):     {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
-        else:
-            print(f"  Local LLM (:8081):     {self.COLOR_FAILED}✗ DOWN{self.COLOR_RESET}")
-            print(f"    Fix: switchboard start starlight-llm")
+        # TCP liveness is not evidence that the selected model works.
+        from cli.provider_commands import snapshot, status_exit, status_lines
+        from cli.runtime import CLIError
+        try:
+            settings = snapshot()
+            problems += status_exit(settings)
+            print("  " + "\n  ".join(status_lines(settings)))
+        except CLIError as exc:
+            problems += 1
+            print("  Provider: " + str(exc))
 
         # Check Telegram
         out4, _, _ = self._run("systemctl --user is-active starlight-tg-companion 2>/dev/null")
@@ -504,90 +528,111 @@ class Switchboard:
         else:
             print(f"  Telegram Bot:           {self.COLOR_FAILED}✗ {out4}{self.COLOR_RESET}")
 
-        # Check voice loop process
-        out5, _, _ = self._run("pgrep -f 'voice_loop.py' > /dev/null && echo RUNNING || echo STOPPED")
-        if "RUNNING" in out5:
+        # Check voice loop via systemd (the process is engines/voice/main.py —
+        # the old pgrep 'voice_loop.py' probe only ever matched its own shell)
+        out5, _, _ = self._run("systemctl --user is-active starlight-voice-loop 2>/dev/null")
+        if out5 == "active":
             print(f"  Voice Loop:             {self.COLOR_HEALTHY}✓ RUNNING{self.COLOR_RESET}")
         else:
-            print(f"  Voice Loop:             {self.COLOR_FAILED}✗ STOPPED{self.COLOR_RESET}")
+            problems += 1
+            print(f"  Voice Loop:             {self.COLOR_FAILED}✗ {out5 or 'unknown'}{self.COLOR_RESET}")
             print(f"    Fix: switchboard start starlight-voice-loop")
 
         print()
+        return 1 if problems else 0
 
     def start(self, name):
-        """Start a service or all services."""
+        """Start requested services and preserve failure or pending outcomes."""
         if name == "all":
-            # Start in dependency order
-            order = ["starlight-llm", "parakeet-asr", "moonlight-tts", "starlight-voice-loop",
-                     "starlight-tg-companion",
-                     "starlight-dashboard", "starlight-ui", "pi-telegram"]
-            for svc in order:
-                self._start_service(svc)
-            print(f"\n  All services started. Run 'switchboard status' to verify.")
-            return
+            order = ["starlight-llm", "starlight-asr", "gsv-lite-tts", "starlight-voice-loop",
+                     "starlight-tg-companion", "starlight-dashboard", "starlight-ui", "pi-telegram"]
+            outcomes = {}
+            code = self._combine_outcomes([self._start_service(svc, _outcomes=outcomes) for svc in order])
+            print("\n  Requested services started." if code == 0
+                  else "\n  Some requested services did not reach a confirmed running state.")
+            return code
+        return self._start_service(name)
 
-        self._start_service(name)
+    def _start_service(self, name, _trail=None, _outcomes=None):
+        outcomes = {} if _outcomes is None else _outcomes
+        if name in outcomes:
+            return outcomes[name]
+        trail = set() if _trail is None else set(_trail)
+        if name not in self.services or name in trail:
+            print(f"  {self.COLOR_FAILED}✗ Unknown or cyclic service: {name}{self.COLOR_RESET}")
+            return 1
+        trail.add(name)
+        def finish(code):
+            outcomes[name] = code
+            return code
 
-    def _start_service(self, name):
-        info = self.services.get(name)
-        if not info:
-            print(f"  {self.COLOR_FAILED}✗ Unknown service: {name}{self.COLOR_RESET}")
-            return
-
-        # Check deps
-        for dep in info.get("deps", []):
-            dep_st = self._service_status(dep)
-            if dep_st["active"] not in ("active", "activating"):
-                print(f"  ⚠ Starting dependency: {dep}")
-                self._start_service(dep)
-
-        # Start
+        info = self.services[name]
         st = self._service_status(name)
+        unit = self._service_unit(name)
+        if st["exists"] != "YES":
+            print(f"  {self.COLOR_FAILED}✗ Cannot start {unit}: unit unavailable{self.COLOR_RESET}")
+            return finish(1)
         if st["active"] == "active":
-            print(f"  {name}: already running")
-            return
+            print(f"  {unit}: already running")
+            return finish(0)
+        if st["active"] in ("activating", "reloading", "deactivating"):
+            print(f"  {unit}: {st['active']}; transition still pending")
+            return finish(3)
+        for dep in info.get("deps", []):
+            code = self._start_service(dep, trail, outcomes)
+            if code:
+                print(f"  {unit}: dependency {dep} is not ready")
+                return finish(code)
+        if st["active"] == "failed":
+            out, err, rc = self._run(f"systemctl --user reset-failed {shell_quote(unit)}")
+            if rc:
+                return finish(self._control_error("reset-failed", unit, out, err, rc))
+        print(f"  {self.COLOR_RUNNING}→ Starting {unit}...{self.COLOR_RESET}")
+        out, err, rc = self._run(f"systemctl --user start {shell_quote(unit)}", timeout=30)
+        if rc:
+            return finish(self._control_error("start", unit, out, err, rc))
+        current = self._service_status(name)
+        oneshot_done = (current["type"] == "oneshot" and current["active"] == "inactive"
+                        and current["result"] == "success" and current["exit_status"] == "0")
+        if current["active"] == "active" or oneshot_done:
+            label = "completed" if oneshot_done else "active"
+            print(f"  {self.COLOR_HEALTHY}✓ {unit} is {label}{self.COLOR_RESET}")
+            return finish(0)
+        if current["active"] in ("activating", "reloading", "unknown"):
+            print(f"  {unit}: start accepted; current state {current['active']} is not confirmed ready")
+            return finish(3)
+        print(f"  {self.COLOR_FAILED}✗ {unit} did not start (state {current['active']}){self.COLOR_RESET}")
+        return finish(1)
 
-        print(f"  {self.COLOR_RUNNING}→ Starting {name}...{self.COLOR_RESET}")
-        if info["type"] == "timer":
-            # Reset and trigger timer-based service
-            self._run(f"systemctl --user reset-failed {name}.service 2>/dev/null")
-            self._run(f"systemctl --user start {name}.timer")
-            print(f"  {self.COLOR_HEALTHY}✓ {name}.timer started{self.COLOR_RESET}")
-        else:
-            self._run(f"systemctl --user reset-failed {name} 2>/dev/null")
-            self._run(f"systemctl --user start {name}")
-            time.sleep(1)
-            new_st = self._service_status(name)
-            if new_st["active"] == "active":
-                print(f"  {self.COLOR_HEALTHY}✓ {name} is active{self.COLOR_RESET}")
-            else:
-                print(f"  {self.COLOR_FAILED}✗ {name} failed to start — check: journalctl --user -u {name}{self.COLOR_RESET}")
+    def _stop_service(self, name, *, missing_ok=False):
+        if name not in self.services:
+            print(f"  {self.COLOR_FAILED}✗ Unknown service: {name}{self.COLOR_RESET}")
+            return 1
+        unit = self._service_unit(name)
+        code = self._stop_unit(unit, missing_ok=missing_ok)
+        if code:
+            return code
+        if self.services[name]["type"] == "timer":
+            # Disarm scheduling before stopping an already-triggered job.
+            return self._stop_unit(name + ".service", missing_ok=True)
+        return 0
 
     def stop(self, name):
-        """Stop a service or all services."""
+        """Stop timers before their jobs and report each real outcome."""
         if name == "all":
-            for svc_name in reversed(list(self.services.keys())):
-                st = self._service_status(svc_name)
-                if st["active"] in ("active", "activating"):
-                    self._run(f"systemctl --user stop {svc_name}{'s.timer' if st['active']=='waiting' else ''}")
-                    print(f"  ✋ Stopped {svc_name}")
-            print(f"\n  All services stopped.")
-            return
-
-        info = self.services.get(name)
-        if not info:
-            print(f"  {self.COLOR_FAILED}✗ Unknown service: {name}{self.COLOR_RESET}")
-            return
-
-        self._run(f"systemctl --user stop {name} 2>/dev/null")
-        self._run(f"systemctl --user stop {name}.timer 2>/dev/null")
-        print(f"  {self.COLOR_HEALTHY}✓ {name} stopped{self.COLOR_RESET}")
+            names = list(reversed(self.services))
+            ordered = [n for n in names if self.services[n]["type"] == "timer"]
+            ordered += [n for n in names if self.services[n]["type"] != "timer"]
+            code = self._combine_outcomes([self._stop_service(n, missing_ok=True) for n in ordered])
+            print("\n  Registered services stopped." if code == 0
+                  else "\n  Some registered services could not be confirmed stopped.")
+            return code
+        return self._stop_service(name)
 
     def restart(self, name):
-        """Restart a service or all services."""
-        self.stop(name)
-        time.sleep(1)
-        self.start(name)
+        """Do not start another operation after a failed or uncertain stop."""
+        code = self.stop(name)
+        return code if code else self.start(name)
 
     # ── § POWER OFF/ON — free the machine / restore the stack ──────────────
     # Order matters: auto-restarters (guardian timer, engine watchdog,
@@ -601,8 +646,9 @@ class Switchboard:
     ]
     _AI_STACK = [
         "starlight-voice-loop.service",
-        "moonlight-tts.service",          # the big GPU holder
-        "parakeet-asr.service",
+        "gsv-lite-tts.service",          # the big GPU holder
+        "starlight-asr.service",
+        "parakeet-asr.service",           # legacy ASR, stop if it happens to run
         "kokoro-tts.service",
         "starlight-llm.service",
         "starlight-llm-qwen15b.service",
@@ -621,213 +667,154 @@ class Switchboard:
         out, _, _ = self._run(f"systemctl --user is-active {unit} 2>/dev/null")
         return out in ("active", "activating", "waiting")
 
-    def _stop_unit(self, unit, quiet=False):
-        if not self._unit_active(unit):
-            return False
-        self._run(f"systemctl --user stop {unit} 2>/dev/null", timeout=30)
+    def _stop_unit(self, unit, quiet=False, *, missing_ok=True):
+        current = self._unit_status(unit)
+        if current["loaded"] == "not-found" and missing_ok:
+            return 0
+        if current["exists"] != "YES":
+            print(f"  {self.COLOR_FAILED}✗ Cannot inspect {unit}; stop is unconfirmed{self.COLOR_RESET}")
+            return 1
+        if current["active"] in ("inactive", "failed"):
+            if not quiet:
+                print(f"  {unit}: already stopped")
+            return 0
+        out, err, rc = self._run(f"systemctl --user stop {shell_quote(unit)}", timeout=30)
+        if rc:
+            return self._control_error("stop", unit, out, err, rc)
+        after = self._unit_status(unit)
+        if after["active"] not in ("inactive", "failed"):
+            print(f"  {unit}: stop accepted; state {after['active']} is not confirmed stopped")
+            return 3
         if not quiet:
             print(f"  ✋ stopped {unit}")
-        return True
+        return 0
 
-    def _kill_stray_gpu_procs(self):
-        """Kill model processes NOT owned by systemd (orphaned servers).
+    def _kill_stray_gpu_procs(self, *, tts_only=False):
+        from cli.process_cleanup import cleanup_project_gpu_processes
+        return cleanup_project_gpu_processes(self.project_root, tts_only=tts_only)
 
-        NEVER touches llama-server / llm-rack.sh — those are the user's own
-        local LLM rack (may be running a test) and are not part of the
-        Moonlight stack.
-        """
-        out, _, _ = self._run(
-            "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null")
-        killed = []
-        for pid in [p.strip() for p in out.splitlines() if p.strip().isdigit()]:
-            cmdl, _, _ = self._run(f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null")
-            # user's own LLM rack — always leave alone
-            if "llama-server" in cmdl or "llm-rack" in cmdl:
-                continue
-            # cgroup tells us if systemd still owns it
-            cg, _, _ = self._run(f"cat /proc/{pid}/cgroup 2>/dev/null")
-            if ".service" in cg:
-                continue  # owned by a unit — leave it to systemd
-            self._run(f"kill {pid} 2>/dev/null")
-            killed.append((pid, cmdl.strip()[:70]))
-        time.sleep(2)
-        # escalate anything still alive
-        for pid, _ in killed:
-            alive, _, _ = self._run(f"kill -0 {pid} 2>/dev/null; echo $?")
-            if alive == "0":
-                self._run(f"kill -9 {pid} 2>/dev/null")
-        return killed
+    def _report_gpu_cleanup(self, result):
+        for item in result["terminated"]:
+            print(f"  Stopped owned worker {item['pid']}: {item['program']}")
+        if not result["inventory_ok"]:
+            print("  GPU process inventory unavailable; cleanup is unconfirmed.")
+            return 3
+        if result["unconfirmed"]:
+            print(f"  {len(result['unconfirmed'])} owned worker exit(s) unconfirmed.")
+        if result.get("unverified"):
+            print(f"  {result['unverified']} GPU process identity check(s) were unavailable.")
+        if not result["terminated"]:
+            print("  No recognized stray model worker exit was needed or confirmed.")
+        if result["skipped"]:
+            print(f"  Left {result['skipped']} unselected or systemd-managed GPU process(es) unchanged.")
+        return 3 if result["unconfirmed"] or result.get("unverified") else 0
 
     def power_off(self, full=False):
-        """starlight off — stop Moonlight + unload all models, free the GPU.
-
-        Leaves pi-telegram (your Telegram link) and lightweight timers alone
-        unless full=True (--all).
-        """
-        print(f"\n{'='*72}")
-        print("  🌙 STARLIGHT POWER OFF — unloading models, freeing Arch")
-        print(f"{'='*72}\n")
-
-        print("  [1/4] stopping auto-restarters (guardian, watchdog, gpu-manager)")
-        for unit in self._AUTORESTARTERS:
-            self._stop_unit(unit)
-
-        print("\n  [2/4] stopping the AI stack (voice loop, TTS, ASR, LLM, visual)")
-        for unit in self._AI_STACK:
-            self._stop_unit(unit)
-
-        extras = self._EXTRAS + (["pi-telegram.service"] if full else [])
-        print("\n  [3/4] stopping companion services" +
-              (" + telegram (--all)" if full else " (pi-telegram stays up)"))
-        for unit in extras:
-            self._stop_unit(unit)
-
-        print("\n  [4/4] killing stray GPU processes not owned by systemd")
-        killed = self._kill_stray_gpu_procs()
-        if killed:
-            for pid, cmd in killed:
-                print(f"  💀 killed pid {pid}: {cmd}")
+        """Stop the requested stack, reporting blockers and owned cleanup."""
+        units = list(self.LOCAL_UNITS)
+        if full:
+            units = self._AUTORESTARTERS + self._AI_STACK + self._EXTRAS + ["pi-telegram.service"]
+        results = [self._stop_unit(self._service_unit(unit)) for unit in dict.fromkeys(units)]
+        if full:
+            results.append(self._report_gpu_cleanup(self._kill_stray_gpu_procs()))
         else:
-            print("  ✓ no strays")
+            armed = [unit for unit in self._AUTORESTARTERS if self._unit_active(unit)]
+            if armed:
+                print("  Auto-restarters remain active: " + ", ".join(armed))
+                print("  Use starlight off --all to disarm them with the full stack.")
+                results.append(3)
+        code = self._combine_outcomes(results)
+        print("  Requested Starlight stack is stopped." if code == 0
+              else "  Shutdown is incomplete or not yet confirmed; inspect the reported units.")
+        return code
 
-        # verify
-        time.sleep(1)
-        mem, _, _ = self._run(
-            "nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader,nounits 2>/dev/null")
-        apps, _, _ = self._run(
-            "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null")
-        # llama-server/llm-rack are the user's own rack — not "still held"
-        rack_held = False
-        moonlight_held = False
-        for pid in [p.strip() for p in apps.splitlines() if p.strip().isdigit()]:
-            cmdl, _, _ = self._run(f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null")
-            if "llama-server" in cmdl or "llm-rack" in cmdl:
-                rack_held = True
-            else:
-                moonlight_held = True
-        ports, _, _ = self._run(
-            "ss -tlnp 2>/dev/null | grep -E ':(9880|8765|8766|8760|8081|8771|9881)' | wc -l")
-        print(f"\n{'='*72}")
-        if mem and "," in mem:
-            used, free = [x.strip() for x in mem.split(",")[:2]]
-            note = ("  ✓ Moonlight freed" if not moonlight_held else "  ⚠ still held")
-            if rack_held:
-                note += "  (your llama-server rack left running)"
-            print(f"  GPU   {used} MiB used / {free} MiB free{note}")
-        print(f"  Ports {ports.strip() or '0'} AI ports still listening")
-        still = [u for u in self._AUTORESTARTERS + self._AI_STACK if self._unit_active(u)]
-        if still:
-            print(f"  {self.COLOR_FAILED}⚠ still active: {', '.join(still)}{self.COLOR_RESET}")
-        else:
-            print(f"  {self.COLOR_HEALTHY}✓ Arch is yours — Moonlight fully unloaded{self.COLOR_RESET}")
-        print(f"  Bring her back:  starlight on")
-        print(f"{'='*72}\n")
+    @staticmethod
+    def _write_tts_mode(mode):
+        """Publish the existing transient off marker without following symlinks."""
+        import tempfile
+        fd, temporary = tempfile.mkstemp(prefix="starlight-tts-mode-", dir="/tmp")
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(mode)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, "/tmp/starlight_tts_mode")
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
     def tts_power(self, mode):
-        """starlight tts off|on|status — GPT-SoVITS kill-switch.
-
-        'off' stops the auto-restarters FIRST (proven juggler order — else
-        the guardian resurrects TTS within 60s), then the engine. 'on'
-        reverses: engine + health wait + re-arm timers last. State file
-        /tmp/starlight_tts_mode is read by the voice loop's Pocket fallback.
-        """
-        MODE_FILE = "/tmp/starlight_tts_mode"
+        """Control the bundled GSV Lite unit; selected remote endpoints are separate."""
+        restarters = ("moonlight-guardian.timer", "moonlight-guardian.service",
+                      "starlight-gpu-manager.timer", "starlight-gpu-manager.service")
         if mode == "off":
-            print("\n  🌙 TTS OFF — pausing auto-restarters, stopping GPT-SoVITS")
-            # 0. write the mode file FIRST — closes the race where a sysmon
-            # tick between the stop and the write heals TTS back to life
-            # (observed 2026-09-01: sysmon saw 'deactivating', restarted it).
             try:
-                open(MODE_FILE, "w").write("off")
-            except OSError:
-                pass
-            # 1. auto-restarters FIRST or they respawn what we stop
-            for unit in ("moonlight-guardian.timer", "moonlight-guardian.service",
-                         "starlight-gpu-manager.timer", "starlight-gpu-manager.service"):
-                self._stop_unit(unit, quiet=True)
-            # 2. the engine
-            self._stop_unit("moonlight-tts.service", quiet=True)
-            # 3. kill any orphaned server proc not owned by systemd
-            self._kill_stray_gpu_procs()
-            time.sleep(1)
-            mem, _, _ = self._run(
-                "nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader")
-            active = self._unit_active("moonlight-tts.service")
-            if active:
-                print(f"  {self.COLOR_FAILED}✗ moonlight-tts still active — "
-                      f"check: journalctl --user -u moonlight-tts{self.COLOR_RESET}")
-            else:
-                print(f"  ✓ moonlight-tts stopped · guardian paused · GPU: {mem.strip()}")
-            print(f"  Voice replies now fall back to Pocket TTS (:9881, CPU)\n")
-        elif mode == "on":
-            print("\n  🌙 TTS ON — starting GPT-SoVITS, re-arming guardians")
-            self._run("systemctl --user reset-failed moonlight-tts.service 2>/dev/null")
-            self._run("systemctl --user start moonlight-tts.service", timeout=30)
-            ok = False
-            for _ in range(30):
-                out, _, _ = self._run(
-                    "curl -sf -m 3 http://127.0.0.1:9880/health", timeout=5)
-                if out and '"ok"' in out:
-                    ok = True
+                self._write_tts_mode("off")
+            except OSError as exc:
+                print(f"  TTS shutdown marker could not be saved: {exc}")
+                return 1
+            results = [self._stop_unit(unit, quiet=True) for unit in restarters]
+            results.append(self._stop_unit("gsv-lite-tts.service", quiet=True))
+            results.append(self._report_gpu_cleanup(self._kill_stray_gpu_procs(tts_only=True)))
+            code = self._combine_outcomes(results)
+            print("  Built-in TTS and its auto-restarters are stopped." if code == 0
+                  else "  Built-in TTS shutdown is incomplete or unconfirmed.")
+            return code
+        if mode == "on":
+            code = self._start_service("gsv-lite-tts")
+            if code:
+                return code
+            healthy = False
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                out, _, rc = self._run("curl -sf -m 2 http://127.0.0.1:9880/health", timeout=3)
+                try:
+                    body = json.loads(out) if rc == 0 else {}
+                    healthy = type(body) is dict and (
+                        body.get("ok") is True or body.get("status") == "ok")
+                except (TypeError, ValueError):
+                    healthy = False
+                if healthy:
                     break
-                time.sleep(2)
-            # re-arm timers LAST
-            for unit in ("moonlight-guardian.timer", "starlight-gpu-manager.timer"):
-                self._run(f"systemctl --user start {unit} 2>/dev/null")
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+            if not healthy:
+                print("  Built-in TTS start accepted; health is not confirmed. Guardians remain unchanged.")
+                return 3
             try:
-                open(MODE_FILE, "w").write("on")
-            except OSError:
-                pass
-            if ok:
-                print("  ✓ moonlight-tts healthy · guardian re-armed")
-            else:
-                print(f"  {self.COLOR_FAILED}⚠ engine started but :9880 not "
-                      f"healthy after 60s — check journalctl --user -u "
-                      f"moonlight-tts{self.COLOR_RESET}")
-        else:  # status
-            st = self._service_status("moonlight-tts")
-            try:
-                saved = open(MODE_FILE).read().strip()
-            except OSError:
-                saved = "(none)"
-            g = self._unit_active("moonlight-guardian.timer")
-            gm = self._unit_active("starlight-gpu-manager.timer")
-            h, _, _ = self._run("curl -sf -m 3 http://127.0.0.1:9880/health", timeout=5)
-            print(f"\n  TTS mode file:  {saved}")
-            print(f"  moonlight-tts: {st['active']}")
-            print(f"  :9880 health:  {h.strip() or 'no response'}")
-            print(f"  guardian:      {'armed' if g else 'PAUSED'}")
-            print(f"  gpu-manager:   {'armed' if gm else 'PAUSED'}")
+                self._write_tts_mode("on")
+            except OSError as exc:
+                print(f"  TTS is healthy, but its recovery marker could not be saved: {exc}")
+                return 3
+            code = self._combine_outcomes([
+                self._start_service("moonlight-guardian"),
+                self._start_service("starlight-gpu-manager")])
+            print("  Built-in TTS is healthy; guardians are armed." if code == 0
+                  else "  Built-in TTS is healthy; guardian startup is incomplete.")
+            return code
+        current = self._service_status("gsv-lite-tts")
+        try:
+            with open("/tmp/starlight_tts_mode") as stream:
+                saved = stream.read().strip()
+        except OSError:
+            saved = "(none)"
+        print(f"  Built-in TTS mode: {saved}; unit state: {current['active']}")
+        for unit in restarters[::2]:
+            print(f"  {unit}: {'armed' if self._unit_active(unit) else 'inactive or unavailable'}")
+        return 0 if current["exists"] == "YES" else 1
+
+    LOCAL_UNITS = ("gsv-lite-tts", "starlight-asr", "starlight-llm",
+                   "starlight-engine", "starlight-voice-loop")
 
     def power_on(self):
-        """starlight on — restore the full stack in dependency order."""
-        print(f"\n{'='*72}")
-        print("  🌙 STARLIGHT POWER ON — waking the stack")
-        print(f"{'='*72}\n")
-        order = [
-            "moonlight-tts.service",       # voices first (dep of everything)
-            "parakeet-asr.service",
-            "starlight-llm.service",       # power_off stops it; restore it
-            "pocket-tts.service",          # power_off stops these too —
-            "pocket-persona-adapter.service",  # restore the full pre-off set
-            "omniroute.service",           # cloud LLM route (Fastest mode)
-            "starlight-voice-loop.service",
-            "starlight-engine.service",    # watchdog back on duty
-        ]
-        for unit in order:
-            name = unit.replace(".service", "")
-            if name in self.services:
-                self._start_service(name)
-            else:
-                self._run(f"systemctl --user reset-failed {unit} 2>/dev/null")
-                self._run(f"systemctl --user start {unit} 2>/dev/null")
-                print(f"  → started {unit}")
-        # timers last
-        for unit in ("moonlight-guardian.timer", "starlight-gpu-manager.timer"):
-            self._run(f"systemctl --user start {unit} 2>/dev/null")
-            print(f"  → armed {unit}")
-        print(f"\n  Verify:  starlight status   ·   starlight health\n")
-
+        """Start the local stack with the same checked service contract."""
+        outcomes = {}
+        code = self._combine_outcomes([
+            self._start_service(unit, _outcomes=outcomes) for unit in self.LOCAL_UNITS])
+        print("  Local stack started. Open the dashboard with starlight ui." if code == 0
+              else "  Local startup is incomplete or unconfirmed; inspect the reported units.")
+        return code
 
     def logs(self, name, lines=50, follow=False):
         """Show logs for a service."""
@@ -953,13 +940,13 @@ WantedBy=default.target
                 print(f"    ✓ Reset failed state\n")
 
         # 4. Check moonlight-tts is running
-        st = self._service_status("moonlight-tts")
+        st = self._service_status("gsv-lite-tts")
         if st["active"] not in ("active", "activating"):
             print(f"  {self.COLOR_FAILED}✗ moonlight-tts: not running{self.COLOR_RESET}")
             print(f"    → Starting...")
-            self._run("systemctl --user restart moonlight-tts")
+            self._run("systemctl --user restart gsv-lite-tts")
             time.sleep(2)
-            new_st = self._service_status("moonlight-tts")
+            new_st = self._service_status("gsv-lite-tts")
             if new_st["active"] == "active":
                 print(f"    ✓ {self.COLOR_HEALTHY}moonlight-tts is now active{self.COLOR_RESET}\n")
             else:
@@ -972,114 +959,22 @@ WantedBy=default.target
         print()
 
     def tts_say(self, voice, text):
-        """Speak text via TTS engine on :9880."""
-        # Try /say first (play=true), fall back to /synthesize (save WAV)
-        payload = json.dumps({"text": text, "voice": voice, "play": True})
-        r = subprocess.run(
-            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9880/say",
-             "-H", "Content-Type: application/json",
-             "-d", payload,
-             "--max-time", "30"],
-            capture_output=True, text=True, timeout=35
-        )
-        if r.returncode == 0:
-            print(f"  {self.COLOR_HEALTHY}✓ '{voice}' speaking: {text}{self.COLOR_RESET}")
-        else:
-            # Fall back to /synthesize (save to file, don't play)
-            payload2 = json.dumps({"text": text, "voice": voice, "format": "wav", "speed": 1.15})
-            wav_path = "/tmp/starlight_tts_say.wav"
-            r2 = subprocess.run(
-                ["curl", "-sf", "-X", "POST", "http://127.0.0.1:9880/synthesize",
-                 "-H", "Content-Type: application/json",
-                 "-d", payload2,
-                 "-o", wav_path,
-                 "--max-time", "30"],
-                capture_output=True, text=True, timeout=35
-            )
-            if r2.returncode == 0 and os.path.exists(wav_path):
-                # Play the audio
-                subprocess.run(["paplay", wav_path], capture_output=True, timeout=15)
-                print(f"  {self.COLOR_HEALTHY}✓ '{voice}' synthesized + played: {text}{self.COLOR_RESET}")
-            else:
-                print(f"  {self.COLOR_FAILED}✗ TTS failed: {r.stderr or 'unknown error'}{self.COLOR_RESET}")
-                if "Connection refused" in (r.stderr or ""):
-                    print(f"    Fix: starlight start moonlight-tts")
+        """Speak through the saved TTS endpoint and return its observed outcome."""
+        from cli.tts_commands import say
+        return say(voice, text)
 
     def llm_chat(self, message):
-        """Chat with local LLM (Qwen2.5-3B on :8081, full GPU)."""
-        import time as _time
-        t0 = _time.monotonic()
-        payload = json.dumps({
-            "model": "Qwen2.5-3B",
-            "stream": False,
-            "messages": [{"role": "user", "content": message}],
-            "max_tokens": 256,
-            "temperature": 0.3
-        })
-        r = subprocess.run(
-            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8081/v1/chat/completions",
-             "-H", "Content-Type: application/json",
-             "-H", "Accept: application/json",
-             "-d", payload,
-             "--max-time", "30"],
-            capture_output=True, text=True, timeout=35
-        )
-        elapsed = _time.monotonic() - t0
-        if r.returncode == 0 and r.stdout:
-            try:
-                data = json.loads(r.stdout)
-                choice = data["choices"][0]["message"]
-                reply = choice.get("content", "").strip()
-                reasoning = choice.get("reasoning_content", "").strip()
-                usage = data.get("usage", {})
-                tt = usage.get("total_tokens", "?")
-                print(f"  {self.COLOR_HEALTHY}⭐ Qwen2.5-3B{self.COLOR_RESET} ({elapsed:.1f}s, {tt} tokens)")
-                if reply:
-                    print(f"  {reply}")
-                elif reasoning:
-                    print(f"  {self.COLOR_WAITING}[reasoning] {reasoning[:200]}{self.COLOR_RESET}")
-                else:
-                    print(f"  {self.COLOR_WAITING}(empty reply){self.COLOR_RESET}")
-            except Exception as e:
-                print(f"  {self.COLOR_HEALTHY}⭐ Reply ({elapsed:.1f}s):{self.COLOR_RESET}")
-                print(f"  {r.stdout[:300]}")
-        else:
-            print(f"  {self.COLOR_FAILED}✗ LLM failed (rc={r.returncode}): {r.stderr or 'check if starlight-llm is running'}{self.COLOR_RESET}")
-            print(f"    Fix: starlight start starlight-llm")
+        """Compatibility alias: use the same selected provider as typed/voice chat."""
+        return self.chat(message)
 
-    def chat(self, text=None, persona="moonlight", speak=True):
-        """Text-box chat: send typed text through the full persona pipeline.
-
-        Goes through the voice loop's /chat endpoint — same fast-reply →
-        intent → LLM path as voice, with persistent memory. Replies are
-        spoken aloud unless --mute is passed.
-        """
-        if not text:
-            print(f"  Usage: starlight chat <message> [--zero] [--mute]")
-            print(f"  Example: starlight chat what is gnome")
-            return
-        payload = json.dumps({"text": text, "persona": persona,
-                              "speak": speak, "wait": True})
-        r = subprocess.run(
-            ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8760/chat",
-             "-H", "Content-Type: application/json",
-             "-d", payload, "--max-time", "90"],
-            capture_output=True, text=True, timeout=95
-        )
-        if r.returncode == 0 and r.stdout:
-            try:
-                data = json.loads(r.stdout)
-                who = data.get("persona", persona)
-                reply = (data.get("response") or "").strip()
-                lat = data.get("latency", 0)
-                pcolor = self.COLOR_RUNNING if who == "moonlight" else self.COLOR_WAITING
-                print(f"  {pcolor}🌙 {who}{self.COLOR_RESET} ({lat:.1f}s){'  🔇' if not speak else ''}")
-                print(f"  {reply or '(no reply)'}")
-            except Exception:
-                print(f"  {r.stdout[:300]}")
-        else:
-            print(f"  {self.COLOR_FAILED}✗ Chat failed — is the voice loop running?{self.COLOR_RESET}")
-            print(f"    Fix: starlight voice start")
+    def chat(self, text=None, persona=None, speak=None):
+        """Send an owner command through the live runtime and preserve its outcome."""
+        from cli.runtime import CLIError, send_chat
+        try:
+            return send_chat(text or "", persona=persona, speak=speak)
+        except CLIError as exc:
+            print(str(exc), file=sys.stderr)
+            return exc.code
 
     def chat_repl(self, persona="moonlight", speak=True):
         """Interactive text-chat REPL — a terminal text box for the personas."""
@@ -1148,57 +1043,74 @@ WantedBy=default.target
                 print(f"    Active since: {active_since}")
             print()
 
+    def _set_enabled(self, name, enabled):
+        unit = self._service_unit(name)
+        current = self._service_status(name)
+        if current["exists"] != "YES":
+            print(f"  {self.COLOR_FAILED}✗ Unit unavailable: {unit}{self.COLOR_RESET}")
+            return 1
+        action = "enable" if enabled else "disable"
+        out, err, rc = self._run(f"systemctl --user {action} {shell_quote(unit)}")
+        if rc:
+            return self._control_error(action, unit, out, err, rc)
+        state = self._service_status(name)["enabled"]
+        expected = ("enabled", "enabled-runtime") if enabled else (
+            "disabled", "static", "indirect", "masked", "masked-runtime")
+        if state not in expected:
+            print(f"  {unit}: {action} accepted, but resulting unit-file state is {state}")
+            return 3
+        print(f"  {self.COLOR_HEALTHY}✓ {unit}: {state}{self.COLOR_RESET}")
+        return 0
+
     def enable(self, name):
-        """Enable a service/timer to start on boot."""
-        st = self._service_status(name)
-        if st["exists"] != "YES":
-            print(f"  {self.COLOR_FAILED}✗ Cannot enable: unit file missing for {name}{self.COLOR_RESET}")
-            return
-        out, err, rc = self._run(f"systemctl --user enable {name} 2>&1")
-        if rc == 0:
-            print(f"  {self.COLOR_HEALTHY}✓ {name} enabled — will auto-start on boot{self.COLOR_RESET}")
-        elif "already" in out.lower():
-            print(f"  {self.COLOR_RUNNING}ℹ {name} is already enabled{self.COLOR_RESET}")
-        else:
-            print(f"  {self.COLOR_FAILED}✗ Failed to enable {name}: {err or out}{self.COLOR_RESET}")
+        """Enable the actual service or timer unit, with acknowledgement."""
+        return self._set_enabled(name, True)
 
     def disable(self, name):
-        """Disable a service/timer from auto-starting."""
-        out, err, rc = self._run(f"systemctl --user disable {name} 2>&1")
-        if rc == 0 or "already" in out.lower() or "not" in out.lower():
-            print(f"  {self.COLOR_HEALTHY}✓ {name} disabled{self.COLOR_RESET}")
-        else:
-            print(f"  {self.COLOR_FAILED}✗ Failed to disable {name}: {err or out}{self.COLOR_RESET}")
+        """Disable the actual service or timer unit, preserving errors."""
+        return self._set_enabled(name, False)
 
     def restart_failed(self):
-        """Reset failed state for all services that have failed."""
-        print(f"\n{'='*80}")
-        print("  🔄 STARLIGHT RESTART-FAILED — Clearing failed states")
-        print(f"{'='*80}\n")
-
-        fixed = 0
-        for name in self.services:
-            st = self._service_status(name)
-            if st["active"] == "failed":
-                self._run(f"systemctl --user reset-failed {name} 2>/dev/null")
-                self._run(f"systemctl --user start {name} 2>/dev/null")
-                time.sleep(1)
-                new_st = self._service_status(name)
-                if new_st["active"] not in ("failed", "unknown"):
-                    print(f"  {self.COLOR_HEALTHY}✓ {name}: reset + restarted → {new_st['active']}{self.COLOR_RESET}")
-                    fixed += 1
-                else:
-                    print(f"  {self.COLOR_FAILED}✗ {name}: still failing after reset{self.COLOR_RESET}")
-            elif st["active"] == "activating":
-                self._run(f"systemctl --user reset-failed {name} 2>/dev/null")
-                print(f"  {self.COLOR_RUNNING}ℹ {name}: was stuck activating → reset{self.COLOR_RESET}")
-                fixed += 1
-
-        if fixed == 0:
-            print(f"  {self.COLOR_HEALTHY}✓ No failed services found{self.COLOR_RESET}")
-        else:
-            print(f"\n  {self.COLOR_HEALTHY}✓ Reset {fixed} stuck/failed service(s){self.COLOR_RESET}")
-        print()
+        """Recover failed registered units without resetting a healthy transition."""
+        units = []
+        for name, info in self.services.items():
+            units.append(self._service_unit(name))
+            if info["type"] == "timer":
+                units.append(name + ".service")
+        found = 0
+        results = []
+        for unit in dict.fromkeys(units):
+            current = self._unit_status(unit)
+            if current["loaded"] == "not-found":
+                continue
+            if current["active"] == "unknown":
+                print(f"  {unit}: current state unavailable")
+                results.append(1)
+                continue
+            if current["active"] != "failed":
+                continue
+            found += 1
+            out, err, rc = self._run(f"systemctl --user reset-failed {shell_quote(unit)}")
+            if rc:
+                results.append(self._control_error("reset-failed", unit, out, err, rc))
+                continue
+            out, err, rc = self._run(f"systemctl --user start {shell_quote(unit)}", timeout=30)
+            if rc:
+                results.append(self._control_error("start", unit, out, err, rc))
+                continue
+            after = self._unit_status(unit)
+            complete = (after["active"] == "active" or
+                        after["type"] == "oneshot" and after["active"] == "inactive"
+                        and after["result"] == "success" and after["exit_status"] == "0")
+            code = 0 if complete else 3 if after["active"] in ("activating", "reloading", "unknown") else 1
+            results.append(code)
+            print(f"  {unit}: {'recovered' if code == 0 else 'recovery unconfirmed'} ({after['active']})")
+        code = self._combine_outcomes(results)
+        if not found and code == 0:
+            print("  No failed registered services or timer jobs found.")
+        elif found:
+            print(f"  Checked recovery of {found} failed unit(s).")
+        return code
 
     def watch(self):
         """Continuous monitoring of all services."""
@@ -1232,7 +1144,7 @@ WantedBy=default.target
             print(f"  {self.COLOR_FAILED}✗ Unknown test target: {target}{self.COLOR_RESET}")
             print(f"    Available: {', '.join(targets.keys())}")
             return
-        fn(*args)
+        return fn(*args)
 
     def test_gpu(self):
         """Real-time GPU diagnostic: VRAM budget, consumers, temperature, util."""
@@ -1281,20 +1193,23 @@ WantedBy=default.target
             for line in out2.strip().split("\n"):
                 parts = line.split(",")
                 if len(parts) >= 3:
-                    proc_name = parts[1].lower()
+                    pid = parts[0].strip()
                     vram_str = parts[2].strip().replace(" MiB", "")
                     try:
                         v = int(vram_str)
                     except:
                         continue
-                    # Match by process / location
-                    if "moonlight-tts" in proc_name or "moonlight_tts" in proc_name or ".hermes/moonlight-tts" in parts[1]:
-                        # moonlight-tts venv uses its own python
-                        tts_vram_mb = v
-                    elif "moonlight v2" in proc_name or "MOONLIGHT V2" in parts[1] or "MOONLIGHT V2" in parts[1].upper():
-                        # ASR uses MOONLIGHT V2/.venv/bin/python3
+                    # Attribute by real process cmdline (process_name is just "python3")
+                    try:
+                        with open(f"/proc/{pid}/cmdline", "rb") as f:
+                            cmd = f.read().decode(errors="replace")
+                    except Exception:
+                        cmd = parts[1]
+                    if "asr_service.run" in cmd or "parakeet_asr_server" in cmd or "starlight_asr" in cmd:
                         asr_vram_mb = v
-                    elif "llama-server" in proc_name or "llama_server" in proc_name:
+                    elif ".hermes/moonlight-tts" in cmd or "moonlight_tts" in cmd or "tts_server" in cmd:
+                        tts_vram_mb = v
+                    elif "llama-server" in cmd or "llama_server" in cmd:
                         llm_vram_mb = v
 
         print(f"  Pipeline budget (Moonlight doc):")
@@ -1302,7 +1217,7 @@ WantedBy=default.target
         asr_ok = 1100 <= asr_vram_mb <= 2500
         llm_ok = 1800 <= llm_vram_mb <= 2600
         print(f"    TTS (Qiqi+Mi FP16): measured={tts_vram_mb}MB  expected ~2,889MB  {'✓' if tts_ok else '✗'}")
-        print(f"    ASR (Parakeet-Unified FP16): measured={asr_vram_mb}MB  expected ~1,236MB  {'✓' if asr_ok else '✗'}")
+        print(f"    ASR (starlight-asr / Parakeet-Unified FP16): measured={asr_vram_mb}MB  expected ~1,388MB  {'✓' if asr_ok else '✗'}")
         print(f"    LLM (Qwen2.5-3B GPU): measured={llm_vram_mb}MB  expected ~2,100MB  {'✓' if llm_ok else '✗'}")
         print(f"    Total GPU used: {used}MB / {total}MB")
         print(f"    Headroom: {free} MB for spikes")
@@ -1338,7 +1253,7 @@ WantedBy=default.target
             print(f"  Volume: {out3}")
 
         # 3. Voice loop process (mic capture active?)
-        out4, _, _ = self._run("pgrep -af 'voice_loop.py' | head -2", timeout=3)
+        out4, _, _ = self._run("pgrep -af '[v]oice_loop.py' | head -2", timeout=3)
         if out4:
             print(f"\n  {self.COLOR_HEALTHY}✓ Voice loop process:{self.COLOR_RESET}")
             for line in out4.strip().split("\n"):
@@ -1384,20 +1299,29 @@ WantedBy=default.target
         print(f"  🎧 ASR REAL-TIME TEST (lang={lang})")
         print(f"{'='*80}\n")
 
-        # 1. Server check
-        out, _, _ = self._run("curl -sf http://127.0.0.1:8766/health --max-time 3", timeout=5)
-        if not out:
-            print(f"  {self.COLOR_FAILED}✗ ASR server not responding on :8766{self.COLOR_RESET}")
-            print(f"    Fix: switchboard start parakeet-asr")
-            return
+        # Read once, then freeze the selected diagnostic target.
+        from cli.backend_health import probe_json, health_ok
+        from urllib.parse import urlsplit
         try:
-            data = json.loads(out)
-            print(f"  Backend: {data.get('backend', 'unknown')}")
-            print(f"  State: {data.get('state', '?')}")
-            print(f"  CUDA: {data.get('cuda_available', '?')}")
-            print(f"  VRAM: {data.get('vram_mb', '?')} MB")
-        except:
-            print(f"  Response: {out[:200]}")
+            cfg = _asr_cfg()
+            backend = cfg["backend"]
+            if backend == "service":
+                admin_url = cfg["effective_http"].rstrip("/") + "/health/ready"
+            else:
+                stream = urlsplit(cfg["legacy_ws"])
+                host = stream.hostname
+                host = f"[{host}]" if ":" in host else host
+                scheme = "https" if stream.scheme == "wss" else "http"
+                admin_url = f"{scheme}://{host}:8766/health"
+            data = probe_json(admin_url)
+        except Exception as exc:
+            print(f"  Selected ASR health unavailable ({type(exc).__name__}); no test audio was generated.")
+            return 1
+        print(f"  Backend: {backend}  ({admin_url})")
+        print(f"  State: {data.get('state', data.get('status', 'unreported'))}")
+        if not health_ok(data):
+            print("  Selected ASR did not report readiness; no test audio was generated.")
+            return 1
 
         # 2. Generate test WAV (try espeak-ng, fall back to TTS quality)
         test_text = "the quick brown fox jumps over the lazy dog"
@@ -1436,8 +1360,69 @@ WantedBy=default.target
         elapsed_tts = _time.monotonic() - t0
         print(f"  ✓ Generated {wav_size} bytes in {elapsed_tts:.2f}s")
 
-        # 3. Stream WAV through Parakeet ASR via WebSocket
-        print(f"\n  Step 2: Stream to Parakeet ASR via WS")
+        # 3a. Service backend → batch HTTP (the production fallback path).
+        # Streaming latency for the service is exercised by the voice loop and
+        # the TUI Live STT page; here we validate the endpoint end-to-end.
+        if backend == "service":
+            print(f"\n  Step 2: POST {cfg['effective_http'].rstrip('/')}/v1/audio/transcriptions")
+            try:
+                import urllib.request
+                import wave as _wave
+                with _wave.open(wav_path, "rb") as wf:
+                    rate, channels = wf.getframerate(), wf.getnchannels()
+                    pcm = wf.readframes(wf.getnframes())
+                post_path = wav_path
+                if rate != 16000 or channels != 1:
+                    import numpy as np
+                    samples = np.frombuffer(pcm, dtype=np.int16)
+                    if channels > 1:
+                        samples = samples.reshape(-1, channels)[:, 0]
+                    n_out = int(len(samples) * 16000 / rate)
+                    samples = samples[np.linspace(0, len(samples) - 1, n_out).astype(np.int64)]
+                    post_path = "/tmp/asr_test_input_16k.wav"
+                    with _wave.open(post_path, "wb") as wf2:
+                        wf2.setnchannels(1)
+                        wf2.setsampwidth(2)
+                        wf2.setframerate(16000)
+                        wf2.writeframes(samples.astype(np.int16).tobytes())
+                    print(f"  Resampled {rate}Hz/{channels}ch → 16kHz mono")
+                with open(post_path, "rb") as f:
+                    wav_bytes = f.read()
+                boundary = "----starlight-asr-test"
+                body = (
+                    (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f"name=\"file\"; filename=\"test.wav\"\r\n"
+                     f"Content-Type: audio/wav\r\n\r\n").encode()
+                    + wav_bytes + f"\r\n--{boundary}--\r\n".encode())
+                req = urllib.request.Request(
+                    f"{cfg['effective_http'].rstrip('/')}/v1/audio/transcriptions",
+                    data=body,
+                    headers={"Content-Type":
+                             f"multipart/form-data; boundary={boundary}"},
+                    method="POST")
+                t_start = _time.monotonic()
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    result = json.loads(resp.read().decode())
+                total = _time.monotonic() - t_start
+                final_text = result.get("text", "")
+                print(f"\n  Step 3: Results")
+                print(f"  Total round-trip: {total:.2f}s")
+                print(f"  Final transcript:  {final_text!r}")
+                import difflib
+                expected = test_text.lower().strip(".")
+                got = (final_text or "").lower().strip(".")
+                ratio = difflib.SequenceMatcher(None, expected, got).ratio()
+                print(f"  Match vs expected: {ratio*100:.0f}%")
+                if ratio >= 0.8:
+                    print(f"  {self.COLOR_HEALTHY}✓ ASR pipeline OK{self.COLOR_RESET}")
+                else:
+                    print(f"  {self.COLOR_FAILED}✗ Poor match — check ASR quality{self.COLOR_RESET}")
+            except Exception as e:
+                print(f"  {self.COLOR_FAILED}✗ HTTP error: {e}{self.COLOR_RESET}")
+            return
+
+        # 3b. Legacy backend → stream WAV through the WS server
+        print(f"\n  Step 2: Stream to legacy ASR via WS")
         try:
             import websocket  # type: ignore
         except ImportError:
@@ -1446,7 +1431,7 @@ WantedBy=default.target
             return
 
         # Server expects PCM at SAMPLE_RATE (16kHz); our TTS output is 32kHz, must resample
-        ws_url = "ws://127.0.0.1:8765/ws"
+        ws_url = cfg.get("legacy_ws") or cfg["effective_ws"]
         partials = []
         final_text = None
         t_start = _time.monotonic()
@@ -1677,104 +1662,10 @@ WantedBy=default.target
             print(f"  {self.COLOR_FAILED}✗ Both modes down{self.COLOR_RESET}")
         print()
 
-    def test_llm(self, prompt="Say hi in 5 words."):
-        """Test local + cloud LLM latency and basic output."""
-        import time as _time
-        print(f"\n{'='*80}")
-        print(f"  🧠 LLM REAL-TIME TEST")
-        print(f"{'='*80}\n")
-        print(f"  Prompt: \"{prompt}\"")
-
-        # 1. Local Qwen2.5-3B (:8081)
-        print(f"\n  ── Local Qwen2.5-3B (:8081, full GPU) ──")
-        out, _, rc = self._run("curl -sf http://127.0.0.1:8081/health --max-time 3", timeout=5)
-        if rc != 0:
-            print(f"  {self.COLOR_FAILED}✗ Local LLM down{self.COLOR_RESET}")
-            rc = -1
-        else:
-            t0 = _time.monotonic()
-            r = subprocess.run(
-                ["curl", "-sf", "-X", "POST", "http://127.0.0.1:8081/v1/chat/completions",
-                 "-H", "Content-Type: application/json",
-                 "-H", "Accept: application/json",
-                 "-d", json.dumps({"model": "Qwen2.5-3B", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 100, "temperature": 0.3}),
-                 "--max-time", "60"],
-                capture_output=True, text=True, timeout=70
-            )
-            elapsed = _time.monotonic() - t0
-            if r.returncode == 0 and r.stdout:
-                try:
-                    data = json.loads(r.stdout)
-                    reply = data["choices"][0]["message"]["content"].strip()
-                    if not reply:
-                        rc_field = data["choices"][0]["message"].get("reasoning_content", "")
-                        if rc_field:
-                            reply = f"[reasoning] {rc_field}"
-                    usage = data.get("usage", {})
-                    tt = usage.get("total_tokens", "?")
-                    rate = tt / elapsed if elapsed > 0 and isinstance(tt, int) else 0
-                    print(f"  ✓ {elapsed:.2f}s ({tt} tokens, {rate:.1f} tok/s)")
-                    print(f"  Reply: {reply[:200]}")
-                except Exception as e:
-                    print(f"  {self.COLOR_FAILED}✗ Parse error: {e}{self.COLOR_RESET}")
-                    print(f"  Raw: {r.stdout[:200]}")
-                    rc = -1
-            else:
-                print(f"  {self.COLOR_FAILED}✗ Local LLM request failed: {r.stderr}{self.COLOR_RESET}")
-                rc = -1
-
-        # 2. Cloud via OmniRouter (:20128)
-        print(f"\n  ── Cloud via OmniRouter (:20128) ──")
-        out2, _, rc2 = self._run("curl -sf http://127.0.0.1:20128/v1/models --max-time 3", timeout=5)
-        if rc2 != 0:
-            print(f"  {self.COLOR_FAILED}✗ OmniRouter down{self.COLOR_RESET}")
-            rc2 = -1
-        else:
-            # Cloud can be flaky (provider rotation); retry once with shorter timeout
-            t0 = _time.monotonic()
-            reply = None
-            for attempt in range(2):
-                r = subprocess.run(
-                    ["curl", "-sf", "-X", "POST", "http://127.0.0.1:20128/v1/chat/completions",
-                     "-H", "Content-Type: application/json",
-                     "-H", "Accept: application/json",
-                     "-d", json.dumps({"model": "alive", "stream": False, "messages": [{"role": "user", "content": prompt}], "max_tokens": 30, "temperature": 0.3}),
-                     "--max-time", "30"],
-                    capture_output=True, text=True, timeout=35
-                )
-                if r.returncode == 0 and r.stdout:
-                    try:
-                        data = json.loads(r.stdout)
-                        reply = data["choices"][0]["message"]["content"].strip()
-                        usage = data.get("usage", {})
-                        tt = usage.get("total_tokens", "?")
-                        elapsed = _time.monotonic() - t0
-                        print(f"  ✓ {elapsed:.2f}s ({tt} tokens)" + (f" [attempt {attempt+1}]" if attempt > 0 else ""))
-                        print(f"  Reply: {reply[:200]}")
-                        break
-                    except Exception as e:
-                        if attempt == 1:
-                            print(f"  {self.COLOR_FAILED}✗ Parse error: {e}{self.COLOR_RESET}")
-                            print(f"  Raw: {r.stdout[:200]}")
-                            rc2 = -1
-                elif attempt == 0:
-                    print(f"  ⚠ Attempt 1 failed, retrying...")
-                    time.sleep(1)
-            if reply is None and rc2 == 0:
-                elapsed = _time.monotonic() - t0
-                print(f"  {self.COLOR_FAILED}✗ Cloud LLM failed after retries ({elapsed:.1f}s){self.COLOR_RESET}")
-                rc2 = -1
-
-        print()
-        if rc == 0 and rc2 == 0:
-            print(f"  {self.COLOR_HEALTHY}✓ Both LLMs working{self.COLOR_RESET}")
-        elif rc == 0:
-            print(f"  {self.COLOR_WAITING}⚠ Only local LLM works{self.COLOR_RESET}")
-        elif rc2 == 0:
-            print(f"  {self.COLOR_WAITING}⚠ Only cloud LLM works{self.COLOR_RESET}")
-        else:
-            print(f"  {self.COLOR_FAILED}✗ Both LLMs down{self.COLOR_RESET}")
-        print()
+    def test_llm(self, provider=None):
+        """Run one configured-provider native test without changing selection."""
+        from cli.provider_commands import test_configured
+        return test_configured(provider)
 
     def test_pipeline(self):
         """Full end-to-end pipeline test: synthetic wake → ASR stub → LLM → TTS."""
@@ -1880,10 +1771,10 @@ WantedBy=default.target
         self._run("curl -sf http://127.0.0.1:9881/health --max-time 3", timeout=5)
         results.append(("TTS fast (:9881) /health", _time.monotonic() - t0))
 
-        # ASR admin
+        # ASR service ready
         t0 = _time.monotonic()
-        self._run("curl -sf http://127.0.0.1:8766/health --max-time 3", timeout=5)
-        results.append(("ASR admin (:8766) /health", _time.monotonic() - t0))
+        self._run("curl -sf http://127.0.0.1:8780/health/ready --max-time 3", timeout=5)
+        results.append(("ASR service (:8780) /health/ready", _time.monotonic() - t0))
 
         # Engine
         t0 = _time.monotonic()
@@ -2071,14 +1962,7 @@ WantedBy=default.target
 
 
 def show_usage():
-    # Reflect the ACTUAL current LLM mode so the help never goes stale.
-    try:
-        from engines.voice.realtime_voice import get_mode
-        _mode = get_mode()
-    except Exception:
-        _mode = "both"
-    def _mark(m):
-        return "  ← current" if m == _mode else ""
+    # Help is static and side-effect free; provider status reports live settings.
     print(f"""
 {'='*80}
   🌙 STARLIGHT — Moonlight Voice Runtime Engine
@@ -2086,9 +1970,19 @@ def show_usage():
 {'='*80}
 
   Usage:  starlight <command> [args]
+          starlight [--mute] <natural-language request>
+          starlight -- <literal request, even if its first word is reserved>
+
+  ── PROVIDER SETTINGS ───────────────────────────────────────────
+    provider status [--json]       Saved config, active model, last explicit test
+    provider configure local|cloud  Configure and select; blank key keeps saved key
+    provider use local|cloud|both  Select existing config (both = cloud → local fallback)
+    provider key local|cloud [--clear]  Secure credential prompt / explicit removal
+    provider test local|cloud     One bounded native-tool test; saves its result
+    status --json                 Provider status without service-table formatting
 
   ── SERVICE MANAGEMENT ──────────────────────────────────────────
-    status              Show all services + state in a table
+    status              Show actual provider config/test status + service state
     health              Check TTS/ASR/LLM/pipeline health
     start [svc|all]     Start a specific service or all
     stop  [svc|all]     Stop a specific service or all
@@ -2111,7 +2005,7 @@ def show_usage():
     test audio          Mic capture + RMS probe + voice-loop activity
     test asr [lang]     Stream test audio → Parakeet ASR (latency + WER)
     test tts [voice] [text]  Synthesize in quality + fast modes
-    test llm [prompt]   Local Qwen2.5-3B + Cloud OmniRouter speed test
+    test llm [local|cloud]  One native-tool check of the selected/named provider
     test pipeline       Full e2e: synthetic wake → ASR → LLM → TTS
     test latency        Round-trip latency for all 8 services
     diagnose            Run all tests in sequence (interactive)
@@ -2135,13 +2029,15 @@ def show_usage():
     voice start         Start background voice loop (always listening)
     voice stop          Stop voice loop
     voice status        Show full pipeline state + GPU/CPU services
-    voice mode local    Local Qwen2.5-3B primary (fast, ~0.3s){_mark("local")}
-    voice mode both     Local primary + Cloud OmniRouter fallback{_mark("both")}
-    voice mode omni     Cloud OmniRouter only (smart, zero VRAM){_mark("omni")}
+    voice mode local    Select the configured local model
+    voice mode both     Cloud primary → local fallback before effectful actions
+    voice mode omni     Select the configured cloud model
     voice gpu on        Load all GPU models (ASR+TTS+LLM)
     voice gpu off        Unload all GPU models (free ~5GB VRAM)
     voice                Interactive voice menu (no-arg → submenu)
-    voice ui             Live terminal dashboard — tui4 (Mono standard)
+    up                   Start the engine core and browser HUD launcher
+    hud                  Start the development HUD launcher
+    ui                   Open Starlight UI (local terminal dashboard)
     voice test-wake      Fire synthetic wake events (test both personas)
     cockpit [persona]   MOONLIGHT OS — living moon UI (v2); 'cockpit classic' for v1
                         (v1: ASCII/WAVE/HOLO/CONSTRUCT modes, Ctrl+P palette)
@@ -2153,9 +2049,9 @@ def show_usage():
   ── INTERACTIVE ─────────────────────────────────────────────────
     chat                💬 Text box: interactive chat REPL (type to talk)
     chat <msg>          One-shot text chat through the full persona pipeline
-    chat --zero <msg>   Chat as Zero Two (Mi voice) · --mute = no TTS
+    chat --zero <msg>   Chat as Zero Two · put --mute / --json before the message
     tts-say <voice> <text>  Speak text via Qiqi or Mi
-    llm-chat <msg>      Raw chat with local Qwen2.5-3B LLM (GPU, :8081)
+    llm-chat <msg>      Compatibility alias for chat (same selected provider)
 
   ── VOICES ──────────────────────────────────────────────────────
     qiqi                Moonlight persona (calm, warm)
@@ -2163,10 +2059,11 @@ def show_usage():
 
   ── SERVICES ────────────────────────────────────────────────────
     starlight-engine        Engine core (:8771)
-    parakeet-asr           ASR Parakeet-Unified GPU (:8765/:8766)
+    starlight-asr           ASR service GPU (:8780, default backend)
+    parakeet-asr           ASR legacy standby (:8765/:8766)
     moonlight-tts           TTS GPT-SoVITS (:9880)
     kokoro-tts              TTS Kokoro Fast (:9881)
-    starlight-llm           LLM Qwen2.5-3B GPU (:8081)
+    starlight-llm           Configured local LLM server (:8081)
     omniroute              LLM Router (:20128)
     starlight-voice-loop    Wake → ASR → LLM → TTS pipeline
     starlight-discovery-beacon  UDP discovery (:8773)
@@ -2174,7 +2071,8 @@ def show_usage():
     moonlight-guardian      TTS auto-restart watcher
 
   ── PORT MAP ────────────────────────────────────────────────────
-    :8771  Engine    :8765  ASR (WS)    :9880  TTS Quality
+    :8771  Engine    :8780  ASR service :9880  TTS Quality
+    :8765  ASR legacy (standby)         :8760  Voice loop API
     :9881  TTS Fast  :8081  LLM GPU     :20128 LLM Router
     :8773  Discovery
 
@@ -2183,7 +2081,7 @@ def show_usage():
     starlight test gpu
     starlight test pipeline
     starlight tts-say qiqi "hello starlight"
-    starlight llm-chat "tell me a joke"
+    starlight --mute "make a Python program and open it"
     starlight logs moonlight-tts -f
     starlight restart all
     starlight diagnose
@@ -2192,7 +2090,10 @@ def show_usage():
 """)
 
 
-def main():
+def main(argv=None):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if argv is not None:
+        sys.argv = [sys.argv[0], *argv]
     # Handle --help, -h, help, or no args
     if len(sys.argv) < 2 or sys.argv[1] in ("--help", "-h", "help"):
         show_usage()
@@ -2212,12 +2113,29 @@ def main():
     else:
         # Direct invocation: starlight <cmd> [args]
         sys.argv = [sys.argv[0]] + sys.argv[1:]
+    args = sys.argv[2:]
+    if cmd in ("help", "-h", "--help") or (cmd not in ("chat", "llm-chat", "tts-say") and any(a in ("-h", "--help") for a in args)):
+        show_usage()
+        return 0
+    if cmd in ("chat", "llm-chat"):
+        from cli.runtime import chat_cli
+        return chat_cli(args)
+    from cli.arguments import validate
+    from cli.runtime import CLIError
+    try:
+        validate(cmd, args, SERVICES)
+    except CLIError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.code
     sb = Switchboard()
 
     if cmd in ("status",):
-        sb.status()
+        if args == ["--json"]:
+            from cli.provider_commands import main as provider_main
+            return provider_main(["status", "--json"])
+        return sb.status()
     elif cmd == "health":
-        sb.health()
+        return sb.health()
     elif cmd == "tts-say":
         if len(sys.argv) < 4:
             print(f"  Usage: starlight tts-say <voice> <text>")
@@ -2225,7 +2143,7 @@ def main():
             sys.exit(1)
         voice = sys.argv[2]
         text = " ".join(sys.argv[3:])
-        sb.tts_say(voice, text)
+        return sb.tts_say(voice, text)
     elif cmd == "llm-chat":
         if len(sys.argv) < 3:
             print(f"  Usage: starlight llm-chat <message>")
@@ -2246,34 +2164,34 @@ def main():
         else:
             sb.chat_repl(persona=persona, speak=speak)
     elif cmd == "metrics":
-        sb.metrics()
+        return sb.metrics()
     elif cmd == "enable":
         if len(sys.argv) < 3:
             print(f"  Usage: starlight enable <service>")
             sys.exit(1)
-        sb.enable(sys.argv[2])
+        return sb.enable(sys.argv[2])
     elif cmd == "disable":
         if len(sys.argv) < 3:
             print(f"  Usage: starlight disable <service>")
             sys.exit(1)
-        sb.disable(sys.argv[2])
+        return sb.disable(sys.argv[2])
     elif cmd == "restart-failed":
-        sb.restart_failed()
+        return sb.restart_failed()
     elif cmd == "start":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
-        sb.start(svc)
+        return sb.start(svc)
     elif cmd == "stop":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
-        sb.stop(svc)
+        return sb.stop(svc)
     elif cmd == "restart":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
-        sb.restart(svc)
+        return sb.restart(svc)
     elif cmd == "off":
         # starlight off [--all] — stop Moonlight + unload all models, free GPU
-        sb.power_off(full="--all" in sys.argv[2:])
+        return sb.power_off(full="--all" in sys.argv[2:])
     elif cmd == "on":
         # starlight on — restore the full stack
-        sb.power_on()
+        return sb.power_on()
     elif cmd == "tts":
         # starlight tts off|on|status — GPT-SoVITS kill-switch.
         # No args → status (menu-style default per user preference).
@@ -2281,7 +2199,7 @@ def main():
         if sub not in ("off", "on", "status"):
             print("  Usage: starlight tts [off|on|status]")
             sys.exit(1)
-        sb.tts_power(sub)
+        return sb.tts_power(sub)
     elif cmd == "logs":
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         lines = 50
@@ -2291,11 +2209,11 @@ def main():
                 lines = int(arg)
             elif arg == "-f":
                 follow = True
-        sb.logs(svc, lines=lines, follow=follow)
+        return sb.logs(svc, lines=lines, follow=follow)
     elif cmd == "fix":
-        sb.fix()
+        return sb.fix()
     elif cmd == "watch":
-        sb.watch()
+        return sb.watch()
     elif cmd == "test":
         target = sys.argv[2] if len(sys.argv) > 2 else ""
         args = sys.argv[3:]
@@ -2303,17 +2221,19 @@ def main():
             print("  Usage: starlight test <target> [args]")
             print("  Targets: gpu | audio | asr | tts | llm | pipeline | latency")
             sys.exit(1)
-        sb.test(target, *args)
+        return sb.test(target, *args)
     elif cmd.startswith("test-"):
         # Hyphenated alias: starlight test-latency == starlight test latency
         target = cmd[len("test-"):]
         args = sys.argv[2:]
-        sb.test(target, *args)
+        return sb.test(target, *args)
     elif cmd == "diagnose":
-        sb.diagnose()
+        return sb.diagnose()
     elif cmd == "voice":
+        if args[:1] == ["mode"]:
+            from cli.provider_commands import main as provider_main
+            return provider_main(["use", args[1]]) if len(args) > 1 else provider_main(["status"])
         # Voice loop control: start/stop/status/mode/gpu
-        import os
         # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from engines.voice.realtime_voice import (handle_cli as voice_cli,
@@ -2323,26 +2243,32 @@ def main():
         if action == "menu":
             voice_menu()
         else:
-            voice_cli(action, *sys.argv[3:])
+            return voice_cli(action, *sys.argv[3:])
     elif cmd == "ui":
-        # Starlight Voice TUI — tui4 is the default since P7 2026-09-03.
-        # `starlight ui [page]` / `starlight ui tui3` for the legacy board.
-        import os
-        # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
+        # One supported terminal interface. Historical dashboards are retired.
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        arg = sys.argv[2] if len(sys.argv) > 2 else ""
-        if arg == "tui3":
-            from engines.voice.tui3 import main as tui_main
-            tui_main()
-        else:
-            from engines.voice.tui4.app import main as tui_main
-            import sys as _sys
-            _sys.argv = [_sys.argv[0]] + (["--page", arg] if arg else [])
-            tui_main()
+        args = sys.argv[2:]
+        if args and args[0] in ("tui3", "tui2", "tui1", "legacy"):
+            print("The legacy dashboard has been retired. Run: starlight ui")
+            return
+        if args and not args[0].startswith("-"):
+            args = ["--page", args[0], *args[1:]]
+        from engines.voice.tui4.app import main as ui_main
+        if not any(arg in ("-h", "--help") for arg in args):
+            # First-run UI must open even on an incompletely provisioned host.
+            # Startup progress and missing services are surfaced in the UI.
+            try:
+                started = subprocess.run(["systemctl", "--user", "--no-block", "start", *sb.LOCAL_UNITS],
+                                         capture_output=True,text=True,timeout=10)
+                if started.returncode:
+                    print("Some local services could not start; see setup and Doctor.")
+            except (OSError,subprocess.SubprocessError):
+                print("User service manager unavailable; see setup and Doctor.")
+        sys.argv = [sys.argv[0], *args]
+        ui_main()
     elif cmd == "core":
         # Starlight Visual Core — realtime visual engine (braille scenes)
         # starlight core [moonlight|zero_two]
-        import os
         # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from engines.visual.core import VisualCore
@@ -2352,7 +2278,6 @@ def main():
         # MOONLIGHT OS — terminal-native realtime AI UI.
         #   starlight cockpit [moonlight|zero_two]   → new moon UI (v2)
         #   starlight cockpit classic [persona]      → original cockpit (v1)
-        import os
         # repo root (parent of cli/) so `engines.*` imports resolve from any cwd
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         if len(sys.argv) > 2 and sys.argv[2] == "classic":
@@ -2370,7 +2295,6 @@ def main():
         # feature toggles (hot master.yaml writes), GPU gauges, command
         # line — wrapped around the living moon.
         #   starlight os [moonlight|zero_two]
-        import os
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from engines.voice.staros.app import StarOS
         from engines.voice.staros.control import load_persona
@@ -2396,4 +2320,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

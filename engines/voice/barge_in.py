@@ -199,11 +199,13 @@ class BargeInController:
         }
         logger.info(f"[BARGE] User interrupted TTS (#{self._interrupt_count})")
 
+        # Clear this detector before the callback hands off the new capture.
+        # A late callback return must not clear a newer playback owner.
+        self.is_playing = False
+        self.listen_for_interrupt = False
+        self._rms_start = 0
         if self.on_barge_in:
             self.on_barge_in(event)
-
-        self.is_playing = False
-        self._rms_start = 0
         return event
 
     def stats(self) -> dict:

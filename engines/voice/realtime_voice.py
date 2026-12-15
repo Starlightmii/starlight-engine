@@ -11,9 +11,9 @@ Usage:
   starlight voice start          # Start background voice loop
   starlight voice stop           # Stop it
   starlight voice status         # Show current state
-  starlight voice mode local     # Set LLM to local MiniCPM5 only
-  starlight voice mode omni      # Set LLM to cloud OmniRouter only
-  starlight voice mode both      # Local + Omni fallback (default)
+  starlight voice mode local     # Select the configured local model
+  starlight voice mode omni      # Select the configured cloud model
+  starlight voice mode both      # Cloud primary, local fallback before effects
   starlight voice gpu on         # Load all GPU models
   starlight voice gpu off        # Unload all GPU models (free VRAM)
 """
@@ -25,17 +25,29 @@ import re
 import logging
 import subprocess
 import threading
+import tempfile
+import urllib.error
 import urllib.request
 
 logger = logging.getLogger("moonlight.realtime")
 
 # ── Paths ────────────────────────────────────────────────
 STATE_FILE = "/tmp/starlight_voice_state.json"
-MODE_FILE = "/tmp/starlight_voice_mode"
+MODE_FILE = os.path.expanduser("~/.local/state/starlight/voice_mode")
 
-# LLM endpoints
-LLM_OMNI_URL = "http://127.0.0.1:20128/v1/chat/completions"
-LLM_LOCAL_URL = "http://127.0.0.1:8081/v1/chat/completions"
+# LLM endpoints — F5-editable registry (llm_endpoints), read per call
+def _llm_ep() -> dict:
+    """Effective LLM endpoints (router/local chat + health, cloud model)."""
+    try:
+        from llm_endpoints import get_llm_config
+        return get_llm_config()
+    except Exception:
+        return {"router_chat": "http://127.0.0.1:20128/v1/chat/completions",
+                "local_chat": "http://127.0.0.1:8081/v1/chat/completions",
+                "router_health": "http://127.0.0.1:20128/health",
+                "local_health": "http://127.0.0.1:8081/health",
+                "cloud_model": os.environ.get("MOONLIGHT_LLM_MODEL",
+                                              "Google-gemini-ultra-faster")}
 
 # Persona prompts (same as voice_loop.py)
 PERSONA_PROMPTS = {
@@ -76,21 +88,42 @@ PERSONA_VOICES = {
 def get_mode():
     """Get current LLM mode: both, local, omni.
 
-    Default is 'omni' (cloud-primary, zero VRAM) — the local LLM is an
-    on-demand offline fallback only, never resident. This default survives
-    reboots because MODE_FILE lives in /tmp (wiped on boot).
+    The default is local until the owner chooses a configured cloud route.
+    Combined mode uses cloud with a local fallback. The persisted mode
+    lives in the state dir (NOT /tmp — that is wiped on boot); the TUI
+    (F5 / dash) reads the same file.
     """
     try:
         with open(MODE_FILE) as f:
-            return f.read().strip() or "omni"
-    except:
-        return "omni"
+            mode = f.read().strip()
+            mode = "omni" if mode == "cloud" else mode
+            return mode if mode in ("local", "omni", "both") else "local"
+    except OSError:
+        return "local"
 
 
 def set_mode(mode):
-    """Set LLM mode: both, local, omni."""
-    with open(MODE_FILE, "w") as f:
-        f.write(mode)
+    """Persist the selected inference route atomically; cloud aliases omni."""
+    if not isinstance(mode, str):
+        raise ValueError("Invalid model mode")
+    mode = mode.strip().lower()
+    mode = "omni" if mode == "cloud" else mode
+    if mode not in ("local", "omni", "both"):
+        raise ValueError("Invalid model mode")
+    directory = os.path.dirname(MODE_FILE)
+    os.makedirs(directory, exist_ok=True)
+    if os.path.islink(MODE_FILE):
+        raise ValueError("Model mode preference must not be a symbolic link")
+    fd, temporary = tempfile.mkstemp(prefix=".voice-mode-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(mode)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, MODE_FILE)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
     return mode
 
 
@@ -133,38 +166,15 @@ def _is_hindi(text: str) -> bool:
 
 
 def _ensure_local_llm_running():
-    """T5: MiniCPM5 is offline-fallback-only. Load it on demand if cloud failed.
-
-    Returns True if the local LLM endpoint is reachable (after possibly starting it).
-    """
+    """Check the configured API, never start unrelated bundled weights."""
     global _last_local_llm_use
-    _last_local_llm_use = time.time()
-    # Fast path: already running?
+    _last_local_llm_use=time.time()
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as resp:
-            if resp.status == 200:
-                return True
-    except Exception:
-        pass
-    # Not running — start it (offline fallback)
-    logger.info("[LLM] Local MiniCPM5 not running — starting for offline fallback")
-    try:
-        subprocess.run(["systemctl", "--user", "start", "starlight-llm"],
-                       capture_output=True, text=True, timeout=20)
-    except Exception as e:
-        logger.warning(f"[LLM] Failed to start starlight-llm: {e}")
+        from brain import provider
+        provider.resolve_local()
+        return True
+    except (RuntimeError,ValueError,OSError):
         return False
-    # Wait for it to come up (llama-server loads ~780MB model)
-    for _ in range(30):
-        time.sleep(1)
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as resp:
-                if resp.status == 200:
-                    logger.info("[LLM] Local MiniCPM5 ready (offline fallback loaded)")
-                    return True
-        except Exception:
-            continue
-    return False
 
 
 # ── Local-LLM idle auto-shutdown ─────────────────────────
@@ -184,13 +194,21 @@ def _llm_idle_watchdog():
         try:
             if get_mode() == "local":
                 continue  # user explicitly wants local resident
+            from brain import provider
+            local=provider.local_status()
+            if (local.get("base_url")!=provider.DEFAULT_LOCAL
+                    or local.get("model_file")!="MiniCPM5-2B-Q4_K_M.gguf"):
+                continue  # do not stop a custom local server/model
+            from vram_budget import managed_context_allowed
+            if not managed_context_allowed():
+                continue
             if _last_local_llm_use <= 0:
                 continue  # never used this session
             if time.time() - _last_local_llm_use < _LLM_IDLE_STOP_S:
                 continue  # still warm
             # Idle long enough — is it actually running?
             try:
-                with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as resp:
+                with urllib.request.urlopen(_llm_ep()["local_health"], timeout=2) as resp:
                     if resp.status != 200:
                         continue
             except Exception:
@@ -213,90 +231,34 @@ _start_llm_idle_watchdog()
 
 
 def llm_call_local(user_text, persona, max_tokens=200):
-    """Call local Qwen3.5-0.8B on :8081 (non-streaming).
-
-    T5: loads Qwen3.5-0.8B on demand if not already running (offline fallback).
-    """
+    """Call the model currently advertised by the configured local endpoint."""
+    from brain import universal
+    if universal.enabled():
+        from voice_loop import CONVO_LOG_PATH, LLM_REASONING_ENABLED
+        return "".join(universal.generate(user_text,persona,None,CONVO_LOG_PATH,
+                    reasoning=LLM_REASONING_ENABLED,max_tokens=max_tokens,mode="local")).strip()
     if not _ensure_local_llm_running():
-        raise RuntimeError("Local Qwen3.5-0.8B unavailable")
-    system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
-    payload = json.dumps({
-        "model": "moonlight-qwen35-0.8b",
-        "stream": False,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_text},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": 0.7,
-        "top_k": 20,
-        "top_p": 0.8,
-    }).encode()
-    req = urllib.request.Request(
-        LLM_LOCAL_URL,
-        data=payload,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read())
-    msg = result["choices"][0]["message"]
-    text = msg.get("content", "").strip()
-    reasoning = msg.get("reasoning_content", "").strip()
-
-    # THINKING (2026-08-21): surface the reasoning in the live thinking buffer
-    if reasoning:
-        try:
-            import thinking as _thinking
-            _thinking.append(reasoning)
-        except Exception:
-            pass
-    
-    # MiniCPM5 often leaks chain-of-thought into content
-    # If content starts with reasoning patterns, try to extract just the final answer
-    reasoning_patterns = [
-        "First,", "I need to", "The user", "Let me", "I should",
-        "Okay,", "Now I", "So the", "The response", "Let's",
-        "This means", "I'll", "The instruction", "The user's message",
-    ]
-    
-    if text and any(text.startswith(p) for p in reasoning_patterns):
-        # Try to find the actual response — usually after the last sentence break
-        # or look for quoted response
-        lines = text.split("\n")
-        # Filter out reasoning lines
-        response_lines = [
-            l for l in lines 
-            if l.strip() 
-            and not any(l.strip().startswith(p) for p in reasoning_patterns)
-            and not l.strip().startswith('"')
-        ]
-        if response_lines:
-            text = " ".join(response_lines)
-        else:
-            # Last resort: take the last sentence
-            sentences = re.split(r'(?<=[.!?])\s+', text)
-            if len(sentences) > 1:
-                text = sentences[-1].strip()
-    
-    # Strip any remaining reasoning leak (common: "Response: " prefix)
-    text = re.sub(r'^(Response:\s*|Answer:\s*|Output:\s*)', '', text, flags=re.IGNORECASE)
-    
-    # Strip Hindi/Devanagari if leaked — English only
-    if _is_hindi(text):
-        text = _strip_hindi(text)
-    
-    return text
+        raise RuntimeError("Configured local language model unavailable")
+    from brain.agent import generate
+    from voice_loop import CONVO_LOG_PATH, LLM_REASONING_ENABLED
+    return "".join(generate(_llm_ep()["local_chat"],user_text,persona,None,CONVO_LOG_PATH,
+                            reasoning=LLM_REASONING_ENABLED,stream=False)).strip()
 
 
 def llm_call_omni(user_text, persona, max_tokens=200):
     """Call cloud LLM via OmniRouter on :20128 (non-streaming).
 
-    T5: uses the "Fastest" routing alias as cloud primary (zero VRAM).
+    Uses the F5 "LLM cloud model" (registry default: env MOONLIGHT_LLM_MODEL
+    or Google-gemini-ultra-faster — the "Fastest" alias hangs at the router).
     """
+    from brain import universal
+    if universal.enabled():
+        from voice_loop import CONVO_LOG_PATH, LLM_REASONING_ENABLED
+        return "".join(universal.generate(user_text,persona,None,CONVO_LOG_PATH,
+                    reasoning=LLM_REASONING_ENABLED,max_tokens=max_tokens,mode="omni")).strip()
     system_prompt = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["moonlight"])
     payload = json.dumps({
-        "model": "Fastest",
+        "model": _llm_ep()["cloud_model"],
         "stream": False,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -306,7 +268,7 @@ def llm_call_omni(user_text, persona, max_tokens=200):
         "temperature": 0.7,
     }).encode()
     req = urllib.request.Request(
-        LLM_OMNI_URL,
+        _llm_ep()["router_chat"],
         data=payload,
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
@@ -371,11 +333,18 @@ def llm_complete(user_text, persona, max_tokens=200):
     breaker → skip omni entirely (no 10–24s hangs) and go straight local for
     a 60s cooldown, then allow one half-open probe. Any omni success resets.
     """
+    from brain import universal
+    if universal.enabled():
+        from voice_loop import CONVO_LOG_PATH, LLM_REASONING_ENABLED
+        return "".join(universal.generate(user_text,persona,None,CONVO_LOG_PATH,
+                    reasoning=LLM_REASONING_ENABLED,max_tokens=max_tokens)).strip()
     mode = get_mode()
     logger.info(f"[LLM] mode={mode}, persona={persona}, text={user_text[:60]}")
 
     if mode == "local":
         return llm_call_local(user_text, persona, max_tokens)
+    if mode == "omni":
+        return llm_call_omni(user_text, persona, max_tokens)
 
     # ── §new breaker gate ──
     global _omni_break_failures, _omni_break_open_until
@@ -414,11 +383,11 @@ GPU_SERVICES = {
     },
     "moonlight-tts": {
         "vram": "~2900 MB",
-        "desc": "GPT-SoVITS Qiqi+Mi (FP16, :9880)",
+        "desc": "GSV-TTS-Lite 0.4.7 (Qiqi, :9880)",
     },
     "starlight-llm": {
-        "vram": "~780 MB",
-        "desc": "MiniCPM5-1B (GPU, :8081)",
+        "vram": "model-dependent",
+        "desc": "Managed local LLM service",
     },
 }
 
@@ -529,11 +498,40 @@ def voice_stop():
     return f"✗ Failed: {r.stderr}"
 
 
-def voice_status():
-    """Show full voice pipeline status."""
-    mode = get_mode()
-    state = load_state()
+def _runtime_control():
+    # Both package imports (root CLI) and direct voice scripts are supported.
+    try:
+        from . import runtime_control
+    except ImportError:
+        import runtime_control
+    return runtime_control
 
+
+def _provider_runtime_snapshot():
+    return _runtime_control().get_json(
+        "/providers", timeout=3,
+        base_url=os.environ.get("STARLIGHT_VOICE_URL", "http://127.0.0.1:8760"))
+
+
+def _cli_config_update(updates, message):
+    control = _runtime_control()
+    try:
+        ack = control.post_config(
+            updates, timeout=5,
+            base_url=os.environ.get("STARLIGHT_VOICE_URL", "http://127.0.0.1:8760"))
+        changed = ack.get("changed") or {}
+        if ack.get("status") != "ok" or any(changed.get(key) != value for key, value in updates.items()):
+            print("Settings change was not confirmed by the runtime. No request was retried.", file=sys.stderr)
+            return 1
+    except control.ControlError as exc:
+        print("Settings change not confirmed: " + str(exc), file=sys.stderr)
+        return 4 if exc.uncertain else 1
+    print(message)
+    return 0
+
+
+def voice_status(*, return_code=False):
+    """Show full voice pipeline status."""
     # Check if voice loop is running
     r = subprocess.run(
         ["systemctl", "--user", "is-active", "starlight-voice-loop"],
@@ -543,7 +541,29 @@ def voice_status():
 
     lines = []
     lines.append(f"  Voice Loop: {'✅ RUNNING' if running else '⛔ STOPPED'}")
-    lines.append(f"  LLM Mode:   {mode}")
+    result = 0 if running else 1
+    try:
+        info = _provider_runtime_snapshot()
+        active = info.get("active") or {}
+        selected = active.get("provider") or ("local" if info.get("mode") == "local" else "cloud")
+        configured = (info.get("providers") or {}).get(selected) or {}
+        labels = {"omni": "cloud", "both": "Cloud → local fallback", "local": "local"}
+        lines.append(f"  Selected mode: {labels.get(info.get('mode'), 'unknown')}")
+        lines.append(f"  Active provider: {selected} | model: {active.get('model') or 'unknown'}")
+        lines.append(f"  Endpoint: {configured.get('base_url') or 'unknown'}")
+        lines.append(f"  Configuration state: {configured.get('state') or active.get('state') or 'unknown'}")
+        test = configured.get("last_test")
+        if isinstance(test, dict):
+            lines.append("  Last provider test: " + ("passed" if test.get("ok") else "failed"))
+            if test.get("ok") is False:
+                result = 1
+        else:
+            lines.append("  Last provider test: not run for this configuration")
+        if active.get("valid") is False:
+            result = 1
+    except (OSError, ValueError, RuntimeError) as exc:
+        lines.append("  Provider status unavailable; no model readiness is implied.")
+        result = 1
     lines.append(f"")
     lines.append(f"  GPU Services:")
     lines.append(gpu_status())
@@ -558,24 +578,9 @@ def voice_status():
         status = "✅" if active else "⛔"
         lines.append(f"  {svc:<25} {status}  ({desc})")
 
-    # Check OmniRouter by port (runs as manual process, not systemd)
-    r = subprocess.run(
-        ["curl", "-sf", f"http://127.0.0.1:{OMNI_PORT}/v1/models", "--max-time", "3"],
-        capture_output=True, text=True, timeout=5
-    )
-    omni_ok = r.returncode == 0 and "data" in (r.stdout or "")
-    lines.append(f"  {'omniroute':<25} {'✅' if omni_ok else '⛔'}  (OmniRouter cloud proxy :{OMNI_PORT})")
-
-    mode_desc = {
-        "both": "Cloud OmniRouter (primary) + Local MiniCPM5 (fallback)",
-        "local": "Local MiniCPM5-1B ONLY (zero cloud latency, 200 tok/s)",
-        "omni": "Cloud OmniRouter ONLY (smart, zero VRAM)",
-    }
-    lines.append(f"")
-    lines.append(f"  Mode: {mode_desc.get(mode, 'unknown')}")
-    lines.append(f"  Switch: starlight voice mode <both|local|omni>")
-
-    return "\n".join(lines)
+    lines.append("  Settings: starlight provider status | configure | use | test")
+    output = "\n".join(lines)
+    return (output, result) if return_code else output
 
 
 def voice_help():
@@ -585,12 +590,12 @@ def voice_help():
     print(f"    start    Start background voice loop (always listening)")
     print(f"    stop     Stop voice loop")
     print(f"    status   Show full pipeline status")
-    print(f"    mode     Set/get LLM mode (both|local|omni)")
+    print(f"    mode     Set/get LLM mode (local|cloud|both)")
     print(f"    gpu      Load/unload GPU models (on|off)")
     print(f"    tts      Enable/disable TTS (on|off)")
     print(f"    asr      Enable/disable ASR (on|off)")
     print(f"    wake     Enable/disable wake detection (on|off)")
-    print(f"    ui       Launch live terminal dashboard (tui4, Mono standard)")
+    print(f"    ui       Open Starlight UI")
     print(f"    menu     Interactive voice menu (also: bare `starlight voice`)")
 
 
@@ -600,7 +605,7 @@ def voice_menu():
         "1": ("Start loop", "start"), "2": ("Stop loop", "stop"),
         "3": ("Status", "status"), "4": ("LLM mode", "mode"),
         "5": ("TTS on/off", "tts"), "6": ("ASR on/off", "asr"),
-        "7": ("Wake on/off", "wake"), "8": ("Dashboard (tui4)", "ui"),
+        "7": ("Wake on/off", "wake"), "8": ("Starlight UI", "ui"),
         "9": ("Voices on/off", "voices"),
     }
     while True:
@@ -615,7 +620,7 @@ def voice_menu():
         print("    1) Start loop            5) TTS on/off")
         print("    2) Stop loop             6) ASR on/off")
         print("    3) Status                7) Wake on/off")
-        print("    4) LLM mode              8) Dashboard (tui4)")
+        print("    4) LLM mode              8) Starlight UI")
         print("    q) Back")
         try:
             ch = input("  > ").strip().lower()
@@ -671,31 +676,19 @@ def handle_cli(action, *args):
     elif action == "stop":
         print(voice_stop())
     elif action == "status":
-        print(voice_status())
+        output, result = voice_status(return_code=True)
+        print(output)
+        return result
     elif action == "mode":
         if not args:
-            mode = get_mode()
-            print(f"  Current mode: {mode}")
-            print(f"  Options: both | local | omni")
-            print(f"  Usage: starlight voice mode <both|local|omni>")
-            return
-        new_mode = args[0]
-        if new_mode not in ("both", "local", "omni"):
-            print(f"  ✗ Invalid mode: {new_mode}")
-            print(f"  Options: both | local | omni")
-            return
-        set_mode(new_mode)
-        print(f"  ✓ LLM mode set to: {new_mode}")
-        desc = {
-            "both": "Cloud OmniRouter (primary) + Local MiniCPM5 (fallback)",
-            "local": "Local MiniCPM5-1B ONLY (200 tok/s, zero cloud)",
-            "omni": "Cloud OmniRouter ONLY (smart, zero VRAM)",
-        }
-        print(f"  {desc[new_mode]}")
-        if new_mode == "local":
-            print(f"  ⚠ Ensure starlight-llm is running: starlight start starlight-llm")
-        elif new_mode == "omni":
-            print(f"  ⚠ Ensure omniroute is running: starlight start omniroute")
+            print(f"  Selected mode: {get_mode()}")
+            print("  Use: starlight provider status, or starlight voice mode <local|cloud|both>")
+            return 0
+        new_mode = "omni" if args[0] == "cloud" else args[0]
+        if len(args) != 1 or new_mode not in ("both", "local", "omni"):
+            print("Usage: starlight voice mode <local|cloud|both>", file=sys.stderr)
+            return 2
+        return _cli_config_update({"llm_mode": new_mode}, f"Selected model mode saved: {new_mode}")
     elif action == "gpu":
         if not args:
             print(gpu_status())
@@ -713,26 +706,13 @@ def handle_cli(action, *args):
     elif action == "voices":
         _voice_enable_cli(*args)
     elif action == "ui":
-        # Launch terminal dashboard — tui4 (Textual, Mono-standard) is the
-        # default since P7 2026-09-03; v1/v2/tui3 as fallbacks.
-        try:
-            from engines.voice.tui4.app import main as tui_main
-        except Exception:
-            try:
-                from engines.voice.voice_tui import main as tui_main
-            except Exception:
-                try:
-                    from engines.voice.voice_tui_v2 import main as tui_main
-                except Exception:
-                    from engines.voice.tui3 import main as tui_main
-        tui_main()
+        # Compatibility entry point: use the same launcher, never an old UI.
+        import sys as _ui_sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        subprocess.run([_ui_sys.executable, str(root / "main.py"), "ui", *args], check=False)
     elif action == "ui2":
-        # The v2 dashboard (LIVE ASR / PERF / MEMORY / AGENTS panels)
-        try:
-            from engines.voice.voice_tui_v2 import main as tui_main
-        except Exception:
-            from engines.voice.voice_tui import main as tui_main
-        tui_main()
+        print("The legacy dashboard has been retired. Run: starlight ui")
     elif action == "test-wake":
         # Fire synthetic wake for both personas and show results
         import urllib.request
@@ -785,31 +765,18 @@ def handle_cli(action, *args):
             print(f"  ASR: {r.stdout.strip()}")
             print(f"  Usage: starlight voice asr <on|off>")
     elif action == "wake":
-        # Toggle wake detection on/off (disable = raise threshold to 1.0)
-        sub = args[0] if args else ""
-        import urllib.request
-        if sub == "off":
-            try:
-                req = urllib.request.Request("http://127.0.0.1:8760/config", data=json.dumps({"wake_enabled": False}).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                urllib.request.urlopen(req, timeout=3)
-            except: pass
-            print("  ✓ Wake detection disabled (won't respond to wake words)")
-        elif sub == "on":
-            try:
-                req = urllib.request.Request("http://127.0.0.1:8760/config", data=json.dumps({"wake_enabled": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                urllib.request.urlopen(req, timeout=3)
-            except: pass
-            print("  ✓ Wake detection enabled")
-        else:
-            print(f"  Usage: starlight voice wake <on|off>")
+        if len(args) != 1 or args[0] not in ("on", "off"):
+            print("Usage: starlight voice wake <on|off>", file=sys.stderr)
+            return 2
+        enabled = args[0] == "on"
+        return _cli_config_update({"wake_enabled": enabled},
+                                  "Wake detection " + ("enabled." if enabled else "disabled."))
     elif action in ("help", "menu"):
         voice_help()
     else:
         voice_help()
+        return 2
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        handle_cli("status")
-    else:
-        handle_cli(sys.argv[1], *sys.argv[2:])
+    raise SystemExit(handle_cli(sys.argv[1], *sys.argv[2:]) if len(sys.argv) > 1 else handle_cli("status"))

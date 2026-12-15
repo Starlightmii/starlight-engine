@@ -9,3 +9,6 @@ textual-dev==1.7.0
 # P15 (2026-09-06): snapshot golden gate — needs pytest >= 8.
 pytest==8.4.2
 pytest-textual-snapshot==1.1.0
+
+# Kitty Prism uses NumPy and Pillow from the voice environment.
+# They are optional for character-cell rendering.

@@ -1,6 +1,6 @@
-// WS client for /engine/ws — pre-existing engine WebSocket.
-// Supports: force_persona (real TTS voice switch), stop_tts (UI stop button),
-// synthetic_wake (test). Auto-reconnect with backoff; queues sends while down.
+// Control client for /engine/ws. SSE /engine/events owns event ingestion.
+// Supports stop_tts and synthetic_wake. Auto-reconnect with backoff;
+// existing command queuing and connection status remain unchanged.
 import { useHolo } from "../store/holo";
 
 let ws: WebSocket | null = null;
@@ -46,17 +46,9 @@ function connect() {
     q.forEach((d) => ws?.send(d));
   };
 
-  ws.onmessage = (ev) => {
-    try {
-      const data = JSON.parse(ev.data);
-      // WS events use the same shape as SSE — feed the same tolerant parser
-      if (data && typeof data === "object" && data.event) {
-        useHolo.getState().ingest(data.event, data);
-      }
-    } catch {
-      /* tolerant: ignore malformed */
-    }
-  };
+  // This socket receives the same EventBus frames as SSE plus _keepalive.
+  // It has no separate control acknowledgements. Do not ingest a second
+  // copy or replay older avatar/token frames over the authoritative feed.
 
   ws.onclose = () => {
     useHolo.setState({ wsConnected: false });

@@ -183,31 +183,63 @@ class WakeWordDetector:
                 scores[name] = 0.0
         return scores
 
-    def check_wake(self, chunk: np.ndarray) -> Optional[str]:
+    def flush(self) -> None:
+        """Drop the rolling window and hit counters.
+
+        A time cooldown alone cannot stop re-detection: the 2s window still
+        HOLDS the wake word that just triggered, so as soon as the cooldown
+        lapses the same audio scores 0.999 again. With a presence ack in the
+        room (and no AEC reference — feed_tts_reference has no callers) that
+        became a self-sustaining wake storm: every wake played an ack, the
+        ack kept the mic hot, and the retained wake word re-fired.
+        """
+        self._audio_buffer = np.zeros(0, dtype=np.int16)
+        self._consecutive_hits = {}
+        self._chunks_since_inference = 0
+        self.last_scores = {k: 0.0 for k in self.models}
+
+    def check_wake(self, chunk: np.ndarray, armed: bool = True,
+                     allow_trigger: bool = True) -> Optional[str]:
         """Audio wake detection (ONNX mode, primary).
 
         Accumulates audio chunks into a rolling 2s buffer, then runs
         ONNX inference on the full window. Triggers when score > threshold
         for consecutive_frames consecutive windows.
+
+        `armed=False` (playback in the room: TTS, or a presence ack) still
+        feeds the VAD gate and telemetry — F1's "hearing" readout and
+        /debug/wake stay live — but neither scores the window nor consumes
+        the cooldown. Scoring our own output is what turned every reply
+        into a fresh wake; consuming the cooldown while disarmed would
+        swallow the user's real wake word right after she finishes.
+
+        `allow_trigger=False` scores and publishes last_scores (the F1 wake
+        meters) but returns no persona: that is the ASR-wake mode, where
+        FireRed alone opens turns and the TRANSCRIPT decides whether she
+        answers (engines/voice/wake_words.py).
         """
         if self._mode != "onnx" or not self._onnx_sessions:
             return None
 
-        # VAD gating (2026-09-01): the shared Silero v6 gate decides whether
-        # this chunk contains speech. In silence we skip wake inference
-        # entirely except on a 320ms heartbeat (every 4th chunk) to keep the
-        # rolling buffer fresh and catch slow speech onsets. This cut the
-        # idle CPU of the loop from ~250% (feature extraction on every 80ms
-        # chunk of noise) to a fraction, and removes score-noise on non-speech
-        # audio (claps, music, keyboard).
-        # NOTE: the gate runs BEFORE the cooldown check so the LSTM state and
-        # last_vad (read by the clap path in main.py) stay current even during
-        # the post-wake cooldown window.
+        # VAD gating (2026-09-01): the FireRed gate decides whether this
+        # chunk contains speech. In silence we skip wake inference entirely
+        # except on a 320ms heartbeat (every 4th chunk) to keep the rolling
+        # buffer fresh and catch slow speech onsets. This cut the idle CPU of
+        # the loop from ~250% (feature extraction on every 80ms chunk of
+        # noise) to a fraction, and removes score-noise on non-speech audio
+        # (claps, music, keyboard).
+        # NOTE (2026-10-18): check_wake READS the current gate verdict — it no
+        # longer feeds the gate itself. The main loop feeds it exactly once per
+        # chunk (main.py section 3); feeding here too double-advanced the
+        # frame clock in listen-all (hysteresis ran at 2x real time) and could
+        # starve the gate in gated mode when wake.mode != "onnx". last_vad
+        # (read by the clap path in main.py) stays current even during the
+        # post-wake cooldown window.
         if self.vad_gate is not None:
-            gate = self.vad_gate.process_chunk(
-                chunk.astype(np.float32) / 32768.0
-                if chunk.dtype == np.int16 else chunk
-            )
+            gate = {
+                "is_speech": self.vad_gate.in_speech,
+                "prob": self.vad_gate.last_prob,
+            }
             self.last_vad = gate
             if self.vad_telemetry is not None:
                 fchunk = chunk.astype(np.float32) / 32768.0 if chunk.dtype == np.int16 else chunk.astype(np.float32)
@@ -220,6 +252,12 @@ class WakeWordDetector:
                 # else fall through: heartbeat inference on this silent chunk
             else:
                 self._chunks_since_inference = 0  # full cadence in speech
+
+        # disarmed (TTS / presence ack playing): the gate + telemetry above
+        # already ran, so stop here — no window growth, no inference, no
+        # cooldown burn
+        if not armed:
+            return None
 
         now = time.time()
         if now - self.last_wake_time < self.cooldown:
@@ -262,8 +300,11 @@ class WakeWordDetector:
                     persona = self.models[name]["persona"]
                     self.last_wake_time = now
                     self._consecutive_hits[name] = 0
+                    # flush the window that produced this hit (see flush())
+                    self._audio_buffer = np.zeros(0, dtype=np.int16)
                     logger.info(f"[WAKE] ONNX {name}: score={score:.3f} persona={persona}{' (strong)' if strong else ''}")
-                    return persona
+                    if allow_trigger:
+                        return persona
             else:
                 self._consecutive_hits[name] = 0
         return None

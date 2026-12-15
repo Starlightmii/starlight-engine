@@ -86,7 +86,7 @@ def _intent_playback(text: str, persona: str) -> "IntentResult | None":
 
 def _intent_open(text: str, persona: str) -> "IntentResult | None":
     """open <app|url|file> via xdg-open / known app launchers."""
-    m = re.search(r"\bopen (up )?(.+)$", text)
+    m = re.match(r"^(?:please\s+)?open (up )?(.+)$", text)
     if not m:
         return None
     target = m.group(2).strip(" .!?")
@@ -359,8 +359,16 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
     if not text:
         return None
 
-    for handler in (_intent_worker_say, _intent_mood, _intent_playback, _intent_open, _intent_volume, _intent_time,
-                    _intent_agents_status, _intent_tools):
+    from realtime_voice import get_mode
+    local_only = get_mode() == "local"
+    handlers = (_intent_mood, _intent_playback, _intent_open, _intent_volume, _intent_time)
+    if local_only:
+        handlers=(_intent_mood,)
+        if re.match(r"^(?:please\s+)?(?:open|play|pause|resume|skip|stop|volume|turn|set)\b",text):
+            handlers=(*handlers,_intent_playback,_intent_open,_intent_volume)
+    else:
+        handlers = (_intent_worker_say, *handlers, _intent_agents_status, _intent_tools)
+    for handler in handlers:
         try:
             res = handler(text, persona)
             if res:
@@ -368,6 +376,9 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
                 return res
         except Exception as e:
             logger.warning(f"[INTENT] handler error: {e}")
+
+    if local_only:
+        return None
 
     # Agent delegation for complex tasks
     try:

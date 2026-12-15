@@ -1,0 +1,8 @@
+[Unit]
+Description=Read-only Starlight local diagnostic sample
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/starlight/Projects/starlight/scripts/diagnostics_sample.py --append
+TimeoutStartSec=45
+Nice=10

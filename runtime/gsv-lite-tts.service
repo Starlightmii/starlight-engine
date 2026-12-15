@@ -1,0 +1,43 @@
+[Unit]
+Description=Starlight GSV-TTS-Lite engine (:9880) — lightweight TTS, replaces GPT-SoVITS
+Documentation=file:/home/starlight/Projects/starlight/docs/TTS-MIGRATION-P0-REPORT.md
+After=network.target
+# GPT-SoVITS (moonlight-tts) and this unit both bind :9880 and both want the
+# 6GB GPU — only one may run. Conflict=stop is the guard, not a comment.
+Conflicts=moonlight-tts.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/starlight/Projects/starlight/engines/tts
+ExecStart=/opt/starlight-venvs/gsv-tts-lite-env/bin/python -u /home/starlight/Projects/starlight/engines/tts/lite_server.py
+Restart=on-failure
+RestartSec=5
+# MEMORY CAP (2026-10-22, the 12 GB leak). The engine was reloading the
+# model on EVERY reply (an alias flip-flop between /say and /preload —
+# see engines/tts/lite_server.py ensure_loaded) and each load leaked
+# ~80 MiB of host memory torch never returned: 11.5 GiB RSS after 31
+# hours, and the box down to 201 MiB free. The reload is fixed at the
+# root; this cap is the durable net, so a future leak is recycled by
+# systemd instead of starving the machine.
+#
+# The engine's own steady state is ~2.9 GiB RSS with ONE voice resident
+# (measured after the fix). MemoryHigh=4G makes the kernel reclaim
+# pages before the box is in trouble; MemoryMax=6G culls the unit.
+# BOTH voices resident is ~2x that, so the cap allows a two-voice
+# moment (the VRAM gate still decides whether to evict one).
+MemoryHigh=4G
+MemoryMax=6G
+Environment=PYTHONUNBUFFERED=1
+Environment=LITE_TTS_HOST=127.0.0.1
+Environment=LITE_TTS_PORT=9880
+# fp16 + flash-attn: measured ~2x faster than fp32 on this GPU, and flash-attn
+# is fp16/bf16-only. Set LITE_TTS_HALF=0 to force fp32 (it will disable
+# flash-attn automatically — see Config.backend_for_dtype).
+Environment=LITE_TTS_HALF=1
+Environment=GSV_MODELS_DIR=/home/starlight/.cache/gsv
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# One model, one voice, serialised requests: never fan out on a 6GB card.
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Canonical terminal launcher. Works when symlinked into ~/.local/bin.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd -P)"
+py="${STARLIGHT_PYTHON:-}"
+if [[ -z "$py" ]]; then
+  py="$(python3 - "$root" <<'PY'
+import json,os,sys
+from pathlib import Path
+base=os.environ.get("XDG_CONFIG_HOME")
+cfg=(Path(base) if base and Path(base).is_absolute() else Path.home()/".config")/"starlight"/"installation.json"
+try:
+    d=json.loads(cfg.read_text())
+    if Path(d["root"]).resolve()==Path(sys.argv[1]).resolve() and os.access(d["python"],os.X_OK):
+        print(d["python"])
+except (OSError,ValueError,KeyError,TypeError): pass
+PY
+)"
+fi
+if [[ -z "$py" ]]; then
+  if [[ -x "$root/.venv/bin/python" ]]; then py="$root/.venv/bin/python"
+  elif [[ -x /opt/starlight-venvs/moonlight-v2/bin/python ]]; then py=/opt/starlight-venvs/moonlight-v2/bin/python
+  else py="$(command -v python3)"; fi
+fi
+exec "$py" "$root/main.py" "$@"

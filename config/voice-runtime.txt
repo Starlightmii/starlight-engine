@@ -1,0 +1,12 @@
+# Python 3.11 local voice coordinator and terminal UI.
+aiohttp==3.14.1
+cryptography==49.0.0
+numpy==2.4.6
+omnivad==0.2.13
+psutil==7.2.2
+PyYAML==6.0.3
+requests==2.34.2
+sounddevice==0.5.5
+soundfile==0.14.0
+textual==0.89.1
+websockets==16.1

@@ -78,15 +78,13 @@ def set_toggle(key: str, value: Any, source: str = "cli") -> None:
     # Publish event so other components can react
     from core.event_bus import get_bus as _get_bus
     _bus = _get_bus()
-    asyncio.get_event_loop().create_task(
-        _bus.publish(ToggleChange(key=key, value=value, source=source))
-    )
+    _bus.schedule(_bus.publish(ToggleChange(key=key,value=value,source=source)))
 
     # Run hot-reload hooks
     for hook in _reload_hooks.get(key, []):
         try:
             if asyncio.iscoroutinefunction(hook):
-                asyncio.get_event_loop().create_task(hook(value))
+                _bus.schedule(hook(value))
             else:
                 hook(value)
         except Exception as e:
@@ -94,14 +92,8 @@ def set_toggle(key: str, value: Any, source: str = "cli") -> None:
 
 
 def on_toggle(key: str, hook: Callable[[Any], None]) -> None:
-    """Register a hot-reload hook for a toggle key."""
-    asyncio.get_event_loop().run_until_complete(_async_on_toggle(key, hook))
-
-
-    async def _async_on_toggle(key: str, hook: Callable[[Any], None]) -> None:
-        if key not in _reload_hooks:
-            _reload_hooks[key] = []
-        _reload_hooks[key].append(hook)
+    """Register without starting or nesting an event loop."""
+    _reload_hooks.setdefault(key,[]).append(hook)
 
 
 # ---- API-ready helper ----

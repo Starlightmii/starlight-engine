@@ -1,9 +1,0 @@
-[Unit]
-Description=Run TTS warmup 45s after boot (TTS is up by then)
-
-[Timer]
-OnBootSec=45s
-Unit=moonlight-tts-warmup.service
-
-[Install]
-WantedBy=default.target

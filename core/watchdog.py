@@ -26,14 +26,14 @@ logger = logging.getLogger("starlight.watchdog")
 # ── Configuration ────────────────────────────────────────────────────
 
 SERVICES: Dict[str, str] = {
-    "asr": "parakeet-asr.service",           # :8765 (Parakeet-Unified EN 0.6B GPU fp16)
+    "asr": "starlight-asr.service",          # :8780 (Parakeet-Unified 0.6B buffered streaming)
     "tts": "moonlight-tts.service",          # :9880
     "rvc": "moonlight-tts-rvc.service",      # :9882 (optional)
     "kokoro": "moonlight-tts-kokoro.service",# :9881 (optional)
 }
 
 PING_ENDPOINTS: Dict[str, str] = {
-    "asr": "http://127.0.0.1:8765/health",
+    "asr": "http://127.0.0.1:8780/health/ready",
     "tts": "http://127.0.0.1:9880/health",
     "rvc": "http://127.0.0.1:9882/health",
     "kokoro": "http://127.0.0.1:9881/health",

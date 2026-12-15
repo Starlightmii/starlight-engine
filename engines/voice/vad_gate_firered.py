@@ -194,6 +194,9 @@ class VADGateFireRed:
         min_speech_frame: int = 8,    # 80ms minimum speech for gate open
         max_speech_frame: int = 2000, # 20s max per utterance
         min_silence_frame: int = 20,  # 200ms minimum silence for gate close
+        silence_floor: float = 0.001, # normalized RMS below which the chunk is
+                                      # dead air: skip the NCNN inference
+                                      # entirely (0 disables the guard)
     ):
         # ---- Select backend ----
         self._backend_name = "UNAVAILABLE"
@@ -202,7 +205,11 @@ class VADGateFireRed:
 
         _cls = _try_fireredvad()
         if _cls is not None:
-            self._backend_name = "omnivad (NCNN)"
+            # Name both halves, because people ask which VAD this is and
+            # "omnivad (NCNN)" does not answer it: FireRed IS the model,
+            # omnivad is the runtime package that carries it, NCNN the
+            # backend. One string so F1 and F5 cannot disagree.
+            self._backend_name = "FireRed (omnivad/NCNN)"
             try:
                 self._vad = self._init_fireredvad(
                     model_path, speech_on,
@@ -222,6 +229,7 @@ class VADGateFireRed:
         self.speech_on = speech_on
         self.speech_off = speech_off
         self.warmup_frames = warmup_frames
+        self.silence_floor = float(silence_floor)
         self._sha = self._compute_sha(model_path)
 
         # ---- Runtime state ----
@@ -243,6 +251,8 @@ class VADGateFireRed:
         self._speech_frame_probas: deque = deque(maxlen=1000)
         self._false_alarm_proxy = 0
         self._miss_proxy = 0
+        self.silence_skips = 0          # cumulative chunks short-circuited
+        self._silence_skip_streak = 0   # consecutive dead-air chunks
 
     def _compute_sha(self, model_path: str | None) -> str:
         if model_path and os.path.isfile(model_path):
@@ -295,6 +305,36 @@ class VADGateFireRed:
             }
 
         x = np.asarray(chunk, dtype=np.float32).ravel()
+
+        # DEAD-AIR FAST PATH (2026-10-18): digital silence (dead/muted mic,
+        # broken PipeWire aggregate) buys nothing from a 100Hz ONNX run —
+        # and its per-frame probability chatter was fuel for phantom
+        # speech_on/off rates. Below the floor: drain the frame buffer,
+        # force silence, run no inference. The floor (default 1e-3) sits
+        # ~10x under live room tone (~1e-2) and ~50x under speech (~5e-2):
+        # it can only trigger on a dead room, never on quiet speech.
+        if self.silence_floor > 0.0 and x.size:
+            rms = float(np.sqrt(np.mean(x * x)))
+            if rms < self.silence_floor:
+                self.silence_skips += 1
+                self._silence_skip_streak += 1
+                self._buf = np.array([], dtype=np.float32)  # nothing to infer on
+                self.last_prob = 0.0
+                prev = self.in_speech
+                self.in_speech = False
+                if prev:
+                    self.speech_off_events += 1
+                return {
+                    "is_speech": False, "prob": 0.0,
+                    "changed": prev, "init": self._init,
+                }
+            if self._silence_skip_streak:
+                # Leaving dead air: drop the stale DFSMN context so the
+                # first live frames are judged fresh.
+                self._silence_skip_streak = 0
+                if self._vad is not None:
+                    self._vad.reset()
+
         self._buf = np.concatenate([self._buf, x])
 
         result = None
@@ -372,6 +412,7 @@ class VADGateFireRed:
         self._init = True
         self.speech_on_events = 0
         self.speech_off_events = 0
+        self._silence_skip_streak = 0
 
     def stats(self) -> dict:
         """Extended metrics for /debug/wake and weekly dashboard."""
@@ -394,6 +435,8 @@ class VADGateFireRed:
             "speech_off_events": self.speech_off_events,
             "false_alarm_proxy": self._false_alarm_proxy,
             "miss_proxy": self._miss_proxy,
+            "silence_skips": self.silence_skips,
+            "silence_floor": self.silence_floor,
             "silent_prob_p95": round(
                 float(np.percentile(self._silent_frame_probas, 95)), 4
             ) if self._silent_frame_probas else 0.0,

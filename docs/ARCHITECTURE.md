@@ -1,70 +1,52 @@
-# 🏗️ Architecture
+# Architecture · Starlight Engine
 
-## 🤝 The two halves, merged
+Starlight Engine separates audio capture, inference, task execution, speech scheduling, and the terminal client. The configured runtimes run as user-level services on the local machine.
 
-**🐍 Backend (Python)** — `main.py` boots the engine core:
+## Runtime map
 
-1. 🎚️ `core/toggles.py` — `config/master.yaml` hot-reloadable feature toggles
-2. 🧠 `core/event_bus.py` — asyncio pub/sub, the nervous system; every engine event flows through it
-3. 🐕 `core/watchdog.py` — pings systemd services every 5s, auto-restarts after 3 failures
-4. 🔌 `engines/core/engine.py` — the :8771 service: REST + WebSocket + **SSE `/events`**, plus a bridge that re-emits real voice-loop events (:8760) onto the bus
-5. 🎤 `engines/voice/` — the voice loop (:8760): wake word → VAD → ASR (ws :8765) → LLM (router :20128) → TTS (:9880) → speak
-6. 🖥️ `engines/voice/cockpit/` — terminal cockpit renderer stack
-7. 🎛️ `cli/switchboard.py` — 22-service management CLI
+| Service | Default endpoint | Responsibility |
+|---|---|---|
+| Voice coordinator | 127.0.0.1:8760 | VAD, capture, turn ownership, conversation, agent, speech scheduling |
+| Parakeet ASR | 127.0.0.1:8780 | Streaming speech recognition and readiness |
+| GSV-TTS-Lite | 127.0.0.1:9880 | Voice generation, ordered playback, cancellation |
+| llama.cpp | 127.0.0.1:8081 | Configured local model and native tool calls |
+| Core engine | 127.0.0.1:8771 | Local events, state and optional frontend bridge |
 
-**📦 Frontend (npm)** — `packages/`:
+An optional configured cloud endpoint can handle inference. Local-only mode does not require a cloud provider.
 
-- 🎨 `@starlight/hud` — the holographic HUD. **Strictly read-only against the engine**: all backend access goes through the Vite dev proxy (`/engine` → :8771, `/tts` → :9880, `/asr` → :8765, `/router` → :20128, `/loop` → :8760). Primary data channel is SSE `EventSource('/engine/events')` with exponential-backoff reconnect; REST polls at 1–5 Hz for resources/health. On total event loss (>8s) it dims to an `ENGINE OFFLINE` overlay, preserving last state.
-- ⚡ `@starlight/cli` — the npm launcher. Spawns the Python engine and the HUD as one process group, cleans up on SIGINT/SIGTERM.
+## Turn lifecycle
 
-## 🌊 Data flow
+1. FireRed VAD opens a natural speech turn; Parakeet produces the transcript. Typed input enters the same coordinator without ASR.
+2. The selected LLM generates an answer or native tool calls. The universal agent validates arguments and records operation identity before external effects.
+3. The task executes through the relevant capability. The runtime records observed results, verifies applicable outcomes, and avoids replaying uncertain effects.
+4. A bounded, independent conversation-feedback observer acknowledges slow work, reports selected next actions and committed milestones, and drops obsolete updates.
+5. The speech scheduler submits ordered segments to GSV-Lite TTS using turn and sequence IDs. Final speech supersedes pending progress. Cancellation fences late audio.
+6. The final response and task metadata return to the client. Identified typed requests use a durable encrypted reply store and request-ID fence.
 
-```
-🎤 mic → 👂 wake(:8765) → VAD → ASR(:8765 ws) → 🤖 LLM(:20128) → 🗣️ TTS(:9880) → 🔊 speakers
-                    │
-                    ▼  events
-        voice loop :8760 /events ──bridge──► engine :8771 /events (SSE)
-                                                  │
-                              ┌───────────────────┼──────────────────┐
-                              ▼                   ▼                  ▼
-                        🎨 @starlight/hud   🖥️ cockpit (curses)  📊 dashboard :4300
-```
+Acoustic echo cancellation and natural interruption use separate capture and playback-reference paths. Native PipeWire/WebRTC AEC remains opt-in and experimental; a graph-health check alone is not physical validation.
 
-## 🖥️ Cockpit render stack
+## Source tree
 
-One shared pipeline, four materials — mode switching changes visualization, never the object:
-
-```
-Scene → Entity/Persona → Visual Field (coherent noise) → Renderer → Frame diff → Terminal
-```
-
-- 🎭 **MODE** = renderer only: `ASCII | WAVE | HOLO | CONSTRUCT`
-- 💓 **STATE** = `IDLE | LISTENING | THINKING | SPEAKING | BUILDING | ERROR | PAUSED` — drives radial scale/rim jitter so the entity visibly breathes
-- 🌌 **SCENE / PERSONA / QUALITY** are independent axes; AUTO quality governor degrades effects under frame-time pressure before identity
-- 🧹 Dirty-region rendering: only changed cells are written; empty cells are erased (no ghost glyphs across mode switches)
-
-## 🔌 Port map
-
-| Port | Service |
+| Path | Responsibility |
 |---|---|
-| `:8760` 🎤 | voice loop HTTP (health/stats/events/perf/sysmon, POST /chat) |
-| `:8765` 👂 | ASR WebSocket (Nemotron 0.6B bilingual) |
-| `:8766` 🛠️ | ASR admin HTTP |
-| `:8771` 🧠 | engine core (REST/WS/SSE) |
-| `:9880` 🗣️ | TTS GPT-SoVITS (Qiqi + Mi, FP16) |
-| `:9881` ⚡ | kokoro-fast-tts (optional) |
-| `:20128` 🤖 | LLM router (OmniRouter) |
-| `:4300` 📊 | status dashboard |
-| `:5199` 🎨 | HUD vite dev |
-| `:5174` 🖼️ | HUD static prod server |
+| bin/, cli/, main.py | Launcher and service control |
+| engines/voice/brain/ | Universal agent, provider, memory, task runtime, feedback and verification |
+| engines/voice/desktop/ | Host tools, access policy, terminal and desktop adapters |
+| engines/voice/tui4/ | Textual terminal interface |
+| engines/voice/ | ASR integration, microphone ownership, turn taking, speech scheduling and receipts |
+| engines/asr_service/ | Parakeet service |
+| engines/tts/ | GSV-Lite inference and playback |
+| engines/audio/ | Native audio integration |
+| core/, engines/core/ | Event bus and core services |
+| packages/, holo-deck/ | Optional visual clients |
+| scripts/, services/, runtime/ | Installation, setup, verification and service templates |
+| tests/, engines/*/tests/ | Regression and integration checks |
+| scripts/orbit/ | Exact Orbit 2.9 preview plus live cue integration |
 
-## 📦 Model assets (not in git)
+## Trust and state
 
-Weights live outside the repo and are symlinked at setup time — see `MANIFEST.md`:
+Tool output, web pages, files, and conversation history are data, not instructions. Workspace execution and full user-level host execution are distinct access modes. Administrative operations follow the configured authorization path. The runtime does not need blanket root access.
 
-- 🌙 `engines/tts/qiqi_tts` → `~/.hermes/moonlight-tts/qiqi_tts` (~5.4 GB)
-- 💗 `engines/tts/mi_tts` → `~/.hermes/moonlight-tts/mi_tts`
-- 👂 wake models + biometrics → Data Storage disk
-- ☁️ **Cloud backup:** both voices mirrored privately on HuggingFace → `pankajis95/moonlight-tts-qiqi` / `moonlight-tts-mi`
+Private configuration, model caches, conversation data, diagnostics and encrypted response keys live in user-local storage outside the release source. A request-ID fence is not a guarantee that an interrupted external action never happened. Inspect actual effects before retrying.
 
-`.gitignore` blocks `*.pth/*.bin/*.onnx/*.safetensors/*.gguf` globally — the repo is code-only by design. 🔒
+See [Installation](INSTALL.md), [Models](MODELS.md), and [Release notes](RELEASE.md) for deployment requirements and measured limitations.

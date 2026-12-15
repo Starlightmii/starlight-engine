@@ -1,42 +1,46 @@
 /**
  * BOOT SEQUENCE (§6) — 2.5s, skippable (any key / click).
- * Typed lines: STARLIGHT OS v0.4 / wake cores…OK / voice cores…OK /
- * biometric gate…ARMED → rings assemble (hand off to the scene).
+ * Interface loading animation; live panels report actual service health.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const LINES = [
-  "STARLIGHT OS v0.4",
-  "wake cores............OK",
-  "voice cores...........OK",
-  "biometric gate........ARMED",
-  "assembling rings......",
+  "STARLIGHT INTERFACE",
+  "opening local workspace",
+  "loading visual components",
+  "reading service status",
+  "assembling interface",
 ];
 
 export default function Boot({ onDone }: { onDone: () => void }) {
   const [shown, setShown] = useState<string[]>([]);
   const [done, setDone] = useState(false);
+  const completion = useRef(onDone);
+  completion.current = onDone;
 
   useEffect(() => {
-    let i = 0;
+    let i = 0, completed = false;
+    let finishTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => { if (!completed) { completed=true; setDone(true); completion.current(); } };
     const t = setInterval(() => {
       i++;
       setShown(LINES.slice(0, i));
       if (i >= LINES.length) {
         clearInterval(t);
-        setTimeout(() => { setDone(true); onDone(); }, 400);
+        finishTimer = setTimeout(finish, 400);
       }
     }, 450); // 5 lines × 450ms ≈ 2.25s + handoff ≈ 2.5s
 
-    const skip = () => { setDone(true); clearInterval(t); onDone(); };
+    const skip = () => { clearInterval(t); clearTimeout(finishTimer); finish(); };
     window.addEventListener("keydown", skip);
     window.addEventListener("pointerdown", skip);
     return () => {
       clearInterval(t);
+      clearTimeout(finishTimer);
       window.removeEventListener("keydown", skip);
       window.removeEventListener("pointerdown", skip);
     };
-  }, [onDone]);
+  }, []);
 
   if (done) return null;
   return (

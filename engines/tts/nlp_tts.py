@@ -54,8 +54,75 @@ _ABBREV = {
     "tv": "t v", "fm": "f m", "am": "a m", "ok": "okay", "lol": "laugh out loud",
 }
 
+# ── Lexicon front-end (step B, 2026-10-17) ─────────────────────────────────
+# config/tts_lexicon.yaml fixes the measured front-end defects: acronyms the
+# model pronounces as letter soup, dotted names mangled into one word, and
+# ordinary words fusing across a missing articulation ("and run" -> "undrun").
+_LEX = None
+
+
+def _lexicon():
+    """Load config/tts_lexicon.yaml once. Missing/broken file must never break
+    synthesis, so every failure degrades to 'no lexicon'."""
+    global _LEX
+    if _LEX is not None:
+        return _LEX
+    _LEX = {"acronyms": {}, "dotted_names": {}, "versions": {},
+            "join_protection": {}}
+    try:
+        import os
+        import yaml
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(os.path.dirname(os.path.dirname(here)),
+                            "config", "tts_lexicon.yaml")
+        with open(path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+        for k in _LEX:
+            if isinstance(data.get(k), dict):
+                # keep the original spelling in the key; every match below is
+                # case-insensitive
+                _LEX[k] = {str(a): str(b) for a, b in data[k].items()}
+    except Exception:
+        pass
+    return _LEX
+
+
+def apply_lexicon(text: str) -> str:
+    """Apply the spoken-form lexicon. Order matters: join protection runs
+    first so a fused word is repaired before anything else rewrites it."""
+    lex = _lexicon()
+    if not text:
+        return text
+    out = text
+    # 1. join protection (whole word, case-insensitive)
+    for fused, fixed in lex["join_protection"].items():
+        out = re.sub(r"\b" + re.escape(fused) + r"\b", fixed, out,
+                     flags=re.IGNORECASE)
+    # 2. versions, then dotted names, longest key first
+    for group in ("versions", "dotted_names"):
+        for k in sorted(lex[group], key=len, reverse=True):
+            out = re.sub(r"(?<![\w])" + re.escape(k) + r"(?![\w])",
+                         lex[group][k], out, flags=re.IGNORECASE)
+    # 2b. acronyms: case-INSENSITIVE (keys keep their original spelling).
+    # Matching them case-sensitively silently skipped MiniCPM while
+    # GPT-SoVITS matched via the dotted_names pass above.
+    # 3. acronyms, longest first (GPT-SoVITS before SoVITS)
+    for k in sorted(lex["acronyms"], key=len, reverse=True):
+        out = re.sub(r"(?<![\w])" + re.escape(k) + r"(?![\w])",
+                     lex["acronyms"][k], out, flags=re.IGNORECASE)
+    return out
+
+
 def normalize(text):
     """Full cleanup: markdown -> emails/urls -> emojis -> abbrevs -> numbers."""
+    text = apply_lexicon(text)
+    # Thousands separators (step B fix): "1,200 items" was reaching the number
+    # expander as a single token and came out as "one,two hundred items".
+    # Strip commas that sit between digits with a 3-digit group ahead, which
+    # is exactly the thousands-separator shape and cannot hit a decimal
+    # ("1,23" and "1,2" are left alone).
+    text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
+
     if not text:
         return text
     t = unicodedata.normalize("NFKD", text)
@@ -79,7 +146,10 @@ def normalize(text):
     t = re.sub(r"\b(\d+)\.(\d+)\b",
                lambda m: _say_int(int(m.group(1))) + " point " + " ".join(_ONES[int(c)] for c in m.group(2)), t)
     # standalone integers
-    t = re.sub(r"\b(\d{1,6})\b", lambda m: _say_int(int(m.group(1))), t)
+    # {1,9}: 1-6 digits only left 1000000 unexpanded (measured: '1000000'
+    # passed through as digits while 999999 was spoken). _say_int handles
+    # millions via _NUM_WORDS, so raise the cap.
+    t = re.sub(r"\b(\d{1,9})\b", lambda m: _say_int(int(m.group(1))), t)
     # abbreviations (word-boundary, lowercase match)
     for k, v in sorted(_ABBREV.items(), key=lambda x: -len(x[0])):
         pat = r"(?<![A-Za-z])" + re.escape(k) + (r"(?![A-Za-z])" if k.endswith(".") else r"\b")

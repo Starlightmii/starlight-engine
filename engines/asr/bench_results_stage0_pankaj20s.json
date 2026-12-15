@@ -1,0 +1,29 @@
+[
+  {
+    "file": "spoken_pankaj_20.wav",
+    "audio_s": 20.0,
+    "partials": 15,
+    "first_partial_s": 1.002,
+    "last_partial_s": 19.201,
+    "partial_gaps_s": [
+      1.0,
+      2.399,
+      1.201,
+      1.2,
+      1.4,
+      1.8,
+      0.601,
+      1.4,
+      1.2,
+      1.199,
+      1.201,
+      1.199,
+      1.2,
+      1.2
+    ],
+    "feed_rate": 1.0,
+    "end_to_final_s": 0.26,
+    "final_latency_s": 0.27,
+    "final_text": "my voice into the mobile system I am speaking naturally at my voice normally volume the weather is nice today I am just "
+  }
+]

@@ -1,0 +1,25 @@
+# ASR key phrases for NeMo GPU phrase boosting (step 6d, 2026-10-17)
+#
+# CAPITALIZED entries only. The boosting tree works on exact-case surface
+# forms, so lower-case words ("the", "voice") would just add noise to the
+# decoder's language model.
+#
+# Lines are comma-separated on one line each; blank lines and '#' ignored.
+Starlight
+Moonlight
+GPT-SoVITS
+llama.cpp
+MiniCPM
+Parakeet
+Nemotron
+OmniRoute
+neighbors
+PyTorch
+CUDA
+Linux
+systemd
+zram
+earlyoom
+Kitty
+Firefox
+Arch

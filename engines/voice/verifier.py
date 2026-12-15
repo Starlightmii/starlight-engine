@@ -12,7 +12,6 @@ Until then, this module runs in DISABLED mode (all speakers verified).
 """
 
 import numpy as np
-import torch
 import time
 import logging
 import os
@@ -56,6 +55,7 @@ class SpeakerVerifier:
             return
 
         try:
+            import torch
             from speechbrain.inference.speaker import EncoderClassifier
             self.classifier = EncoderClassifier.from_hparams(
                 source="speechbrain/spkrec-ecapa-voxceleb",
@@ -115,6 +115,7 @@ class SpeakerVerifier:
                 logger.warning(f"[VERIFY] Audio too quiet (rms={rms:.4f}), skipping verification")
                 return {"verified": False, "score": 0.0, "cached": False, "mode": "too_quiet"}
 
+            import torch
             tensor = torch.from_numpy(audio_f32).unsqueeze(0)
             embedding = self.classifier.encode_batch(tensor).squeeze()
 

@@ -1,6 +1,6 @@
 [Unit]
 Description=Starlight Engine Core Orchestrator (:8771)
-After=network.target moonlight-tts.service starlight-asr.service starlight-llm.service omniroute.service
+After=network.target gsv-lite-tts.service starlight-asr.service starlight-llm.service
 
 [Service]
 Type=simple
@@ -11,8 +11,9 @@ RestartSec=3
 Environment=ENGINE_PORT=8771
 Environment=LLM_ROUTER_URL=http://127.0.0.1:20128/v1
 Environment=LOCAL_LLM_URL=http://127.0.0.1:8081/v1
-Environment=ASR_URL=ws://127.0.0.1:8765/ws
-Environment=ASR_HTTP=http://127.0.0.1:8766
+Environment=ASR_URL=ws://127.0.0.1:8780/v1/asr/stream
+Environment=ASR_HTTP=http://127.0.0.1:8780
+Environment=ASR_HEALTH_PATH=/health/ready
 Environment=TTS_QUALITY_URL=http://127.0.0.1:9880
 Environment=TTS_FAST_URL=http://127.0.0.1:9881
 

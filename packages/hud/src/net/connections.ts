@@ -55,7 +55,7 @@ async function getJSON(url: string, timeoutMs = 4000): Promise<unknown | null> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const r = await fetch(url, { signal: ctrl.signal });
+    const r = await fetch(url, { signal: ctrl.signal, cache: "no-store", credentials: "same-origin", redirect: "error" });
     if (!r.ok) return null;
     const ct = r.headers.get("content-type") ?? "";
     if (!ct.includes("json")) return null; // router returns HTML → treat as down
@@ -67,11 +67,16 @@ async function getJSON(url: string, timeoutMs = 4000): Promise<unknown | null> {
   }
 }
 
-function poll(url: string, intervalMs: number, handler: (d: unknown) => void, service?: keyof ServiceState) {
+function poll(url: string, intervalMs: number, handler: (d: unknown) => void, service?: keyof ServiceState, failed?: () => void) {
+  let running = false;
   const tick = async () => {
-    const d = await getJSON(url);
-    if (service) useHolo.getState().setService(service, d !== null);
-    if (d !== null) handler(d);
+    if (running || document.hidden) return;
+    running = true;
+    try {
+      const d = await getJSON(url);
+      if (service) useHolo.getState().setService(service, d !== null);
+      if (d !== null) handler(d); else failed?.();
+    } finally { running = false; }
   };
   tick();
   return window.setInterval(tick, intervalMs);
@@ -85,7 +90,7 @@ async function getReachable(url: string, timeoutMs = 4000): Promise<boolean> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    await fetch(url, { signal: ctrl.signal });
+    await fetch(url, { signal: ctrl.signal, cache: "no-store", credentials: "same-origin", redirect: "error" });
     return true;
   } catch {
     return false;
@@ -95,8 +100,12 @@ async function getReachable(url: string, timeoutMs = 4000): Promise<boolean> {
 }
 
 function pollReachable(url: string, intervalMs: number, service: keyof ServiceState) {
+  let running = false;
   const tick = async () => {
-    useHolo.getState().setService(service, await getReachable(url));
+    if (running || document.hidden) return;
+    running = true;
+    try { useHolo.getState().setService(service, await getReachable(url)); }
+    finally { running = false; }
   };
   tick();
   return window.setInterval(tick, intervalMs);
@@ -182,13 +191,16 @@ export function startConnections() {
 
   // /engine/resources 1Hz — also buffer VRAM history for the sparkline
   poll("/engine/resources", 1000, (d) => {
+    if (!d || typeof d !== "object" || !("gpu" in d) || !(d as Vitals).gpu) {
+      useHolo.setState({vitalsConnected:false}); return;
+    }
     useHolo.getState().setVitals(d as Vitals);
     const used = (d as Vitals)?.gpu?.vram_used_mb;
     if (typeof used === "number") {
       const h = useHolo.getState().vramHist;
       useHolo.setState({ vramHist: [...h, used].slice(-90) }); // 90s window
     }
-  });
+  }, undefined, () => useHolo.setState({vitalsConnected:false}));
 
   // /engine/debug/wake 5Hz — shape may vary; tolerant
   let rmsTick = 0;

@@ -39,7 +39,7 @@ def aware_moment() -> dict:
         import system_monitor as sm
         disk_pct, _ = sm.read_disk()
         vram_free, _ = sm.read_vram()
-        ram_pct, _ = sm.read_ram()
+        ram_pct, _, _avail_pct = sm.read_ram()
         home["snapshot"] = {"disk_pct": round(disk_pct, 1),
                             "vram_free_mib": vram_free,
                             "ram_pct": round(ram_pct, 1)}

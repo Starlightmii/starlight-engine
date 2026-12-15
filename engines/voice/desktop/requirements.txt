@@ -1,0 +1,2 @@
+# Use the system Chromium binary, not an extra downloaded browser.
+playwright>=1.50,<2

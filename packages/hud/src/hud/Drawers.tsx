@@ -1,8 +1,7 @@
 /**
  * DRAWERS — slide-in glass panels (right edge).
  * All consume PRE-EXISTING engine endpoints:
- *  - GET/POST /engine/toggles      (hot toggles + providers.llm mode)
- *  - WS force_persona              (real TTS voice switch, pre-existing)
+ *  - GET/POST /loop/config and /loop/providers/* (live engine settings)
  *  - GET /engine/memory/recent + /engine/memory/search?q=
  *  - WS synthetic_wake / stop_tts  (pre-existing test paths)
  *  - GET /engine/capabilities, /engine/metrics, /engine/status
@@ -12,11 +11,12 @@ import { useHolo, type PersonaId } from "../store/holo";
 import { sendWs } from "../net/ws";
 import { SoundFX } from "../sound/SoundFX";
 import StatsDrawer from "./StatsDrawer";
+import ProviderSettings from "../ProviderSettings";
+import PipelineSettings from "../PipelineSettings";
+import {feedLabel, savePersona, useConfigFeed, useVoiceStatsFeed} from "../providerFeed";
+import {object} from "../settingsTransport";
 
 export type DrawerId = "settings" | "persona" | "memories" | "tests" | "stats" | null;
-
-type PersonaInfo = { name: string; wake_phrase: string; color: string; voice_id: string };
-type PersonaEntries = Array<[string, PersonaInfo]>;
 
 // ─── shared drawer shell ────────────────────────────────────────────────────
 function Drawer({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
@@ -31,9 +31,9 @@ function Drawer({ title, onClose, children }: { title: string; onClose: () => vo
   // wrap to the first; Shift+Tab from the first wraps to the last.
   const trapTab = (e: React.KeyboardEvent) => {
     if (e.key !== "Tab" || !panelRef.current) return;
-    const focusables = panelRef.current.querySelectorAll<HTMLElement>(
-      'button, input, [role="button"], [href], [tabindex]:not([tabindex="-1"])'
-    );
+    const focusables = Array.from(panelRef.current.querySelectorAll<HTMLElement>(
+      'button, input, select, textarea, summary, [role="button"], [href], [tabindex]:not([tabindex="-1"])'
+    )).filter(element => !element.hasAttribute("disabled") && element.getClientRects().length > 0);
     if (focusables.length === 0) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
@@ -77,79 +77,12 @@ const row: React.CSSProperties = {
 
 // ─── SETTINGS: toggles + LLM mode ───────────────────────────────────────────
 function SettingsDrawer({ onClose }: { onClose: () => void }) {
-  const [toggles, setToggles] = useState<Record<string, boolean>>({});
-  const [providers, setProviders] = useState<Record<string, string>>({});
-  const [msg, setMsg] = useState("");
   const [soundOn, setSoundOn] = useState(SoundFX.isEnabled());
   const calmMode = useHolo((s) => s.calmMode);
-
-  const load = async () => {
-    try {
-      const r = await fetch("/engine/toggles");
-      const d = await r.json();
-      setToggles(d.toggles ?? {});
-      setProviders(d.providers ?? {});
-    } catch { setMsg("failed to load toggles"); }
-  };
-  useEffect(() => { load(); }, []);
-
-  const setToggle = async (key: string, value: boolean) => {
-    setToggles((t) => ({ ...t, [key]: value }));
-    try {
-      const r = await fetch("/engine/toggles", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key, value }),
-      });
-      setMsg(r.ok ? `${key} → ${value}` : `HTTP ${r.status}`);
-      useHolo.getState().pushToast(`${key} → ${value ? "ON" : "OFF"}`, r.ok ? "ok" : "alert");
-    } catch (e) { setMsg(String(e)); }
-  };
-
-  const setLlmMode = async (mode: string) => {
-    try {
-      const r = await fetch("/engine/toggles", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: "providers.llm", value: mode }),
-      });
-      setMsg(r.ok ? `LLM → ${mode}` : `HTTP ${r.status}`);
-      load();
-    } catch (e) { setMsg(String(e)); }
-  };
-
-  const llmCurrent = providers.llm ?? "?";
-
   return (
     <Drawer title="SETTINGS" onClose={onClose}>
-      <div className="micro-label" style={{ marginBottom: 4 }}>PIPELINE TOGGLES · HOT</div>
-      {Object.entries(toggles).map(([k, v]) => (
-        <div key={k} style={row}>
-          <span className="mono" style={{ fontSize: 11, color: "var(--text)" }}>{k}</span>
-          <button
-            onClick={() => setToggle(k, !v)}
-            className="mono"
-            style={{ ...btn, color: v ? "var(--ok)" : "var(--text-dim)", borderColor: v ? "var(--ok)" : undefined }}
-          >
-            {v ? "ON" : "OFF"}
-          </button>
-        </div>
-      ))}
-
-      <div className="micro-label" style={{ margin: "14px 0 4px" }}>LLM MODE · providers.llm</div>
-      <div style={{ display: "flex", gap: 6 }}>
-        {["local", "both", "omni"].map((m) => (
-          <button
-            key={m}
-            onClick={() => setLlmMode(m)}
-            className="mono"
-            style={{ ...btn, flex: 1, color: llmCurrent.includes(m) || llmCurrent === m ? "var(--warn)" : "var(--cyan)" }}
-          >
-            {m.toUpperCase()}
-          </button>
-        ))}
-      </div>
-      <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", marginTop: 4 }}>
-        current: {llmCurrent}
-      </div>
+      <ProviderSettings />
+      <PipelineSettings />
 
       {/* P104: UI SOUND — actionable control before read-only telemetry */}
       <div className="micro-label" style={{ margin: "14px 0 4px" }}>UI SOUND · FRONTEND</div>
@@ -185,80 +118,76 @@ function SettingsDrawer({ onClose }: { onClose: () => void }) {
         default follows your system's reduced-motion setting · persisted
       </div>
 
-      {/* P104: PROVIDERS — read-only telemetry lives at the bottom, after the
-          actionable controls (was sandwiched between LLM MODE and UI SOUND) */}
-      <div className="micro-label" style={{ margin: "14px 0 4px" }}>PROVIDERS</div>
-      {Object.entries(providers).filter(([k]) => k !== "llm").map(([k, v]) => (
-        <div key={k} style={row}>
-          <span className="mono" style={{ fontSize: 10, color: "var(--text-dim)" }}>{k}</span>
-          <span className="mono" style={{ fontSize: 10, color: "var(--text)" }}>{v}</span>
-        </div>
-      ))}
-
-      {msg && <div className="mono" style={{ fontSize: 10, color: "var(--warn)", marginTop: 10 }}>▸ {msg}</div>}
     </Drawer>
   );
 }
 
-// ─── PERSONA: real switch via WS force_persona ──────────────────────────────
+// ─── PERSONA: acknowledged voice-engine preference ─────────────────────────
+const PERSONA_OPTIONS: Array<{id: PersonaId; name: string; color: string}> = [
+  {id: "moonlight", name: "Moonlight", color: "#6EE7A0"},
+  {id: "zero_two", name: "Zero Two", color: "#F87171"},
+];
 function PersonaDrawer({ onClose }: { onClose: () => void }) {
-  const persona = useHolo((s) => s.persona);
-  const wsConnected = useHolo((s) => s.wsConnected);
-  const [caps, setCaps] = useState<Record<string, PersonaInfo> | null>(null);
-  const [msg, setMsg] = useState("");
-
-  useEffect(() => {
-    fetch("/engine/capabilities").then((r) => r.json()).then((d) => setCaps(d.personas ?? null)).catch(() => {});
-  }, []);
-
-  const switchTo = (p: PersonaId) => {
-    if (!wsConnected) { setMsg("WS not connected — cannot switch"); return; }
-    sendWs({ type: "force_persona", persona: p });
-    setMsg(`force_persona → ${p} (TTS voice switch sent)`);
-    useHolo.getState().pushToast(`persona → ${p === "zero_two" ? "ZERO TWO" : "MOONLIGHT"}`, "ok");
+  const feed = useConfigFeed();
+  const stats = useVoiceStatsFeed();
+  const current = feed.data?.persona;
+  const currentName = PERSONA_OPTIONS.find(option => option.id === current)?.name ?? "Not reported";
+  const blocked = feed.status !== "live" || feed.mutation.pending;
+  const scoped = feed.mutation.scope === "persona";
+  const message = scoped ? feed.mutation.message
+    : feed.mutation.pending ? "Another voice settings request is in progress…" : "";
+  const failed = scoped && feed.mutation.error;
+  const wakeWords = object(stats.data?.wake_words);
+  const switchTo = async (persona: PersonaId) => {
+    const result = await savePersona(persona);
+    if (result.ok) useHolo.getState().pushToast(result.message, "ok");
   };
 
   return (
     <Drawer title="PERSONA" onClose={onClose}>
-      <div className="mono" style={{ fontSize: 10, color: wsConnected ? "var(--ok)" : "var(--alert)", marginBottom: 10 }}>
-        WS {wsConnected ? "CONNECTED" : "OFFLINE"} · switch uses pre-existing force_persona
+      <div className="mono" style={{ fontSize: 11, color: "var(--text)", marginBottom: 6 }}>
+        Current persona: {currentName}
       </div>
-      {(Object.entries(caps ?? {}) as PersonaEntries).map(([id, p]) => {
-        const active = persona === id;
+      <div className="mono" style={{ fontSize: 10, color: "var(--text-dim)", marginBottom: 10 }}>
+        {feedLabel(feed)}
+      </div>
+      {PERSONA_OPTIONS.map(option => {
+        const active = current === option.id;
+        const rawWords = wakeWords[option.id];
+        const words = Array.isArray(rawWords) ? rawWords.filter((word): word is string => typeof word === "string") : [];
         return (
-          <div
-            key={id}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") switchTo(id as PersonaId); }}
+          <button
+            key={option.id}
+            type="button"
+            aria-pressed={active}
+            disabled={blocked}
+            onClick={() => void switchTo(option.id)}
             style={{
-              ...row, cursor: "pointer", padding: "10px 8px",
-              border: active ? `1px solid ${p.color}` : "1px solid var(--border-standard)",
+              ...row, width: "100%", textAlign: "left",
+              cursor: blocked ? "not-allowed" : "pointer", padding: "10px 8px",
+              border: active ? "1px solid " + option.color : "1px solid var(--border-standard)",
               borderRadius: active ? 8 : undefined,
-              background: active ? "var(--surface-2)" : undefined,
+              background: active ? "var(--surface-2)" : "transparent",
+              opacity: blocked ? 0.65 : 1,
             }}
-            onClick={() => switchTo(id as PersonaId)}
           >
             <div>
-              <div className="head-font" style={{ fontSize: 13, fontWeight: 550, letterSpacing: "-0.01em", color: p.color }}>
-                {p.name.toUpperCase()}
+              <div className="head-font" style={{ fontSize: 13, fontWeight: 550, letterSpacing: "-0.01em", color: option.color }}>
+                {option.name.toUpperCase()}
               </div>
               <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", marginTop: 2 }}>
-                wake: "{p.wake_phrase}" · voice: {p.voice_id}
+                Wake words{stats.data && stats.status !== "live" ? " (last confirmed)" : ""}: {words.length ? words.join(", ") : "Not reported"}
               </div>
             </div>
             <span className="mono" style={{ fontSize: 10, color: active ? "var(--ok)" : "var(--text-dim)" }}>
-              {active ? "● ACTIVE" : "SWITCH →"}
+              {active ? "● CURRENT" : "SELECT →"}
             </span>
-          </div>
+          </button>
         );
       })}
-      {!caps && <div className="mono" style={{ fontSize: 10, color: "var(--text-dim)" }}>loading capabilities…</div>}
-      {msg && <div className="mono" style={{ fontSize: 10, color: "var(--warn)", marginTop: 10 }}>▸ {msg}</div>}
+      {message && <div className="mono" role={failed ? "alert" : "status"} style={{ fontSize: 10, color: failed ? "var(--alert)" : "var(--warn)", marginTop: 10 }}>{message}</div>}
       <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", marginTop: 12, lineHeight: 1.6 }}>
-        Switching calls the engine's pre-existing WS force_persona handler —
-        it swaps the live TTS voice (non-evicting, &lt;50ms when resident) and
-        publishes WakeDetected so the core morphs color.
+        Changes are saved after the voice engine confirms them. Wake words can change the current persona.
       </div>
     </Drawer>
   );

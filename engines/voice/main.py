@@ -13,6 +13,8 @@ import sys
 import os
 import time
 import json
+import ipaddress
+import secrets
 import logging
 import threading
 import subprocess
@@ -23,7 +25,7 @@ from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
 import urllib.request
 
-from typing import Optional, Any
+from typing import Any
 
 # Add this dir to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,14 +33,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mic_capture import AudioCapture
 from aec_filter import EchoCanceller
 from vad_engine import VADEngine
-from vad_gate_firered import VADGateFireRed  # sole WAKE-path VAD: FireRedVAD (omnivad); VADEngine (Silero) below = post-wake command VAD, retained by design
+from vad_gate_firered import VADGateFireRed  # FireRedVAD (omnivad) — the ONLY VAD (user directive 2026-10-18); VADEngine = its turn-end timing state machine
 from wakeword import WakeWordDetector
+import wake_words as _WW
 from command_buffer import CommandBuffer
 from semantic_vad import SemanticVAD
 from verifier import SpeakerVerifier
 from barge_in import BargeInController
 from backchannel import BackchannelPlayer
-from live_asr import LiveASRStream
+from live_asr import make_live_asr_stream
+from turn_trace import begin_turn as _trace_begin, mark as _trace_mark, end_turn as _trace_end, current_key as _trace_key
+from mic_lease import Grant, MicLease
+from speech_scheduler import SpeechLease
+from caption_session import CAPTIONS
 try:
     from vad_metrics import VADTelemetry
 except ImportError:
@@ -86,12 +93,23 @@ CONFIG = {
         "pad_start_frame": 5,         # extend confirmed start backward by N frames
         "min_speech_frame": 8,        # 80ms min speech to confirm START
         "min_silence_frame": 20,      # 200ms min silence to confirm END
+        "silence_floor": 0.001,       # normalized RMS under this = dead air:
+                                      # skip NCNN entirely (0 disables)
     },
     "backchannel": {
         # ChatGPT Advanced Voice style: while the user speaks, she stays quiet
         # and drops short engagement acks ("mm-hmm", "yeah") into their pauses —
         # never talking over them, replying only after the full utterance.
-        "enabled": True,
+        #
+        # OFF by default (2026-10-17, user request: "remove those fast replies
+        # like aah, yahh, yes — they create mess with ASR"). The acks are
+        # played on the SAME speakers the mic hears: the mute window covers
+        # playback + 150ms of ring-out, and speaker/room tail beyond that still
+        # reached the command buffer, so ASR transcribed "yeah"/"mm-hmm" as
+        # part of the user's command. She also self-triggered on them (see the
+        # wake flush). One POST /config {"backchannel":{"enabled":true}}
+        # brings them back — the rest of the knobs stay live for that.
+        "enabled": False,
         "trigger_silence": 0.5,     # s of user pause before an ack plays
         "cooldown": 4.0,            # min s between two backchannels
         "max_per_utterance": 3,     # don't overdo it
@@ -137,12 +155,196 @@ CONFIG = {
     # Chat-panel audio replies (2026-09-12): typed /chat gets text AND spoken
     # audio when on; text-only when off. Switch lives on the F5 board.
     "chat_speak": True,
-    "mic_muted": False,  # panel-coordination gate, see _loop
+    "mic_user_muted": False,  # durable explicit user preference
+    "mic_muted": False,  # effective assistant-input gate, see _loop
+    # WHO muted and WHEN. A boolean alone could not distinguish "the STT page
+    # legitimately holds the mic" from "a TUI died while holding it" -- a dead
+    # holder leaves the dashboard permanently deaf with no way back.
+    "mic_muted_owner": None,
+    "mic_muted_by": None,
+    "mic_muted_at": 0.0,
     "llm_stream": True,
-    "predict": True,
+    "llm_reasoning": True,
+    "predict": False,
+    # ASR-WAKE MODE (2026-10-17, user spec): True = FireRed (omnivad) decides
+    # speech vs silence and opens turns; the TRANSCRIPT decides whether she
+    # answers, via the editable wake words (wake_words.py). False = the older
+    # audio-model gate (ONNX wake detector opens turns). Default True: the
+    # user does not use the audio wake model to listen.
+    "listen_all": True,
+    # Fast replies: canned in-persona answers to small talk ("yes", "thanks",
+    # greetings) short-circuiting the LLM. OFF by default (2026-10-17, user
+    # request — same "fast replies" complaint as the backchannel acks): they
+    # hijacked short utterances before the model ever saw them, so "yes" came
+    # back canned while real questions went to the LLM. One POST /config
+    # {"fast_reply": true} restores them.
+    "fast_reply": False,
+    # F5 "ASR streaming partials" (2026-10-16): client-side gate on the live
+    # partial transcription. Off = no live stream; the turn batch-transcribes
+    # the buffered audio instead (works on both backends, unlike the legacy
+    # :8766 server toggle this replaces).
+    "asr_streaming": True,
 }
 
+# The MEASURED wake thresholds (CONFIG["wake"]["threshold"] above) are the one
+# truth for "how sensitive is the wake word". The POST /config handlers used to
+# hardcode their own pair and got both ends wrong:
+#   · 1.0/1.0 as an "off" sentinel made her DEAF — no score can exceed 1.0,
+#     so nothing triggered and the loop looked warm but deaf (the failure this
+#     comment lives for);
+#   · 0.3/0.3 on the way back de-tuned the measured config (false-positive
+#     ceiling on all negatives is 0.023, so 0.22/0.08 carries a wide margin).
+# Every handler restores these instead.
+SYSMON_SPEAK_COOLDOWN_S = 900.0   # never voice one alert twice in 15 min
+WAKE_TUNED = dict(CONFIG["wake"]["threshold"])
+WAKE_NEVER = 1.0     # "scoring must never fire on its own" sentinel, used ONLY
+                     # while listen-all bypasses scoring entirely
+
+
+def _wake_words_state() -> dict:
+    """The active wake words for /stats — the editable list she answers to."""
+    try:
+        return _WW.get_wake_words()
+    except Exception:
+        return {}
+
 # ── Event log (ring buffer) ────────────────────────────
+MIC_MUTE_LEASE_S = 20.0     # a mute must be renewed within this window
+_MIC_WATCHDOG_STARTED = False
+_MIC_LOCK = threading.Lock()
+# The mic mute is a FENCED LEASE (2026-10-18, mic_lease.py): only the token
+# holder can renew or release it, and mute is DERIVED from lease.owner().
+# CONFIG["mic_muted"] is a cached view of that, kept for the many readers.
+MIC_LEASE = MicLease(ttl_s=MIC_MUTE_LEASE_S)
+_MIC_GRANTS: "dict[str, Grant]" = {}   # owner name -> their fencing token
+
+
+def _mic_lease_watchdog() -> None:
+    """Expire transient panel ownership, but never an explicit saved mute.
+
+    A dead panel must not leave the assistant deaf forever. The fencing
+    token and live lease owner are the source of transient ownership.
+    The durable user preference is independent of this watchdog.
+    """
+    global _MIC_WATCHDOG_STARTED
+    if _MIC_WATCHDOG_STARTED:
+        return
+    _MIC_WATCHDOG_STARTED = True
+
+    def _run():
+        while True:
+            time.sleep(2.0)
+            try:
+                with _MIC_LOCK:
+                    # A renewal can arrive while this watchdog waits for the
+                    # lock. Revalidate and update the cached view atomically.
+                    if not CONFIG.get("mic_muted"):
+                        continue
+                    if MIC_LEASE.owner() is not None:
+                        continue  # live holder (heartbeat renewed): keep muted
+                    if CONFIG.get("mic_user_muted", False):
+                        CONFIG["mic_muted"] = True
+                        CONFIG["mic_muted_owner"] = "user"
+                        CONFIG["mic_muted_by"] = "user"
+                        _MIC_GRANTS.clear()
+                        continue
+                    owner = CONFIG.get("mic_muted_owner") or "unknown"
+                    CONFIG["mic_muted"] = False
+                    CONFIG["mic_muted_owner"] = None
+                    CONFIG["mic_muted_by"] = None
+                    CONFIG["mic_muted_at"] = 0.0
+                    _MIC_GRANTS.clear()
+                logger.warning(
+                    "[MIC] released expired mic lease (owner=%s, ttl=%.0fs)"
+                    " -- voice loop regained the microphone",
+                    owner, MIC_MUTE_LEASE_S)
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_run, name="mic-lease-watchdog", daemon=True).start()
+
+
+TTS_PLAYING_STUCK_S = 60.0   # local is_playing this old → verify with TTS server
+_TTS_WATCHDOG_STARTED = False
+
+
+def _selected_tts_base() -> str:
+    from tts_endpoints import get_tts_config
+    return get_tts_config()["base_url"].rstrip("/")
+
+
+def _tts_playing_watchdog() -> None:
+    """Clear a barge_in.is_playing latch whose playback never reported done.
+
+    Same failure family as the mic-mute lease above: every wake trigger and
+    turn open is guarded by `not barge_in.is_playing`, but
+    set_tts_playing(True) runs BEFORE synthesis enqueues audio while
+    set_tts_playing(False) runs only after tts_wait_done. Any exception in
+    between -- a crashing fallback ack / sysmon speak, a TUI
+    {"playing": true} push whose matching false never arrived -- left the
+    latch stuck True forever: the voice loop went permanently deaf with
+    nothing in the log, exactly like the stuck-mute symptom.
+
+    Recovery: when the latch is old, ask the TTS server's GET /playing (the
+    truth used by _sysmon_speak) and clear only when it reports idle. If the
+    server says it is genuinely playing, the timer is refreshed instead.
+    """
+    global _TTS_WATCHDOG_STARTED
+    if _TTS_WATCHDOG_STARTED:
+        return
+    _TTS_WATCHDOG_STARTED = True
+
+    def _run():
+        while True:
+            time.sleep(5.0)
+            try:
+                pl = PIPELINE
+                if pl is None:
+                    continue
+                with pl._tts_state_lock:
+                    if not pl.barge_in.is_playing:continue
+                    since = getattr(pl, "_tts_playing_since", 0.0)
+                    lease = getattr(pl,"_tts_lease",None)
+                    target = (getattr(lease,"endpoint",None)
+                              or getattr(pl,"_tts_endpoint",None) or _selected_tts_base())
+                if not since or (time.time() - since) < TTS_PLAYING_STUCK_S:
+                    continue
+                if lease and (time.time()-since)<240.0:
+                    continue
+                try:
+                    with urllib.request.urlopen(
+                            f"{target}/playing", timeout=2) as r:
+                        playback = json.loads(r.read())
+                    if (not isinstance(playback,dict)
+                            or type(playback.get("playing")) is not bool):
+                        continue  # missing state cannot prove the acoustic latch idle
+                    server_playing = (playback["playing"] or bool(playback.get("busy"))
+                                      or bool(playback.get("pending_segments"))
+                                      or bool(playback.get("waiting_gap")))
+                except Exception:  # noqa: BLE001
+                    continue  # server unreachable: do not guess
+                if server_playing:
+                    with pl._tts_state_lock:
+                        if pl._tts_lease is lease and pl._tts_playing_since==since:
+                            pl._tts_playing_since = time.time()
+                    continue
+                age = time.time() - since
+                with pl._tts_state_lock:
+                    if pl._tts_lease is not lease or pl._tts_playing_since!=since:
+                        continue
+                    pl.set_tts_playing(False)
+                logger.warning(
+                    "[BARGE] cleared stuck is_playing latch after %.0fs — "
+                    "TTS server reports idle; wake/turn-open restored", age)
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_run, name="tts-playing-watchdog",
+                     daemon=True).start()
+
+
+from voice_diagnostics import VOICE_DIAGNOSTICS, number as diagnostic_number
+
 EVENT_LOG = []
 EVENT_LOCK = threading.Lock()
 
@@ -153,7 +355,43 @@ def log_event(name: str, data: dict):
         EVENT_LOG.append(entry)
         if len(EVENT_LOG) > 100:
             EVENT_LOG.pop(0)
-    logger.info(f"EVENT: {name} {json.dumps(data, default=str)[:120]}")
+    if name=="STTFinal" and data.get("source")=="caption":
+        logger.info("EVENT: STTFinal source=caption (not persisted)")
+    else:
+        logger.info(f"EVENT: {name} {json.dumps(data, default=str)[:120]}")
+
+
+def _assistant_sleeping():
+    from brain.self_control import sleeping
+    return sleeping()
+
+
+def _activity_snapshot():
+    from brain.activity import snapshot
+    from desktop.terminal import pending
+    data=snapshot()
+    from desktop.observer import snapshot as desktop_snapshot
+    data["desktop"] = desktop_snapshot()
+    from brain.self_control import snapshot as assistant_snapshot
+    data["assistant"]=assistant_snapshot()
+    from brain import provider,universal
+    data["provider"]=provider.status()
+    data["provider"]["agent_mode"]="universal" if universal.enabled() else "legacy"
+    data["configured_provider"] = data["provider"]
+    from runtime_telemetry import stamp
+    data["telemetry"] = stamp()
+    data["assistant"]["wake_listener"]=bool(
+        data["assistant"]["sleeping"] and not CONFIG.get("mic_muted")
+        and CONFIG.get("vad",{}).get("enabled",True))
+    try:
+        data["pending_approvals"]=[{"id":r["id"],"expires":r["expires"]} for r in pending()]
+    except (OSError,ValueError,RuntimeError):
+        data["pending_approvals"]=None
+    from desktop.access import status as access_status
+    data["permissions"]={**access_status(),
+                         "pending_count":len(data["pending_approvals"])
+                         if data["pending_approvals"] is not None else None}
+    return data
 
 
 def _get_llm_mode_safe() -> str:
@@ -162,10 +400,67 @@ def _get_llm_mode_safe() -> str:
         from realtime_voice import get_mode
         return get_mode()
     except Exception:
-        return "omni"
+        return "unknown"
+
+
+def _asr_config_block() -> dict:
+    """Effective ASR routing for /config (TUI F5 + Live STT read this)."""
+    try:
+        from live_asr import get_asr_config, STATE_FILE
+        cfg = get_asr_config()
+        cfg["state_file"] = STATE_FILE
+        return cfg
+    except Exception:
+        return {}
+
+
+def _llm_config_block() -> dict:
+    """Effective LLM routing for /config (TUI F5 reads this)."""
+    try:
+        from llm_endpoints import get_llm_config
+        from brain import provider,universal
+        cfg=get_llm_config()
+        cfg["provider_status"]=provider.status()
+        cfg["local_model_status"]=cfg["provider_status"].get("local",{})
+        cfg["agent_mode"]="universal" if universal.enabled() else "legacy"
+        return cfg
+    except Exception:
+        return {}
+
+
+_PIPELINE = None   # module handle to the running pipeline (ASR slot handoff)
+
+
+def _asr_live_on() -> bool:
+    """F5 "ASR streaming partials": stream live partials during a turn."""
+    return bool(CONFIG.get("asr_streaming", True))
+
+
+def _asr_stream_flags() -> dict:
+    """F5 ▸ LISTENING live-ASR switches (service_asr runtime gate):
+    VAD-gated streaming + smart endpoint. Defaults echo the env."""
+    try:
+        from service_asr import get_stream_flags
+        return get_stream_flags()
+    except Exception:
+        return {"vad_gate": True, "smart_endpoint": False}
 
 
 # ── Pipeline ────────────────────────────────────────────
+def _gpu_stats(admission):
+    """The monitor and socket cache have independent sampling clocks."""
+    gpu = admission.get("gpu")
+    if not gpu or not admission.get("fresh"):
+        return {}
+    used, free, total = (gpu[k] for k in ("used_mib", "free_mib", "total_mib"))
+    return {"gpu": {"vram_used_gb": used / 1024, "vram_free_gb": free / 1024,
+                    "vram_reserved_gb": gpu.get("reserved_mib", max(0,total-used-free)) / 1024,
+                    "vram_total_gb": total / 1024, "util_pct": gpu.get("util_pct"),
+                    "source": gpu.get("source"), "parts": gpu.get("parts"),
+                    "sample_sequence": admission.get("sample_sequence"),
+                    "sample_age_s": admission.get("sample_age_s")}}
+
+
 class VoicePipeline:
     def __init__(self):
         import time as _t0
@@ -191,7 +486,9 @@ class VoicePipeline:
         # tensor, built-in smoothing + hysteresis. False alarm rate 2.69% vs
         # Silero's 9.41% (5.8x fewer phantom triggers in 18k RMS noise).
         # Fails fast if omnivad is not installed (Silero fallback retired 2026-09-19).
-        # VADEngine below stays for the POST-WAKE command VAD (main loop :1564).
+        # VADEngine below is the POST-WAKE command VAD: a pure timing state
+        # machine over this gate's verdict (its own Silero model was removed
+        # 2026-10-18 — FireRed is the only VAD).
         _gate_cfg = CONFIG.get("vad_gate", {})
         self.vad_gate = VADGateFireRed(
             speech_on=_gate_cfg.get("speech_on", 0.50),
@@ -200,6 +497,7 @@ class VoicePipeline:
             pad_start_frame=_gate_cfg.get("pad_start_frame", 5),
             min_speech_frame=_gate_cfg.get("min_speech_frame", 8),
             min_silence_frame=_gate_cfg.get("min_silence_frame", 20),
+            silence_floor=_gate_cfg.get("silence_floor", 0.001),
         )
         if self.vad_gate._backend_name == "UNAVAILABLE":
             raise RuntimeError(
@@ -212,7 +510,14 @@ class VoicePipeline:
         # models hear (no pw-record divergence), and wake/clap/conversation
         # triggers are muted so saying the wake word during a take doesn't
         # fire the assistant.
-        self._tap_chunks = None          # None = off, else list of int16 arrays
+        self._tap_chunks: "list | None" = None  # None = off, else list of int16 arrays
+        # TAP WATCHDOG (2026-10-17): a Mic Lab record sets _tap_chunks and
+        # the audio loop then SKIPS wake scoring + the VAD gate feed while it
+        # is non-None. One interrupted take (client gone, thread died)
+        # therefore muted the wake path FOREVER with no symptom other than
+        # "she isn't listening" — the gate counters simply froze. Cap it.
+        self._tap_since: float = 0.0
+        self._tap_max_s: float = 120.0
         self.wake = WakeWordDetector(
             threshold=CONFIG["wake"]["threshold"],
             cooldown=CONFIG["wake"]["cooldown"],
@@ -244,6 +549,10 @@ class VoicePipeline:
             cache_seconds=CONFIG["verify"]["cache_seconds"],
             embedding_path=CONFIG["verify"]["embedding_path"],
         )
+        if CONFIG.get("verify", {}).get("enabled", False):
+            self.verifier.load()
+            if not self.verifier.enabled:
+                logger.warning("Saved speaker verification preference could not be enabled.")
         self.barge_in = BargeInController(
             rms_threshold=CONFIG["barge_in"]["rms_threshold"],
             rms_duration=CONFIG["barge_in"]["rms_duration"],
@@ -261,8 +570,18 @@ class VoicePipeline:
         # Live ASR streaming (2026-08-16): transcribe WHILE the user speaks so
         # the final transcript is ready the instant silence is detected —
         # removes the ~0.4s post-silence re-transcription dead time.
-        self.live_asr = LiveASRStream(on_partial=self._on_asr_partial)
+        self._asr_switch_lock = threading.RLock()
+        self.live_asr = make_live_asr_stream(on_partial=self._on_asr_partial)
+        global _PIPELINE
+        _PIPELINE = self          # mic handoff needs to release the ASR slot
         self._tts_stop_time = 0  # track when TTS stopped (for post-TTS cooldown)
+        self._tts_playing_since = 0.0  # when is_playing last went True (stuck-latch watchdog)
+        self._tts_state_lock = threading.RLock()
+        self._tts_lease = None
+        self._quiet_interrupts = 0
+        self._capture_generation = 0
+        self._live_asr_capture = None
+        self._tts_endpoint = None
         self.tts_cooldown = 2.0  # seconds after TTS stops before wake resumes
         self.conversation_window = 10.0  # 10s conversation mode after TTS (no wake needed)
         self._conv_speech_streak = 0  # consecutive speech chunks (echo-proof auto-trigger)
@@ -270,12 +589,10 @@ class VoicePipeline:
         self.running = False
         self._thread = None
         self.post_wake = False
-        # WAKE SWITCH v2 (2026-09-21): False = wake-gated (default — only
-        # wake words respond); True = listen-all (every word answered in
-        # realtime). Flipped via POST :8760/config {"listen_all": bool};
-        # _wake_and_clap bypasses wake scoring when True.
-        self.listen_all = False
-        self.last_wake_persona = None
+        self._sysmon_spoke: dict = {}   # alert key -> last spoken (cooldown)
+        self.listen_all = bool(CONFIG.get("listen_all", True))
+        from persona_preference import preferred_persona
+        self.last_wake_persona = preferred_persona()
         self._last_wake_was_conversation = False
         self._heard_speech = False      # set when VAD hears speech during recording
         self._presence_acked = False    # presence ack played at wake
@@ -292,10 +609,11 @@ class VoicePipeline:
         # 2s sliding window, so by the time it fires the user may have already
         # started (or finished) their command. Keep ~3s of pre-roll.
         from collections import deque
-        self._pre_roll = deque(maxlen=int(3.0 * 16000 / (16000 * 16 / 1000)))  # ~3s at 16ms chunks (187)
+        self._pre_roll = deque(maxlen=max(1, int(0.8 * 1000 / CONFIG["audio"]["chunk_ms"])))  # 800 ms, actual capture chunk duration
 
         # Wire callbacks
         self.vad.semantic_vad = self.semantic_vad
+        self.vad.endpoint_fn = self._smart_endpoint
         self.vad.on_speech_detected = lambda d: log_event("SpeechDetected", d)
         self.vad.on_silence_detected = self._on_silence
 
@@ -311,12 +629,12 @@ class VoicePipeline:
 
         # Init modules
         self.aec.init()
-        self.vad.load()
-        self.wake.load_models()
-        self.verifier.load()
+        if not self.listen_all:
+            self.wake.load_models()
 
-        # P0 (Phase 8): ASR self-healing watchdog — pings :8766/health every
-        # 10s; 3 consecutive misses → systemctl restart parakeet-asr.service.
+        # P0 (Phase 8): ASR self-healing watchdog — pings the active backend's
+        # health every 10s (service :8780/health/ready, or legacy :8766/health
+        # when ASR_BACKEND=legacy); 3 consecutive misses → restart that unit.
         from asr_watchdog import ASRServiceWatchdog
         self.asr_watchdog = ASRServiceWatchdog(interval=10.0, max_misses=3,
                                                on_event=log_event)
@@ -325,7 +643,7 @@ class VoicePipeline:
         # System monitor (GOAL.md K/L): watches disk/VRAM/RAM/services,
         # auto-heals dead services, speaks warnings to Starlight when idle.
         from system_monitor import SystemMonitor
-        self.sysmon = SystemMonitor(speak_fn=self._sysmon_speak)
+        self.sysmon = SystemMonitor(speak_fn=None)  # Diagnostics stay in the TUI; never interrupt speech.
         self.sysmon.start()
 
         # Heartbeat (GOAL.md M): spontaneous inner life — true-random moments
@@ -334,6 +652,7 @@ class VoicePipeline:
         self.heartbeat = Heartbeat(
             speak_fn=self._sysmon_speak,           # reuse idle-only safe speaker
             snapshot_fn=lambda: self.sysmon.snapshot(),
+            enabled=bool(CONFIG.get("heartbeat", {}).get("enabled", False)),
         )
         import threading as _th
         def _hb_loop():
@@ -343,14 +662,44 @@ class VoicePipeline:
                 except Exception as e:
                     logger.warning(f"[HEARTBEAT] error: {e}")
                 time.sleep(60)
-        _th.Thread(target=_hb_loop, daemon=True, name="heartbeat").start()
+        prepare_asr = getattr(self.live_asr, "prepare", None)
+        if prepare_asr is not None:
+            prepare_asr()
 
+        from desktop.observer import start as start_desktop_observer
+        start_desktop_observer()
         # Start mic capture
         self.capture.start()
 
         self.running = True
+        from playback_reference import PlaybackReference
+        self._reference_capture = PlaybackReference(
+            self.feed_tts_reference, self.aec.clear_reference,
+            lambda: self.running and self.aec.enabled and not self.capture.native_aec_active()
+                    and self.barge_in.is_playing,
+            rate=CONFIG["audio"]["target_rate"], chunk_ms=CONFIG["audio"]["chunk_ms"])
+        self._reference_capture.start()
+        _th.Thread(target=_hb_loop, daemon=True, name="heartbeat").start()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+        self._resource_stop = threading.Event()
+        def resource_loop():
+            from voice_loop import voice_load_alert_due, voice_count, kv_governor_tick, refresh_gpu_resources
+            while self.running and not self._resource_stop.is_set():
+                try:
+                    refresh_gpu_resources()
+                    if voice_load_alert_due():
+                        log_event("voice_load_alert", {
+                            "reason": "llm_context_degraded", "voices_loaded": voice_count()})
+                    # Health HTTP calls and possible service restart must never
+                    # run on the microphone capture/processing thread.
+                    if not self.post_wake and not self.barge_in.is_playing:
+                        kv_governor_tick(log_event=log_event)
+                except Exception as exc:
+                    logger.warning("[RESOURCE] budget poll failed: %s",exc)
+                self._resource_stop.wait(3)
+        self._resource_thread=threading.Thread(target=resource_loop,daemon=True,name="voice-resource-monitor")
+        self._resource_thread.start()
         logger.info("=== Pipeline running ===")
 
     def _speak_voice_guard(self):
@@ -368,9 +717,7 @@ class VoicePipeline:
             except Exception:
                 pass
             tts_speak(
-                "Heads up — a second voice just loaded. That squeezes the "
-                "memory left for the LLM, so replies may take a little "
-                "longer. Unload one voice to get full speed back.",
+                "Low VRAM, sir — downsizing the KV cache.",
                 voice, turn_id=None, seq=None,
             )
         except Exception as e:
@@ -384,62 +731,67 @@ class VoicePipeline:
                 chunk, rms = self.capture.read_chunk()
 
                 # 2. AEC: cancel TTS echo
-                clean_chunk = self.aec.process(chunk)
+                clean_chunk = chunk if self.capture.native_aec_active() else self.aec.process(chunk)
                 clean_rms = float(np.sqrt(np.mean((clean_chunk.astype(np.float32) / 32768.0) ** 2)))
 
-                # 2b. Barge-in check during TTS playback
-                if self.barge_in.is_playing:
+                # A managed turn initially reserves speech without producing
+                # audio. Do not train the acoustic echo detector on that quiet
+                # reasoning phase. The VAD-based fresh-onset gate runs below.
+                lease=self._tts_lease
+                if (not CONFIG.get("mic_user_muted", False)
+                        and self.barge_in.is_playing and (lease is None or lease.audio_possible.is_set())
+                        and not (lease is not None and self.capture.native_aec_active())):
                     if self.barge_in.check_barge_in(clean_rms):
                         self.barge_in.handle_barge_in()
                     # DO NOT run wake word detection during TTS — the TTS audio
                     # itself triggers false wakes (e.g. "Simon HK" loop).
                     # Only barge-in (loud user speech above TTS) can interrupt.
-
                 # Panel mute (2026-09-12): F8 STT streams the mic straight to
                 # ASR itself and the chat panel is keyboard input — while
                 # either is open the voice loop must NOT wake, auto-record,
                 # backchannel or produce ghost replies from env noise. Barge-in
                 # above still works (chat audio replies stay interruptible).
                 if CONFIG.get("mic_muted"):
+                    self._reset_quiet_interrupt()
                     if self.cmd_buf.is_recording:
                         self.cmd_buf.cancel()
+                    # Don't leave a zombie live-ASR stream behind the mute:
+                    # the chunk feed sits below this gate, so a stream opened
+                    # just before the mute would sit active-but-empty (TUI
+                    # stuck on TRANSCRIBING) and hold the slot (2026-10-18).
+                    if getattr(self.live_asr, "active", False):
+                        try:
+                            self.live_asr.cancel()
+                        except Exception:
+                            pass
                     continue
 
-                # 2c. Single-voice VRAM guard (user policy 2026-09-23): a 2nd
-                # TTS voice just loaded → one-time TUI event + spoken alert
-                # that LLM context is degraded. 3s-cached poll, ~0 cost here;
-                # the speak itself runs off-loop (tts_speak blocks ~7s).
-                try:
-                    from voice_loop import voice_load_alert_due, voice_count
-                    if voice_load_alert_due():
-                        log_event("voice_load_alert", {
-                            "reason": "llm_context_degraded",
-                            "voices_loaded": voice_count(),
-                        })
-                        threading.Thread(
-                            target=self._speak_voice_guard, daemon=True
-                        ).start()
-                except Exception:
-                    pass
+                caption_turn=getattr(self,"_caption_turn_token",None)
+                if caption_turn and caption_turn!=CAPTIONS.token() and self.cmd_buf.is_recording:
+                    self.cmd_buf.cancel()
+                    self.live_asr.cancel()
+                    self._caption_turn_token=None
+                    self.post_wake=False
+                    continue
 
-                # 3. VAD: detect speech/silence
-                vad_result = self.vad.process_chunk(clean_chunk)
-                vad_state = vad_result["is_speech"] if isinstance(vad_result, dict) else bool(vad_result)
+                # 3. VAD: speech/silence — FireRed gate decides, VADEngine
+                # times the turn end. 2026-10-18 SINGLE-FEED FIX: the gate was
+                # fed from two places in listen-all (this branch AND
+                # wakeword.check_wake) → its frame clock advanced at 2x real
+                # time (hysteresis 80/200ms ran as 40/100ms); in gated mode it
+                # could starve entirely when wake.mode != "onnx". Now exactly
+                # one unconditional feed per chunk, before every consumer.
+                self.vad_gate.process_chunk(
+                    clean_chunk.astype(np.float32) / 32768.0)
+                vad_result = self.vad.feed(
+                    self.vad_gate.in_speech, self.vad_gate.last_prob)
+                vad_state = vad_result["is_speech"]
                 # F5 VAD switch: off = force silence, but a live recording must
                 # still close (else cmd_buf hangs open).
                 if not CONFIG["vad"].get("enabled", True):
                     vad_state = False
                     if self.cmd_buf.is_recording:
                         self._on_silence({"forced": True})
-                # Listen-all feeds the wake gate HERE: the bypass below skips
-                # wake scoring (wakeword.check_wake is the gated-mode feed
-                # point), so without this the gate would freeze in listen-all
-                # — /debug/wake telemetry, the F1 "hearing" display, and the
-                # noise gate in _wake_and_clap would all go blind.
-                # Exactly one feed per mode: here, or wake.check_wake.
-                if self.listen_all:
-                    self.vad_gate.process_chunk(
-                        clean_chunk.astype(np.float32) / 32768.0)
 
                 # 4. Wake word detection — ONLY when TTS NOT playing AND post-TTS cooldown passed
                 in_tts_cooldown = (time.time() - self._tts_stop_time) < self.tts_cooldown if self._tts_stop_time > 0 else False
@@ -453,10 +805,26 @@ class VoicePipeline:
                 # still updates so pipeline state stays sane.
                 chunks = self._tap_chunks
                 if chunks is not None:
-                    chunks.append(clean_chunk)
+                    # watchdog: a take that outlived its cap (or whose
+                    # request thread died) must not keep the wake path muted
+                    if time.time() - self._tap_since > self._tap_max_s:
+                        self._tap_chunks = None
+                        chunks = None
+                        log_event("MicLabTapStale", {"max_s": self._tap_max_s})
+                        logger.warning(
+                            "[MICLAB] stale tap cleared after %.0fs — "
+                            "wake scoring was muted", self._tap_max_s)
+                    else:
+                        chunks.append(clean_chunk)
                 else:
                     self._tap_maybe_trigger(vad_state, in_conversation,
                                             clean_chunk, in_tts_cooldown)
+                if chunks is None:
+                    if self.capture.native_aec_active():
+                        self._check_native_interrupt(clean_chunk,vad_state,clean_rms)
+                    self._check_quiet_interrupt(clean_chunk,vad_state)
+                else:
+                    self._reset_quiet_interrupt()
                 # Sustained-speech requirement (2026-08-18): a single VAD blip
                 # of residual speaker echo used to auto-trigger a new turn →
                 # she transcribed her own voice → endless self-reply loop.
@@ -467,40 +835,66 @@ class VoicePipeline:
                     self._conv_speech_streak = 0
                 if chunks is None:
                     self._wake_and_clap(vad_state, clean_chunk,
-                                        in_tts_cooldown)
+                                        in_tts_cooldown, in_conversation)
 
                 # 5. Command buffer: add chunks while recording
                 if self.cmd_buf.is_recording:
                     # Track that we heard real speech (for attention window:
                     # only close-on-silence if the user actually spoke).
                     if vad_state:
-                        if not self._heard_speech:
+                        if self._speech_start_ts <= 0:
                             self._speech_start_ts = time.time()  # P0 guard anchor
                         self._heard_speech = True
-                        # P0 (Phase 8): ASR liveness guard — speech is flowing
-                        # but no partial has arrived within 5s → the live ASR
-                        # stream is dead/hung. Fire ASRTimeout, restart the
-                        # service, and mark for batch retry when green.
-                        if (not self._asr_timed_out
+                        # No recognized words alone cannot prove a stalled
+                        # decoder. Advancing service acknowledgements keep a
+                        # healthy wordless stream alive. Recover at the STREAM level only:
+                        # cancel it and let the turn batch-retry when green.
+                        # The pipeline NEVER stops/restarts the ASR service —
+                        # it stays resident; a genuinely dead service is the
+                        # out-of-band asr_watchdog's job.
+                        if (_asr_live_on()
+                                and not self._asr_timed_out
                                 and not self.live_asr.last_partial
                                 and self._speech_start_ts > 0
-                                and time.time() - self._speech_start_ts > 5.0):
+                                and time.time() - self._speech_start_ts > 5.0
+                                and not getattr(self.live_asr, "has_recent_progress",
+                                                lambda **_: False)(max_age_s=5.0)):
                             self._asr_timed_out = True
                             log_event("ASRTimeout", {
                                 "speech_s": round(time.time() - self._speech_start_ts, 1),
                                 "had_partial": False,
+                                "had_recent_progress": False,
                             })
-                            logger.error("[PIPELINE] ASR partial timeout (5s) — restarting ASR, will batch-retry")
+                            logger.error("[PIPELINE] ASR progress timeout (5s) — cancelling stream, batch-retry when green")
                             try:
                                 self.live_asr.cancel()
                             except Exception:
                                 pass
-                            from asr_watchdog import restart_asr_service
-                            restart_asr_service()
+                    # The wake-word attention window is not needed in direct
+                    # listening. Bound silence even if the VAD transition is lost.
+                    if self.listen_all or getattr(self,"_caption_turn_token",None) or _assistant_sleeping():
+                        if self.vad_gate.in_speech:
+                            self._direct_silence_s = 0.0
+                        else:
+                            self._direct_silence_s = getattr(self,"_direct_silence_s",0.0) + len(clean_chunk)/16000.0
+                        threshold = max(1.2,min(2.0,float(getattr(self.vad,"silence_threshold",0.9))))
+                        if self._direct_silence_s >= threshold and not self.barge_in.is_playing:
+                            logger.info("[PIPELINE] Direct silence endpoint %.2fs",self._direct_silence_s)
+                            if self._heard_speech:
+                                _trace_mark("vad_endpoint")
+                                self._voice_diag_endpoint=(time.monotonic(),self._direct_silence_s*1000)
+                                self.cmd_buf._stop_async()
+                            else:
+                                self.cmd_buf.cancel()
+                                self.live_asr.cancel()
+                                self.post_wake = False
+                            continue
                     # ChatGPT-style backchannels: track user speech/pauses and
                     # drop short engagement acks ("mm-hmm") into their pauses.
                     chunk_dt = len(clean_chunk) / 16000.0
-                    if vad_state:
+                    if _assistant_sleeping() or getattr(self,"_caption_turn_token",None):
+                        pass  # neither sleep nor captions produce backchannels
+                    elif vad_state:
                         self.backchannel.add_speech_time(chunk_dt)
                     else:
                         # User paused — maybe play an engagement ack.
@@ -511,8 +905,9 @@ class VoicePipeline:
                             try:
                                 from persona import voice_for as _pvf
                             except ImportError:
-                                _pvf = lambda p: {"moonlight": "qiqi", "mi": "mi",
-                                                  "zero_two": "zero_two"}.get(p, "qiqi")
+                                def _pvf(p):
+                                    return {"moonlight": "qiqi", "mi": "mi",
+                                            "zero_two": "zero_two"}.get(p, "qiqi")
                         bc_voice = _pvf(self.last_wake_persona or "moonlight")
                         self.backchannel.maybe_play(
                             bc_voice, vad_result.get("silence_duration", 0.0))
@@ -520,21 +915,64 @@ class VoicePipeline:
                     # While a backchannel ack plays, do NOT feed mic chunks into
                     # the command buffer — the ack's speaker echo would otherwise
                     # be transcribed by ASR as part of the user's command.
-                    if not self.backchannel.is_muted():
+                    #
+                    # Same rule while SHE is speaking (2026-10-17): with no
+                    # aligned AEC reference unavailable, her TTS
+                    # comes straight back through the mic, and the attention
+                    # window (30s) kept the buffer open across her whole reply —
+                    # the transcript came back as her own words spliced onto the
+                    # user's ("…I'm here would you like to remember how is the
+                    # time"). Interrupting still works: barge-in is detected on
+                    # its own RMS path above and opens a FRESH buffer (main:1050).
+                    if (not self.backchannel.is_muted()
+                            and not self.barge_in.is_playing):
                         self.cmd_buf.add_chunk(clean_chunk)
                         # Live ASR: stream the same chunk so the transcript is
-                        # ready the instant silence is detected.
-                        self.live_asr.send_chunk(clean_chunk)
+                        # ready the instant silence is detected (F5 streaming
+                        # partials off → skipped; batch path transcribes later).
+                        if _asr_live_on():
+                            self._send_live_asr_chunk(clean_chunk)
                 else:
                     # Not recording — keep the rolling pre-roll buffer fresh so
                     # speech spoken during/right-after the wake word is captured.
-                    self._pre_roll.append(clean_chunk)
+                    if not self.barge_in.is_playing and not in_tts_cooldown:
+                        self._pre_roll.append(clean_chunk)
+                    else:
+                        self._pre_roll.clear()
 
             except Exception as e:
                 logger.error(f"Pipeline error: {e}", exc_info=True)
                 time.sleep(0.01)
 
     # ── MIC LAB tap helpers (2026-09-02) ─────────────────────────────
+    def _apply_listen_all(self, listen_all: bool) -> None:
+        """One owner for the wake-gated <-> listen-all transition.
+
+        listen_all=True  = wake scoring bypassed entirely; sustained VAD
+        speech opens a turn. Thresholds go to the never-fire sentinel so a
+        stray model hit can't fight the bypass — safe only because scoring
+        is skipped in that mode (_wake_and_clap returns early).
+        listen_all=False = classic wake-gated; thresholds are restored to
+        the MEASURED values (WAKE_TUNED), never the 0.3/0.3 that silently
+        de-tuned them.
+        """
+        listen_all = bool(listen_all)
+        CONFIG["listen_all"] = listen_all
+        if not listen_all and not self.wake.models:
+            self.wake.load_models()
+        self.listen_all = listen_all
+        # DICT in both directions: WakeWordDetector treats a non-dict
+        # threshold as "use the built-in defaults" (0.5/0.7) — passing the
+        # bare 1.0 scalar there would have made her MORE sensitive, the
+        # opposite of the intent.
+        thr = ({"moonlight": WAKE_NEVER, "zero_two": WAKE_NEVER}
+               if listen_all else dict(WAKE_TUNED))
+        CONFIG["wake"]["threshold"] = thr
+        try:
+            self.wake.threshold = dict(thr)
+        except Exception:
+            pass
+
     def _tap_maybe_trigger(self, vad_state, in_conversation,
                            clean_chunk, in_tts_cooldown):
         """Conversation-mode auto-trigger (extracted verbatim from the loop
@@ -547,30 +985,47 @@ class VoicePipeline:
                 logger.info(f"[PIPELINE] Conversation mode: sustained speech ({self._conv_speech_streak} chunks), starting recording")
                 self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
 
-    def _wake_and_clap(self, vad_state, clean_chunk, in_tts_cooldown):
+    def _wake_and_clap(self, vad_state, clean_chunk, in_tts_cooldown,
+                       in_conversation=None):
         """Normal wake-word + clap detection (extracted verbatim from the
-        loop; skipped entirely while a Mic Lab take is being tapped)."""
+        loop; skipped entirely while a Mic Lab take is being tapped).
+
+        in_conversation was referenced here but never defined in this scope,
+        so EVERY wake-word hit raised
+            NameError: name 'in_conversation' is not defined
+        at the listen-all _on_wake() call. The exception escaped into the
+        capture loop, so a detected wake word never opened a turn: no
+        recording, no ASR audio, no LLM, no TTS. Symptom was "the VAD bar
+        blinks and fills but nothing is transcribed".
+        Derived from the same source of truth as _loop when not passed in.
+        """
+        if in_conversation is None:
+            in_conversation = (
+                (time.time() - self._tts_stop_time) < self.conversation_window
+                if self._tts_stop_time > 0 else False)
         # LISTEN-ALL bypass (2026-09-21, wake switch OFF): no wake scoring —
-        # sustained VAD speech (3 consecutive speech chunks, same
-        # anti-self-echo streak the conversation path uses) opens a turn
-        # directly in conversation mode (no presence ack). The streak is
-        # maintained by the caller (main loop section 4).
-        if getattr(self, "listen_all", False):
-            # NOISE GATE (2026-09-22): the Silero streak alone opened turns
-            # on ambient room noise — 30-45s empty turns (no ASR partials,
-            # VoiceLoopComplete with transcript="" and no reply) that held
-            # post_wake True the whole time, so the F5 listen switch
-            # appeared dead until the noise turn timed out. FireRed's
-            # stream-VAD rejects ambient noise (prob ~0.0 in the same room)
-            # and is fed every chunk in listen-all — require it.
+        # FireRed already requires a sustained onset before reporting speech.
+        # Open on that transition so an extra 80 ms capture chunk cannot
+        # suppress a short utterance.
+        if getattr(self, "listen_all", False) or CAPTIONS.token() or _assistant_sleeping():
             if (not self.post_wake and not self.barge_in.is_playing
                     and not in_tts_cooldown
                     and self.vad_gate.in_speech
-                    and self._conv_speech_streak >= 3):
+                    and self._conv_speech_streak >= 1):
                 self._conv_speech_streak = 0
                 self._on_wake({"persona": self.last_wake_persona or "moonlight",
                                "confidence": 1.0, "conversation": True})
-            return  # bypass wake scoring AND clap while listen-all
+            elif self._conv_speech_streak == 2:
+                # Diagnostic (2026-10-18): silent gate drops made "she
+                # ignored me" invisible in logs. Fires once per utterance
+                # (streak crosses 3 exactly once while the gate stays shut).
+                logger.info(
+                    "[WAKE] turn gate blocked: post_wake=%s playing=%s "
+                    "tts_cooldown=%s in_speech=%s streak=%d",
+                    self.post_wake, self.barge_in.is_playing,
+                    in_tts_cooldown, self.vad_gate.in_speech,
+                    self._conv_speech_streak)
+            return  # FireRed + transcript decide; no audio-model trigger
 
         # Gated mode (wake switch ON): score every speech chunk. This is the
         # ONLY live feed to the FireRed gate — it used to sit inside the
@@ -579,18 +1034,32 @@ class VoicePipeline:
         # not fire, and every in_speech consumer (F1 "hearing", the noise
         # gate) was blind. Fixed 2026-09-22 by dedenting to the method body.
         if self.wake.mode == "onnx" or vad_state:
-            persona = self.wake.check_wake(clean_chunk)
+            # OUTPUT MUTE (2026-10-17): the section-4 contract says wake
+            # detection runs ONLY when TTS is not playing and the post-TTS
+            # cooldown has passed — but only the listen-all and clap paths
+            # honored that; gated-mode scoring ran through playback, so the
+            # presence ack (raw sounddevice, never sets barge_in.is_playing)
+            # and her own TTS re-fired the wake word. Every wake played another
+            # ack / another reply: a self-sustaining storm (8 WakeDetected in
+            # 40s, each opening a command buffer on her own voice).
+            # armed=False keeps the gate + telemetry flowing (F1 "hearing"
+            # stays live) while scoring nothing. The proper echo fix — feeding
+            # playback reference is supplied by the exact-stream monitor;
+            # the wake suppression remains essential during speech.
+            armed = not (self.backchannel.is_muted()
+                         or self.barge_in.is_playing
+                         or in_tts_cooldown)
+            persona = self.wake.check_wake(clean_chunk, armed=armed)
             if persona:
                 self._on_wake({"persona": persona, "confidence": 0.5})
 
         # Clap activation (GOAL.md M): double-clap wakes Moonlight.
         # Runs on AEC-cleaned audio so TTS echo can't trigger it.
         # VAD acceptance (2026-09-01): claps are non-speech transients —
-        # Silero prob stays low on them. If the gate says speech (vocal
+        # FireRed prob stays low on them. If the gate says speech (vocal
         # music, TV talk), the candidate is rejected. This kills the
         # music/speech false-trigger class the DSP tests alone missed.
         if not self.post_wake and not self.barge_in.is_playing and not in_tts_cooldown:
-            clap_gate = self.vad_gate.last_prob if hasattr(self.vad_gate, "last_prob") else 0.0
             if (self.wake.last_vad is not None and self.wake.last_vad.get("prob") is not None
                     and self.wake.last_vad.get("is_speech")):
                 pass  # gate says speech → clap suppressed
@@ -599,76 +1068,34 @@ class VoicePipeline:
                 self._on_wake({"persona": "moonlight", "confidence": 0.6, "clap": True})
 
     def _predictive_preload_voice(self, persona: str):
-        """PERF FIX (2026-08-17): preload the persona's TTS voice the instant
-        the wake word fires, in a background thread.
-
-        Root cause of the ~12s turns: when the user said the wake word for a
-        persona whose voice was NOT resident in VRAM, the loop had to evict the
-        current voice + load the new one (~6-10s) AFTER ASR+LLM finished —
-        right in the critical path. LLM was fast (1.2s), TTS synth fast (0.75s);
-        the entire ~10s was the voice swap.
-
-        Fix: start the swap NOW, while ASR is still listening (ASR+LLM take
-        ~2-3s). By the time the reply is ready to speak, the voice is loaded.
-        Runs in a daemon thread so it never blocks wake handling / ASR start.
-        """
-        try:
-            from voice_loop import tts_preload, PERSONA_VOICES
-        except Exception:
-            return
-        voice = PERSONA_VOICES.get(persona)
-        if not voice:
-            return
-        if voice == "mi":
-            return  # Mi is Pocket-only (anna, CPU) — nothing to preload on the GPU engine
-
-        def _worker():
-            try:
-                # Skip if already resident (cheap health check first).
-                try:
-                    with urllib.request.urlopen("http://127.0.0.1:9880/health", timeout=3) as r:
-                        h = json.loads(r.read())
-                    if voice in (h.get("voices_loaded") or []):
-                        return  # already hot — nothing to do
-                except Exception:
-                    pass  # health check failed — preload anyway
-                t0 = time.time()
-                res = tts_preload(voice)
-                logger.info(f"[PERF] predictive preload '{voice}' for persona "
-                            f"'{persona}' done in {time.time()-t0:.1f}s: {res}")
-                # VRAM gate (2026-09-13): BOTH voices resident = 2.9GB = ASR
-                # starvation + crash-loops (that's what killed the TTS engine
-                # for hours, and the real culprit behind the "streaming_mode"
-                # OOM double-free). After the persona's voice is hot, evict
-                # its sibling. Costs one 6s reload if you switch back.
-                try:
-                    from voice_loop import PERSONA_VOICES as _PV
-                    other = next((v for k, v in _PV.items()
-                                  if v and v != "mi" and v != voice), None)
-                    if other:
-                        req = urllib.request.Request(
-                            "http://127.0.0.1:9880/voice/disable",
-                            data=json.dumps({"voice": other}).encode(),
-                            method="POST")
-                        urllib.request.urlopen(req, timeout=15)
-                        logger.info(f"[PERF] evicted sibling voice '{other}' "
-                                    "(6GB VRAM gate)")
-                except Exception:
-                    pass
-            except Exception as e:
-                logger.warning(f"[PERF] predictive preload '{voice}' failed: {e}")
-
-        threading.Thread(target=_worker, daemon=True,
-                         name=f"preload-{voice}").start()
+        """Record cache-only pre-turn intent. Cold work requires a speech lease."""
+        from voice_loop import PERSONA_VOICES, request_voice_preload
+        voice=PERSONA_VOICES.get(persona)
+        if voice:request_voice_preload(voice)
 
     def _on_wake(self, data: dict):
         """Handle wake word detection."""
         persona = data.get("persona", "unknown")
         confidence = data.get("confidence", 0.0)
-        self.post_wake = True
+        with self._tts_state_lock:
+            self._capture_generation += 1
+            self.post_wake = True
         self.last_wake_persona = persona
-        self._last_wake_was_conversation = bool(data.get("conversation"))
-        self._heard_speech = False      # fresh attention window
+        self._caption_turn_token=CAPTIONS.token()
+        caption_turn=bool(self._caption_turn_token)
+        # Drop the wake detector's rolling window: it still holds the audio
+        # that triggered this turn (and the presence ack about to play),
+        # which re-scored at 0.999 when the cooldown lapsed — the wake
+        # storm. Every trigger path funnels through here (wake word, clap,
+        # conversation, mic-lab tap), so one call covers them all.
+        try:
+            self.wake.flush()
+        except Exception:
+            pass
+        asleep=_assistant_sleeping()
+        self._last_wake_was_conversation = bool(data.get("conversation")) or asleep or caption_turn
+        self._heard_speech = bool((self.listen_all or asleep or caption_turn) and data.get("conversation"))
+        self._direct_silence_s = 0.0
         self._attention_lapsed = False
         self._speech_start_ts = 0.0     # P0: fresh per-utterance guard
         self._asr_timed_out = False
@@ -676,7 +1103,8 @@ class VoicePipeline:
 
         # PERF FIX: start loading this persona's voice NOW (background), so the
         # VRAM voice-swap overlaps with ASR listening instead of blocking the reply.
-        self._predictive_preload_voice(persona)
+        if not asleep and not caption_turn:
+            self._predictive_preload_voice(persona)
 
         # Start command buffer with pre-roll (speech spoken during/right-after
         # the wake word is preserved instead of lost to the 2s detection window)
@@ -684,7 +1112,9 @@ class VoicePipeline:
         self.cmd_buf.start(pre_buffer=pre)
         self._pre_roll.clear()
         self.semantic_vad.reset()
-        self.vad.reset()
+        # Preserve the speech onset detected by FireRed in direct mode.
+        if not (self.listen_all or asleep or caption_turn):
+            self.vad.reset()
         self.backchannel.reset()  # fresh engagement-ack budget per utterance
 
         # Presence ack (2026-08-16): the user wants her to FEEL present the
@@ -701,13 +1131,16 @@ class VoicePipeline:
 
         # Live ASR streaming (2026-08-16): start transcribing NOW, feeding the
         # pre-roll so speech spoken during the wake word is included. The final
-        # transcript will be ready the instant silence is detected.
-        try:
-            self.live_asr.start()
-            for c in pre:
-                self.live_asr.send_chunk(c)
-        except Exception as e:
-            logger.warning(f"[PIPELINE] live ASR start failed: {e}")
+        # transcript will be ready the instant silence is detected. F5
+        # "ASR streaming partials" off → no live stream; the turn falls back
+        # to batch transcription on silence.
+        _trace_begin()
+        _trace_mark("wake")
+        if _asr_live_on():
+            try:
+                self._start_live_asr(pre)
+            except Exception as e:
+                logger.warning(f"[PIPELINE] live ASR start failed: {e}")
 
         # Play ack backchannel (disabled — causes unwanted beep before TTS)
         # self._play_ack(persona)
@@ -744,6 +1177,20 @@ class VoicePipeline:
         t = threading.Thread(target=_no_speech_timeout, daemon=True)
         t.start()
 
+    def _smart_endpoint(self, fire_after: float) -> float:
+        """P1 smart endpoint (ASR_SMART_ENDPOINT, default off).
+
+        Delegates to service_asr.smart_endpoint_after with the live partial:
+        transcript ending in . ? ! can fire after 250 ms of silence (never
+        below 200 ms); otherwise the caller's threshold is returned unchanged.
+        """
+        try:
+            from service_asr import smart_endpoint_after
+        except Exception:
+            return fire_after
+        partial = (self.live_asr.last_partial or "") if _asr_live_on() else ""
+        return smart_endpoint_after(partial, fire_after)
+
     def _on_silence(self, data: dict):
         """Handle silence detected (VAD + Semantic VAD)."""
         log_event("SilenceDetected", data)
@@ -757,25 +1204,55 @@ class VoicePipeline:
             if not self._heard_speech:
                 logger.info("[PIPELINE] Silence before any speech — keeping attention window open")
                 return
-            self.cmd_buf.stop()
+            _trace_mark("vad_endpoint")
+            silence=diagnostic_number(data.get("duration"))
+            self._voice_diag_endpoint=(time.monotonic(),silence*1000 if silence is not None else None)
+            self.cmd_buf._stop_async()
             # post_wake reset is owned by _on_command_ready (all paths: verified
             # → voice-loop finally; rejected/too-short → immediate). Do NOT reset
             # here — doing so re-armed wake detection while the voice loop was
             # still running ASR→intent→TTS, letting the user's own speech tail
             # trigger a PHANTOM re-wake → stray fallback ack. (2026-08-16)
         else:
-            # Edge case: silence fired but nothing was recording — safe to reset.
-            self.post_wake = False
+            # VAD keeps running during reasoning. A silent endpoint with no
+            # recording must not release the current turn's ownership.
+            with self._tts_state_lock:
+                if self._tts_lease is None and not self.barge_in.is_playing:
+                    self.post_wake = False
+    def publish_stt_final(self, text: str, ms=None, source="live"):
+        if text and text.strip():
+            log_event("STTFinal", {"transcript":text.strip()[:4096],
+                                   "asr_ms":ms,"source":source})
+
     def _on_command_ready(self, data: dict):
         """Handle command buffer complete → verify → ASR → LLM → TTS."""
         audio = data["audio"]
         duration = data["duration"]
         log_event("CommandReady", {"duration": duration, "samples": len(audio)})
+        ready=time.monotonic()
+        with self._tts_state_lock:
+            capture_generation=self._capture_generation
+            live_stream=self._live_asr_for_capture(capture_generation)
+            capture_retried=bool(self._asr_timed_out)
+            trace_key=_trace_key()
+        caption_token=getattr(self,"_caption_turn_token",None)
+        if caption_token and caption_token!=CAPTIONS.token():
+            (live_stream.cancel() if live_stream is not None else None)
+            self.post_wake=False
+            return
+        latched=getattr(self,"_voice_diag_endpoint",None)
+        self._voice_diag_endpoint=None
+        endpoint_ms=(latched[1] if latched and 0 <= ready-latched[0] < 1.0 else None)
+        def note(outcome,*,source=None,stages=None,retried=False):
+            VOICE_DIAGNOSTICS.record(outcome,capture_ms=duration*1000,endpoint_ms=endpoint_ms,
+                source=source,stages=stages,since_ready_ms=(time.monotonic()-ready)*1000,retried=retried)
+
 
         # Skip if audio is too short (likely no-speech timeout, just noise)
-        if duration < 1.0:
+        if duration < (0.32 if self.listen_all or caption_token or _assistant_sleeping() else 1.0):
             logger.info(f"[PIPELINE] Audio too short ({duration:.1f}s), skipping")
-            self.live_asr.cancel()  # abandon any in-flight live stream
+            note("too_short")
+            (live_stream.cancel() if live_stream is not None else None)  # abandon any in-flight live stream
             self.post_wake = False
             return
 
@@ -789,9 +1266,11 @@ class VoicePipeline:
         # it. Phone/speaker audio is quieter than direct voice and was being
         # killed by the energy threshold even though ASR heard it fine.
         # The energy check is now a LAST-RESORT filter for truly silent buffers.
-        live_partial = (self.live_asr.last_partial or "").strip()
-        if live_partial:
-            logger.info(f"[PIPELINE] Live ASR heard speech ('{live_partial[:40]}'), transcribing")
+        live_partial = ((self.live_asr.last_partial or "").strip()
+                        if _asr_live_on() else "")
+        if live_partial or ((self.listen_all or caption_token or _assistant_sleeping()) and self._heard_speech):
+            if not _assistant_sleeping():
+                logger.info(f"[PIPELINE] Live ASR/VAD heard speech ('{live_partial[:40]}'), transcribing")
         else:
             # Robust detector: count 100ms windows whose RMS exceeds the speech
             # threshold. Real speech produces MANY consecutive above-threshold
@@ -811,7 +1290,8 @@ class VoicePipeline:
                 speech_windows = int((win_rms > 0.02).sum())
             if speech_windows < 3:
                 logger.info(f"[PIPELINE] Quiet audio ({speech_windows} speech-windows < 3), skipping transcription")
-                self.live_asr.cancel()
+                note("quiet")
+                (live_stream.cancel() if live_stream is not None else None)
                 # Real wake (not a speculative conversation auto-trigger) → ack.
                 # BUT if the presence ack already played at wake (or the attention
                 # window lapsed), don't speak a SECOND ack — she already said
@@ -821,113 +1301,224 @@ class VoicePipeline:
                 self.post_wake = False
                 return
 
-        # Speaker verification gate — but don't block on bad scores
-        # In noisy environments, verify scores can be low. Skip rejection
-        # if we have decent audio duration (user clearly spoke for >2s)
-        # 2026-09-01: ECAPA inference on a 30s+ buffer held the GIL ~11s,
-        # starving the PortAudio read → capture-watchdog restart. The
-        # embedding is stable after ~5s of speech — cap the audio fed to
-        # the verifier (head 8s), capping verify at ~1-2s.
-        _verify_audio = audio[: 8 * 16000] if len(audio) > 8 * 16000 else audio
-        result = self.verifier.verify(_verify_audio, wake_confidence=0.5)
+        if self.verifier.enabled and not caption_token:
+            check = self.verifier.verify(audio[:8 * 16000], wake_confidence=0.5)
+            if not check["verified"] and duration <= 2.5:
+                log_event("SpeakerRejected", {"score": check["score"]})
+                note("speaker_rejected")
+                self._play_not_verified()
+                (live_stream.cancel() if live_stream is not None else None)
+                self.post_wake = False
+                return
+        log_event("VoiceLoopStart", {"persona": self.last_wake_persona, "audio_duration": duration})
 
-        if result["verified"] or duration > 2.5:
-            if not result["verified"]:
-                logger.info(f"[PIPELINE] Verify rejected (score={result['score']:.3f}) but duration={duration:.1f}s > 2.5s, allowing")
-            log_event("SpeakerVerified", {"score": result["score"], "cached": result.get("cached", False), "forced": not result["verified"]})
-            log_event("VoiceLoopStart", {"persona": self.last_wake_persona, "audio_duration": duration})
-            
-            # Run the full voice loop in a background thread (non-blocking)
-            import threading
-            def _run_loop():
-                try:
-                    # Live ASR (2026-08-16): finish the stream HERE (background
-                    # thread) — never in the audio loop, or mic capture stalls.
-                    # Near-instant when the server already computed partials.
-                    live_transcript = ""
-                    if self._asr_timed_out:
-                        # P0 (Phase 8): the live stream died mid-utterance and
-                        # we restarted the ASR service. Wait for it to come
-                        # back green, then let the voice loop batch-retry the
-                        # full buffered audio (pre_transcript="" forces the
-                        # batch transcribe path).
-                        from asr_watchdog import wait_asr_green
-                        log_event("ASRRetry", {"waiting_for_green": True})
-                        if wait_asr_green(timeout=20.0):
-                            logger.info("[PIPELINE] ASR green — batch-retrying turn")
-                        else:
-                            logger.error("[PIPELINE] ASR still down after 20s — turn will use fallback ack")
+        # Run the full voice loop in a background thread (non-blocking)
+        import threading
+        def _run_loop():
+            try:
+                # Live ASR (2026-08-16): finish the stream HERE (background
+                # thread) — never in the audio loop, or mic capture stalls.
+                # Near-instant when the server already computed partials.
+                live_transcript = ""
+                _live_on = live_stream is not None
+                _retried=capture_retried
+                if _retried:
+                    # P0 (Phase 8): the live stream produced no partial and
+                    # was cancelled; the ASR service itself is untouched
+                    # and stays resident. Green is a no-op while healthy;
+                    # a truly dead service is healed out-of-band by
+                    # asr_watchdog. The voice loop then batch-retries the
+                    # full buffered audio (pre_transcript="" forces the
+                    # batch transcribe path).
+                    from asr_watchdog import wait_asr_green
+                    log_event("ASRRetry", {"waiting_for_green": True})
+                    if wait_asr_green(timeout=3.0):
+                        logger.info("[PIPELINE] ASR green — batch-retrying turn")
                     else:
-                        try:
-                            t_fin = time.time()
-                            live_transcript = self.live_asr.finish(timeout=6.0)
-                            logger.info(f"[PIPELINE] live ASR final in {time.time()-t_fin:.3f}s: '{live_transcript[:60]}'")
-                        except Exception as e:
-                            logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
-
-                    from voice_loop import VoiceLoop
-                    if not CONFIG.get("voice_loop", True):
-                        # F5 switch: assistant off — wake/ASR still work,
-                        # but she does not think or speak.
-                        log_event("VoiceLoopOff", {"transcript": live_transcript[:80]})
+                        logger.warning("[PIPELINE] ASR not ready for batch fallback; released turn")
+                        note("asr_backend_unavailable",retried=True)
                         return
-                    loop = VoiceLoop()
-                    # Real ASR stage latency (silence → final) measured by the
-                    # live stream — attribute it to the turn so PERF is honest.
-                    _asr_ms = None
-                    if self.live_asr.finish_latency_s is not None:
-                        _asr_ms = self.live_asr.finish_latency_s * 1000
-                    result = loop.process_command(
-                        audio, self.last_wake_persona or "moonlight",
-                        pipeline=self,
-                        pre_transcript=live_transcript,
-                        pre_asr_ms=_asr_ms,
-                    )
-                    # Guaranteed answer (2026-08-16): after a REAL wake word,
-                    # never leave Starlight in silence. If ASR heard nothing
-                    # usable, speak a short in-persona ack. (Conversation-mode
-                    # auto-triggers stay silent — those are speculative.)
-                    # Skip if the presence ack already played at wake — she
-                    # already said "I'm here", a second ack is redundant.
-                    if (not result.get("response")
-                            and not result.get("self_echo")
-                            and not self._last_wake_was_conversation
-                            and not self._presence_acked
-                            and not self._attention_lapsed):
-                        ack = self._speak_fallback_ack()
-                        if ack:
-                            result["response"] = ack
-                            result["fallback_ack"] = True
-                    log_event("VoiceLoopComplete", {
-                        "transcript": result.get("transcript", "")[:300],
-                        "response": result.get("response", "")[:600],
-                        "latency": result.get("total_latency", 0),
-                        "stage_ms": result.get("stage_ms", {}),
-                    })
-                except Exception as e:
-                    logger.error(f"Voice loop failed: {e}", exc_info=True)
-                    log_event("VoiceLoopError", {"error": str(e)})
-                finally:
-                    # Re-arm wake detection only AFTER the full turn completes.
-                    # (Keeps wake gated during ASR→intent→TTS so the user's own
-                    # speech tail / TTS echo can't trigger a phantom re-wake.)
-                    self.post_wake = False
-            
-            t = threading.Thread(target=_run_loop, daemon=True)
-            t.start()
-            # NOTE: post_wake stays True until _run_loop finishes (VoiceLoopComplete).
-            # Resetting it here (the old behavior) re-armed wake detection during
-            # the ~1s ASR→intent→TTS window, so the tail of the user's own speech
-            # (or TTS echo) triggered a PHANTOM second wake → empty VoiceLoop →
-            # stray fallback ack on top of the real answer. (2026-08-16)
-        else:
-            log_event("SpeakerRejected", {"score": result["score"]})
-            # Play not-verified sound
-            self._play_not_verified()
-            # Rejected → safe to reset immediately (no voice loop running)
-            self.post_wake = False
+                elif _live_on:
+                    try:
+                        t_fin = time.time()
+                        live_transcript = live_stream.finish(timeout=6.0)
+                        if caption_token:
+                            logger.info("[PIPELINE] caption ASR completed in %.3fs, text=%s",
+                                        time.time()-t_fin,bool(live_transcript.strip()))
+                        elif not _assistant_sleeping():
+                            logger.info(f"[PIPELINE] live ASR final in {time.time()-t_fin:.3f}s: '{live_transcript[:60]}'")
+                    except Exception as e:
+                        logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
+                else:
+                    # F5 streaming partials off — no live stream was
+                    # opened; the voice loop batch-transcribes the audio.
+                    logger.info("[PIPELINE] asr_streaming off — batch transcribe")
 
-    def _on_barge_in(self, event: dict):
+                from voice_loop import VoiceLoop
+                if caption_token or (not CONFIG.get("voice_loop", True) and not _assistant_sleeping()):
+                    # F5 switch: assistant off — wake/ASR still work,
+                    # but she does not think or speak.
+                    if not live_transcript.strip():
+                        from voice_loop import ASRBackendUnavailable, transcribe_audio
+                        t_asr = time.monotonic()
+                        try:
+                            live_transcript = transcribe_audio(audio,fail_loud=True) or ""
+                        except ASRBackendUnavailable:
+                            note("asr_backend_unavailable",source="batch_retry" if _live_on else "batch",
+                                 stages={"asr_ms":(time.monotonic()-t_asr)*1000},retried=_retried)
+                            return
+                        stt_ms=(time.monotonic()-t_asr)*1000
+                        source="batch_retry" if _live_on or _retried else "batch"
+                        if capture_generation==self._capture_generation and (not caption_token or CAPTIONS.token()==caption_token):
+                            self.publish_stt_final(live_transcript,stt_ms,"caption" if caption_token else "batch")
+                    else:
+                        source="streaming"
+                        finish_s=live_stream.finish_latency_s
+                        stt_ms=finish_s*1000 if finish_s is not None else None
+                        if capture_generation==self._capture_generation and (not caption_token or CAPTIONS.token()==caption_token):
+                            self.publish_stt_final(live_transcript,stt_ms,"caption" if caption_token else "live")
+                    note("stt_only" if live_transcript.strip() else "asr_empty",source=source,
+                         stages={"asr_ms":stt_ms},retried=_retried)
+                    if not caption_token:
+                        log_event("VoiceLoopOff", {"transcript": live_transcript[:80]})
+                    return
+                with self._tts_state_lock:
+                    if capture_generation!=self._capture_generation:return
+                loop = VoiceLoop()
+                # Real ASR stage latency (silence → final) measured by the
+                # live stream — attribute it to the turn so PERF is honest.
+                _asr_ms = None
+                if _live_on and live_transcript.strip() and not _retried and live_stream.finish_latency_s is not None:
+                    _asr_ms = live_stream.finish_latency_s * 1000
+                result = loop.process_command(
+                    audio, self.last_wake_persona or "moonlight",
+                    pipeline=self,
+                    pre_transcript=live_transcript,
+                    pre_asr_ms=_asr_ms,
+                    speak=bool(CONFIG.get("voice_loop",True)),
+                    # follow-up inside the post-TTS conversation window:
+                    # the user answers her without repeating her name,
+                    # so the transcript wake gate must not fire
+                    conversation=bool(self._last_wake_was_conversation),
+                    trace_key=trace_key,
+                )
+                with self._tts_state_lock:
+                    if capture_generation!=self._capture_generation:
+                        result["aborted"]=True
+                # Guaranteed answer (2026-08-16): after a REAL wake word,
+                # never leave Starlight in silence. If ASR heard nothing
+                # usable, speak a short in-persona ack. (Conversation-mode
+                # auto-triggers stay silent — those are speculative.)
+                # Skip if the presence ack already played at wake — she
+                # already said "I'm here", a second ack is redundant.
+                if result.get("sleep_ignored"):
+                    log_event("SleepGate",{"ignored":True})
+                    return
+                if (not _assistant_sleeping()
+                        and not result.get("response")
+                        and not result.get("self_echo")
+                        and not result.get("aborted")
+                        and not result.get("error")
+                        and not self._last_wake_was_conversation
+                        and not self._presence_acked
+                        and not self._attention_lapsed
+                        and not result.get("wake_miss")):
+                    ack = self._speak_fallback_ack()
+                    if ack:
+                        result["response"] = ack
+                        result["fallback_ack"] = True
+                stages=result.get("stage_ms",{})
+                source=("streaming" if live_transcript else "batch_retry" if _retried or _live_on else "batch")
+                outcome=("asr_backend_unavailable" if result.get("asr_backend_unavailable") else
+                         "error" if result.get("error") else "wake_miss" if result.get("wake_miss")
+                         else "interrupted" if result.get("aborted") else "self_echo" if result.get("self_echo")
+                         else "asr_empty" if not result.get("transcript") else "complete")
+                note(outcome,source=source,stages=stages,retried=_retried)
+                if result.get("wake_miss"):
+                    log_event("WakeMiss", {"transcript": result.get("transcript", "")[:80]})
+                log_event("VoiceLoopComplete", {
+                    "transcript": result.get("transcript", "")[:300],
+                    "response": result.get("response", "")[:600],
+                    "latency": result.get("total_latency", 0),
+                    "stage_ms": result.get("stage_ms", {}),
+                    # barge-in truth (voice_loop result) — the F2 chat
+                    # renders ⏹ interrupted off this; absent on old
+                    # engines, which reads as False.
+                    "aborted": bool(result.get("aborted", False)),
+                    "error": result.get("error"),
+                })
+            except Exception as e:
+                note("error")
+                logger.error(f"Voice loop failed: {e}", exc_info=True)
+                log_event("VoiceLoopError", {"error": str(e)})
+            finally:
+                # Re-arm wake detection only AFTER the full turn completes.
+                # (Keeps wake gated during ASR→intent→TTS so the user's own
+                # speech tail / TTS echo can't trigger a phantom re-wake.)
+                try:
+                    _trace_end(turn_key=trace_key)
+                except Exception:
+                    pass
+                with self._tts_state_lock:
+                    if capture_generation==self._capture_generation:
+                        self.post_wake = False
+
+        t = threading.Thread(target=_run_loop, daemon=True)
+        t.start()
+        # NOTE: post_wake stays True until _run_loop finishes (VoiceLoopComplete).
+        # Resetting it here (the old behavior) re-armed wake detection during
+        # the ~1s ASR→intent→TTS window, so the tail of the user's own speech
+        # (or TTS echo) triggered a PHANTOM second wake → empty VoiceLoop →
+        # stray fallback ack on top of the real answer. (2026-08-16)
+
+    def _reset_quiet_interrupt(self):
+        with self._tts_state_lock:
+            lease=self._tts_lease
+            if lease is not None:
+                lease.native_gate.reset()
+                if not lease.audio_possible.is_set():
+                    lease.quiet_gate.reset()
+
+    def _native_interrupt_allowed(self,lease):
+        return bool(lease is not None and not lease.cancelled.is_set()
+                    and lease.audio_possible.is_set() and lease.listen
+                    and self.capture.native_aec_active()
+                    and self.barge_in.enabled and not CONFIG.get("mic_muted")
+                    and CONFIG["vad"].get("enabled",True) and not CAPTIONS.token()
+                    and not self.cmd_buf.is_recording and not self.backchannel.is_muted()
+                    and getattr(self,"_tap_chunks",None) is None and not _assistant_sleeping())
+
+    def _check_native_interrupt(self,chunk,vad_state,rms):
+        with self._tts_state_lock:
+            lease=self._tts_lease
+            if lease is None:return False
+            if not self._native_interrupt_allowed(lease):
+                lease.native_gate.reset()
+                return False
+            pre=lease.native_gate.feed(chunk,bool(vad_state),rms)
+        if pre is None:return False
+        return self._on_barge_in({"phase":"native_audio","timestamp":time.time()},
+                                 expected_native_lease=lease,pre_buffer=pre)
+
+    def _check_quiet_interrupt(self,chunk,vad_state):
+        with self._tts_state_lock:
+            lease=self._tts_lease
+            if lease is None or lease.cancelled.is_set() or lease.audio_possible.is_set():
+                return False
+            if (not lease.listen or not self.barge_in.enabled or CONFIG.get("mic_muted")
+                    or not CONFIG["vad"].get("enabled",True) or CAPTIONS.token()
+                    or self.cmd_buf.is_recording or self.backchannel.is_muted()
+                    or getattr(self,"_tap_chunks",None) is not None or _assistant_sleeping()):
+                lease.quiet_gate.reset()
+                return False
+            pre=lease.quiet_gate.feed(chunk,bool(vad_state))
+        if pre is None:return False
+        # Revalidate ownership in the handoff: a TTS worker might have
+        # submitted audio or a new turn might have claimed the latch.
+        return self._on_barge_in({"phase":"thinking","timestamp":time.time()},
+                                 expected_quiet_lease=lease,pre_buffer=pre)
+
+    def _on_barge_in(self, event: dict, *, expected_quiet_lease=None, expected_native_lease=None, pre_buffer=None):
         """Handle user interruption during TTS.
 
         ChatGPT Advanced Voice behavior: when the user starts speaking while she
@@ -935,38 +1526,80 @@ class VoicePipeline:
         the user — no re-wake needed. The user's interrupted-utterance audio is
         captured via the pre-roll + fresh command buffer.
         """
-        log_event("UserInterrupted", event)
-        # Halt TTS playback (server /stop also invalidates the turn so stale
-        # tail sentences like a trailing "Hahaha!" get discarded).
-        try:
-            import requests
-            requests.post("http://127.0.0.1:9880/stop", timeout=2)
-            logger.info("[PIPELINE] Sent /stop to TTS server (barge-in)")
-        except Exception:
-            pass
+        # Cancel the locally owned turn immediately, then stop only its
+        # remote audio. Never let a delayed global stop cut a newer reply.
+        with self._tts_state_lock:
+            lease=self._tts_lease
+            stop_endpoint=self.tts_playback_endpoint()
+            if expected_quiet_lease is not None:
+                if (lease is not expected_quiet_lease or lease.cancelled.is_set()
+                        or lease.audio_possible.is_set() or not lease.listen
+                        or CONFIG.get("mic_muted") or CAPTIONS.token()
+                        or not self.barge_in.enabled or not CONFIG["vad"].get("enabled",True)
+                        or self.cmd_buf.is_recording or self.backchannel.is_muted()
+                        or getattr(self,"_tap_chunks",None) is not None or _assistant_sleeping()):
+                    return False
+                self._quiet_interrupts=getattr(self,"_quiet_interrupts",0)+1
+            if expected_native_lease is not None:
+                if lease is not expected_native_lease or not self._native_interrupt_allowed(lease):
+                    return False
+                self._native_interrupts=getattr(self,"_native_interrupts",0)+1
+            if lease:
+                lease.cancelled.set()
+                self.set_tts_playing(False)
+            self._capture_generation += 1
+            self._tts_stop_time = time.time()
+            self.post_wake = True
+        log_event("UserInterrupted",event)
+        if lease:
+            def cut():
+                from voice_loop import tts_cancel_playback
+                tts_cancel_playback(lease.turn_id, timeout=1.0, endpoint=stop_endpoint)
+            threading.Thread(target=cut,name="barge-in-stop",daemon=True).start()
+        else:
+            # Legacy/ungated speech: keep the synchronous stop ordering.
+            try:
+                import requests
+                requests.post(f"{stop_endpoint}/stop", timeout=2)
+            except Exception:
+                pass
 
-        # Immediately start listening to the user (no re-wake).
-        # Mark TTS as stopped so cooldown/conversation timers reset cleanly.
-        self._tts_stop_time = time.time()
-        self.post_wake = True
         self._last_wake_was_conversation = True
+        # Per-utterance ASR guards MUST be re-armed here exactly as _on_wake
+        # does (main:951-954). Barge-in opens a NEW turn without going through
+        # _on_wake, so until 2026-10-18 the new turn inherited the PREVIOUS
+        # turn's _speech_start_ts (seen live: 13.0s old) and _heard_speech=True.
+        # The ASR liveness guard then saw "13s of speech, no partial yet" one
+        # second after the interrupt, declared the stream dead, restarted
+        # starlight-asr.service mid-turn, and the batch retry came back
+        # "Connection refused" → empty transcript → WakeMiss. Symptom:
+        # interrupting her killed the reply AND the next transcription.
+        self._heard_speech = True
+        self._direct_silence_s = 0.0
+        self._attention_lapsed = False
+        self._speech_start_ts = time.time()
+        self._asr_timed_out = False
         # Fresh command buffer seeded with pre-roll (captures the user's
         # interrupting speech that started before/during the cut).
-        pre = list(self._pre_roll)
+        pre = list(self._pre_roll) if pre_buffer is None else pre_buffer
         self.cmd_buf.start(pre_buffer=pre)
         self._pre_roll.clear()
         self.semantic_vad.reset()
-        self.vad.reset()
+        if not self.listen_all:
+            self.vad.reset()
         self.backchannel.reset()
         # Live ASR streaming (2026-08-16): transcribe the interrupting speech
-        # live so the final transcript is ready the instant they pause.
-        try:
-            self.live_asr.start()
-            for c in pre:
-                self.live_asr.send_chunk(c)
-        except Exception as e:
-            logger.warning(f"[PIPELINE] live ASR start failed (barge-in): {e}")
+        # live so the final transcript is ready the instant they pause. F5
+        # "ASR streaming partials" off → batch path on silence instead.
+        _trace_begin()
+        _trace_mark("wake")
+        if _asr_live_on():
+            try:
+                self._start_live_asr(pre)
+            except Exception as e:
+                logger.warning(f"[PIPELINE] live ASR start failed (barge-in): {e}")
         logger.info("[PIPELINE] Barge-in: cut TTS, now listening to user")
+        return True
 
     def _play_ack(self, persona: str):
         """Play a random backchannel ack."""
@@ -987,6 +1620,7 @@ class VoicePipeline:
 
     def _play_not_verified(self):
         """Play a short rejection sound when speaker verification fails."""
+        if _assistant_sleeping():return
         try:
             import sounddevice as sd
             # Short low beep: 220Hz, 200ms
@@ -998,32 +1632,89 @@ class VoicePipeline:
         except Exception as e:
             logger.warning(f"[PIPELINE] Not-verified beep failed: {e}")
 
-    def set_tts_playing(self, playing: bool, listen: bool = True):
+    def claim_tts_playback(self, turn_id, listen=True, *, endpoint=None):
+        """Give a spoken reply exclusive ownership of the local latch."""
+        with self._tts_state_lock:
+            target=(endpoint or _selected_tts_base()).rstrip("/")
+            lease=SpeechLease(turn_id,listen=listen,endpoint=target)
+            self.set_tts_playing(True,listen=listen,endpoint=target)
+            self._tts_playing_since=time.time()
+            self._tts_lease=lease
+            return lease
+
+    def mark_tts_submitted(self,lease):
+        """Fence first audio submission against a quiet-phase interrupt."""
+        with self._tts_state_lock:
+            if self._tts_lease is not lease or lease.cancelled.is_set():return False
+            if not lease.audio_possible.is_set():
+                lease.quiet_gate.reset()
+                lease.native_gate.reset()
+                # Arm the legacy echo detector at possible acoustic output,
+                # rather than when LLM reasoning started.
+                self.barge_in.set_playing(True,listen=lease.listen)
+                lease.audio_possible.set()
+            return True
+
+    def speech_turn_status(self):
+        with self._tts_state_lock:
+            lease=self._tts_lease
+            phase=("audio_possible" if lease.audio_possible.is_set() else "thinking"
+                   ) if lease is not None else ("legacy_audio" if self.barge_in.is_playing else "idle")
+            return {"phase":phase,"turn_id":lease.turn_id if lease else None,
+                    "interruptible":bool(lease and lease.listen and self.barge_in.enabled),
+                    "quiet_interrupts":getattr(self,"_quiet_interrupts",0),
+                    "native_interrupts":getattr(self,"_native_interrupts",0)}
+
+    def release_tts_playback(self, lease):
+        with self._tts_state_lock:
+            if self._tts_lease is not lease:return False
+            self._tts_lease=None
+            self.set_tts_playing(False)
+            return True
+
+    def tts_playback_endpoint(self):
+        """Endpoint owning the current acoustic latch, not the next selection."""
+        with self._tts_state_lock:
+            lease=self._tts_lease
+            return (getattr(lease,"endpoint",None) or getattr(self,"_tts_endpoint",None)
+                    or _selected_tts_base())
+
+    def set_tts_playing(self, playing: bool, listen: bool = True, *, endpoint=None):
         """Tell pipeline TTS is playing (for barge-in + AEC reference).
 
         listen=False → text-chat turn: keep wake suppressed while she speaks,
         but disarm the interrupt trigger (user is typing, not talking).
         """
-        if playing:
-            # Cancel any in-progress command recording — TTS echo would be captured
-            if self.cmd_buf.is_recording:
-                logger.info("[PIPELINE] TTS started, cancelling command buffer (echo prevention)")
-                self.cmd_buf.cancel()
-                # Also abort the live ASR stream for that abandoned utterance
-                try:
-                    self.live_asr.cancel()
-                except Exception:
-                    pass
-            # NOTE (2026-08-16): do NOT reset post_wake here. The old reset
-            # re-armed wake detection during the 1.0s barge-in arm delay, so the
-            # tail of the user's own speech triggered a PHANTOM re-wake → empty
-            # VoiceLoop → stray fallback ack on top of the real answer.
-            # post_wake now stays True until the voice loop's finally block
-            # resets it after VoiceLoopComplete.
-        else:
-            if self.barge_in.is_playing:
-                self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
-        self.barge_in.set_playing(playing, listen=listen)
+        with self._tts_state_lock:
+            prior=self._tts_lease
+            self._tts_lease=None
+            if prior:prior.cancelled.set()
+            if playing:
+                self._tts_endpoint=(endpoint or _selected_tts_base()).rstrip("/")
+                self._tts_playing_since = time.time()
+                if not self.barge_in.is_playing:
+                    _tts_playing_watchdog()
+                # Cancel any in-progress command recording — TTS echo would be captured
+                if self.cmd_buf.is_recording:
+                    logger.info("[PIPELINE] TTS started, cancelling command buffer (echo prevention)")
+                    self.cmd_buf.cancel()
+                    # Also abort the live ASR stream for that abandoned utterance
+                    try:
+                        self.live_asr.cancel()
+                    except Exception:
+                        pass
+                # NOTE (2026-08-16): do NOT reset post_wake here. The old reset
+                # re-armed wake detection during the 1.0s barge-in arm delay, so the
+                # tail of the user's own speech triggered a PHANTOM re-wake → empty
+                # VoiceLoop → stray fallback ack on top of the real answer.
+                # post_wake now stays True until the voice loop's finally block
+                # resets it after VoiceLoopComplete.
+            else:
+                self._tts_endpoint=None
+                self._tts_playing_since = 0.0
+                if self.barge_in.is_playing:
+                    self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
+            self.barge_in.set_playing(playing, listen=listen)
 
     def feed_tts_reference(self, tts_chunk: np.ndarray):
         """Feed TTS audio to AEC as echo reference."""
@@ -1033,64 +1724,129 @@ class VoicePipeline:
         """Feed ASR partial transcript to Semantic VAD."""
         self.semantic_vad.update_transcript(partial)
 
+    def _live_asr_for_capture(self, generation=None):
+        """Only a successfully started stream can supply the current final."""
+        with self._tts_state_lock:
+            current=self._capture_generation
+            marker=getattr(self,"_live_asr_capture",None)
+            if generation is None:generation=current
+            if marker and marker[0]==generation==current:return marker[1]
+            return None
+
+    def _send_live_asr_chunk(self, chunk):
+        with self._tts_state_lock:
+            stream=self._live_asr_for_capture()
+            if stream is not None:stream.send_chunk(chunk)
+
+    def _start_live_asr(self, pre_roll=()) -> bool:
+        """Apply saved ASR selection only when the prior capture has released it."""
+        from live_asr import next_start
+        with self._asr_switch_lock:
+            with self._tts_state_lock:
+                capture_generation = self._capture_generation
+                self._live_asr_capture = None
+            candidate, started = next_start(self.live_asr, on_partial=self._on_asr_partial)
+            if not started:
+                return False
+            with self._tts_state_lock:
+                if capture_generation != self._capture_generation:
+                    candidate.cancel()
+                    return False
+                self.live_asr = candidate
+                self._live_asr_capture = (capture_generation, candidate)
+                for chunk in pre_roll:
+                    candidate.send_chunk(chunk)
+            return True
+
     def _on_asr_partial(self, partial: str):
         """Live ASR partial arrived (2026-08-16) — feed semantic VAD + log."""
         try:
             self.semantic_vad.update_transcript(partial)
-            logger.info(f"[PIPELINE] live ASR partial: '{partial[:60]}'")
+            if not _assistant_sleeping():
+                logger.info(f"[PIPELINE] live ASR partial: '{partial[:60]}'")
         except Exception:
             pass
 
     def _speak_fallback_ack(self) -> str:
-        """Speak a short in-persona ack after a real wake with no usable speech.
-
-        Returns the ack text spoken, or "" on failure. Waits for REAL playback
-        end before returning so the mic doesn't reopen while she's audible.
-        """
+        """Speak a short ack and report it only after confirmed playback."""
+        if _assistant_sleeping():
+            return ""
         import random as _rnd
         try:
-            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
+            speech_endpoint = _selected_tts_base()
+            from voice_loop import tts_speak_direct, PERSONA_VOICES
             persona = self.last_wake_persona or "moonlight"
             acks = {
                 "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening."],
                 "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~"],
             }
             ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
-            turn_id = tts_begin_turn()
-            self.set_tts_playing(True)
-            tts_speak(ack, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
-            # Wait for REAL playback end before re-opening the mic —
-            # otherwise she hears her own ack and answers herself.
-            tts_wait_done(timeout=15)
-            self.set_tts_playing(False)
+            receipt = tts_speak_direct(
+                ack, PERSONA_VOICES.get(persona, "qiqi"), pipeline=self,
+                timeout=15, endpoint=speech_endpoint)
+            if not receipt.get("playback_complete"):
+                logger.warning("[PIPELINE] fallback ack playback was not confirmed")
+                return ""
             logger.info(f"[PIPELINE] fallback ack: '{ack}'")
             return ack
         except Exception as ack_err:
             logger.warning(f"[PIPELINE] fallback ack failed: {ack_err}")
             return ""
 
-    def _sysmon_speak(self, text: str) -> None:
-        """Voice a system-monitor alert — ONLY when idle (never interrupts
-        an active conversation or TTS playback). Drops the alert otherwise;
-        it stays in /sysmon history."""
+    def _sysmon_speak(self, text: str, key: str = "") -> None:
+        """Voice a monitor alert only after explicit unqueued idle is observed."""
+        if _assistant_sleeping():
+            return
         try:
+            speech_endpoint = _selected_tts_base()
             if self.post_wake or self.barge_in.is_playing or self.cmd_buf.is_recording:
                 logger.info(f"[SYSMON] busy — alert held: {text[:60]}")
                 return
-            from voice_loop import tts_begin_turn, tts_speak, tts_wait_done, PERSONA_VOICES
+            now = time.time()
+            if key and now - self._sysmon_spoke.get(key, 0.0) < SYSMON_SPEAK_COOLDOWN_S:
+                return
+            try:
+                with urllib.request.urlopen(f"{speech_endpoint}/playing", timeout=2) as response:
+                    playback = json.loads(response.read())
+                if (not isinstance(playback, dict) or playback.get("playing") is not False
+                        or playback.get("busy") or playback.get("pending_segments")
+                        or playback.get("waiting_gap")):
+                    logger.info("[SYSMON] playback not explicitly idle — alert held")
+                    return
+            except Exception:
+                logger.info("[SYSMON] playback state unavailable — alert held")
+                return
+
+            def still_idle():
+                with self._tts_state_lock:
+                    return (not self.post_wake and not self.barge_in.is_playing
+                            and not self.cmd_buf.is_recording
+                            and not (key and time.time() - self._sysmon_spoke.get(key, 0.0)
+                                     < SYSMON_SPEAK_COOLDOWN_S))
+
+            from voice_loop import tts_speak_direct, PERSONA_VOICES
             persona = self.last_wake_persona or "moonlight"
-            turn_id = tts_begin_turn()
-            self.set_tts_playing(True)
-            tts_speak(text, PERSONA_VOICES.get(persona, "qiqi"), turn_id=turn_id)
-            tts_wait_done(timeout=15)
-            self.set_tts_playing(False)
-            log_event("SysmonAlert", {"text": text[:120]})
-        except Exception as e:
-            logger.warning(f"[SYSMON] speak failed: {e}")
+            receipt = tts_speak_direct(
+                text, PERSONA_VOICES.get(persona, "qiqi"), pipeline=self,
+                timeout=15, endpoint=speech_endpoint, can_start=still_idle)
+            if not receipt.get("playback_complete"):
+                logger.info("[SYSMON] alert playback was not confirmed")
+                return
+            if key:
+                self._sysmon_spoke[key] = time.time()
+            log_event("SysmonAlert", {"text": text[:120], "key": key})
+        except Exception as exc:
+            logger.warning(f"[SYSMON] speak failed: {exc}")
 
     def stop(self):
         """Stop the pipeline."""
         self.running = False
+        if hasattr(self,"_resource_stop"):
+            self._resource_stop.set()
+        from desktop.observer import stop as stop_desktop_observer
+        stop_desktop_observer()
+        reference=getattr(self,"_reference_capture",None)
+        if reference is not None:reference.stop()
         self.capture.stop()
         if self._thread:
             self._thread.join(timeout=3)
@@ -1103,62 +1859,112 @@ class VoicePipeline:
             from voice_loop import WORKER_SPEAKING
         except ImportError:
             WORKER_SPEAKING = None
+        activity = _activity_snapshot()
+        resources = self._tui4_stats()
+        admission = self._gpu_admission_status()
+        from runtime_telemetry import stamp
         return {
             "capture": self.capture.stats(),
-            "aec": self.aec.stats(),
+            "aec": ({**self.aec.stats(),"mode":"pipewire-webrtc","native_route":True,
+                     "reference_state":"native_route"}
+                    if self.capture.native_aec_active() else self.aec.stats()),
+            "playback_reference": (self._reference_capture.stats()
+                                   if getattr(self,"_reference_capture",None) else {"state":"not_started"}),
             "vad": self.vad.stats(),
             "wake": self.wake.stats(),
             "command_buffer": self.cmd_buf.stats(),
             "semantic_vad": self.semantic_vad.stats(),
             "live_asr": self.live_asr.stats(),
+            "stt_session": {**CAPTIONS.status(),
+                            "caption_turn": bool(CAPTIONS.token() and CAPTIONS.token()==getattr(self,"_caption_turn_token",None))},
             "verifier": self.verifier.stats(),
             "barge_in": self.barge_in.stats(),
+            "speech_turn": self.speech_turn_status(),
             "post_wake": self.post_wake,
+            "listen_all": self.listen_all,
+            "mic_muted": bool(CONFIG.get("mic_muted")),
+            "mic_user_muted": bool(CONFIG.get("mic_user_muted", False)),
+            "mic_lease_owner": MIC_LEASE.owner(),
+            "mic_muted_owner": CONFIG.get("mic_muted_owner"),
+            "voice_loop_enabled": bool(CONFIG.get("voice_loop", True)),
             "vad_telemetry": self.vad_telemetry.summary() if getattr(self, "vad_telemetry", None) is not None else {"status": "not_available"},
             "last_wake_persona": self.last_wake_persona,
+            # what she answers to (editable — wake_words.get_wake_words())
+            "wake_words": _wake_words_state(),
+            # WHY SHE IS NOT LISTENING (2026-10-17): a Mic Lab take mutes
+            # wake scoring by design; when it goes stale the dashboard used
+            # to look simply broken. Published so F1/F6 can say so.
+            "wake_scoring": ("muted by mic lab tap" if self._tap_chunks is not None
+                             else "sleep gate" if _assistant_sleeping()
+                             else "off" if self.listen_all else "active"),
             "worker_speaking": WORKER_SPEAKING,
+            "activity": activity,
+            "gpu_admission": admission,
             # tui4 sysrow (P4): LLM mode, service ports, GPU, uptime.
             # Best-effort — never let telemetry break the pipeline.
-            **self._tui4_stats(),
+            **resources,
+            **_gpu_stats(admission),
+            # A cached resource sample must never overwrite the current provider.
+            "llm_mode": activity.get("provider", {}).get("mode", "unknown"),
+            "telemetry": stamp(),
         }
 
+    def _gpu_admission_status(self):
+        from voice_loop import gpu_resource_status
+        return gpu_resource_status()
+
     def _tui4_stats(self) -> dict:
-        # 2s cache — nvidia-smi + 6 socket probes don't belong on every
+        # 2s cache — provider and socket probes don't belong on every
         # 0.5s UI poll (P4: keep /stats cheap; sysrow is 2s-fresh by design)
         import time as _now
+        def live(sample):
+            # Only resource probes are cached. Owner choices and process uptime
+            # are sampled on every read, including changes made by another UI.
+            selected_fields = {"ts", "gpu", "llm_mode", "persona", "tts_engine", "tts_backend",
+                               "tts_endpoint", "asr_backend", "asr_endpoint", "uptime_s",
+                               "asr_active_backend", "asr_active_endpoint"}
+            out = {k: v for k, v in sample.items() if k not in selected_fields}
+            out["llm_mode"] = _get_llm_mode_safe()
+            out["persona"] = self.last_wake_persona
+            out["uptime_s"] = max(0.0, _now.time() - self._t0)
+            import voice_loop as _voice
+            out["tts_engine"] = _voice.TTS_ENGINE
+            try:
+                from tts_endpoints import get_tts_config
+                tts = get_tts_config()
+                out["tts_backend"] = tts["backend"]
+                out["tts_endpoint"] = tts["base_url"]
+            except (OSError, ValueError, KeyError):
+                out["tts_backend"] = "unknown"
+                out["tts_endpoint"] = None
+            client = getattr(self, "live_asr", None)
+            session = getattr(client, "_session_config", None) or {}
+            active = bool(getattr(client, "active", False))
+            out["asr_active_backend"] = getattr(client, "backend", None) if active else None
+            out["asr_active_endpoint"] = session.get("effective_ws") if active else None
+            try:
+                from live_asr import get_asr_config
+                asr = get_asr_config()
+                out["asr_backend"] = asr["backend"]
+                out["asr_endpoint"] = asr["effective_ws"]
+            except (OSError, ValueError, KeyError):
+                out["asr_backend"] = "unknown"
+                out["asr_endpoint"] = None
+            from runtime_telemetry import resource_age
+            out.update(resource_age(sample.get("ts", _now.time())))
+            return out
         if (self._tui4_cache.get("ts", 0) + 2.0 > _now.time()
                 and "ports" in self._tui4_cache):
-            return {k: v for k, v in self._tui4_cache.items() if k != "ts"}
+            return live(self._tui4_cache)
         out: dict = {}
-        try:
-            from realtime_voice import get_mode
-            out["llm_mode"] = get_mode()
-        except Exception:
-            pass
-        # TTS ENGINE LIVE READOUT (2026-09-21): mirror the active engine into
-        # /stats so the F5 settings page's live column shows pocket vs sovits
-        # as the loop is actually routing it (voice_loop.TTS_ENGINE).
-        try:
-            from voice_loop import TTS_ENGINE as _tts_eng
-            out["tts_engine"] = _tts_eng
-        except Exception:
-            pass
-        try:
-            out["persona"] = self.last_wake_persona or "moonlight"
-        except Exception:
-            pass
-        try:
-            import time as _t
-            out["uptime_s"] = _t.time() - self._t0
-        except Exception:
-            pass
         try:
             import socket as _s
             ports = {}
             # raw TCP probes of the ASR WS port (:8765) make websockets log
             # "opening handshake failed" every poll — probe :8766 (HTTP admin)
             # instead and report it as the ASR port. Same for any other WS.
-            for p in (8771, 8766, 9880, 9881, 8081, 20128):
+            # :8780 = the starlight-asr service (HTTP; TCP probe is silent).
+            for p in (8771, 8766, 8780, 9880, 9881, 8081, 20128):
                 try:
                     with _s.create_connection(("127.0.0.1", p), timeout=0.4):
                         ports[str(p)] = True
@@ -1170,40 +1976,210 @@ class VoicePipeline:
             out["ports"] = ports
         except Exception:
             pass
+        # KV governor readout (2026-09-23): what the TUI dash needs to show
+        # ctx/KV state. Zero HTTP — vram_budget.STATE is already cached.
         try:
-            import subprocess as _sp
-            r = _sp.run(
-                ["nvidia-smi", "--query-gpu="
-                 "memory.used,memory.total,utilization.gpu",
-                 "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=3)
-            if r.returncode == 0:
-                u, tot, util = r.stdout.strip().split(",")
-                out["gpu"] = {
-                    "vram_used_gb": int(u) / 1024,
-                    "vram_total_gb": int(tot) / 1024,
-                    "util_pct": int(util),
+            from vram_budget import STATE as _kv_state, CTX_BASE, CTX_MIN, managed_context_allowed
+            from brain import provider
+            _local=provider.local_status()
+            if (_kv_state.get("ctx") is not None
+                    and _local.get("base_url")==provider.DEFAULT_LOCAL
+                    and _local.get("model_file")=="MiniCPM5-2B-Q4_K_M.gguf"
+                    and managed_context_allowed()):
+                ctx = int(_kv_state["ctx"])
+                applied = _kv_state.get("applied_ctx")
+                out["kv"] = {
+                    "ctx_target": ctx,
+                    "ctx_applied": applied,
+                    "pending": (applied is not None and applied != ctx),
+                    "voices": _kv_state.get("voices"),
+                    "asr": _kv_state.get("asr"),
+                    "full": ctx >= CTX_BASE,
+                    "at_floor": ctx <= CTX_MIN,
                 }
         except Exception:
             pass
         out["ts"] = _now.time()
         self._tui4_cache = out
-        return {k: v for k, v in out.items() if k != "ts"}
+        return live(out)
 
 
 # ── HTTP Debug Server ──────────────────────────────────
-PIPELINE: VoicePipeline = None
+PIPELINE: VoicePipeline = None  # pyright: ignore[reportAssignmentType] — built in main() before any HTTP access
+_CONTROL_TOKEN = secrets.token_urlsafe(32)
+_CONTROL_BODY_LIMIT = 64 * 1024
+from chat_receipts import valid as _valid_chat_id, default_index as _chat_index
+from durable_chat_receipts import DurableReceipts as _ChatReceipts
+_CHAT_RECEIPTS = _ChatReceipts(index=_chat_index())
+_CONTROL_METHODS = {"/permissions": {"GET"}, "/approvals": {"GET"},
+                    "/approvals/decision": {"POST"}, "/config": {"GET", "POST"},
+                    "/chat": {"POST"}, "/chat/result": {"GET"}, "/tools": {"GET"},
+                    "/providers": {"GET"}, "/providers/config": {"POST"},
+                    "/providers/test": {"POST"}}
 
 
+# pi-lens-ignore: B950
 class DebugHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, data: dict):
         body = json.dumps(data, indent=2, default=str).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_control_response", False):
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Vary", "Origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            origin = self._local_control_origin()
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        self._safe_write(body)
+
+    @staticmethod
+    def _loopback_name(value):
+        if not isinstance(value, str):
+            return False
+        if value.lower() == "localhost":
+            return True
+        try:
+            address = ipaddress.ip_address(value)
+            return address.is_loopback or bool(
+                getattr(address, "ipv4_mapped", None)
+                and address.ipv4_mapped.is_loopback)
+        except ValueError:
+            return False
+
+    @classmethod
+    def _local_authority(cls, value, *, origin=False):
+        if (not isinstance(value, str) or not value or any(c.isspace() for c in value)
+                or any(c in value for c in ("\\", "?", "#"))):
+            return False
+        try:
+            parsed = urlparse(value if origin else "http://" + value)
+            # Accessing port validates malformed and out-of-range ports.
+            _ = parsed.port
+            return (parsed.scheme in ("http", "https")
+                    and cls._loopback_name(parsed.hostname)
+                    and parsed.username is None and parsed.password is None
+                    and not parsed.path and not parsed.params
+                    and not parsed.query and not parsed.fragment)
+        except (TypeError, ValueError):
+            return False
+
+    def _local_control_origin(self):
+        values = self.headers.get_all("Origin", [])
+        if len(values) == 1 and self._local_authority(values[0], origin=True):
+            return values[0]
+        return None
+
+    def _allow_control(self, *, require_token=True):
+        """The local UI can review commands; external websites cannot."""
+        self._control_response = True
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        peer = self.client_address[0] if self.client_address else ""
+        if (not self._loopback_name(peer) or len(hosts) != 1
+                or not self._local_authority(hosts[0])
+                or (origins and (len(origins) != 1 or self._local_control_origin() is None))
+                or (not origins and self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site")):
+            self._send_json(403, {"error": "Control requires a loopback peer, Host and Origin."})
+            return False
+        if require_token:
+            tokens = self.headers.get_all("X-Starlight-Control", [])
+            if (len(tokens) != 1 or not secrets.compare_digest(
+                    tokens[0].encode("utf-8"), _CONTROL_TOKEN.encode("ascii"))):
+                self._send_json(403, {"error": "Control token missing or expired. Refresh permissions before another explicit action."})
+                return False
+        return True
+
+    def _read_control_json(self, *, require_type=True):
+        if require_type and self.headers.get_content_type() != "application/json":
+            self._send_json(415, {"error": "Content-Type must be application/json."})
+            return None
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.headers.get("Transfer-Encoding") or len(lengths) != 1
+                or not lengths[0].isascii() or not lengths[0].isdigit()):
+            self._send_json(400, {"error": "A single Content-Length is required."})
+            return None
+        if len(lengths[0]) > 8:
+            self._send_json(413, {"error": "JSON body exceeds 65536 bytes."})
+            return None
+        length = int(lengths[0])
+        if not 0 < length <= _CONTROL_BODY_LIMIT:
+            self._send_json(413 if length > _CONTROL_BODY_LIMIT else 400,
+                            {"error": "JSON body must be between 1 and 65536 bytes."})
+            return None
+
+        def unique_object(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("Duplicate JSON key")
+                result[key] = value
+            return result
+
+        def invalid_constant(value):
+            raise ValueError("Non-finite JSON number")
+
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Incomplete JSON body")
+            body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                              parse_constant=invalid_constant)
+            if not isinstance(body, dict):
+                raise ValueError("Expected object")
+        except (OSError, UnicodeError, ValueError, TypeError):
+            self._send_json(400, {"error": "Expected a complete JSON object with unique keys."})
+            return None
+        return body
+
+    def do_OPTIONS(self):
+        path = urlparse(self.path).path
+        if path not in _CONTROL_METHODS:
+            self._send_json(404, {"error": "No control preflight for this route."})
+            return
+        if not self._allow_control(require_token=False):
+            return
+        method = self.headers.get("Access-Control-Request-Method", "")
+        requested = {name.strip().lower() for name in
+                     self.headers.get("Access-Control-Request-Headers", "").split(",") if name.strip()}
+        if method not in _CONTROL_METHODS[path] or requested - {"content-type", "x-starlight-control"}:
+            self._send_json(403, {"error": "Unsupported control method or headers."})
+            return
+        self.send_response(204)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Origin")
+        origin = self._local_control_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", ", ".join(sorted(_CONTROL_METHODS[path])))
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Starlight-Control")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _safe_write(self, data: bytes) -> bool:
+        """Write a response body without dying when the client disconnects.
+
+        The dashboard polls /stats and /status continuously and tears the
+        connection down on page switches, navigation and Ctrl-C. Those
+        disconnects surface as BrokenPipeError/ConnectionResetError on the
+        server write, which used to propagate out of the handler and abort
+        the request thread (visible as a BrokenPipeError traceback in the
+        log and, in the worst case, killing an in-flight response).
+        Returns False when the peer was already gone, so the caller can bail
+        out quietly instead of retrying.
+        """
+        try:
+            self.wfile.write(data)
+            return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return False
+        except OSError:
+            return False
 
     def _query_param(self, name: str):
         """Return a URL query param value (or None)."""
@@ -1212,17 +2188,94 @@ class DebugHandler(BaseHTTPRequestHandler):
         vals = qs.get(name)
         return vals[0] if vals else None
 
-    def log_message(self, fmt, *args):
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — base-class signature
         pass  # Silence HTTP request logging (was spamming /stats /events polls)
 
     def do_GET(self):
         path = urlparse(self.path).path
 
-        if path == "/health":
-            self._send_json(200, {"status": "ok", "running": PIPELINE.running})
+        if path == "/providers":
+            if not self._allow_control(require_token=False):
+                return
+            try:
+                from brain.provider_settings import snapshot
+                self._send_json(200, snapshot())
+            except (OSError, ValueError, RuntimeError, KeyError):
+                self._send_json(500, {"ok": False, "error": "Could not read provider configuration."})
+
+        elif path == "/permissions":
+            if not self._allow_control(require_token=False):
+                return
+            from desktop.access import status
+            self._send_json(200, {**status(), "control_token": _CONTROL_TOKEN})
+
+        elif path == "/chat/result":
+            if not self._allow_control():
+                return
+            ident = self._query_param("id")
+            if not _valid_chat_id(ident):
+                self._send_json(400, {"error":"Provide the exact 32-character chat request ID."})
+                return
+            result = _CHAT_RECEIPTS.lookup(ident)
+            if result is None:
+                self._send_json(200, {"request_id":ident,"request_state":"unknown"})
+            else:
+                self._send_json(200, result)
+
+        elif path == "/approvals":
+            if not self._allow_control():
+                return
+            try:
+                from desktop.terminal import pending
+                self._send_json(200, {"pending": pending()})
+            except (OSError, ValueError, RuntimeError):
+                self._send_json(500, {"error": "Could not read pending approvals."})
+
+        elif path == "/health":
+            from runtime_telemetry import stamp
+            self._send_json(200, {"status": "ok", "running": PIPELINE.running, "telemetry": stamp()})
+
+        elif path == "/stt/session":
+            self._send_json(200,CAPTIONS.status())
 
         elif path == "/stats":
             self._send_json(200, PIPELINE.stats())
+
+        elif path == "/voice/diagnostics":
+            from voice_diagnostics import VOICE_DIAGNOSTICS
+            snap=VOICE_DIAGNOSTICS.snapshot()
+            capture=getattr(PIPELINE,"capture",None)
+            vad=getattr(PIPELINE,"vad",None)
+            gate=getattr(PIPELINE,"vad_gate",None) or getattr(getattr(PIPELINE,"wake",None),"vad_gate",None)
+            cfg=_asr_config_block()
+            snap["input"]={"capture_active":bool(getattr(capture,"running",False))}
+            for key,attr in (("rms","rms_meter"),("peak","peak_meter"),
+                             ("native_rate","native_rate"),("target_rate","target_rate"),
+                             ("chunks_per_sec","chunks_per_sec")):
+                value=diagnostic_number(getattr(capture,attr,None))
+                if value is not None:snap["input"][key]=round(value,4)
+            snap["vad"]={"enabled":bool(CONFIG.get("vad",{}).get("enabled",True))}
+            for label,value in (("threshold",getattr(vad,"speech_threshold",None)),
+                                ("silence_ms",getattr(vad,"silence_threshold",None)),
+                                ("mean_frame_ms",getattr(gate,"mean_frame_ms",None))):
+                value=diagnostic_number(value)
+                if value is not None:snap["vad"][label]=round(value*1000 if label=="silence_ms" else value,3)
+            snap["input"]["muted"]=bool(CONFIG.get("mic_muted",False))
+            snap["asr"]={"backend":cfg.get("backend","unknown"),"streaming":_asr_live_on()}
+            client=getattr(PIPELINE,"live_asr",None)
+            if client is not None:
+                try:
+                    stats=client.stats()
+                    for key in ("first_partial_ms","finish_latency_ms","sent_ms","suppressed_ms"):
+                        value=diagnostic_number(stats.get(key))
+                        if value is not None:snap["asr"][key]=round(value,1)
+                except (AttributeError,TypeError,ValueError):
+                    pass
+            self._send_json(200,snap)
+
+
+        elif path == "/activity":
+            self._send_json(200,_activity_snapshot())
 
         elif path == "/mic":
             # MIC SETTINGS (2026-08-18): current device + available inputs.
@@ -1288,7 +2341,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                         snap["text"] = snap["text"][-int(tail):]
                     except ValueError:
                         pass
-                # LOCAL-LLM FALLBACK: Qwen3.5-0.8B emits no reasoning_content —
+                # LOCAL-LLM FALLBACK: MiniCPM5-2B emits no reasoning_content —
                 # surface what she's HEARING instead so HER MIND stays alive.
                 if not snap.get("text") and PIPELINE is not None:
                     hearing = ""
@@ -1363,10 +2416,12 @@ class DebugHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"loaded": False, "error": str(e)})
 
         elif path == "/tools":
-            # Self-contained tool engine: list tools, or run one via ?q=...
+            # A query executes an action; a plain listing remains read-only.
+            q = self._query_param("q")
+            if q and not self._allow_control(require_token=False):
+                return
             try:
                 from tool_engine import list_tools, run_tool
-                q = self._query_param("q")
                 if q:
                     reply = run_tool(q)
                     self._send_json(200, {"query": q, "reply": reply,
@@ -1413,8 +2468,15 @@ class DebugHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"timeline": events, "count": len(events)})
 
         elif path == "/debug/wake":
+            # Piggyback live phases on the existing bounded meter feed.
+            # Avoid the provider, job and file lookups in a full /activity.
+            from brain.activity import active_tasks
+            from runtime_telemetry import stamp
             g = PIPELINE.vad_gate
             self._send_json(200, {
+                "active": active_tasks(),
+                "playing": PIPELINE.barge_in.is_playing,
+                "telemetry": stamp(),
                 "wake": PIPELINE.wake.stats(),
                 "capture": PIPELINE.capture.stats(),
                 "vad": PIPELINE.vad.stats(),
@@ -1427,11 +2489,24 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "speech_frames": g.speech_frames,
                     "chunks_seen": g.chunks_seen,
                     "silent_chunks_skipped": PIPELINE.wake._silent_chunks_skipped,
+                    "silence_floor": getattr(g, "silence_floor", 0.0),
+                    "silence_skips": getattr(g, "silence_skips", 0),
                     "mic_age_s": round(PIPELINE.capture.last_chunk_age_s(), 1),
                 },
                 "vad_telemetry": PIPELINE.vad_telemetry.summary() if getattr(PIPELINE, "vad_telemetry", None) is not None else {"status": "not_available"},
                 "post_wake": PIPELINE.post_wake,
             })
+
+        elif path == "/debug/wake/replay":
+            # F5 wake_replay switch (real replay, not telemetry): re-fire the
+            # same _on_wake handler a real wake word uses. Rejected while a
+            # reply is playing (would collide with barge-in).
+            if PIPELINE.barge_in.is_playing:
+                self._send_json(409, {"ok": False, "error": "tts playing — try again after it finishes"})
+            else:
+                persona = PIPELINE.last_wake_persona or "moonlight"
+                PIPELINE._on_wake({"persona": persona, "confidence": 0.99})
+                self._send_json(200, {"ok": True, "persona": persona})
 
         elif path == "/tts/playing":
             self._send_json(200, {"tts_playing": PIPELINE.barge_in.is_playing})
@@ -1439,7 +2514,11 @@ class DebugHandler(BaseHTTPRequestHandler):
         elif path == "/config":
             # HOLO-DECK H3: expose live-tunable voice-pipeline config.
             import voice_loop as _vl
+            from desktop.access import mode as execution_access
+            from tts_runtime import capabilities as tts_capabilities
+            _tts = tts_capabilities()
             self._send_json(200, {
+                "execution_access": execution_access(),
                 "vad": {
                     "silence_threshold": CONFIG["vad"]["silence_threshold"],
                     "speech_confidence": CONFIG["vad"]["speech_confidence"],
@@ -1455,6 +2534,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                     "pad_start_frame": CONFIG["vad_gate"]["pad_start_frame"],
                     "min_speech_frame": CONFIG["vad_gate"]["min_speech_frame"],
                     "min_silence_frame": CONFIG["vad_gate"]["min_silence_frame"],
+                    "silence_floor": CONFIG["vad_gate"].get("silence_floor", 0.001),
                     "backend": getattr(PIPELINE.vad_gate, "_backend_name", "unknown"),
                     "live_tunable": ["speech_on", "warmup_frames"],
                     "requires_restart": ["smooth_window_size", "pad_start_frame",
@@ -1463,6 +2543,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                 "voice_loop": CONFIG.get("voice_loop", True),
                 "chat_speak": CONFIG.get("chat_speak", True),
                 "mic_muted": CONFIG.get("mic_muted", False),
+                "mic_user_muted": CONFIG.get("mic_user_muted", False),
                 "persona": PIPELINE.last_wake_persona,
                 "llm_stream": CONFIG.get("llm_stream", True),
                 "predict": CONFIG.get("predict", True),
@@ -1478,12 +2559,21 @@ class DebugHandler(BaseHTTPRequestHandler):
                 "heartbeat": {
                     "enabled": getattr(
                         getattr(PIPELINE, "heartbeat", None),
-                        "enabled", True)},
+                        "enabled", False)},
                 "verify": {"enabled": getattr(
                     getattr(PIPELINE, "verifier", None), "enabled", False)},
                 "fast_reply": CONFIG.get("fast_reply", True),
-                "llm_reasoning": CONFIG.get("llm_reasoning", False),
+                "llm_reasoning": CONFIG.get("llm_reasoning", True),
                 "tts_engine": _vl.TTS_ENGINE,
+                "tts_stream": bool(_vl.TTS_STREAM_ENABLED),
+                "tts_stream_supported": bool(_tts["streaming_supported"] and _vl.TTS_ENGINE != "pocket"),
+                "tts": _tts,
+                "settings_error": CONFIG.get("settings_error"),
+                "asr": _asr_config_block(),
+                "asr_streaming": _asr_live_on(),
+                "asr_vad_gate": _asr_stream_flags()["vad_gate"],
+                "asr_smart_endpoint": _asr_stream_flags()["smart_endpoint"],
+                "llm": _llm_config_block(),
                 # WAKE SWITCH v2 (2026-09-21) + LLM mode echo — the TUI
                 # rows read these; /stats llm_mode is the same value.
                 "listen_all": bool(getattr(PIPELINE, "listen_all", False)),
@@ -1500,7 +2590,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self._safe_write(body)
             except Exception:
                 self._send_json(404, {"error": "jarvis_ui.html missing"})
 
@@ -1537,7 +2627,10 @@ class DebugHandler(BaseHTTPRequestHandler):
                 if ev.get("event") == "VoiceLoopComplete":
                     d = ev.get("data", {})
                     turns.append({
-                        "ts": ev.get("ts", 0),
+                        # log_event() stores the epoch under "timestamp" —
+                        # reading "ts" with a 0 default handed every turn
+                        # ts:0, so /perf could not order or age a turn.
+                        "ts": ev.get("timestamp") or 0,
                         "transcript": d.get("transcript", "")[:60],
                         "total_ms": round(d.get("latency", 0) * 1000),
                         "stage_ms": d.get("stage_ms", {}),
@@ -1576,19 +2669,15 @@ class DebugHandler(BaseHTTPRequestHandler):
                     sysinfo["ram_total_gb"] = round(mi.get("MemTotal", 0) / 1024**2, 1)
             except Exception:
                 pass
-            try:
-                out = subprocess.run(
-                    ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total,utilization.gpu",
-                     "--format=csv,noheader,nounits"],
-                    capture_output=True, text=True, timeout=3)
-                if out.returncode == 0:
-                    u, fr, tot, util = out.stdout.strip().split(",")
-                    sysinfo["vram_used_mb"] = int(u)
-                    sysinfo["vram_free_mb"] = int(fr)
-                    sysinfo["vram_total_mb"] = int(tot)
-                    sysinfo["gpu_util_pct"] = int(util)
-            except Exception:
-                pass
+            # Reuse the resource monitor's bounded sample instead of
+            # spawning a separate driver subprocess on every dashboard.
+            from voice_loop import gpu_resource_status
+            admission = gpu_resource_status()
+            gpu = admission.get("gpu")
+            if gpu and admission.get("fresh"):
+                sysinfo.update(vram_used_mb=gpu["used_mib"], vram_free_mb=gpu["free_mib"],
+                               vram_total_mb=gpu["total_mib"], gpu_util_pct=gpu["util_pct"],
+                               gpu_sample_age_s=admission.get("sample_age_s"))
             self._send_json(200, {
                 "turns": recent[-10:],
                 "turn_count": len(turns),
@@ -1604,18 +2693,92 @@ class DebugHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", 0))
-        body = {}
-        if length:
+        if path == "/chat" and not self._allow_control(require_token=False):
+            return
+        if path in ("/providers/config", "/providers/test"):
+            if not self._allow_control():
+                return
+            body = self._read_control_json()
+            if body is None:
+                return
+            from brain.provider_settings import configure, test_connection, SettingsError
             try:
-                body = json.loads(self.rfile.read(length))
-            except Exception:
-                pass
+                result = configure(body) if path == "/providers/config" else test_connection(body)
+                self._send_json(200, result)
+            except SettingsError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "Invalid provider configuration."})
+            except (OSError, RuntimeError, KeyError):
+                self._send_json(500, {"ok": False, "error": "Could not complete the provider operation. Inspect current settings before retrying."})
+            return
+
+        if path == "/approvals/decision":
+            if not self._allow_control():
+                return
+            body = self._read_control_json()
+            if body is None:
+                return
+            if (set(body) != {"item", "approve"} or type(body["approve"]) is not bool
+                    or not isinstance(body["item"], dict)
+                    or not isinstance(body["item"].get("id"), str)):
+                self._send_json(400, {"error": "Provide the exact displayed item and a boolean approve value."})
+                return
+            try:
+                from desktop.terminal import decide
+                receipt = decide(body["item"], body["approve"])
+                self._send_json(200, {"ok": True, "receipt": receipt})
+            except (FileNotFoundError, ValueError, KeyError, TypeError) as exc:
+                self._send_json(409, {"ok": False, "error": str(exc)})
+            except (OSError, RuntimeError):
+                self._send_json(500, {"ok": False, "error": "Could not complete approval. Check its recorded status before retrying."})
+            return
+
+        if path == "/config":
+            # Every settings write requires the existing owner control nonce.
+            if not self._allow_control():
+                return
+            # Reject malformed permission changes before touching any other
+            # config field. Other valid legacy config requests stay compatible.
+            body = self._read_control_json(require_type=False)
+            if body is None:
+                return
+            if "execution_access" in body:
+                if not self._allow_control():
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._send_json(415, {"error": "Content-Type must be application/json."})
+                    return
+                if type(body["execution_access"]) is not str or body["execution_access"] not in ("ask", "system"):
+                    self._send_json(400, {"error": "execution_access must be ask or system."})
+                    return
+        else:
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                length = 0
+            body = {}
+            if length:
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except Exception:
+                    pass
 
         if path == "/tts/playing":
-            playing = body.get("playing", False)
-            PIPELINE.set_tts_playing(playing)
+            playing = bool(body.get("playing", False))
+            if playing and body.get("only_if_idle") and (
+                PIPELINE.post_wake or PIPELINE.barge_in.is_playing
+                or PIPELINE.cmd_buf.is_recording
+            ):
+                self._send_json(409, {"status": "busy"})
+                return
+            PIPELINE.set_tts_playing(playing, listen=bool(body.get("listen", True)))
             self._send_json(200, {"status": "ok", "playing": playing})
+        elif path == "/stt/session":
+            busy=(bool(CONFIG.get("mic_muted")) or bool(getattr(PIPELINE,"post_wake",False))
+                  or bool(getattr(getattr(PIPELINE,"barge_in",None),"is_playing",False)))
+            status,payload=CAPTIONS.request(body.get("action"),body.get("owner"),body.get("token"),busy=busy)
+            self._send_json(status,payload)
         elif path == "/mic":
             # MIC SETTINGS (2026-08-18): switch input device.
             # body: {"device": "default"|"analog"|"bluetooth"|<idx>}
@@ -1632,8 +2795,9 @@ class DebugHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 if res.get("status") == "ok":
                     # Schedule a clean restart AFTER this response is flushed.
-                    threading.Timer(0.5, lambda: os.system(
-                        "systemctl --user restart starlight-voice-loop")).start()
+                    threading.Timer(0.5, lambda: subprocess.run(
+                        ["systemctl", "--user", "restart", "starlight-voice-loop"],
+                        check=False)).start()
             except Exception as e:
                 self._send_json(500, {"status": "error", "error": str(e)})
         elif path == "/mic/record":
@@ -1643,7 +2807,12 @@ class DebugHandler(BaseHTTPRequestHandler):
             # and all wake triggers are muted for the duration. body:
             # {"seconds": 4, "path": "/abs/dir/word_000.wav"} → the wav is
             # written at `path` (parent dirs must exist).
-            secs = min(max(float(body.get("seconds", 4)), 1.0), 15.0)
+            try:
+                secs = min(max(float(body.get("seconds", 4)), 1.0), 15.0)
+            except (TypeError, ValueError):
+                self._send_json(400, {"status": "error",
+                                      "error": "invalid 'seconds'"})
+                return
             out = body.get("path", "")
             if not out or not os.path.isabs(out):
                 self._send_json(400, {"status": "error",
@@ -1651,9 +2820,11 @@ class DebugHandler(BaseHTTPRequestHandler):
             else:
                 try:
                     PIPELINE._tap_chunks = []
+                    PIPELINE._tap_since = time.time()
                     time.sleep(secs)
                     chunks = PIPELINE._tap_chunks
                     PIPELINE._tap_chunks = None
+                    PIPELINE._tap_since = 0.0
                     audio = (np.concatenate(chunks).astype(np.int16)
                              if chunks else np.zeros(1, dtype=np.int16))
                     with _wave.open(out, "wb") as w:
@@ -1666,323 +2837,47 @@ class DebugHandler(BaseHTTPRequestHandler):
                         "seconds": round(len(audio) / 16000.0, 2),
                         "chunks": len(chunks) if chunks else 0})
                 except Exception as e:
-                    PIPELINE._tap_chunks = None
                     self._send_json(500, {"status": "error", "error": str(e)})
+                finally:
+                    # ALWAYS release the mute, whatever happened above
+                    # (client disconnect, exception, KeyboardInterrupt)
+                    PIPELINE._tap_chunks = None
+                    PIPELINE._tap_since = 0.0
         elif path == "/config":
-            # HOLO-DECK H3: live-tunable voice-pipeline config.
-            # Accepts: wake_enabled (legacy), vad.silence_threshold,
-            # vad.speech_confidence, vad.enabled, vad.semantic_enabled,
-            # wake.threshold.{moonlight,zero_two}, vad_gate.speech_on,
-            # vad_gate.warmup_frames, barge_in.rms_threshold,
-            # barge_in.rms_duration.
-            changed = {}
-
-            if "mic_muted" in body:
-                CONFIG["mic_muted"] = bool(body["mic_muted"])
-                changed["mic_muted"] = CONFIG["mic_muted"]
-            if "wake_enabled" in body:
-                wake_enabled = body.get("wake_enabled", True)
-                if wake_enabled:
-                    CONFIG["wake"]["threshold"] = {"moonlight": 0.3, "zero_two": 0.3}
-                else:
-                    CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
-                PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
-                changed["wake_enabled"] = wake_enabled
-            if "listen_all" in body:
-                # WAKE SWITCH v2 (2026-09-21, user spec): the switch's OFF
-                # state is NOT "threshold 1.0" (that made her DEAF — no wake
-                # model fires, no turn starts, dead air). OFF = LISTEN-ALL:
-                # skip wake scoring entirely; sustained VAD speech opens a
-                # conversation-mode turn (no presence ack), replying in
-                # realtime. ON = classic wake-gated (only "moonlight"/
-                # "zero two" wake words respond, everything else ignored).
-                listen_all = bool(body["listen_all"])
-                CONFIG["listen_all"] = listen_all
-                try:
-                    PIPELINE.listen_all = listen_all
-                except Exception:
-                    pass
-                if listen_all:
-                    # lower the wake bar so stray model hits can't fight the
-                    # bypass (threshold 1.0 = models never fire on their own)
-                    CONFIG["wake"]["threshold"] = {"moonlight": 1.0, "zero_two": 1.0}
-                    PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
-                else:
-                    CONFIG["wake"]["threshold"] = {"moonlight": 0.3, "zero_two": 0.3}
-                    PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
-                changed["listen_all"] = listen_all
-
-            vad = body.get("vad") or {}
-            if "silence_threshold" in vad:
-                v = float(vad["silence_threshold"])
-                if 0.1 <= v <= 5.0:
-                    CONFIG["vad"]["silence_threshold"] = v
-                    PIPELINE.vad.silence_threshold = v
-                    changed["vad.silence_threshold"] = v
-            if "speech_confidence" in vad:
-                v = float(vad["speech_confidence"])
-                if 0.05 <= v <= 0.95:
-                    CONFIG["vad"]["speech_confidence"] = v
-                    if hasattr(PIPELINE.vad, "speech_confidence"):
-                        PIPELINE.vad.speech_confidence = v
-                    changed["vad.speech_confidence"] = v
-
-            wake = body.get("wake") or {}
-            thr = wake.get("threshold") or {}
-            if thr:
-                for k in ("moonlight", "zero_two"):
-                    if k in thr:
-                        v = float(thr[k])
-                        if 0.01 <= v <= 1.0:
-                            CONFIG["wake"]["threshold"][k] = v
-                            changed[f"wake.threshold.{k}"] = v
-                PIPELINE.wake.threshold = CONFIG["wake"]["threshold"]
-
-            # PALETTE v2 (2026-08-31): semantic VAD + backchannel + AEC toggles
-            vad2 = body.get("vad") or {}
-            if "semantic_enabled" in vad2:
-                on = bool(vad2["semantic_enabled"])
-                CONFIG["vad"]["semantic_enabled"] = on
-                if PIPELINE.semantic_vad is not None:
+            import runtime_settings
+            import runtime_apply
+            try:
+                body = runtime_settings.validate_updates(body)
+            except runtime_settings.ValidationError as exc:
+                self._send_json(400, {"status": "error", "ok": False,
+                                     "error": str(exc), "changed": {}})
+                return
+            with runtime_settings.UPDATE_LOCK:
+                changed = runtime_apply.apply(body, config=CONFIG, pipeline=PIPELINE,
+                                              mic_update=_apply_mic_config)
+                errors = {key: value for key, value in changed.items()
+                          if key.endswith("_error")}
+                persisted = not bool(errors)
+                accepted = runtime_settings.successful_updates(body, changed)
+                if accepted:
                     try:
-                        setattr(PIPELINE.semantic_vad, "enabled", on)
-                    except Exception:
-                        pass
-                changed["vad.semantic_enabled"] = on
-            if "silence_threshold" in vad2:
-                v = float(vad2["silence_threshold"])
-                if 0.1 <= v <= 5.0:
-                    CONFIG["vad"]["silence_threshold"] = v
-                    PIPELINE.vad.silence_threshold = v
-                    changed["vad.silence_threshold"] = v
-
-            bc = body.get("backchannel") or {}
-            if "enabled" in bc:
-                CONFIG.setdefault("backchannel", {})["enabled"] = bool(bc["enabled"])
-                changed["backchannel.enabled"] = bool(bc["enabled"])
-                try:
-                    PIPELINE.backchannel.enabled = bool(bc["enabled"])
-                except Exception:
-                    pass
-
-            aec = body.get("aec") or {}
-            if "enabled" in aec:
-                CONFIG.setdefault("aec", {})["enabled"] = bool(aec["enabled"])
-                changed["aec.enabled"] = bool(aec["enabled"])
-                try:
-                    PIPELINE.aec.enabled = bool(aec["enabled"])
-                except Exception:
-                    pass
-
-            # F5 switches (2026-09-11): VAD off, voice-loop off, LLM batch vs
-            # stream, proactive prediction. llm_stream/predict sync into the
-            # voice_loop module flags (same process — :8760 runs it).
-            if "enabled" in vad2:
-                on = bool(vad2["enabled"])
-                CONFIG["vad"]["enabled"] = on
-                changed["vad.enabled"] = on
-            if "persona" in body:
-                # TAB persona switch (2026-09-12 fix): persona.py POSTed
-                # {persona:key} here but no branch existed — the Tab silently
-                # never reached the engine. Setting last_wake_persona makes the
-                # dash chip follow the toggle AND every turn (voice + /chat
-                # default) answer as that persona until a real wake flips it.
-                who = body["persona"]
-                if who in ("moonlight", "zero_two"):
-                    PIPELINE.last_wake_persona = who
-                    changed["persona"] = who
-                    # Persona voice gate (2026-09-13, two incidents):
-                    #  a) a DISABLED voice routes the turn to Pocket → the
-                    #     user hears the wrong ("robotic") voice. Always
-                    #     enable the incoming persona's voice.
-                    #  b) 6GB VRAM: TTS with BOTH GPT-SoVITS voices resident
-                    #     (~2.9GB) starves parakeet-asr/llama and crash-loops
-                    #     the engine (the real cause of the "streaming_mode"
-                    #     double-free — CUDA OOM, not a fork bug). So enable
-                    #     one and DISABLE the other. Wake switch does the same
-                    #     via _voice_swap in voice_loop.
-                    try:
-                        import urllib.request as _ur
-                        from voice_loop import PERSONA_VOICES
-                        mine = PERSONA_VOICES.get(who)
-                        other = next((v for k, v in PERSONA_VOICES.items()
-                                      if v and v != "mi" and v != mine), None)
-                        # DISABLE first: enabling both at once = 2.9GB = OOM.
-                        for target, on in ((other, False), (mine, True)):
-                            if not target:
-                                continue
-                            try:
-                                _ur.urlopen(_ur.Request(
-                                    "http://127.0.0.1:9880/voice/%s"
-                                    % ("enable" if on else "disable"),
-                                    data=json.dumps({"voice": target}).encode(),
-                                    method="POST"), timeout=25)
-                            except Exception:
-                                pass
-                        changed["voice_swap"] = mine
-                    except Exception:
-                        pass
-            if "voice_loop" in body:
-                CONFIG["voice_loop"] = bool(body["voice_loop"])
-                changed["voice_loop"] = CONFIG["voice_loop"]
-            if "chat_speak" in body:
-                CONFIG["chat_speak"] = bool(body["chat_speak"])
-                changed["chat_speak"] = CONFIG["chat_speak"]
-            if "llm_stream" in body:
-                on = bool(body["llm_stream"])
-                CONFIG["llm_stream"] = on
-                try:
-                    import voice_loop as _vl
-                    _vl.LLM_STREAM_ENABLED = on
-                except Exception:
-                    pass
-                changed["llm_stream"] = on
-            if "predict" in body:
-                on = bool(body["predict"])
-                CONFIG["predict"] = on
-                try:
-                    import voice_loop as _vl
-                    _vl.PREDICT_ENABLED = on
-                except Exception:
-                    pass
-                changed["predict"] = on
-            if "tts_engine" in body:
-                # ENGINE SWITCH (2026-09-13): pocket <-> gpt-sovits for the
-                # persona voices. One assignment — tts_speak reads it live.
-                import voice_loop as _vl
-                eng = "pocket" if body["tts_engine"] == "pocket" else "gpt-sovits"
-                _vl.TTS_ENGINE = eng
-                CONFIG["tts_engine"] = eng
-                changed["tts_engine"] = eng
-            if "llm_mode" in body:
-                # MODEL SWITCH (2026-09-21, user-reported missing/broken):
-                # both|local|omni — persisted via realtime_voice.set_mode
-                # (MODE_FILE). No restart needed: llm_stream/llm_complete
-                # call get_mode() per turn. "local" auto-starts :8081.
-                from realtime_voice import set_mode as _set_mode
-                _mode = str(body["llm_mode"]).strip().lower()
-                if _mode not in ("both", "local", "omni"):
-                    changed["llm_mode_error"] = f"bad mode {_mode!r}"
-                else:
-                    _set_mode(_mode)
-                    changed["llm_mode"] = _mode
-            if "llm_reasoning" in body:
-                # MiniCPM5 chain-of-thought (2026-09-13, user request): ON =
-                # enable_thinking true (deeper but 2-6s of hidden tokens on a
-                # 2B model before the first spoken word). OFF = instant.
-                on = bool(body["llm_reasoning"])
-                CONFIG["llm_reasoning"] = on
-                try:
-                    import voice_loop as _vl
-                    _vl.LLM_REASONING_ENABLED = on
-                except Exception:
-                    pass
-                changed["llm_reasoning"] = on
-            if "tts_stream" in body:
-                # GPT-SoVITS chunked synth (2026-09-13, user request). Synced:
-                # voice_loop module flag + the server's GLOBAL default in one
-                # POST, so per-request values never alternate mid-engine and
-                # force reload thrash (the 2026-09-12 double-free root cause).
-                on = bool(body["tts_stream"])
-                CONFIG["tts_stream"] = on
-                try:
-                    import voice_loop as _vl
-                    _vl.TTS_STREAM_ENABLED = on
-                except Exception:
-                    pass
-                try:
-                    import urllib.request as _ur
-                    _ur.urlopen(_ur.Request(
-                        "http://127.0.0.1:9880/config",
-                        data=json.dumps({"streaming_mode": on}).encode(),
-                        method="POST"), timeout=90).read()
-                except Exception as e:
-                    logger.warning(f"[CONFIG] tts_stream sync to :9880 failed: {e}")
-                changed["tts_stream"] = on
-
-            if "llm_mode" in body:
-                # MODEL SWITCH (2026-09-21, user request): TUI model row →
-                # realtime_voice MODE_FILE. Accepts the three real modes:
-                # "omni" (cloud :20128), "local" (MiniCPM :8081, VRAM),
-                # "both" (local first, omni fallback). Unknown values are
-                # ignored rather than persisted.
-                mode = str(body["llm_mode"]).strip()
-                if mode in ("local", "omni", "both"):
-                    try:
-                        from realtime_voice import set_mode
-                        set_mode(mode)
-                        changed["llm_mode"] = mode
-                    except Exception as e:
-                        logger.warning(f"[CONFIG] set_mode({mode}) failed: {e}")
-
-            # Jarvis parity: clap activation + idle heartbeat switches
-            if "clap" in body:
-                on = bool((body["clap"] or {}).get("enabled"))
-                CONFIG.setdefault("clap", {})["enabled"] = on
-                try:
-                    PIPELINE.clap.enabled = on
-                except Exception:
-                    pass
-                changed["clap.enabled"] = on
-            if "heartbeat" in body:
-                on = bool((body["heartbeat"] or {}).get("enabled"))
-                try:
-                    PIPELINE.heartbeat.enabled = on
-                except Exception:
-                    pass
-                changed["heartbeat.enabled"] = on
-            if "verify" in body:
-                on = bool((body["verify"] or {}).get("enabled"))
-                try:
-                    PIPELINE.verifier.enabled = on
-                except Exception:
-                    pass
-                changed["verify.enabled"] = on
-            if "fast_reply" in body:
-                on = bool(body["fast_reply"])
-                CONFIG["fast_reply"] = on
-                try:
-                    import voice_loop as _vl
-                    _vl.FAST_REPLY_ENABLED = on
-                except Exception:
-                    pass
-                changed["fast_reply"] = on
-
-            bi = body.get("barge_in") or {}
-            if "rms_threshold" in bi:
-                v = float(bi["rms_threshold"])
-                if 0.01 <= v <= 1.0:
-                    CONFIG["barge_in"]["rms_threshold"] = v
-                    PIPELINE.barge_in.rms_threshold = v
-                    changed["barge_in.rms_threshold"] = v
-            if "rms_duration" in bi:
-                v = float(bi["rms_duration"])
-                if 0.05 <= v <= 3.0:
-                    CONFIG["barge_in"]["rms_duration"] = v
-                    PIPELINE.barge_in.rms_duration = v
-                    changed["barge_in.rms_duration"] = v
-
-            # VAD gate tuning (FireRedVAD, 2026-09-18).
-            # speech_on + warmup_frames are live-tunable (instance attrs).
-            # The postprocessor params need an omnivad session rebuild (restart).
-            vg = body.get("vad_gate") or {}
-            if "speech_on" in vg:
-                v = float(vg["speech_on"])
-                if 0.05 <= v <= 0.95:
-                    CONFIG["vad_gate"]["speech_on"] = v
-                    if hasattr(PIPELINE.vad_gate, "speech_on"):
-                        PIPELINE.vad_gate.speech_on = v
-                    changed["vad_gate.speech_on"] = v
-            if "warmup_frames" in vg:
-                v = int(vg["warmup_frames"])
-                if 0 <= v <= 20:
-                    CONFIG["vad_gate"]["warmup_frames"] = v
-                    if hasattr(PIPELINE.vad_gate, "warmup_frames"):
-                        PIPELINE.vad_gate.warmup_frames = v
-                    changed["vad_gate.warmup_frames"] = v
-
-            log_event("ConfigChanged", changed)
-            self._send_json(200, {"status": "ok", "changed": changed})
+                        runtime_settings.persist_updates(accepted)
+                    except (runtime_settings.StorageError, runtime_settings.ValidationError) as exc:
+                        persisted = False
+                        errors["persistence_error"] = (
+                            "Changes are active, but saving them failed; inspect before retrying."
+                            if not getattr(exc, "committed", False) else
+                            "Changes are active and were written, but durability is uncertain; inspect before retrying.")
+                if not changed:
+                    errors["config_error"] = "No requested setting was applied."
+                result = {"status": "partial" if errors else "ok", "ok": not errors,
+                          "changed": changed, "persisted": persisted}
+                if errors:
+                    result.update(error="Some requested settings could not be applied or saved.",
+                                  errors=errors)
+                log_event("ConfigChanged", {"changed": changed, "persisted": persisted,
+                                           "ok": not errors})
+                self._send_json(409 if errors else 200, result)
 
         elif path == "/transcript":
             partial = body.get("text", "")
@@ -2008,6 +2903,20 @@ class DebugHandler(BaseHTTPRequestHandler):
             if not text:
                 self._send_json(400, {"error": "empty text"})
                 return
+            request_ids = self.headers.get_all("X-Starlight-Request-ID", [])
+            request_id = None
+            if request_ids:
+                if len(request_ids)!=1 or not _valid_chat_id(request_ids[0]):
+                    self._send_json(400, {"error":"Invalid chat request ID."})
+                    return
+                request_id=request_ids[0]
+                accepted=_CHAT_RECEIPTS.reserve(request_id)
+                if accepted!="accepted":
+                    self._send_json(409 if accepted=="duplicate" else 503,
+                        {"error":"Chat request ID already used; inspect its result." if accepted=="duplicate" else
+                         "Chat receipt storage is unavailable; no command was started." if accepted=="unavailable" else
+                         "Chat result cache is full; no command was started.","request_id":request_id})
+                    return
             # Identity (GOAL.md E): resolve who is speaking. Local text box =
             # Starlight's own machine; remote callers may pass source/uid.
             speaker = "starlight"
@@ -2024,10 +2933,28 @@ class DebugHandler(BaseHTTPRequestHandler):
 
             log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak, "speaker": speaker})
 
+            # A status-only question must not take over the active task's
+            # model or TTS lease. This is a read-only conversational control,
+            # never a shortcut for executing arbitrary user requests.
+            if speaker=="starlight" and not _assistant_sleeping():
+                from brain.conversation_feedback import active_status
+                status=active_status(persona,text)
+                if status is not None:
+                    response=status["text"]
+                    payload={"status":"ok","persona":persona,"response":response,
+                             "agent":{"outcome":"completed","tool_calls":0,"status_only":True,
+                                      "active_task":status},"latency":0.0}
+                    log_event("ReplyText",{"text":response,"sentences":1,"status_only":True})
+                    if request_id:
+                        payload["request_id"]=request_id
+                        _CHAT_RECEIPTS.finish(request_id,200,payload)
+                    self._send_json(200,payload)
+                    return
+
             # PERF FIX (2026-08-17): text-chat turns also block on the VRAM
             # voice-swap if the persona's voice isn't resident. Kick off the
             # preload NOW so it overlaps LLM generation instead of the reply.
-            if speak:
+            if speak and not _assistant_sleeping():
                 try:
                     PIPELINE._predictive_preload_voice(persona)
                 except Exception as e:
@@ -2060,6 +2987,8 @@ class DebugHandler(BaseHTTPRequestHandler):
                         "latency": result.get("total_latency", 0),
                         "stage_ms": result.get("stage_ms", {}),
                         "text_input": True,
+                        "aborted": bool(result.get("aborted", False)),
+                        "error": result.get("error"),
                     })
                     return result
                 except Exception as e:
@@ -2067,28 +2996,136 @@ class DebugHandler(BaseHTTPRequestHandler):
                     log_event("VoiceLoopError", {"error": str(e)})
                     return {"error": str(e)}
 
-            if wait:
+            def _run_and_record():
                 result = _run_chat()
-                self._send_json(200, {
-                    "status": "ok",
-                    "persona": result.get("persona", persona),
-                    "voice": result.get("voice"),
-                    "response": result.get("response", ""),
-                    "intent": result.get("intent"),
-                    "fast_reply": bool(result.get("fast_reply")),
-                    "wake_only_ack": bool(result.get("wake_only_ack")),
-                    "latency": result.get("total_latency", 0),
-                })
+                if result.get("error"):
+                    code, payload = 500, {"status":"error","error":result["error"]}
+                else:
+                    code, payload = 200, {
+                        "status": "ok",
+                        "persona": result.get("persona", persona),
+                        "voice": result.get("voice"),
+                        "response": result.get("response", ""),
+                        "intent": result.get("intent"),
+                        "agent": result.get("agent"),
+                        "fast_reply": bool(result.get("fast_reply")),
+                        "wake_only_ack": bool(result.get("wake_only_ack")),
+                        "latency": result.get("total_latency", 0),
+                    }
+                if request_id:
+                    payload["request_id"]=request_id
+                    _CHAT_RECEIPTS.finish(request_id,code,payload)
+                return code,payload
+
+            if wait:
+                code,payload = _run_and_record()
+                self._send_json(code,payload)
             else:
-                threading.Thread(target=_run_chat, daemon=True).start()
-                self._send_json(202, {"status": "accepted", "persona": persona})
+                try:
+                    threading.Thread(target=_run_and_record, daemon=True).start()
+                except Exception:
+                    payload={"status":"error","error":"Chat worker could not be started."}
+                    if request_id:_CHAT_RECEIPTS.finish(request_id,500,payload)
+                    self._send_json(500,payload)
+                    return
+                self._send_json(202, {"status": "accepted", "persona": persona,
+                                      **({"request_id":request_id} if request_id else {})})
 
         else:
             self._send_json(404, {"error": f"unknown path: {path}"})
 
 
+def _apply_mic_config(body):
+    """Separate durable explicit mute from temporary fenced panel ownership."""
+    changed = {}
+    if "mic_muted" in body or "mic_user_muted" in body:
+        _mic_lease_watchdog()
+        owner = (body.get("owner") or body.get("mic_owner")
+                 or "unknown")
+        with _MIC_LOCK:
+            _prev = CONFIG.get("mic_muted")
+            if "mic_user_muted" in body:
+                CONFIG["mic_user_muted"] = bool(body["mic_user_muted"])
+                changed["mic_user_muted"] = CONFIG["mic_user_muted"]
+                # Retire a legacy manual UI lease, never an active ASR lab.
+                legacy = _MIC_GRANTS.pop("tui4", None)
+                if legacy is not None:
+                    MIC_LEASE.release(legacy)
+            if "mic_muted" in body:
+                if bool(body["mic_muted"]):
+                    # Acquire or renew the transient owner.
+                    grant = _MIC_GRANTS.get(owner)
+                    if grant is None or not MIC_LEASE.heartbeat(grant):
+                        grant = MIC_LEASE.acquire(owner, preempt=True)
+                        if grant is not None:
+                            _MIC_GRANTS[owner] = grant
+                else:
+                    # A stale panel cannot release a newer holder.
+                    grant = _MIC_GRANTS.pop(owner, None)
+                    if grant is not None and not MIC_LEASE.release(grant):
+                        logger.info("[MIC] stale release ignored owner=%s", owner)
+            # Lease mutation, cached state and acknowledgement form one
+            # transaction; a newer request must not be overwritten afterward.
+            _lease_owner = MIC_LEASE.owner()
+            _cur = _lease_owner or ("user" if CONFIG.get("mic_user_muted", False) else None)
+            CONFIG["mic_muted"] = _cur is not None
+            CONFIG["mic_muted_owner"] = _cur
+            CONFIG["mic_muted_by"] = _cur
+            CONFIG["mic_muted_at"] = time.time() if _cur else 0.0
+            changed["mic_muted"] = CONFIG["mic_muted"]
+            changed["mic_muted_owner"] = CONFIG["mic_muted_owner"]
+            if "mic_user_muted" in body or CONFIG.get("mic_user_muted",False):
+                changed["mic_lease_owner"] = _lease_owner
+        if _prev != changed["mic_muted"]:
+            logger.info("[MIC] muted=%s owner=%s",
+                        changed["mic_muted"], changed["mic_muted_owner"])
+        # Repeated acquisition must also release an orphaned stream.
+        # Never open a stream on unmute; FireRed speech onset owns it.
+        if CONFIG["mic_muted"]:
+            try:
+                _release = getattr(PIPELINE, "live_asr", None) or getattr(_PIPELINE, "live_asr", None)
+                if _release is not None and _release.active:
+                    logger.info("[MIC] ASR slot release -> %s", _release.stop())
+            except Exception as _re:
+                logger.warning("[MIC] ASR slot handoff failed: %s", _re)
+    return changed
+
+
+def _warm_selected_tts(pipeline):
+    """Warm the same persona the running microphone pipeline will use."""
+    from voice_loop import PERSONA_VOICES, tts_mode_off, tts_preload
+    from brain import activity, self_control
+    if (tts_mode_off() or self_control.sleeping() or pipeline.post_wake
+            or pipeline.barge_in.is_playing or pipeline.cmd_buf.is_recording
+            or activity.snapshot().get("active")):
+        return {"status":"deferred"}
+    # last_wake_persona is initialized from the persisted preference, and
+    # live persona changes update it. Do not use an obsolete CONFIG key.
+    from persona_preference import preferred_persona
+    persona=pipeline.last_wake_persona or preferred_persona() or "moonlight"
+    voice=PERSONA_VOICES.get(persona)
+    if not voice:
+        return {"status":"deferred_unknown_persona"}
+    return tts_preload(voice)
+
+
 def main():
     global PIPELINE
+    import runtime_settings
+    import voice_loop as _voice_runtime
+    try:
+        _saved_settings = runtime_settings.load()
+        runtime_settings.bootstrap_config(CONFIG, _saved_settings)
+        runtime_settings.apply_module_flags(_saved_settings, voice_module=_voice_runtime)
+        CONFIG["settings_error"] = None
+    except (runtime_settings.StorageError, runtime_settings.ValidationError):
+        _saved_settings = {}
+        CONFIG["settings_error"] = "Saved runtime settings could not be loaded; check the settings report."
+        logger.error(CONFIG["settings_error"])
+    # Restore an explicit user mute before capture or ASR can start.
+    if CONFIG.get("mic_user_muted", False):
+        CONFIG.update(mic_muted=True, mic_muted_owner="user",
+                      mic_muted_by="user", mic_muted_at=time.time())
     PIPELINE = VoicePipeline()
 
     # CAPTURE-FREEZE WATCHDOG (2026-09-01): the PortAudio blocking read can
@@ -2108,6 +3145,11 @@ def main():
                 if not getattr(cap, "running", False):
                     continue
                 age = cap.last_chunk_age_s()
+                if not cap.native_aec_healthy():
+                    logger.error("[CAPTURE-WD] native AEC graph disconnected; restarting capture owner")
+                    log_event("NativeAECDisconnected",{"age_s":round(age,1)})
+                    subprocess.run(["systemctl","--user","restart","starlight-voice-loop.service"],timeout=30)
+                    return
                 if age > 10.0:
                     logger.error(
                         f"[CAPTURE-WD] mic frozen {age:.0f}s — restarting voice-loop")
@@ -2153,7 +3195,7 @@ def main():
             while True:
                 try:
                     import data_pipeline
-                    s = data_pipeline.run_pipeline(commit=True)
+                    s = data_pipeline.run_pipeline(commit=False)
                     logger.info(f"[PIPELINE] auto-collect ok={s['all_ok']} "
                                 f"({s['duration_s']}s)")
                 except Exception as e:
@@ -2170,7 +3212,10 @@ def main():
         duration = 10
         for i, arg in enumerate(sys.argv):
             if arg == "--seconds" and i + 1 < len(sys.argv):
-                duration = int(sys.argv[i + 1])
+                try:
+                    duration = int(sys.argv[i + 1])
+                except ValueError:
+                    logger.warning(f"bad --seconds {sys.argv[i + 1]!r}, using 10")
         logger.info(f"=== MIC TEST MODE ({duration}s) ===")
         PIPELINE.capture.start()
         logger.info(f"Capturing for {duration} seconds... speak now!")
@@ -2200,9 +3245,11 @@ def main():
         duration = 15
         for i, arg in enumerate(sys.argv):
             if arg == "--seconds" and i + 1 < len(sys.argv):
-                duration = int(sys.argv[i + 1])
+                try:
+                    duration = int(sys.argv[i + 1])
+                except (TypeError, ValueError):
+                    logger.warning(f"bad --seconds {sys.argv[i + 1]!r}, using 15")
         logger.info(f"=== VAD TEST MODE ({duration}s) ===")
-        PIPELINE.vad.load()
         PIPELINE.capture.start()
         logger.info(f"Listening for {duration} seconds... speak and pause...")
         start = time.time()
@@ -2211,7 +3258,10 @@ def main():
             try:
                 chunk, rms = PIPELINE.capture.read_chunk()
                 chunk_count += 1
-                vad_state = PIPELINE.vad.process_chunk(chunk)
+                PIPELINE.vad_gate.process_chunk(chunk.astype(np.float32) / 32768.0)
+                vad_state = PIPELINE.vad.feed(
+                    PIPELINE.vad_gate.in_speech,
+                    PIPELINE.vad_gate.last_prob)["is_speech"]
                 if vad_state or chunk_count % 50 == 0:
                     elapsed = time.time() - start
                     logger.info(
@@ -2235,8 +3285,8 @@ def main():
     class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         daemon_threads = True
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), DebugHandler)
-    logger.info(f"Debug server on http://0.0.0.0:{port}")
+    server = ThreadingHTTPServer(("127.0.0.1", port), DebugHandler)
+    logger.info(f"Debug server on http://127.0.0.1:{port}")
     logger.info("Endpoints: /health /stats /events /debug/wake /tts/playing /thinking")
     logger.info("POST: /tts/playing /transcript /wake/test /chat")
 
@@ -2244,35 +3294,29 @@ def main():
     # (CUDA context + prompt compile), first TTS synth ~2.5s. Pay it here, in
     # the background, so the user's first real turn is warm (~0.04s LLM).
     def _warmup():
-        import urllib.request as _ur
         try:
-            _ur.urlopen(_ur.Request(
-                "http://127.0.0.1:8081/v1/chat/completions",
-                data=json.dumps({"model": "moonlight-minicpm5-2b",
-                                 "messages": [{"role": "user", "content": "hi"}],
-                                 "max_tokens": 4, "stream": False,
-                                 "chat_template_kwargs": {"enable_thinking": False}}).encode(),
-                headers={"Content-Type": "application/json"}), timeout=60).read()
+            from brain import provider
+            # Warm only the selected bundled model. External endpoints
+            # receive no unsolicited inference or old model identifiers.
+            if _get_llm_mode_safe()=="local":
+                selected=provider.configured("local")
+                if selected.bundled:
+                    selected.request([{"role":"user","content":"hi"}],[],False,4,timeout=60)
         except Exception as e:
             logger.debug(f"[WARMUP] llm: {e}")
         try:
-            _ur.urlopen(_ur.Request(
-                "http://127.0.0.1:9880/preload",
-                data=json.dumps({"voice": CONFIG.get("persona_voice", "qiqi")}).encode(),
-                headers={"Content-Type": "application/json"}), timeout=120).read()
+            from tts_runtime import sync_streaming
+            CONFIG["tts_stream"] = sync_streaming(_saved_settings.get("tts_stream"))
+        except Exception as e:
+            import voice_loop as _vl
+            CONFIG["tts_stream"] = bool(_vl.TTS_STREAM_ENABLED)
+            logger.debug(f"[WARMUP] TTS streaming state: {e}")
+        try:
+            result = _warm_selected_tts(PIPELINE)
+            logger.debug("[WARMUP] selected TTS persona: %s",
+                         result.get("status", "ok" if result.get("ok") else "unconfirmed"))
         except Exception as e:
             logger.debug(f"[WARMUP] tts: {e}")
-        # TTS streaming is the :9880 server's GLOBAL mode (a restart keeps it).
-        # Mirror it into voice_loop's module flag so the synth payload's
-        # streaming_mode key and the F5 row never lie about live state.
-        try:
-            with _ur.urlopen("http://127.0.0.1:9880/config", timeout=5) as r:
-                sm = bool(json.loads(r.read()).get("streaming_mode"))
-            import voice_loop as _vl
-            _vl.TTS_STREAM_ENABLED = sm
-            CONFIG["tts_stream"] = sm
-        except Exception as e:
-            logger.debug(f"[WARMUP] tts stream sync: {e}")
     threading.Thread(target=_warmup, daemon=True, name="warmup").start()
 
     try:

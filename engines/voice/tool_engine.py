@@ -1453,8 +1453,10 @@ def _pick_agent(text):
 def _agent_announce(text):
     """Speak an agent-completion notice via TTS (fire-and-forget)."""
     try:
+        from tts_endpoints import get_tts_config
+        base = get_tts_config()["base_url"].rstrip("/")
         req = urllib.request.Request(
-            "http://127.0.0.1:9880/say",
+            base + "/say",
             data=json.dumps({"text": text, "play": True}).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
         urllib.request.urlopen(req, timeout=15)

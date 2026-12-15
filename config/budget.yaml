@@ -1,0 +1,58 @@
+# Single source of truth for VRAM / memory budgets (step 8a, 2026-10-17).
+#
+# tools/gen_budget_env.py generates:
+#   config/llm_ctx.env      -> LLM unit (EnvironmentFile)
+#   engines/voice/budget_env.py -> imported by vram_budget.py
+#
+# Every number here is a MEASUREMENT from this machine unless marked as a
+# policy choice. Do not hand-edit the generated files.
+budget_version: 3
+measured_on: "2026-10-17 (RTX 3050 6GB, i5-12450HX, 23 GiB RAM)"
+
+gpu:
+  total_mib: 6144
+  # Steady-state ceiling. Measured 4881 MiB with ASR+TTS+LLM resident.
+  steady_state_max_mib: 5000
+  # Minimum that must stay free. Voice loads are refused below this.
+  min_free_mib: 800
+  # Extra headroom a second TTS voice needs while loading (step 3a).
+  tts_swap_reserve_mib: 900
+
+# Per-component VRAM (MiB), measured from nvidia-smi per-process.
+components:
+  asr:
+    mib: 1400          # measured 1488 with CUDA graphs enabled
+    unit: starlight-asr.service
+  tts_voice:
+    mib: 1500          # measured 1520-1638 depending on fp16 staging
+    unit: moonlight-tts.service
+  llm:
+    mib: 1860          # measured 1828-1840 (weights + CUDA + KV)
+
+llm:
+  # q8_0 KV: 42 layers * 256 embd_gqa * 2.0 B = 21,504 tensor bytes/token,
+  # times the measured 1.126 allocation overhead = 24,214 B/token.
+  # MEASURED from the VRAM slope (ctx 16384 -> 1828 MiB,
+  # ctx 32768 -> 2206 MiB, i.e. +378 MiB / 16384 tokens).
+  kv_type_k: q8_0
+  kv_type_v: q8_0
+  kv_bytes_per_token: 24214
+  kv_alloc_overhead: 1.126
+  ctx_base: 16384      # ctx 65536 fails to load on this card
+  ctx_min: 8192
+  threads: 2           # measured: no TTFT regression vs 10, far less spin
+  threads_batch: 4
+  cpu_affinity: "8-11" # E-cores; P-cores 0-7 are left for ASR + TTS
+
+policy:
+  # Total VRAM the assistant may plan to use (master.yaml system.vram_budget_mb)
+  total_mib: 5500
+
+memory:
+  # systemd drop-ins, in <unit>.service.d/10-memory.conf (step 1b)
+  memory_low:
+    starlight-asr: 3.4G     # measured RSS 2.77 GiB + 20%
+    moonlight-tts: 1G       # measured RSS 809 MiB + 20%
+    starlight-llm: 256M     # mmap'd weights, mostly page cache
+  memory_swap_max: 512M
+  oom_score_adjust: -500

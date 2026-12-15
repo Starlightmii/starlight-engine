@@ -1,2 +1,3 @@
 #!/usr/bin/env bash
-exec "/opt/starlight-venvs/moonlight-v2/bin/python3" -u /home/starlight/Projects/starlight/engines/core/engine.py "$@"
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+exec "${STARLIGHT_PYTHON:-/opt/starlight-venvs/moonlight-v2/bin/python3}" -u "$here/engine.py" "$@"

@@ -24,10 +24,55 @@ import requests
 
 logger = logging.getLogger("moonlight.asr_watchdog")
 
-ASR_HEALTH_URL = "http://127.0.0.1:8766/health"
-ASR_SERVICE = "parakeet-asr.service"
 # a healthy CPU-ASR on the same port is a deliberate switch, not an outage
 CPU_ALT = "parakeet-cpu.service"
+
+
+def asr_target() -> tuple[str | None, str | None]:
+    """Return configured health URL and an independently authorized local unit.
+
+    Remote/custom endpoints may be observed, but they do not own a bundled
+    systemd service. Invalid preference storage authorizes neither a probe nor
+    a restart; it must never silently select the default local service.
+    """
+    from urllib.parse import urlsplit
+
+    def parsed(value, schemes):
+        if type(value) is not str:
+            raise ValueError("missing ASR endpoint")
+        url = urlsplit(value)
+        if (url.scheme not in schemes or not url.hostname or url.username is not None
+                or url.password is not None or url.query or url.fragment or url.port == 0):
+            raise ValueError("invalid ASR endpoint")
+        return url
+
+    def builtin(url, scheme, port, path):
+        return (url.scheme == scheme and url.hostname in ("localhost", "127.0.0.1", "::1")
+                and url.port == port and url.path.rstrip("/") == path)
+
+    try:
+        from live_asr import get_asr_config
+        cfg = get_asr_config()
+        if cfg["backend"] == "legacy":
+            stream = parsed(cfg["legacy_ws"], ("ws", "wss"))
+            host = stream.hostname
+            host = f"[{host}]" if ":" in host else host
+            scheme = "https" if stream.scheme == "wss" else "http"
+            health = f"{scheme}://{host}:8766/health"
+            unit = "parakeet-asr.service" if builtin(stream, "ws", 8765, "/ws") else None
+            return health, unit
+        if cfg["backend"] != "service":
+            raise ValueError("unsupported ASR backend")
+        base = cfg["service_http"].rstrip("/")
+        health = parsed(base, ("http", "https"))
+        stream = parsed(cfg["service_ws"], ("ws", "wss"))
+        managed = (builtin(health, "http", 8780, "")
+                   and builtin(stream, "ws", 8780, "/v1/asr/stream"))
+        return f"{base}/health/ready", "starlight-asr.service" if managed else None
+    except Exception as exc:
+        logger.warning("[ASR-WATCHDOG] configured target unavailable (%s); no local restart authority",
+                       type(exc).__name__)
+        return None, None
 
 
 def cpu_alt_running() -> bool:
@@ -40,7 +85,7 @@ def cpu_alt_running() -> bool:
         return False
 
 
-def asr_is_healthy(timeout: float = 5.0) -> bool:
+def asr_is_healthy(timeout: float = 5.0, *, target=None) -> bool:
     """True if the ASR admin health endpoint answers with status ok.
 
     BUSY-TOLERANT (2026-09-01): during a long streaming transcribe the
@@ -51,39 +96,68 @@ def asr_is_healthy(timeout: float = 5.0) -> bool:
     times out, check whether the process is alive AND consuming CPU — an
     alive+busy process is healthy for watchdog purposes.
     """
+    chosen = asr_target() if target is None else target
+    health_url, _ = chosen
+    if not health_url:
+        return False
     try:
-        r = requests.get(ASR_HEALTH_URL, timeout=timeout)
+        r = requests.get(health_url, timeout=timeout)
         if r.status_code != 200:
-            logger.warning(f"[ASR-WATCHDOG] health HTTP {r.status_code}")
+            # LOADING-TOLERANT (2026-10-17): 503 with a live load state means
+            # the service is mid-load — not dead. The :8780 service reports
+            # 503 + state "loading"/"warming" while the model loads, and a
+            # cold load here took 197s (GPU contention). Treating that as a
+            # miss made the watchdog restart it mid-load, which reset the
+            # load again: an endless restart storm that also surfaced to the
+            # UI as ASRSwapRestart/ASRRecovered churn. Only a terminal state
+            # ("failed"/"error") counts as unhealthy while loading.
+            try:
+                state = (r.json() or {}).get("state")
+            except Exception:
+                state = None
+            if state in ("loading", "warming", "starting", "waiting_vram",
+                         "worker_warmup", "degraded"):
+                logger.info("[ASR-WATCHDOG] still %s — not a health miss",
+                            state)
+                return True
+            logger.warning(f"[ASR-WATCHDOG] health HTTP {r.status_code}"
+                           f" state={state!r}")
             return False
         try:
             d = r.json()
         except Exception as e:
             # Busy server can emit a truncated/garbled body under load
             logger.warning(f"[ASR-WATCHDOG] health JSON parse failed: {e}")
-            return _asr_process_busy_alive()
-        # The server's contract is {"status":"ok","state":"loaded"} — there is
-        # NO model_loaded key (2026-09-01: checking for one made every healthy
-        # probe a miss → the watchdog restarted a fine ASR every 4min, the
-        # grace period just delayed the kill to right after load).
-        return d.get("status") == "ok" and d.get("state", "loaded") == "loaded"
+            return _asr_process_busy_alive(target=chosen)
+        # Contracts: legacy {"status":"ok","state":"loaded"}; service
+        # /health/ready {"state":"ready","model_eval_ok":true,...} (no status
+        # key — 2026-10-16: checking status==ok made the new service a
+        # permanent miss). model_eval_ok:false means the canary failed.
+        status_ok = d.get("status") == "ok" or d.get("state") in ("ready", "loaded")
+        if d.get("model_eval_ok") is False:
+            return False
+        return status_ok
     except requests.exceptions.Timeout:
         # Probe timed out — is the process alive and working?
-        return _asr_process_busy_alive()
+        return _asr_process_busy_alive(target=chosen)
     except requests.exceptions.ConnectionError as e:
         # Refused/reset: if the process exists and is busy it may just be
         # restarting its listener — treat like busy, not dead.
         logger.warning(f"[ASR-WATCHDOG] health connection error: {e}")
-        return _asr_process_busy_alive()
+        return _asr_process_busy_alive(target=chosen)
     except Exception:
         return False
 
 
-def _asr_process_busy_alive() -> bool:
+def _asr_process_busy_alive(*, target=None) -> bool:
     """True if the ASR main process exists and is consuming CPU (busy ≠ dead)."""
+    chosen = asr_target() if target is None else target
+    unit = chosen[1]
+    if unit is None:
+        return False
     try:
         pid = subprocess.run(
-            ["systemctl", "--user", "show", ASR_SERVICE, "-p", "MainPID", "--value"],
+            ["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
             timeout=5, check=False, capture_output=True, text=True,
         ).stdout.strip()
         if not pid or pid == "0":
@@ -95,10 +169,10 @@ def _asr_process_busy_alive() -> bool:
         # Need two samples to prove progress; cache the first
         key = "_asr_cpu_sample"
         prev = getattr(asr_is_healthy, key, None)
-        setattr(asr_is_healthy, key, (time.time(), utime + stime))
-        if prev is None:
+        setattr(asr_is_healthy, key, (unit, pid, utime + stime))
+        if prev is None or prev[:2] != (unit, pid):
             return True  # first sample: assume busy-alive, don't kill yet
-        if (utime + stime) > prev[1]:
+        if (utime + stime) > prev[2]:
             return True   # CPU advancing → alive and working
         # No CPU progress in one interval — genuinely hung
         return False
@@ -115,11 +189,15 @@ def _asr_process_busy_alive() -> bool:
 ASR_SWAP_LIMIT_KB = 2 * 1024 * 1024  # 2 GB
 
 
-def asr_swap_kb() -> int:
+def asr_swap_kb(*, target=None) -> int:
     """VmSwap (kB) of the ASR service's main process, or 0 if unreadable."""
+    chosen = asr_target() if target is None else target
+    unit = chosen[1]
+    if unit is None:
+        return 0
     try:
         pid = subprocess.run(
-            ["systemctl", "--user", "show", ASR_SERVICE, "-p", "MainPID", "--value"],
+            ["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
             timeout=5, check=False, capture_output=True, text=True,
         ).stdout.strip()
         if not pid or pid == "0":
@@ -133,21 +211,25 @@ def asr_swap_kb() -> int:
     return 0
 
 
-def asr_swap_excessive() -> bool:
-    """True if the ASR process is swap-bloated beyond the safe limit."""
-    return asr_swap_kb() > ASR_SWAP_LIMIT_KB
+def asr_swap_excessive(*, target=None) -> bool:
+    """Whether the same managed local ASR process exceeds its swap limit."""
+    return asr_swap_kb(target=target) > ASR_SWAP_LIMIT_KB
 
 
-def asr_service_recovering() -> bool:
+def asr_service_recovering(*, target=None) -> bool:
     """True if systemd is already restarting/activating parakeet-asr.service.
 
     The unit has Restart=always, so a kill -9 is self-healed by systemd within
     ~5s + model-load time. When that's in flight we must NOT issue our own
     restart — doing so kills the mid-load process and thrashes the service.
     """
+    chosen = asr_target() if target is None else target
+    unit = chosen[1]
+    if unit is None:
+        return False
     try:
         out = subprocess.run(
-            ["systemctl", "--user", "show", ASR_SERVICE, "-p", "ActiveState",
+            ["systemctl", "--user", "show", unit, "-p", "ActiveState",
              "-p", "SubState", "--value"],
             timeout=5, check=False, capture_output=True, text=True,
         ).stdout.split()
@@ -160,31 +242,42 @@ def asr_service_recovering() -> bool:
         return False
 
 
-def restart_asr_service() -> bool:
-    """Restart the ASR systemd user service — unless systemd is already
-    recovering it (Restart=always). Returns True if a restart was issued."""
-    if asr_service_recovering():
+def restart_asr_service(*, target=None) -> bool:
+    """Restart only the same managed endpoint that the caller actually checked."""
+    chosen = asr_target() if target is None else target
+    unit = chosen[1]
+    if unit is None or chosen != asr_target():
+        return False
+    if asr_service_recovering(target=chosen):
         logger.info("[ASR-WATCHDOG] systemd already recovering ASR — not re-restarting")
         return False
+    # Configuration may have changed during the systemd status query.
+    if chosen != asr_target():
+        return False
     try:
-        subprocess.run(
-            ["systemctl", "--user", "restart", ASR_SERVICE],
+        result = subprocess.run(
+            ["systemctl", "--user", "restart", unit],
             timeout=30, check=False,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        logger.warning(f"[ASR-WATCHDOG] issued restart of {ASR_SERVICE}")
+        if result.returncode != 0:
+            logger.error("[ASR-WATCHDOG] restart rejected for %s (exit %s)", unit, result.returncode)
+            return False
+        logger.warning("[ASR-WATCHDOG] restart accepted for %s", unit)
         return True
-    except Exception as e:
-        logger.error(f"[ASR-WATCHDOG] restart failed: {e}")
+    except Exception as exc:
+        logger.error("[ASR-WATCHDOG] restart failed (%s)", type(exc).__name__)
         return False
 
 
-def wait_asr_green(timeout: float = 20.0, poll: float = 0.5) -> bool:
+def wait_asr_green(timeout: float = 20.0, poll: float = 0.5, *, target=None) -> bool:
     """Block until the ASR service reports healthy (or timeout). Used by the
     retry-turn path so batch transcription starts only once the model is up."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if asr_is_healthy():
+        if target is not None and target != asr_target():
+            return False
+        if asr_is_healthy(target=target):
             return True
         time.sleep(poll)
     return False
@@ -202,7 +295,7 @@ class ASRServiceWatchdog:
     """
 
     def __init__(self, interval: float = 10.0, max_misses: int = 3,
-                 on_event=None, grace_after_restart: float = 240.0):
+                 on_event=None, grace_after_restart: float = 420.0):
         self.interval = interval
         self.max_misses = max_misses
         self.grace_after_restart = grace_after_restart
@@ -237,12 +330,16 @@ class ASRServiceWatchdog:
             except Exception:
                 pass
 
-    def _systemd_restarted_recently(self) -> bool:
+    def _systemd_restarted_recently(self, *, target=None) -> bool:
         """Detect that systemd's Restart=always relaunched the service (so we
         grant a grace period even though WE didn't issue the restart)."""
+        chosen = asr_target() if target is None else target
+        unit = chosen[1]
+        if unit is None:
+            return False
         try:
             out = subprocess.run(
-                ["systemctl", "--user", "show", ASR_SERVICE,
+                ["systemctl", "--user", "show", unit,
                  "-p", "ExecMainStartTimestamp", "--value"],
                 timeout=5, check=False, capture_output=True, text=True,
             ).stdout.strip()
@@ -275,7 +372,7 @@ class ASRServiceWatchdog:
                 except Exception:
                     pass
                 # (b) not green yet → treat as mid-load until first green
-                if not asr_is_healthy():
+                if not asr_is_healthy(target=chosen):
                     self._last_restart_ts = time.time()
                     logger.info(
                         "[ASR-WATCHDOG] ASR not green at watchdog boot — "
@@ -289,61 +386,61 @@ class ASRServiceWatchdog:
         return (time.time() - self._last_restart_ts) < self.grace_after_restart
 
     def _loop(self):
-        # Seed the systemd start timestamp so the very first check doesn't
-        # mistake the boot-time launch for a restart.
-        self._systemd_restarted_recently()
         while not self._stop.is_set():
+            target = asr_target()
+            if target != getattr(self, "_last_target", None):
+                self._last_target = target
+                self.misses = 0
+                self._last_restart_ts = 0.0
+                self._last_exec_main_start = None
+                self._last_swap_restart_ts = 0.0
             self.last_check_ts = time.time()
-            self._systemd_restarted_recently()
-            healthy = asr_is_healthy()
+            self._systemd_restarted_recently(target=target)
+            healthy = asr_is_healthy(target=target)
             self.last_healthy = healthy
+            # Never turn a diagnosis of endpoint A into an action on endpoint B.
+            if target != asr_target():
+                self.misses = 0
+                self._stop.wait(0.05)
+                continue
+            if target[1] is None:
+                self.misses = 0 if healthy else min(self.max_misses, self.misses + 1)
+                self._stop.wait(self.interval)
+                continue
             if healthy:
                 if self.misses > 0:
-                    logger.info("[ASR-WATCHDOG] ASR recovered")
                     self._emit("ASRRecovered", {"after_misses": self.misses})
                 self.misses = 0
-                # Swap-bloat guard: health answers ok but the process has
-                # swapped gigabytes → transcription is disk-bound and finals
-                # come back empty. Restart to clear it (with a long cooldown
-                # so we never thrash; model reload takes ~125s).
                 if (not self._in_grace()
                         and time.time() - self._last_swap_restart_ts > 900.0
-                        and asr_swap_excessive()):
-                    swap_mb = asr_swap_kb() // 1024
-                    logger.error(f"[ASR-WATCHDOG] ASR swap-bloated ({swap_mb} MB) — restarting to clear")
-                    self._emit("ASRSwapRestart", {"swap_mb": swap_mb})
-                    if restart_asr_service():
+                        and asr_swap_excessive(target=target)):
+                    swap_mb = asr_swap_kb(target=target) // 1024
+                    if restart_asr_service(target=target):
+                        self._emit("ASRSwapRestart", {"swap_mb": swap_mb})
                         self.restarts += 1
                         self._last_restart_ts = time.time()
                         self._last_swap_restart_ts = time.time()
-                    if wait_asr_green(timeout=self.grace_after_restart + 30):
-                        logger.info("[ASR-WATCHDOG] ASR back online after swap-bloat restart")
-                        self._emit("ASRRecovered", {"after_swap_restart": True})
+                        if wait_asr_green(timeout=self.grace_after_restart + 30, target=target):
+                            self._emit("ASRRecovered", {"after_swap_restart": True})
             elif self._in_grace():
-                # Mid model-load after a restart — expected not-ok. Don't count.
                 self.misses = 0
             elif cpu_alt_running():
-                # a deliberate CPU-ASR switch (same port) — not an outage
                 self.misses = 0
             else:
                 self.misses += 1
-                logger.warning(f"[ASR-WATCHDOG] health miss {self.misses}/{self.max_misses}")
+                logger.warning("[ASR-WATCHDOG] health miss %s/%s", self.misses, self.max_misses)
                 self._emit("ASRHealthMiss", {"misses": self.misses})
                 if self.misses >= self.max_misses:
-                    logger.error("[ASR-WATCHDOG] ASR unresponsive — restarting service")
-                    self._emit("ASRWatchdogRestart", {"misses": self.misses})
-                    if restart_asr_service():
+                    issued = restart_asr_service(target=target)
+                    if issued:
+                        self._emit("ASRWatchdogRestart", {"misses": self.misses})
                         self.restarts += 1
                         self._last_restart_ts = time.time()
                     self.misses = 0
-                    # Model reload takes ~125s — wait generously (and the grace
-                    # period suppresses further miss-counting meanwhile).
-                    if wait_asr_green(timeout=self.grace_after_restart + 30):
-                        logger.info("[ASR-WATCHDOG] ASR back online after restart")
-                        self._emit("ASRRecovered", {"after_restart": True})
-                    else:
-                        logger.error("[ASR-WATCHDOG] ASR still down after restart+grace")
-            # Fast-confirm (P0): after a miss, re-check in 2s instead of the
-            # nominal 10s so 3 misses land in ~6s → restart trigger < 10s.
+                    if issued:
+                        if wait_asr_green(timeout=self.grace_after_restart + 30, target=target):
+                            self._emit("ASRRecovered", {"after_restart": True})
+                        else:
+                            logger.error("[ASR-WATCHDOG] ASR still down after restart+grace")
             wait_s = 2.0 if (self.misses > 0 and healthy is False) else self.interval
             self._stop.wait(wait_s)

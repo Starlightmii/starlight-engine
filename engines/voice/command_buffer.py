@@ -7,6 +7,7 @@ On SilenceDetected → fire CommandReady with the audio buffer.
 import numpy as np
 import time
 import logging
+import threading
 from typing import Optional, Callable
 
 logger = logging.getLogger("moonlight.cmd_buf")
@@ -22,6 +23,7 @@ class CommandBuffer:
         self.sample_rate = sample_rate
         self.start_time = 0
         self.total_samples = 0
+        self._lock = threading.Lock()
 
         # Callback
         self.on_command_ready: Optional[Callable] = None
@@ -34,101 +36,71 @@ class CommandBuffer:
         the wake word is not lost — fixes empty transcripts when the user says
         "moonlight, <command>" as one phrase.
         """
+        chunks = [chunk.copy() for chunk in pre_buffer] if pre_buffer else []
+        pre_samples = sum(len(chunk) for chunk in chunks)
+        with self._lock:
+            self.buffer = chunks
+            self.total_samples = pre_samples
+            self.is_recording = True
+            self.start_time = time.monotonic()
+        logger.info("[CMD_BUF] Recording started (pre-roll: %.2fs)",
+                    pre_samples / self.sample_rate)
+
+    def _detach_locked(self):
+        """Transfer buffer ownership once, before invoking any callbacks."""
+        if not self.is_recording:
+            return None
+        chunks = self.buffer
         self.buffer = []
         self.total_samples = 0
-        if pre_buffer:
-            for chunk in pre_buffer:
-                self.buffer.append(chunk.copy())
-                self.total_samples += len(chunk)
-        self.is_recording = True
-        self.start_time = time.time()
-        pre_samples = sum(len(c) for c in self.buffer)
-        logger.info(f"[CMD_BUF] Recording started (pre-roll: {pre_samples/self.sample_rate:.2f}s)")
+        self.is_recording = False
+        return chunks, self.on_command_ready
+
+    def _deliver(self, capture):
+        chunks, callback = capture
+        if callback is not None:
+            audio = (np.concatenate(chunks) if chunks else np.array([], dtype=np.int16))
+            callback({"audio":audio, "duration":len(audio) / self.sample_rate,
+                      "chunks":len(chunks)})
+
+    def _deliver_async(self, capture):
+        if capture is not None and capture[1] is not None:
+            threading.Thread(target=self._deliver, args=(capture,), daemon=True,
+                             name="cmd-ready").start()
 
     def add_chunk(self, chunk: np.ndarray):
-        """Add one audio chunk to the buffer."""
-        if not self.is_recording:
-            return
-
-        self.buffer.append(chunk.copy())
-        self.total_samples += len(chunk)
-
-        elapsed = time.time() - self.start_time
-        if elapsed > self.max_duration:
-            logger.warning(
-                f"[CMD_BUF] Max duration ({self.max_duration}s) reached, auto-stop"
-            )
-            # 2026-09-01: this fires ON THE AUDIO THREAD (the pipeline's
-            # _loop calls add_chunk). stop() → on_command_ready → verify +
-            # VoiceLoop init held the GIL 10-13s → stream.read starved →
-            # capture-watchdog restarted the whole loop mid-command. Hand
-            # the callback to a worker thread; stop() only flips the flag
-            # + copies the buffer, which is fast.
-            self._stop_async()
+        """Append audio; endpoint on the capture thread, deliver off it."""
+        with self._lock:
+            if not self.is_recording:
+                return
+            self.buffer.append(chunk.copy())
+            self.total_samples += len(chunk)
+            capture = (self._detach_locked()
+                       if time.monotonic() - self.start_time >= self.max_duration else None)
+        if capture is not None:
+            logger.warning("[CMD_BUF] Max duration (%.1fs) reached, auto-stop", self.max_duration)
+            self._deliver_async(capture)
 
     def _stop_async(self):
-        """Non-blocking stop: capture the buffer, fire the callback in a
-        worker thread. Safe to call from the audio thread."""
-        import threading
-
-        if not self.is_recording:
-            return
-        self.is_recording = False
-        audio = (np.concatenate(self.buffer) if self.buffer
-                 else np.array([], dtype=np.int16))
-        duration = len(audio) / self.sample_rate
-        chunks = len(self.buffer)
-        self.buffer = []
-
-        cb = self.on_command_ready
-        if cb:
-            threading.Thread(
-                target=cb,
-                args=({"audio": audio, "duration": duration, "chunks": chunks},),
-                daemon=True,
-                name="cmd-ready",
-            ).start()
+        with self._lock:
+            capture = self._detach_locked()
+        self._deliver_async(capture)
 
     def stop(self):
-        """Stop recording, fire on_command_ready callback."""
-        if not self.is_recording:
-            return
-
-        self.is_recording = False
-
-        if not self.buffer:
-            # Fire with empty audio anyway (2026-08-16): the pipeline relies on
-            # on_command_ready to reset post_wake; an early return here stranded
-            # post_wake=True forever → wake detection never re-armed (deaf).
-            logger.warning("[CMD_BUF] Empty buffer on stop (firing callback with 0 samples)")
-            if self.on_command_ready:
-                self.on_command_ready({"audio": np.array([], dtype=np.int16), "duration": 0.0, "chunks": 0})
-            return
-
-        audio = np.concatenate(self.buffer)
-        duration = len(audio) / self.sample_rate
-        logger.info(f"[CMD_BUF] Command ready: {duration:.1f}s ({len(self.buffer)} chunks)")
-
-        if self.on_command_ready:
-            self.on_command_ready({
-                "audio": audio,
-                "duration": duration,
-                "chunks": len(self.buffer),
-            })
-
-        self.buffer = []
+        """Deliver this capture; any new turn started by the callback stays intact."""
+        with self._lock:
+            capture = self._detach_locked()
+        if capture is not None:
+            self._deliver(capture)
 
     def cancel(self):
-        """Cancel current recording without firing callback."""
-        self.is_recording = False
-        self.buffer = []
+        """Cancel the active capture without delivering it."""
+        with self._lock:
+            self._detach_locked()
         logger.info("[CMD_BUF] Cancelled")
 
     def stats(self) -> dict:
-        elapsed = time.time() - self.start_time if self.is_recording else 0
-        return {
-            "recording": self.is_recording,
-            "elapsed": round(elapsed, 2),
-            "max_duration": self.max_duration,
-            "buffer_samples": self.total_samples,
-        }
+        with self._lock:
+            elapsed = time.monotonic() - self.start_time if self.is_recording else 0
+            return {"recording": self.is_recording, "elapsed": round(elapsed, 2),
+                    "max_duration": self.max_duration, "buffer_samples": self.total_samples}

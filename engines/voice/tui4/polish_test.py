@@ -55,6 +55,22 @@ async def run() -> None:
         await pilot.pause()
         check("80x24 boots to dash", app.query_one("#page-dash").display)
         await sweep(app, pilot, [(80, 24)], "min")
+        # F7 history at the minimum: the detail card steps aside
+        from engines.voice.tui4.pages.history import HistoryPanel
+        await pilot.press("f7")
+        await pilot.pause()
+        await pilot.press("h")
+        await pilot.pause()
+        _hp = app.query_one("#history-panel", HistoryPanel)
+        check("80x24 history renders",
+              app._exception is None
+              and app.query_one("#page-memory").display)
+        check("80x24 history hides the detail card",
+              not _hp.query_one("#history-detail").display)
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
         # 3) SIGWINCH-style live resize (no restart)
         await sweep(app, pilot, [(80, 24), (64, 20)], "resize")
 
@@ -66,6 +82,11 @@ async def run() -> None:
         await pilot.press("5")
         await pilot.pause()
         check("44x16 settings no crash", app2._exception is None)
+        await pilot.press("f7")
+        await pilot.pause()
+        await pilot.press("h")
+        await pilot.pause()
+        check("44x16 history no crash", app2._exception is None)
 
     # 4) §10.1 fade completes
     app3 = StarlightApp(no_login=True)
@@ -77,35 +98,60 @@ async def run() -> None:
               abs(float(page.styles.opacity or 1.0) - 1.0) < 0.02,
               f"opacity={page.styles.opacity}")
 
-        # 4b) /mute behavior: placeholder flips + sysrow chip appears
+        # 4b) /mute behavior: placeholder flips + rail chip appears
         await pilot.press("1")  # back to dash
-        await pilot.pause()
+        # the dash keeps the PAGE focus (the speak bar is opened with
+        # "/" or enter) — wait for the switch to settle before typing,
+        # or the enter lands on the page that is still focused
+        for _ in range(40):
+            await pilot.pause(0.05)
+            if app3.focused is app3.query_one("#page-dash"):
+                break
         inp = app3.query_one("#speak-input")
         inp.value = "/mute"
         await pilot.press("enter")
-        await pilot.pause()
+        # the submit is a MESSAGE round-trip (the page's enter action
+        # asks the bar to submit) — wait for the effect instead of
+        # racing a single message-loop cycle
+        for _ in range(40):
+            await pilot.pause(0.05)
+            if "muted" in (inp.placeholder or ""):
+                break
+        print("DEBUG mute: value=", repr(inp.value), "exc=", app3._exception,
+              "focused=", getattr(app3.focused, "id", None),
+              "dash_display=", app3.query_one("#page-dash").display)
         check("/mute flips placeholder",
               "muted" in (inp.placeholder or ""),
               f"placeholder={inp.placeholder!r}")
-        sysrow = str(app3.query_one("#sysrow").renderable or "")
-        check("/mute shows sysrow chip", "muted" in sysrow,
-              f"sysrow={sysrow[:80]!r}")
+        railrow = str(app3.query_one("#rail").renderable or "")
+        check("/mute shows rail chip", "muted" in railrow,
+              f"rail={railrow[:80]!r}")
         # unmute → chip gone
         inp.value = "/mute"
         await pilot.press("enter")
         await pilot.pause()
-        sysrow = str(app3.query_one("#sysrow").renderable or "")
-        check("unmute clears sysrow chip", "muted" not in sysrow,
-              f"sysrow={sysrow[:80]!r}")
+        railrow = str(app3.query_one("#rail").renderable or "")
+        check("unmute clears rail chip", "muted" not in railrow,
+              f"rail={railrow[:80]!r}")
 
-        # 4c) miclab rail meters exist (live rms/wake widgets mounted)
+        # 4c) miclab kit frame mounted (F4 rebuild 2026-10-19): the
+        # stepper, the record card (prompt · countdown · scope · meter),
+        # the takes table and the wake-model bars.
         await pilot.press("4")
         await pilot.pause()
-        from textual.widgets import Static as _St
-        lab_ids = [w.id for w in app3.query(_St)
-                   if w.id and w.id.startswith("mlab-")]
-        check("miclab rail widgets mounted",
-              "mlab-rms" in lab_ids and "mlab-wake" in lab_ids,
+        from engines.voice.tui4.kitwidgets import (LabPrompt, LevelMeter,
+                                                    Scope, Stepper,
+                                                    ThresholdBars)
+        from textual.widgets import DataTable as _DT
+        lab_ids = [w.id for w in (list(app3.query(Stepper))
+                                  + list(app3.query(LabPrompt))
+                                  + list(app3.query(Scope))
+                                  + list(app3.query(LevelMeter))
+                                  + list(app3.query(ThresholdBars))
+                                  + list(app3.query(_DT)))
+                   if getattr(w, "id", None)]
+        check("miclab kit widgets mounted",
+              {"lab-stepper", "lab-scope", "lab-meter", "takes"} <= set(lab_ids),
               f"ids={lab_ids}")
 
         # 5) snapshots per page (reviewable SVG)

@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useHolo } from "../store/holo";
 import { sendWs } from "../net/ws";
 import { resetLayout } from "./PanelFrame";
+import { savePersona, type VoicePersona } from "../providerFeed";
 
 export interface Command {
   id: string;
@@ -39,15 +40,18 @@ export default function CommandPalette({
 
   const commands = useMemo<Command[]>(() => {
     const toast = useHolo.getState().pushToast;
+    const changePersona = (value: VoicePersona) => {
+      void savePersona(value).then(result => toast(result.message, result.ok ? "ok" : "warn"));
+    };
     const list: Command[] = [
       // persona
       {
-        id: "persona-moonlight", label: "Switch persona → MOONLIGHT", hint: "green · real TTS voice", section: "PERSONA",
-        run: () => { sendWs({ type: "force_persona", persona: "moonlight" }); toast("persona → MOONLIGHT", "ok"); },
+        id: "persona-moonlight", label: "Switch persona → MOONLIGHT", hint: "green · saved voice persona", section: "PERSONA",
+        run: () => changePersona("moonlight"),
       },
       {
-        id: "persona-zero_two", label: "Switch persona → ZERO TWO", hint: "red · real TTS voice", section: "PERSONA",
-        run: () => { sendWs({ type: "force_persona", persona: "zero_two" }); toast("persona → ZERO TWO", "ok"); },
+        id: "persona-zero_two", label: "Switch persona → ZERO TWO", hint: "red · saved voice persona", section: "PERSONA",
+        run: () => changePersona("zero_two"),
       },
       // view
       {

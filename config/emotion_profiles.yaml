@@ -1,0 +1,59 @@
+# Emotion Engine style registry (2026-10-18) - SINGLE SOURCE OF TRUTH.
+#
+# Every reference below was VERIFIED by transcribing the clip with the live
+# ASR and comparing against the stored transcript (docs step C):
+#   qiqi neutral   sim 1.00      qiqi happy    sim 0.93
+#   qiqi sad       sim 0.98      qiqi fearful  sim 0.93
+#   qiqi surprised sim 0.94
+# Do not add an entry without transcribing the audio and recording the match.
+#
+# speaker: the voice identity. It NEVER changes with emotion - that is the
+# whole point of spk_audio_path vs prompt_audio_path.
+# style:    delivery only. Swapping this must not change who is speaking.
+
+defaults:
+  # Approved roots for BOTH speaker references and style clips. Nothing
+  # outside these may ever reach the TTS service. The emotion clips live in
+  # gptsovits-colab-emotion, the speaker refs in the runtime install, so a
+  # single root would (correctly) reject them - the guard is real, it just
+  # needed both legitimate locations listed.
+  asset_roots:
+    - /home/starlight/.hermes/moonlight-tts
+    - /home/starlight/Projects/gptsovits-colab-emotion
+  asset_root: /home/starlight/.hermes/moonlight-tts
+  library: /home/starlight/moonlight_voices/library/emotion_refs.json
+  neutral_profile: neutral
+  # Neutral is the safe fallback for: planner failure, low confidence, an
+  # unsupported persona/style, a missing clip, and technical/serious answers.
+  serious_default: true
+
+personas:
+  moonlight:
+    display: Moonlight
+    speaker_ref: qiqi_tts/ref_audio/ref.wav
+    speaker_text: i forgot my umbrella again      # ASR-verified, sim 1.00
+    lang: en
+    styles:
+      neutral:   { clip: library:qiqi.neutral,   intensity: 0.0 }
+      warm:      { clip: library:qiqi.happy,     intensity: 0.35 }
+      happy:     { clip: library:qiqi.happy,     intensity: 0.55 }
+      playful:   { clip: library:qiqi.happy,     intensity: 0.45 }
+      curious:   { clip: library:qiqi.surprised, intensity: 0.35 }
+      concerned: { clip: library:qiqi.fearful,   intensity: 0.35 }
+      serious:   { clip: library:qiqi.neutral,   intensity: 0.2 }
+      excited:   { clip: library:qiqi.surprised, intensity: 0.75 }
+
+  zero_two:
+    display: Zero Two
+    speaker_ref: mi_tts/ref_audio/ref.wav
+    speaker_text: i forgot my umbrella again      # replaced after ASR check
+    lang: en
+    styles:
+      neutral:   { clip: library:hutao.other,      intensity: 0.0 }
+      warm:      { clip: library:hutao.happy,      intensity: 0.35 }
+      happy:     { clip: library:hutao.happy,      intensity: 0.55 }
+      playful:   { clip: library:hutao.other,      intensity: 0.5 }
+      curious:   { clip: library:hutao.surprised,  intensity: 0.35 }
+      concerned: { clip: library:hutao.sad,        intensity: 0.35 }
+      serious:   { clip: library:hutao.neutral,    intensity: 0.2 }
+      excited:   { clip: library:hutao.surprised,  intensity: 0.75 }

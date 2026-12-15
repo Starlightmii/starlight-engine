@@ -13,6 +13,7 @@ All events are typed dataclasses for type safety and introspection.
 import asyncio
 import uuid
 import time
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -92,6 +93,13 @@ class ToggleChange(Event):
     source: str = "cli"  # cli, api, tui
 
 
+@dataclass
+class SystemStatus(Event):
+    """Runtime status or diagnostic alert."""
+    msg: str = ""
+    details: Dict[str,Any] = field(default_factory=dict)
+
+
 class EventBus:
     """Asyncio EventBus — the central message router."""
 
@@ -99,7 +107,7 @@ class EventBus:
         self.loop = loop  # May be None — set later via set_loop()
         # topic -> list of (callback, async)
         self._subscribers: Dict[str, List[Callable]] = {}
-        self._lock = asyncio.Lock()
+        self._lock = threading.RLock()
         self._metrics = {
             "events_published": 0,
             "events_delivered": 0,
@@ -112,48 +120,44 @@ class EventBus:
         """Set the running event loop (called from main.py)."""
         self.loop = loop
 
-    def subscribe(self, topic: str, callback: Callable[[Event], None]) -> None:
-        """Subscribe a callback to a topic (event type)."""
-        if self.loop is None:
-            # Will be bound later; store callback to be wired up later
-            # For now, just register — main.py will call set_loop first
-            pass
-        else:
-            asyncio.get_event_loop().call_soon(
-                lambda: self._subscribe_sync(topic, callback)
-            )
+    def subscribe(self, topic: str, callback: Callable[[Event],None]) -> None:
+        """Register even before the engine's event loop starts."""
+        with self._lock:
+            self._subscribers.setdefault(topic,[]).append(callback)
 
-    def _subscribe_sync(self, topic: str, callback: Callable[[Event], None]) -> None:
-        if topic not in self._subscribers:
-            self._subscribers[topic] = []
-        self._subscribers[topic].append(callback)
+    def _subscribe_sync(self,topic,callback):
+        self.subscribe(topic,callback)
 
-    # ---- Publication ----
+    async def publish(self,event: Event) -> None:
+        topic=self._event_topic(event)
+        with self._lock:
+            handlers=list(self._subscribers.get(topic,[]))
+            self._metrics["events_published"]+=1
+        # Never hold the registry lock across a callback or await. A handler
+        # is allowed to publish a follow-up event.
+        for cb in handlers:
+            try:
+                outcome=cb(event)
+                if asyncio.iscoroutine(outcome):
+                    await outcome
+                with self._lock:
+                    self._metrics["events_delivered"]+=1
+            except Exception as e:
+                print(f"[EventBus] handler error on {topic}: {type(e).__name__}")
+                with self._lock:
+                    self._metrics["events_dropped"]+=1
 
-    async def publish(self, event: Event) -> None:
-        """Publish an event to all subscribers on its topic."""
-        topic = self._event_topic(event)
-        async with self._lock:
-            handlers = self._subscribers.get(topic, [])
-            self._metrics["events_published"] += 1
-            for cb in handlers:
-                try:
-                    if asyncio.iscoroutinefunction(cb):
-                        if self.loop:
-                            await cb(event)
-                        else:
-                            # Schedule on nearest running loop
-                            try:
-                                asyncio.get_event_loop().create_task(cb(event))
-                            except RuntimeError:
-                                pass
-                    else:
-                        cb(event)
-                    self._metrics["events_delivered"] += 1
-                except Exception as e:
-                    # Never let one bad handler kill the bus
-                    print(f"[EventBus] handler error on {topic}: {e}")
-                    self._metrics["events_dropped"] += 1
+    def schedule(self,coro):
+        """Schedule from the engine loop, a worker thread, or a CLI."""
+        try:
+            running=asyncio.get_running_loop()
+        except RuntimeError:
+            running=None
+        if self.loop is not None and self.loop.is_running() and self.loop is not running:
+            return asyncio.run_coroutine_threadsafe(coro,self.loop)
+        if running is not None:
+            return running.create_task(coro)
+        return asyncio.run(coro)
 
     def _event_topic(self, event: Event) -> str:
         """Derive the topic string from the event type."""
@@ -206,7 +210,7 @@ def init_bus(loop: asyncio.AbstractEventLoop) -> EventBus:
 def asr_partial(text: str, confidence: float = 1.0, src: str = "asr") -> None:
     """Publish an ASR partial event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
+    bus.schedule(
         bus.publish(ASRPartial(text=text, confidence=confidence, src=src))
     )
 
@@ -214,7 +218,7 @@ def asr_partial(text: str, confidence: float = 1.0, src: str = "asr") -> None:
 def asr_final(text: str, duration: float = 0.0, src: str = "asr") -> None:
     """Publish an ASR final event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
+    bus.schedule(
         bus.publish(ASRFinal(text=text, duration=duration, src=src))
     )
 
@@ -222,7 +226,7 @@ def asr_final(text: str, duration: float = 0.0, src: str = "asr") -> None:
 def llm_response(content: str, role: str = "assistant", citations: List[str] = None, src: str = "llm") -> None:
     """Publish an LLM response event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
+    bus.schedule(
         bus.publish(LLmResponse(content=content, role=role, citations=citations or [], src=src))
     )
 
@@ -230,7 +234,7 @@ def llm_response(content: str, role: str = "assistant", citations: List[str] = N
 def tts_start(text: str, voice: str = "qiqi", request_id: str = "") -> None:
     """Publish a TTS start event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
+    bus.schedule(
         bus.publish(TTSSpeak(text=text, voice=voice, request_id=request_id))
     )
 
@@ -238,7 +242,7 @@ def tts_start(text: str, voice: str = "qiqi", request_id: str = "") -> None:
 def tts_done(request_id: str = "", audio_file: str = "") -> None:
     """Publish a TTS done event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
+    bus.schedule(
         bus.publish(TTSDone(request_id=request_id, audio_file=audio_file))
     )
 
@@ -246,7 +250,7 @@ def tts_done(request_id: str = "", audio_file: str = "") -> None:
 def vad_trigger(text: str, urgency: float = 0.5, src: str = "vad") -> None:
     """Publish a semantic VAD trigger event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
+    bus.schedule(
         bus.publish(VADTrigger(text=text, urgency=urgency, src=src))
     )
 
@@ -254,7 +258,7 @@ def vad_trigger(text: str, urgency: float = 0.5, src: str = "vad") -> None:
 def toggle_change(key: str, value: Any, source: str = "cli") -> None:
     """Publish a toggle change event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
+    bus.schedule(
         bus.publish(ToggleChange(key=key, value=value, source=source))
     )
 
@@ -262,6 +266,6 @@ def toggle_change(key: str, value: Any, source: str = "cli") -> None:
 def system_status(msg: str, details: Dict[str, Any] = None) -> None:
     """Publish a system status event."""
     bus = get_bus()
-    asyncio.get_event_loop().create_task(
-        bus.publish(SystemStatusEvent(msg=msg, details=details or {}))
+    bus.schedule(
+        bus.publish(SystemStatus(msg=msg, details=details or {}))
     )

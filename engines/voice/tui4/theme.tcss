@@ -3,139 +3,402 @@
  * Contributor rule: never hardcode a color in Python; style here by id/class.
  */
 
-/* ── two-row astra masthead ─────────────────────────────────────
-   row 1 TopBar: states flank the shimmering centered name
-   row 2 TabStrip: fn-key rune tabs + rolling hints ticker      */
+/* ── one-line status header + quiet tabs + hint bar ─────────────
+   (New Updates redesign, 2026-10-19): row 1 TopBar: brand · persona ·
+   state pill | resources · clock; row 2 TabStrip: muted tabs with a
+   primary underline on the active page; footer: key chips + globals.  */
 TopBar {
     height: 1;
     background: $surface;
     padding: 0 1;
 }
-#hb-left { width: 1fr; color: $text-muted; }
-#hb-name { width: auto; text-style: bold; }
+#hb-left { width: auto; }
 #hb-right { width: 1fr; text-align: right; color: $text-muted; }
 
 TabStrip {
-    height: 1;
-    background: $surface 60%;
-    padding: 0 1;
+    height: 2;
+    background: $surface;
+    padding: 0;
 }
 #ts-tabs { width: 1fr; }
-/* FIXED width: the ticker text changes every second — an auto-width
-   label would reflow the whole screen each tick (full repaints, pty
-   ghost frames, wasted GPU). Pin it; longer text clips. */
-#ts-ticker { width: 34; color: $text-muted; }
+#ts-under { width: 1fr; }
 
-#pages { height: 1fr; }
+/* The page area: the starfield is a BACKDROP, the pages sit on top of
+   it. An absolutely positioned widget paints above its in-flow
+   siblings (the CSS rule Textual follows), so the shader used to cover
+   every page — in the live app (where the shader stays visible behind
+   the login gate) the whole page area was the starfield and the panels
+   were invisible. The layers make the order explicit: backdrop < default. */
+#pages { height: 1fr; layers: backdrop default; background: $background; }
+#page-fx { layer: backdrop; }
+/* the kit's TabPane inset: every page is framed 1 col in
+   (app.tcss:16) — the pages used to run edge to edge */
+#page-dash, #page-chat, #page-workers, #page-miclab, #page-settings,
+#page-doctor, #page-memory, #page-stt { padding: 0 1; }
 
-/* Persistent, contextual key strip: discoverable without opening help. */
+/* Persistent, contextual hint bar: key chips left, global keys right. */
 #context-bar {
     height: 1;
     padding: 0 1;
     background: $surface;
-    color: $text-muted;
-    text-align: center;
+}
+#cb-keys { width: 1fr; }
+#cb-global { width: auto; color: $text-muted; }
+
+/* ── kit surfaces (app.tcss §surfaces): cards + tiles. Fine border,
+ *    muted bold title, dim subtitle — the page canvas is the theme
+ *    background so borders read as plates (kit §3). ─────────────── */
+.card {
+    background: $surface;
+    border: solid $primary 22%;
+    border-title-color: $text;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+    padding: 0 1;
+}
+.card:focus-within { border: solid $primary 70%; border-title-color: $primary; }
+.tile {
+    background: $surface;
+    border: solid $primary 22%;
+    border-title-align: left;
+    padding: 0 1;
+    margin-right: 1;
 }
 
 /* Responsive bands keep signal ahead of ornament on small terminals. */
-StarlightApp.narrow #ts-ticker { display: none; }
-StarlightApp.narrow #core-right { width: 34; }
-StarlightApp.compact #hb-left,
-StarlightApp.compact #hb-right { display: none; }
-StarlightApp.compact TopBar { align: center middle; }
+StarlightApp.compact #cb-global { display: none; }
+
 StarlightApp.compact #context-bar { text-align: left; }
+/* the kit's compact layout: the full dash steps aside for the small one */
+StarlightApp.compact #dash-main { display: none; }
+StarlightApp.compact #dash-compact { display: block; }
+StarlightApp.compact #dash-side { display: none; }
+#dash-compact { display: none; height: 1fr; }
 
-/* ── dashboard — v1 moonlight deep-purple look ─────────────── */
-#dash-grid { height: 1fr; padding: 0 1; }
 
-/* ── astra layer (GPT-6 Astra day): cosmic header + vivid pipeline ── */
-#astra-head { text-style: bold; margin-bottom: 0; }
-#pipe-row { height: 1; padding: 0 1; margin-bottom: 1; }
-#pipe-row PipeChip { width: auto; margin-right: 2; }
-#pipe-persona { width: 1fr; }
-#sysrow {
-    height: 1;
-    padding: 0 1;
-    margin-bottom: 1;
-    color: $text-muted;
-    background: $surface 40%;
-}
-/* ── living core + right-column panels (AGI §2/§3) ──────────── */
-#core-row { height: 1fr; }
-#core-left { width: 1fr; margin-right: 1; }
-#living-core { width: 1fr; height: 1fr; }
-#core-caption { height: 1; padding: 0 1; text-style: italic; }
-#core-right { width: 44; }
-#core-right > .pn {
-    height: 1fr;
-    padding: 0 1;
-    border-left: heavy #3F3F46;
-}
-#event-feed {
-    width: 46;
-    height: 4;
-    border: round #3F3F46;
-    background: #1E1B2E 50%;
-    padding: 0 1;
-}
-#core-right > #rms-spark { height: 3; }
-#rms-spark { height: 3; margin: 1 1 0 1; color: $accent; }
-#rms-caption { height: 1; margin: 0 1 1 1; color: $text-muted; }
-#spectrum-row { height: 1; margin: 0 1 1 1; }
-#speak-bar { height: 3; margin-top: 1; }
-#speak-input { width: 1fr; border: round #67E8F9; background: #1E1B2E 70%; }
+#compact-side { width: 1fr; margin-left: 1; }
+#compact-turn { height: 1fr; }
 
-/* ── live stt (F8) — realtime transcription terminal ────────── */
-#stt-grid { height: 1fr; padding: 0 1; }
-#stt-head { text-style: bold; }
-#stt-partial { height: 1; padding: 0 1; }
-#stt-vu { height: 1; padding: 0 1; }
-#stt-spark { height: 3; margin: 0 1; color: $accent; }
-#stt-stats { height: 1; padding: 0 1; color: $text-muted; }
-#stt-log {
-    height: 1fr;
-    border: round #3F3F46;
-    background: #1E1B2E 50%;
+
+/* F12 zen — every bar folds away, content keeps the whole canvas.
+   (class lives on the App, same contract as .narrow/.compact) */
+StarlightApp.zen TopBar,
+StarlightApp.zen TabStrip,
+StarlightApp.zen #context-bar { display: none; }
+
+/* P6 (F3): opaque void — every screen cell gets an explicit background so
+ * terminal transparency (kitty background_opacity) can't bleed through.
+ * Kit palette: the page is the active theme's background (night #0a0a12),
+ * not a hardcoded near-black — follows the dawn twin too. */
+Screen { background: $background; }
+
+/* Voice, exchange and session panels. The small layout shares the
+   activity stream and composer with the full dashboard. */
+#dash-main, #dash-side, #exchange-card, #live-exchange,
+#compact-exchange, #compact-stats-body, #activity-body { height: 1fr; }
+#orb-card, #compact-orb-card {
+    width: 42%;
+    border: solid $secondary 28%;
+    border-title-color: $secondary;
+    border-title-align: left;
+    background: $surface;
     padding: 0 1;
 }
+#orb, #compact-orb { min-height: 1; height: 1fr; }
+#orb-cap { height: 2; margin-bottom: 0; }
+/* Preserve the orb placement while the spectrum replaces the timing row. */
+SpectrumPanel { display: none; height: 5; padding: 0 1; background: $surface; }
+SpectrumPanel:hover { background: $panel; }
+DashPage.show-spectrum SpectrumPanel { display: block; }
+DashPage.show-spectrum #tiles, DashPage.show-spectrum #compact-stats { display: none; }
+StarlightApp.short #viz-scope, #compact-spectrum { height: 3; }
+#dash-side { width: 1fr; margin-left: 1; }
+#exchange-card, #compact-turn {
+    border: solid $primary 18%;
+    border-title-color: $primary;
+    padding: 0 2;
+    background: $surface;
+}
+#tiles { height: 5; padding: 1 0; }
+#tiles > StatTile {
+    border: none;
+    margin: 0 1 0 0;
+    height: 3;
+    background: $panel;
+    padding: 0 1;
+}
+#tiles > #tile-ttft { margin: 0; }
+#tiles > #tile-turns { background: $surface; border-left: heavy $foreground 32%; }
+#tiles > #tile-e2e { background: $surface; border-left: heavy $success 56%; }
+#tiles > #tile-asr { background: $surface; border-left: heavy $secondary 56%; }
+#tiles > #tile-ttft { background: $surface; border-left: heavy $primary 56%; }
+#dash-lower { height: 8; }
+#dash-lower > .card { width: 1fr; border: solid $primary 18%; }
+#hearing-card { margin-right: 1; border-title-color: $secondary; }
+#gpu-card { border-title-color: $accent; }
+#meter-mic { height: 1; }
+#meter-vad { height: 2; }
+#hearing-kv { height: auto; }
+#gpu-spark { height: 2; margin-top: 1; }
+Sparkline > .sparkline--max-color { color: $secondary; }
+Sparkline > .sparkline--min-color { color: $primary 45%; }
+#session-band { height: 7; margin-top: 1; }
+#assistant-activity-card {
+    width: 56%;
+    border: solid $primary 18%;
+    border-title-color: $primary;
+    margin-right: 1;
+}
+#activity-body { overflow: hidden hidden; }
+#turns-card { width: 1fr; border: solid $primary 18%; border-title-color: $text; }
+#turn-waterfall { height: 1fr; }
+#signal-band { height: 1; margin: 0 1; }
+#pipeline { width: 1fr; height: 1; }
+#rail { width: auto; max-width: 51%; height: 1; text-align: right; }
+#event-feed { display: none; }
+#speak-bar {
+    height: 3;
+    padding: 0 1;
+    background: $surface;
+    border-left: heavy $secondary 75%;
+}
+#speak-bar:focus-within { background: $panel; border-left: heavy $primary; }
+#voice-prompt, Composer .send-action {
+    height: 3; width: auto; content-align: center middle;
+    text-style: bold; color: $secondary;
+}
+Composer .send-action {
+    width: 12; padding: 0 1; color: $text-muted;
+    background: $surface;
+}
+Composer .send-action.ready { background: $secondary 16%; color: $secondary; }
+Composer .send-action:hover { background: $primary 22%; color: $primary; }
+Composer .send-action.sending { color: $warning; background: $warning 12%; }
+#chat-bar { background: $surface; }
+#chat-bar:focus-within { background: $panel; }
+#page-dash #hearing-card:hover, #page-dash #gpu-card:hover,
+#page-dash #turns-card:hover, #page-dash #compact-turn:hover,
+#page-dash #compact-orb-card:hover, #page-dash #orb-card:hover,
+#page-dash #exchange-card:hover, #page-dash #assistant-activity-card:hover {
+    border: solid $secondary 58%; border-title-color: $secondary;
+}
+StarlightApp.voice-view #page-dash #orb-card:hover,
+StarlightApp.voice-view #page-dash #exchange-card:hover,
+StarlightApp.voice-view #page-dash #assistant-activity-card:hover { border: none; }
+#speak-input, #speak-input:focus {
+    width: 1fr; height: 3; padding: 1 2;
+    border: none; background: transparent;
+}
+#speak-input > .input--placeholder { color: $text-muted; }
+#compact-stats { height: 3; background: $panel; border: round $panel; }
+StarlightApp.md #orb-card { width: 38%; }
+StarlightApp.short #session-band { height: 6; margin-top: 0; }
+StarlightApp.short #tiles { height: 3; padding: 0; }
+StarlightApp.short #dash-lower { height: 6; }
+StarlightApp.short #meter-vad { height: 1; }
+StarlightApp.short #gpu-spark { height: 1; margin-top: 0; }
+StarlightApp.short #orb-cap { margin-bottom: 0; }
+StarlightApp.compact #session-band { height: 4; }
+StarlightApp.compact #assistant-activity-card { width: 1fr; margin-right: 0; }
+StarlightApp.compact #turns-card { display: none; }
+StarlightApp.compact #compact-turn { padding: 0 1; }
+StarlightApp.compact #rail { max-width: 36%; }
+StarlightApp.tiny #pipeline, StarlightApp.tiny #compact-orb-card,
+StarlightApp.tiny #compact-stats { display: none; }
+StarlightApp.tiny #rail { width: 1fr; max-width: 100%; text-align: left; }
+StarlightApp.tiny #compact-side { margin-left: 0; }
+
+/* Signature themes keep the same panel sizes and shortcuts. */
+StarlightApp.skin-moonlight .card { border: round $primary 31%; }
+StarlightApp.skin-moonlight #orb-card, StarlightApp.skin-moonlight #compact-orb-card {
+    border: round $secondary 49%;
+    border-title-color: $accent;
+}
+StarlightApp.skin-moonlight #exchange-card, StarlightApp.skin-moonlight #compact-turn {
+    border: round $primary 35%;
+}
+StarlightApp.skin-zero-two .card { border: solid $primary 35%; }
+StarlightApp.skin-zero-two #orb-card, StarlightApp.skin-zero-two #compact-orb-card {
+    border: solid $primary 52%;
+    border-left: heavy $primary 78%;
+    border-title-color: $primary;
+}
+StarlightApp.skin-zero-two #exchange-card, StarlightApp.skin-zero-two #compact-turn {
+    border: solid $primary 34%;
+    border-title-color: $secondary;
+}
+StarlightApp.skin-pitch-black .card { border: solid $foreground 29%; }
+StarlightApp.skin-pitch-black #orb-card, StarlightApp.skin-pitch-black #compact-orb-card {
+    border: solid $foreground 42%; border-title-color: $foreground;
+}
+StarlightApp.skin-pitch-black #exchange-card, StarlightApp.skin-pitch-black #compact-turn {
+    border: solid $foreground 29%;
+}
+StarlightApp.skin-pitch-black #speak-bar { border-left: heavy $foreground 48%; }
+StarlightApp.skin-pitch-black #speak-bar:focus-within { border-left: heavy $foreground; }
+
+/* F10 keeps one live canvas, captions and the current tool result. */
+StarlightApp.voice-view TabStrip,
+StarlightApp.voice-view #mission-strip,
+StarlightApp.voice-view #dash-compact,
+StarlightApp.voice-view #tiles,
+StarlightApp.voice-view #dash-lower,
+StarlightApp.voice-view #turns-card,
+StarlightApp.voice-view #signal-band { display: none; }
+StarlightApp.voice-view #dash-main {
+    display: block;
+    layout: vertical;
+}
+StarlightApp.voice-view #orb-card {
+    width: 100%; height: 1fr; padding: 0;
+    border: none; background: $surface;
+}
+StarlightApp.voice-view #orb-cap { margin-bottom: 0; }
+StarlightApp.voice-view #live-exchange { content-align: center middle; text-align: center; }
+StarlightApp.voice-view #dash-side {
+    display: block; height: 6; width: 100%; margin: 0;
+}
+StarlightApp.voice-view #exchange-card {
+    border: none; padding: 1 3; background: $background;
+}
+StarlightApp.voice-view #session-band { height: 2; margin-top: 0; }
+StarlightApp.voice-view #assistant-activity-card {
+    width: 100%; margin: 0; border: none; padding: 0 3;
+}
+StarlightApp.voice-view.short #dash-side { height: 4; }
+StarlightApp.voice-view.short #exchange-card { padding: 0 2; }
+StarlightApp.voice-view DashPage.show-spectrum #dash-side { layout: horizontal; }
+StarlightApp.voice-view DashPage.show-spectrum #exchange-card { width: 1fr; height: 1fr; padding: 0 1; }
+StarlightApp.voice-view DashPage.show-spectrum #viz-scope { width: 1fr; height: 1fr; }
+StarlightApp.voice-view.tiny #session-band { display: none; }
+StarlightApp.tiny #voice-submit { display: none; }
+StarlightApp.tiny #speak-input { padding: 1; }
+
+/* ── memory (F7 kit rebuild) ─────────────────────────────────── */
+#mem-tiles { height: 5; margin-top: 1; }
+#tile-archive { margin-right: 0; }
+#mem-subtabs { margin-bottom: 0; }
+#mem-main { height: 1fr; }
+#history-panel { height: 1fr; }
+#history-main { height: 1fr; }
+#history-list { width: 3fr; }
+#history-detail { width: 2fr; margin-left: 1; }
+#history-list-scroll, #history-detail-scroll { height: 1fr; }
+#history-note { height: 1; color: $text-disabled; padding: 0 1; }
+#history-empty { height: 1fr; }
+.compact #history-detail { display: none; }
+.compact #history-list { width: 1fr; }
+
+HistorySearchScreen, SessionScreen {
+    align: center middle; background: $background 75%;
+}
+#search-card {
+    width: 84%; max-width: 112; height: auto; max-height: 76%;
+    background: $surface;
+    border: solid $primary 70%;
+    border-title-color: $primary;
+    padding: 1 2;
+}
+#search-input { margin: 1 0 0 0; }
+#search-scroll { height: 1fr; }
+#search-keys { height: 1; width: 1fr; }
+#session-card {
+    width: 84%; max-width: 128; height: 84%;
+    background: $surface;
+    border: solid $primary 70%;
+    border-title-color: $primary;
+    padding: 0 1;
+}
+#session-scroll { height: 1fr; }
+#mem-left { width: 46%; }
+/* the recall field takes the GENERIC Input rules (the kit has no
+   #recall rule): our own block set padding: 0 1, which put the
+   placeholder one cell left of the reference's. */
+#history-card { height: 1fr; }
+#history { height: 1fr; }
+#activity-card { height: 5; }
+#act-spark { height: 2; margin-top: 0; }
+#constellation-card { width: 1fr; margin-left: 1; }
+
+/* ── live stt (F8 kit rebuild) — chips · listening · finals ──── */
+#stt-chips { margin: 1 0; padding: 0 1; }
+#stt-live { height: 1fr; padding: 1 2; }
+#stt-scope { height: 4; margin-bottom: 1; }
+#stt-caption { height: auto; }
+#stt-finals { height: 2fr; min-height: 7; }
+#stt-live { height: 3fr; }
 
 /* ── fx — intro screen + shader panels ─────────────────────── */
-#intro-core { width: 1fr; height: 12; }
-#intro-summon { content-align: center middle; }
-#intro-art {
-    height: 1;
-    content-align: center middle;
-    text-style: bold;
-}
-#intro-sub { content-align: center middle; }
-#intro-rule { margin-top: 1; }
-#intro-hint { margin-top: 1; content-align: center middle; }
+#intro-stack { width: 100%; max-width: 204; height: 100%; }
+#intro-core { width: 100%; height: 1fr; min-height: 1; max-height: 78; }
+#intro-eyebrow, #intro-keys { width: 100%; height: 3; content-align: center middle; }
+#intro-status { width: 100%; height: 1; content-align: center middle; }
+#intro-boot { width: 100%; height: 5; content-align: center middle; }
+.compact #intro-eyebrow, .compact #intro-keys { height: 1; }
+.compact #intro-boot { height: 4; }
+.tiny #intro-eyebrow { display: none; }
+.tiny #intro-boot { height: 3; }
 IntroScreen { align: center middle; background: $background; }
 
-/* ── chat ──────────────────────────────────────────────────── */
-#chat-log {
-    height: 1fr;
-    padding: 1 2;
-    background: transparent;
-    border: round $panel;
-    scrollbar-gutter: stable;
+/* ── chat (F2 kit rebuild) ─────────────────────────────────── */
+/* Conversation keeps the flexible 1fr; the Events card is fixed-width
+   (kit: 46) so the transcript is never crushed. Below the app's
+   `.narrow` threshold the card hides rather than squeezing the
+   conversation (E still toggles it back on demand). Kit: the whole
+   chat main row sits one row below the tab strip (margin-top). */
+ #chat-body { height: 1fr; margin-top: 1; }
+#chat-main { width: 1fr; }
+ #chat-rail {
+     width: 46;
+     margin-left: 1;
+     background: $surface;
+    border: solid $primary 22%;
+    border-title-color: $text;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
 }
-/* item-1: live turn-state line — one dim glyph line above the input
-   (listening → thinking → speaking, updated in place each poll) */
-#chat-turn { height: 1; padding: 0 2; }
+#chat-events { height: 1fr; color: $text-muted; }
+StarlightApp.narrow #chat-rail { display: none; }
+ #chat-log {
+     height: 1fr;
+     padding: 1 2;
+     background: $background;
+     scrollbar-gutter: stable;
+     scrollbar-size-vertical: 1;
+     scrollbar-background: transparent;
+     scrollbar-background-hover: transparent;
+     scrollbar-background-active: transparent;
+     /* the kit renders no visible scrollbar; a faint thumb stripe was the
+        one dark artifact left over — paint it in the page bg instead. */
+     scrollbar-color: $background;
+     scrollbar-color-hover: $background;
+     scrollbar-color-active: $background;
+ }
+ /* Textual paints the ScrollBar child from its own background style, not
+    the scrolled widget's scrollbar-background — silence it here too. */
+ #chat-log ScrollBar {
+     background: $background;
+ }
+/* item-1: live turn-state line above the input — listening/thinking/
+   speaking are single inset lines; the hearing state grows to the kit
+   PartialLine's two-line block (round 2), so height is auto. Inset is
+   painted in the text (_LOG_X), not CSS padding, to sit exactly on the
+   transcript's text column. */
+#chat-turn { height: auto; padding: 0; }
 /* input bar: styled cursor line — accent border while focused,
-   soft placeholder, blinking block cursor in brand color */
-#chat-bar { height: 3; padding: 0 1; }
+   dim placeholder, blinking block cursor in brand color */
+#chat-bar { height: 3; padding: 0; }
 #chat-input {
     width: 1fr;
-    border: tall $border-blurred;
-    background: $surface 60%;
+    border: tall $panel;
+    background: $surface;
 }
 #chat-input:focus {
-    border: tall $accent;
-    background-tint: $accent 4%;
+    border: tall $primary;
 }
-#chat-input > .input--placeholder { color: $text-muted; text-style: italic; }
+/* kit: no placeholder override — Textual's default is $text-disabled,
+ * upright (goal-02: the hint is the dimmest text in the input) */
+#chat-input > .input--placeholder { color: $text-muted; }
 #chat-input:focus > .input--cursor {
     background: $primary;
     color: $background;
@@ -143,14 +406,272 @@ IntroScreen { align: center middle; background: $background; }
 }
 
 
-/* ── workers ───────────────────────────────────────────────── */
-#workers-list { padding: 1 2; }
-.worker-row { height: 1; }
-#workers-hint { height: 1; padding: 0 2; color: $text-muted; }
+/* ── doctor (F6) — scrollable probe report (⇞⇟/wheel) ───────── */
+/* ── doctor (F6 kit rebuild) ─────────────────────────────────── */
+#doc-hero { margin-top: 1; padding: 0 1; }
+.issue { height: auto; margin: 1 0; border: round $warning 70%; background: $warning 6%; border-title-color: $warning; }
+/* nothing needs attention — the same card, but calm */
+.issue-ok { border: round $success 70%; background: $success 6%; border-title-color: $success; }
+#doc-main { height: 1fr; }
+#checks-card { width: 1fr; }
+#doc-side { width: 48; margin-left: 1; }
+#doc-extra { height: 9; margin-top: 1; }
+#doc-extra > .card { width: 1fr; height: 1fr; }
+#doc-extra > .card:first-of-type { margin-right: 1; }
+#trend-card, #ports-card { height: auto; }
+#ram-spark, #swap-spark { height: 2; margin: 0 0 1 0; }
 
-/* ── mic lab ───────────────────────────────────────────────── */
-#mlab-body { width: 1fr; padding: 1 2; }
-#mlab-rail { width: 22; padding: 1 1; background: $surface; }
-#mlab-hints { height: 1; background: $surface; color: $text-muted; padding: 0 1; }
+/* ── workers (F3 kit rebuild) ─────────────────────────────────── */
+#wk-main { height: 1fr; margin-top: 1; }
+#svc-col { width: 44%; }
+#svc-detail { width: 1fr; margin-left: 1; }
+#svc-mem { height: 2; margin-top: 0; }
+#svc-log { height: 1fr; }
+.mini-title { color: $text-muted; margin-top: 1; }
+/* the kit's input rules, verbatim: a focused field wears the primary
+   colour. Ours had NO Input rule at all, so every field carried
+   Textual's default border ($border) instead of the kit's. */
+Input { background: $surface; border: tall $panel-lighten-1; }
+Input:focus { border: tall $primary; }
+DataTable { background: $surface; height: 1fr; scrollbar-size-vertical: 1; scrollbar-size-horizontal: 0; }
+DataTable > .datatable--header { background: $surface; color: $text-muted; text-style: bold; }
+DataTable > .datatable--cursor { background: $primary 20%; color: $foreground; }
+DataTable:focus > .datatable--cursor { background: $primary 30%; }
+/* confirm modal (P3) */
+#confirm-box {
+    width: 70;
+    height: auto;
+    max-height: 9;
+    padding: 1 2;
+    background: $surface;
+    border: round $error 80%;
+    border-title-color: $error;
+}
+#confirm-text { text-style: bold; }
+#confirm-hint { color: $text-muted; margin-top: 1; }
+/* narrow: the service table keeps the full width */
+StarlightApp.narrow #svc-detail { display: none; }
+StarlightApp.narrow #svc-col { width: 1fr; }
+
+/* ── mic lab (F4) — 3-zone: left menu/takes · center scope hero ·
+   right instruments rail; hints bar closes the bottom ────────── */
+/* ── mic lab (F4 kit rebuild) ──────────────────────────────── */
+#lab-stepper { margin: 1 0; padding: 0 1; }
+#lab-main { height: 1fr; }
+#lab-left { width: 1fr; padding: 1 2; }
+#countdown { width: 100%; text-align: center; color: $accent; margin: 1 0; }
+#lab-scope { height: 1fr; min-height: 5; margin: 1 0; }
+#lab-meter { height: 2; }
+#lab-right { width: 1fr; margin-left: 1; }
+#takes-card { height: 1fr; }
+#models-card { height: auto; }
+
+
+/* ── toasts (kit screens.tcss) ──────────────────────────────── */
+Toast { background: $panel; border-left: outer $primary; padding: 0 1; }
+Toast.-information { border-left: outer $success; }
+Toast.-warning { border-left: outer $warning; }
+Toast.-error { border-left: outer $error; }
+Toast .toast--title { text-style: bold; color: $foreground; }
+
+/* ── banners (kit screens3 BannerStack) ─────────────────────── */
+#banners { height: auto; }
+
+/* ── setup wizard (pages/setup.py) ──────────────────────────── */
+SetupStep { align: center middle; background: $background; }
+#setup-stack { width: 128; max-width: 96%; height: 95%; max-height: 33; }
+/* the kit's SETUP wordmark is the SMALL one: the tracked name + the
+   subtitle, two lines (kit screens.py:244 Wordmark(sub, small=True)).
+   No content-align: it centres a two-line render inside a zero-height
+   box and the text is clipped away. */
+#setup-mark { height: auto; }
+#setup-steps { margin: 1 0; }
+#setup-body { height: 1fr; min-height: 5; overflow-y: auto; }
+#setup-mics, #setup-wake, #setup-voice, #setup-model, #setup-wide,
+#setup-done { width: 1fr; }
+#setup-level { width: 1fr; margin-left: 1; }
+#setup-nav { margin-top: 1; height: auto; }
+#setup-status { height: auto; color: $warning; }
+StarlightApp.compact #setup-body { height: 1fr; }
+StarlightApp.compact #setup-steps { margin: 0; }
+
+/* ── sleep screen (sleep.py) ─────────────────────────────────── */
+#sleep-stack { width: 84; height: auto; align: center middle; }
+#sleep-orb { height: 9; width: 100%; }
+#sleep-clock-row { height: auto; margin: 1 0; }
+#sleep-clock { color: $text-muted; width: auto; }
+#sleep-info { width: 100%; }
+
+/* ── boot checklist (boot.py) — the kit's round-3 splash ────── */
+BootScreen { align: center middle; background: $background; }
+#boot-stack { width: 84; height: auto; }
+#boot-orb { height: 11; width: 100%; margin-bottom: 1; }
+#boot-list { margin-top: 2; }
+StarlightApp.compact #boot-stack { width: 1fr; margin: 0 1; }
+StarlightApp.compact #boot-orb { height: 6; min-height: 6; margin-bottom: 0; }
+StarlightApp.compact #boot-list { margin-top: 1; }
+
+BootLogScreen { align: center middle; background: $background 60%; }
+#bootlog-box {
+    width: 132; height: auto; max-height: 34; padding: 1 2;
+    background: $surface;
+    border: solid $primary 70%;
+    border-title-color: $primary;
+}
+StarlightApp.compact #bootlog-box { width: 1fr; height: 1fr; margin: 0 1; }
+
+/* ── notification drawer (drawer.py) ───────────────────────── */
+DrawerScreen { align: right top; background: $background 55%; }
+#drawer-card {
+    width: 62; height: 100%; padding: 1 2;
+    background: $surface;
+    border-left: tall $primary;
+    border-title-color: $primary;
+}
+#drawer-body { height: 1fr; }
+#drawer-keys { dock: bottom; }
+
+/* ── persona switcher (persona_screen.py) ──────────────────── */
+PersonaScreen, PersonaEditScreen, NewPersonaScreen {
+    align: center middle; background: $background 75%;
+}
+#persona-card {
+    width: 128; height: auto; padding: 1 2;
+    background: $surface;
+    border: solid $primary 70%;
+    border-title-color: $primary;
+}
+#persona-grid {
+    layout: grid; grid-size: 3; grid-columns: 1fr 1fr 1fr;
+    grid-gutter: 0 2; height: 20;
+}
+.ptile.selected { border: round $accent; }
+#persona-keys { margin-top: 1; }
+
+/* edit: the voice identity is a fact row; the words are the input */
+#pedit-card {
+    width: 96; height: auto; padding: 1 2;
+    background: $surface;
+    border: solid $primary 70%;
+    border-title-color: $primary;
+}
+#pedit-voice { margin-bottom: 1; }
+#pedit-words { margin: 1 0; }
+#pedit-label, #pedit-status { height: 1; }
+
+/* new persona: the foundation screen (nothing to press but esc) */
+#pnew-card {
+    width: 96; height: auto; padding: 1 2;
+    background: $surface;
+    border: solid $primary 70%;
+    border-title-color: $primary;
+}
+#pnew-body { margin-bottom: 1; }
+#pnew-keys { height: 1; }
+
+/* ── theme picker (themes.py) ─────────────────────────────── */
+ThemeScreen { align: center middle; background: $background 50%; }
+#theme-card {
+    width: 94%; max-width: 118; height: 92%; max-height: 40;
+    padding: 0 1; background: $surface;
+    border: solid $primary 70%; border-title-color: $primary;
+}
+#theme-scroll { height: 1fr; scrollbar-size: 1 1; }
+#theme-grid { grid-size: 3; grid-gutter: 0 1; }
+#theme-actions { height: 1; margin-top: 1; }
+#theme-actions Static { width: 1fr; height: 1; text-align: center; background: $panel; }
+#theme-apply { color: $primary; text-style: bold; }
+#theme-actions Static:hover { background: $primary 30%; color: $text; }
 
 /* ── help overlay (defined in app.py HelpOverlay) ─────────── */
+
+/* ── settings (F5 kit form) ─────────────────────────────────── */
+#set-main { height: 1fr; }
+#set-nav-col { width: 26; height: 1fr; margin-top: 1; }
+/* the kit's nav: the filter floats in its own box ABOVE a single
+   round-bordered list card. Ours had the border on the column, so the
+   filter sat inside the card AND the list added its own border. */
+#set-nav {
+    height: 1fr; margin-top: 1;
+    background: $surface;
+    border: solid $primary 22%;
+}
+#set-form { width: 1fr; height: 1fr; padding: 0 2; }
+.group-title { color: $primary; text-style: bold; margin: 1 0 0 1; }
+.setting {
+    width: 1fr; height: auto; min-height: 3; padding: 0 1;
+    border-left: tall $background;
+    border-bottom: solid $panel-lighten-1;
+}
+.setting:hover { background: $primary 6%; border-left: tall $primary 48%; }
+.setting.selected { background: $primary 13%; border-left: tall $secondary; }
+.setting-text { width: 1fr; height: auto; margin: 0 1 0 0; }
+.setting-value {
+    width: 28; height: 2; content-align: center middle;
+    padding: 0 1; background: $surface;
+}
+.setting-value.editable:hover { background: $secondary 15%; }
+.settings-empty { margin: 2 1; color: $text-muted; }
+StarlightApp.small-hints #set-help { display: none; }
+StarlightApp.small-hints #set-nav-col { width: 22; }
+StarlightApp.small-hints #set-form { padding: 0 1; }
+StarlightApp.small-hints .setting-value { width: 20; }
+StarlightApp.tiny #set-main { layout: vertical; }
+StarlightApp.tiny #set-nav-col { width: 100%; height: 3; margin: 0; }
+StarlightApp.tiny #set-nav { display: none; }
+StarlightApp.tiny .setting-desc { display: none; }
+StarlightApp.tiny .setting-value { width: 16; }
+#set-help { width: 40; margin-top: 1; height: auto; padding: 1 2; }
+
+/* Starlight mission shell: one shared context line, no added per-page poll. */
+#mission-strip {
+    height: 1;
+    padding: 0 1;
+    background: $background;
+}
+#mission-destination { width: 1fr; }
+#mission-signal { width: auto; max-width: 55%; text-align: right; }
+StarlightApp.zen #mission-strip { display: none; }
+#ts-tabs { height: 1; }
+#ts-under { height: 1; }
+#context-bar { background: $background; }
+#page-chat #chat-body { margin-top: 0; }
+#page-chat #chat-log {
+    background: $surface;
+    border-left: solid $primary 30%;
+}
+#page-chat #chat-log ScrollBar { background: $surface; }
+#page-chat #chat-rail { border-title-color: $secondary; }
+#page-settings .card { border-title-color: $secondary; }
+#page-doctor .card { border-title-color: $primary; }
+
+
+
+/* Compact Conversation: let Events stack below the transcript, not crush the composer. */
+StarlightApp.compact #chat-body { layout: vertical; }
+StarlightApp.compact #chat-main { width: 100%; height: 2fr; }
+StarlightApp.compact #chat-rail { width: 100%; height: 1fr; margin-left: 0; }
+#page-settings #set-nav-col { background: $surface; }
+#page-settings #set-filter { border: tall $secondary 55%; }
+#page-settings #set-filter:focus { border: tall $secondary; }
+
+/* Separate sections with space where terminal height permits. */
+StarlightApp.roomy TopBar { height: 3; padding: 1 2; }
+StarlightApp.roomy #mission-strip { height: 3; padding: 1 1; }
+StarlightApp.roomy #context-bar { height: 2; padding: 1 1 0 1; }
+StarlightApp.roomy #session-band { height: 8; }
+StarlightApp.roomy.voice-view #session-band { height: 2; }
+StarlightApp.voice-view TopBar { background: $background; }
+StarlightApp.voice-view #orb-card { background: $surface; }
+#exchange-card, #compact-turn { border-title-color: $text; }
+#exchange-card:hover, #compact-turn:hover,
+#assistant-activity-card:hover, #orb-card:hover, #compact-orb-card:hover {
+    border-subtitle-color: $secondary;
+    border-title-color: $secondary;
+}
+#chat-input:focus, #speak-bar:focus-within { background: $panel; }
+#chat-rail { border: solid $primary 20%; padding: 0 1; }
+#chat-log { scrollbar-color: $primary 30%; scrollbar-color-hover: $primary; }
+#page-settings #set-nav-col { border-right: solid $primary 20%; }
+#page-settings #set-filter { border: tall $panel; }
+#page-settings #set-filter:focus { border: tall $primary; }

@@ -25,6 +25,7 @@ engines/tts/*/weights/sv/
 engines/tts/*/weights/__pycache__/
 engines/tts/*/logs/
 engines/tts/*/output/
+engines/tts/output/
 engines/tts/*/GPT_SoVITS/
 
 # TTS voice trees — live copies at ~/.hermes/moonlight-tts/, symlinked here (2026-08-21)
@@ -59,3 +60,51 @@ engines/tts/training/exp/*/checkpoint-*/
 engines/tts/training/exp/*/tensorboard/
 engines/tts/training/exp/*/train.log
 snapshot_report.html
+
+# ── Runtime / tooling state (cleanup 2026-10-10) ─────────────
+.pi/goals/
+.pi/.goals-pool-snapshot.json
+.pi/subagents.json
+.ocr-review-brief.md
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+
+# Runtime-regenerated GPT-SoVITS config copy (engine recreates it)
+engines/tts/GPT_SoVITS/
+
+# Local asset links, private state, host overrides and inventory
+/local/
+
+# Release boundary: generated state and private assets remain local.
+/.agents/
+/.aws/
+/.codex/
+/.hermes/
+/.pi/
+/reports/
+/logs/
+/models/
+/New Updates/
+/Documents/
+/data/*
+!/data/cache/
+!/data/logs/
+!/data/cache/.gitkeep
+!/data/logs/.gitkeep
+/tests/asr_fixtures/
+/docs/backups/
+/docs/listen-test/
+/docs/benchmarks/
+.venv/
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.jsonl
+*.pem
+*.key
+*.part
+*.ranges
+*.saved-prefix

@@ -1,0 +1,12 @@
+[Unit]
+Description=VRAM sample every 30 s (step 3c)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+# Sample even when the desktop session is idle.
+Unit=starlight-vram-log.service
+
+[Install]
+WantedBy=timers.target

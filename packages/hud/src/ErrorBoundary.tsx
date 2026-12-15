@@ -51,6 +51,9 @@ export default class ErrorBoundary extends Component<Props, State> {
         >
           REINITIALIZE
         </button>
+        <a href="?view=mission" style={{ color: "var(--text)", fontSize: 13 }}>
+          Back to Mission Control (no 3D required)
+        </a>
       </div>
     );
   }

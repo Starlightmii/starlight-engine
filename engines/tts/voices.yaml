@@ -1,0 +1,142 @@
+personas:
+  moonlight:
+    display: Moonlight
+    voice_id: qiqi
+    wake_words:
+    - moonlight
+    - hey moonlight
+    gpt_sovits:
+      engine_dir: qiqi_tts
+    pocket:
+      mode: ref_wav
+      ref_wav: qiqi_tts/ref_audio/ref.wav
+    style: calm, warm, poetic, gentle
+  mi:
+    display: Mi
+    voice_id: mi
+    wake_words:
+    - mi
+    - hey mi
+    pocket:
+      mode: builtin
+      builtin_voice: anna
+    style: warm, patient, thoughtful helper — a steady friend who listens carefully
+      before speaking; gentle humor, quietly clever, dependable; never chaotic
+  zero_two:
+    display: Zero Two
+    voice_id: zero_two
+    wake_words:
+    - zero two
+    - hey zero two
+    - darling
+    gpt_sovits:
+      engine_dir: mi_tts
+    pocket:
+      mode: ref_wav
+      ref_wav: zerotwo_tts/ref_audio/ref.wav
+    style: playful, bold, teasing, affectionate (calls user 'darling')
+workers:
+  cosette:
+    pocket_voice: cosette
+    supervisor: moonlight
+    role: gentle reader — stories and calm briefings
+  fantine:
+    pocket_voice: fantine
+    supervisor: moonlight
+    role: warm comfort — empathy and care
+  jean:
+    pocket_voice: jean
+    supervisor: moonlight
+    role: steady narrator — news and reports
+  javert:
+    pocket_voice: javert
+    supervisor: moonlight
+    role: precise announcer — alerts and reminders
+  juergen:
+    pocket_voice: juergen
+    supervisor: moonlight
+    role: serious ops — system warnings
+  mary:
+    pocket_voice: mary
+    supervisor: moonlight
+    role: quiet librarian — documentation and notes
+  jane:
+    pocket_voice: jane
+    supervisor: moonlight
+    role: soft-spoken assistant — schedules
+  george:
+    pocket_voice: george
+    supervisor: moonlight
+    role: bookish explainer — how-tos
+  vera:
+    pocket_voice: vera
+    supervisor: moonlight
+    role: evening wind-down — nightly digest
+  anna:
+    pocket_voice: anna
+    supervisor: moonlight
+    role: patient listener — journaling companion
+  estelle:
+    pocket_voice: estelle
+    supervisor: moonlight
+    role: gentle greeter — morning hello
+  bill_boerst:
+    pocket_voice: bill_boerst
+    supervisor: moonlight
+    role: measured analyst — stats and numbers
+  stuart_bell:
+    pocket_voice: stuart_bell
+    supervisor: moonlight
+    role: matter-of-fact reporter — status checks
+  paul:
+    pocket_voice: paul
+    supervisor: moonlight
+    role: calm weather voice — forecasts
+  marius:
+    pocket_voice: marius
+    supervisor: zero_two
+    role: energetic companion — playful banter
+  giovanni:
+    pocket_voice: giovanni
+    supervisor: zero_two
+    role: charming backup voice
+  alba:
+    pocket_voice: alba
+    supervisor: zero_two
+    role: bright hype voice — celebrations
+  eponine:
+    pocket_voice: eponine
+    supervisor: zero_two
+    role: spirited rogue — jokes and teasing
+  azelma:
+    pocket_voice: azelma
+    supervisor: zero_two
+    role: mischievous whisperer — secrets
+  caro_davy:
+    pocket_voice: caro_davy
+    supervisor: zero_two
+    role: cheerful chatterbox — small talk
+  rafael:
+    pocket_voice: rafael
+    supervisor: zero_two
+    role: warm playful voice — compliments
+  eve:
+    pocket_voice: eve
+    supervisor: zero_two
+    role: curious young voice — questions and wonder
+  peter_yearsley:
+    pocket_voice: peter_yearsley
+    supervisor: zero_two
+    role: storyteller — tall tales and fun
+  michael:
+    pocket_voice: michael
+    supervisor: zero_two
+    role: upbeat motivator — pep talks
+  charles:
+    pocket_voice: charles
+    supervisor: zero_two
+    role: dramatic reader — theatrical lines
+  lola:
+    pocket_voice: lola
+    supervisor: moonlight
+    role: available Pocket voice (was Mi's placeholder — Mi uses anna now)

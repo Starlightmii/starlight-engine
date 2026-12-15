@@ -4,7 +4,7 @@
  *  - pause rendering when document.hidden
  *  - avg fps < 24 for 5s → auto ascii mode
  */
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
 import { useHolo, QUALITY_ORDER, QUALITY_SCALE } from "../store/holo";
 import Core from "./Core";
@@ -112,18 +112,15 @@ export default function Scene() {
   const transition = useHolo((s) => s.transition);
   const dissolvingOut = transition?.phase === "dissolve" && transition.from === "holo";
 
-  // pause rendering when tab hidden — R3F frameloop="always" keeps running,
-  // so we toggle frameloop via a state flag driven by visibility.
+  // Visibility is local React state: an empty store write does not change
+  // any of this component's selectors and cannot resume a paused canvas.
+  const [hidden, setHidden] = useState(() => typeof document !== "undefined" && document.hidden);
   useEffect(() => {
-    const onVis = () => {
-      // force a re-render by touching the store (cheap) — Canvas stays mounted
-      useHolo.setState({});
-    };
+    const onVis = () => setHidden(document.hidden);
     document.addEventListener("visibilitychange", onVis);
+    onVis();
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
-
-  const hidden = typeof document !== "undefined" && document.hidden;
 
   return (
     <div

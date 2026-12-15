@@ -10,6 +10,7 @@ ponytail: lexicon detector; upgrade path = swap detect() to a small text-emotion
 model (e.g. distilroberta-zero-shot) if cue coverage proves too thin.
 """
 import json, os, re
+import re as _re
 
 LIB = os.path.expanduser("~/moonlight_voices/library/emotion_refs.json")
 _refs = None
@@ -53,28 +54,106 @@ ALIAS = {"excited": "happy", "shocked": "surprised", "nervous": "fearful",
 ALIAS_BY_VOICE = {"qiqi": {"angry": "disgusted"}}
 
 NEG = re.compile(r"\b(not|never|no|don't|dont|isn't|isnt|wasn't|wasnt|hardly|barely)\b")
+# WORD-BOUNDARY cue matcher (2026-10-17). The old code used low.find(cue),
+# which matched a cue *inside* a bigger word: "ugh" fired on "th**ough**",
+# so a calm, caring line ("I'm feeling steady right now-though part of me
+# is resting...") was spoken with the DISGUSTED reference clip
+# (qiqi_..._Fallen_01.wav, "Don't want to be sealed back up.") and came out
+# sounding like trash. Every cue must now match as a whole word.
+_CUE_CACHE = {}
+def _cue_re(cue: str):
+    rx = _CUE_CACHE.get(cue)
+    if rx is None:
+        rx = _CUE_CACHE[cue] = re.compile(r"(?<![a-z])" + re.escape(cue) + r"(?![a-z])")
+    return rx
 TAG = re.compile(r"\[(" + "|".join(LEX) + r"|neutral)\]", re.I)
 
 EMOS = list(LEX.keys()) + ["neutral"]
+
+# ── Step 5a (2026-10-17): how much evidence before we may swap a voice? ──────
+# Measured library: qiqi has 5 emotions, hutao 6, and EVERY emotion maps to a
+# single clip (refs[emotion] is one entry, not a set). With one clip per
+# emotion a keyword misfire is not a small wobble - it replaces her timbre with
+# a stranger's take (see the 'ugh' in 'though' incident). So auto-routing is
+# refused unless a voice really is covered.
+MIN_REFS_PER_EMOTION = 3
+# Score floor: one weak cue is not enough (step 5c).
+MIN_ROUTE_SCORE = 2.0
+# Cues that must match as a PHRASE, never as a bare word (step 5c). Each of
+# these is a common English word that appears inside innocent sentences, which
+# is exactly how 'ugh' ended up matching 'though'.
+PHRASE_ONLY_CUES = {
+    "ugh", "ew", "wait", "really", "again", "heart", "quiet", "love",
+    "dark", "best day", "never mind", "how dare", "ugh you", "stop it",
+    "good night", "close your eyes", "stay right here", "it's okay",
+    "its okay", "no way", "oh my", "out of nowhere", "can't believe",
+    "something is", "gets closer", "afraid of", "please no", "take it away",
+    "absolutely not",
+}
+
+
+def clips_for(voice: str, emotion: str):
+    """Real clips available for one (voice, emotion). Measured: the library
+    stores ONE clip per emotion, so this is 1 - which is the whole point."""
+    v = {"zero_two": "hutao", "mi": "hutao"}.get(voice, voice)
+    entry = (refs().get(v) or {}).get(emotion)
+    if entry is None:
+        return 0
+    return len(entry) if isinstance(entry, (list, tuple)) else 1
+
+
+def voice_coverage(voice: str) -> int:
+    """Emotions this voice has any real clip for."""
+    v = {"zero_two": "hutao", "mi": "hutao"}.get(voice, voice)
+    return len(refs().get(v) or {})
+
+
+def auto_emotion_allowed(voice: str) -> bool:
+    """Step 5a: auto-routing is refused unless SOME routable emotion has at
+    least MIN_REFS_PER_EMOTION real clips behind it.
+
+    Measured on this machine: qiqi has 5 emotions, hutao 6, but every one of
+    them is a single clip, so this returns False for both voices - which is
+    the intended outcome. Keyword routing only stays on where it can actually
+    choose between several real takes.
+    """
+    v = {"zero_two": "hutao", "mi": "hutao"}.get(voice, voice)
+    r = refs().get(v) or {}
+    return any(clips_for(voice, e) >= MIN_REFS_PER_EMOTION for e in r)
+
+
+# Explicit tags the LLM may emit. Primary route (step 5b): an explicit tag
+# always wins over keyword guessing, so she can say how she feels instead of
+# us guessing from her own words.
+SUPPORTED_TAGS = tuple(sorted(set(LEX) | {"neutral"}))
 
 def detect(text):
     m = TAG.search(text)
     if m:
         return m.group(1).lower(), TAG.sub("", text).strip()
+    if not text:
+        return None, text
     low = text.lower()
     scores = {e: 0.0 for e in LEX}
     for e, cues in LEX.items():
         for c in cues:
-            idx = 0
-            while True:
-                i = low.find(c, idx)
-                if i < 0: break
-                w = low[max(0, i - 18):i]
+            # Phrase-level cues only match with the words they are defined
+            # with (step 5c). A bare "ugh" no longer fires on "though", and a
+            # bare "love" no longer fires on "lovely"/"loved" noise.
+            pat = (r"(?<![a-z])" + _re.escape(c) + r"\b") if c in PHRASE_ONLY_CUES \
+                else None
+            if pat is not None:
+                if not _re.search(pat + r"(?![a-z])", low):
+                    continue
+                hits = list(_re.finditer(pat + r"(?![a-z])", low))
+            else:
+                hits = list(_cue_re(c).finditer(low))
+            for m in hits:
+                w = low[max(0, m.start() - 18):m.start()]
                 if NEG.search(w) and e == "happy":
                     scores["sad"] += 1.0
                 else:
                     scores[e] += 1.0
-                idx = i + 1
     excl = min(low.count("!"), 3) * 0.5
     caps = 1.5 if re.search(r"\b(?![A-Z]{2,}[a-z])[A-Z]{3,}\b", text) else 0.0
     scores["surprised"] += excl
@@ -84,7 +163,8 @@ def detect(text):
     scores["sad"] += min(text.count("..."), 2) * 0.5
     scores["soft"] += 0.5 if low.endswith(".") and len(text) < 60 and not scores["sad"] else 0
     best = max(scores, key=lambda k: scores[k])
-    if scores[best] < 1.0 or best == "neutral":
+    # Score floor (step 5c): a single weak cue must never move her voice.
+    if scores[best] < MIN_ROUTE_SCORE or best == "neutral":
         return None, text
     return best, text
 

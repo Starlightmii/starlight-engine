@@ -11,7 +11,16 @@ import logging
 import os
 import json
 import time
+import sys
+from pathlib import Path
 from typing import Optional, Tuple
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"audio"))
+import native_aec
+
+try:
+    from .atomic_preferences import read_json, update_json
+except ImportError:
+    from atomic_preferences import read_json, update_json
 
 logger = logging.getLogger("moonlight.capture")
 
@@ -19,7 +28,30 @@ logger = logging.getLogger("moonlight.capture")
 # hot-swap corrupts the heap and SIGABRTs the whole voice loop (native crash in
 # PipeWire stream teardown), so device changes are applied via a CLEAN RESTART
 # that re-runs start() honoring this pref. Conversation memory persists via JSONL.
-MIC_PREF_PATH = os.environ.get("STARLIGHT_MIC_PREF", "/tmp/starlight_mic_device.json")
+def _mic_state_path():
+    root = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not root.is_absolute():
+        root = Path.home() / ".local/state"
+    return str(root / "starlight/mic-device.json")
+
+
+_DEFAULT_MIC_PREF_PATH = _mic_state_path()
+_LEGACY_MIC_PREF_PATH = "/tmp/starlight_mic_device.json"
+_MIC_PREF_EXPLICIT = bool(os.environ.get("STARLIGHT_MIC_PREF"))
+MIC_PREF_PATH = os.environ.get("STARLIGHT_MIC_PREF") or _DEFAULT_MIC_PREF_PATH
+
+
+def _device_pref(value):
+    if type(value) is int:
+        return value if value >= 0 else None
+    if type(value) is str:
+        value = value.strip().lower()
+        if value in ("default", "analog", "bluetooth"):
+            return value
+        if value.isascii() and value.isdigit() and len(value) <= 8:
+            return int(value)
+    return None
+
 
 
 def _punch_capture_gains() -> None:
@@ -78,8 +110,12 @@ class _SoundcardStream:
         # successful read wedges the stream (first .read() blocks forever —
         # seen 2026-09-01 as CAPTURE-WD restart loops). A completed read first,
         # THEN the control punch, keeps data flowing (verified live).
-        self._rec.record(numframes=max(1, samplerate // 4))
         self._closed = False
+        try:
+            self._rec.record(numframes=max(1, samplerate // 4))
+        except BaseException:
+            self.close()
+            raise
 
     def read(self, numframes: int):
         # soundcard returns float32 in [-1,1], shape (numframes, channels).
@@ -112,6 +148,15 @@ class AudioCapture:
         self.running = False
         self.rms_meter = 0.0
         self.peak_meter = 0.0
+        # DEAD-MIC GUARD (2026-10-18): sample the first ~5s after every
+        # stream (re)open; mean RMS under the floor = the device is
+        # delivering digital silence (muted mixer, broken PipeWire
+        # aggregate). Log LOUD once so it can never hide as "quiet room".
+        self._rms_guard_stream = None
+        self._rms_guard_n = 0
+        self._rms_guard_sum = 0.0
+        self._rms_guard_peak = 0.0
+        self._rms_guard_done = False
         self.chunks_per_sec = 0
         self._chunk_count = 0
         self._last_stat_time = 0
@@ -129,6 +174,7 @@ class AudioCapture:
         # SIGABRTs on PipeWire-routed nodes). Set by start() based on device kind.
         self._backend = "portaudio"
         self._sc_mic = None  # soundcard.Microphone when backend == "soundcard"
+        self._native_route = None
         self._device_name = ""
         self._device_kind = "analog"
         # CAPTURE-FREEZE WATCHDOG (2026-09-01): stream.read() on the analog
@@ -140,41 +186,50 @@ class AudioCapture:
     # ── MIC SETTINGS (2026-08-18) ─────────────────────────────────
     @staticmethod
     def load_pref():
-        """Read the persisted device pref (None if unset/invalid)."""
-        try:
-            with open(MIC_PREF_PATH) as f:
-                return json.load(f).get("device")
-        except Exception:
-            return None
+        """Read durable preference, with a read-only fallback to the legacy file."""
+        paths = [Path(MIC_PREF_PATH)]
+        if not _MIC_PREF_EXPLICIT and str(paths[0]) == _DEFAULT_MIC_PREF_PATH:
+            paths.append(Path(_LEGACY_MIC_PREF_PATH))
+        for path in paths:
+            try:
+                value = _device_pref(read_json(path).get("device"))
+                if value is not None:
+                    return value
+            except (OSError, ValueError, TypeError):
+                continue
+        return None
 
     @staticmethod
     def save_pref(pref):
-        """Persist the device pref so a restart applies it."""
+        """Atomically save intent; never change the live capture from this thread."""
+        selected = _device_pref(pref)
+        if selected is None:
+            return False
         try:
-            with open(MIC_PREF_PATH, "w") as f:
-                json.dump({"device": pref}, f)
+            update_json(MIC_PREF_PATH, lambda saved: {**saved, "device": selected})
             return True
-        except Exception as e:
-            logger.error(f"[CAPTURE] failed to persist mic pref: {e}")
+        except OSError as exc:
+            if getattr(exc, "committed", False):
+                raise
+            logger.error("[CAPTURE] microphone preference could not be saved (%s)", type(exc).__name__)
             return False
 
     def _resolve_pref(self, pref):
-        """Resolve a pref ('analog'|'bluetooth'|<idx>) to a device dict, or None."""
-        cache = self._device_cache
-        if isinstance(pref, str) and pref.isdigit():
-            pref = int(pref)
-        if isinstance(pref, int):
-            return next((d for d in cache if d["idx"] == pref), None)
-        if pref == "bluetooth":
-            return next((d for d in cache if d["kind"] == "bluetooth"), None)
-        if pref == "analog":
-            return next((d for d in cache if d["kind"] == "analog"), None)
+        """Resolve a physical cached device; default is resolved only in start()."""
+        pref = _device_pref(pref)
+        cache = [device for device in self._device_cache if device.get("kind") != "monitor"]
+        if type(pref) is int:
+            return next((device for device in cache if device["idx"] == pref), None)
+        if pref in ("bluetooth", "analog"):
+            return next((device for device in cache if device["kind"] == pref), None)
         return None
 
     def list_inputs(self) -> list:
         """Enumerate usable input devices (CACHED — safe from any thread)."""
         if self._device_cache:
-            return self._device_cache
+            return list(self._device_cache)
+        if self.running:
+            return []  # never query PortAudio concurrently with an active capture
         try:
             self._device_cache = self._enumerate()
         except Exception:
@@ -189,6 +244,8 @@ class AudioCapture:
                 continue
             name = d.get("name", "")
             low = name.lower()
+            if "monitor" in low:
+                continue
             if any(k in low for k in ("buds", "bluetooth", "bluez", "airpods", "headset")):
                 kind = "bluetooth"
             elif any(k in low for k in ("built-in", "analog", "alc", "internal", "hda", "pch")):
@@ -207,41 +264,30 @@ class AudioCapture:
                 "native_rate": self.native_rate, "running": self.running}
 
     def set_device(self, pref) -> dict:
-        """Select a mic device: pref = 'analog'|'bluetooth'|<idx>.
+        """Persist a validated input choice; the caller applies a clean restart.
 
-        RESTART-BASED (2026-08-18): the old in-place PortAudio hot-swap
-        corrupted the heap and SIGABRTed the whole voice loop (native crash in
-        PipeWire stream teardown). Instead we VALIDATE + PERSIST the pref here
-        and let the caller trigger a CLEAN SERVICE RESTART, which re-runs
-        start() honoring the pref. Conversation memory persists via JSONL, so
-        the restart is seamless.
+        No PortAudio or PipeWire query/open is performed by this HTTP-thread path.
+        System default is resolved on the capture startup thread.
         """
-        cache = self.list_inputs()
-        if isinstance(pref, str) and pref.isdigit():
-            pref = int(pref)
-        if isinstance(pref, int):
-            hit = next((d for d in cache if d["idx"] == pref), None)
-            if not hit:
-                return {"status": "error", "error": f"no input device idx {pref}"}
-            name = hit["name"]
-        elif pref == "bluetooth":
-            hit = next((d for d in cache if d["kind"] == "bluetooth"), None)
-            if not hit:
-                return {"status": "error", "error": "no bluetooth input found"}
-            name = hit["name"]
-        elif pref == "analog":
-            hit = next((d for d in cache if d["kind"] == "analog"), None)
-            if not hit:
-                return {"status": "error", "error": "no analog input found"}
-            name = hit["name"]
+        selected = _device_pref(pref)
+        if selected is None:
+            return {"status": "error", "error": "Device must be default, analog, bluetooth, or a nonnegative input index"}
+        if selected == "default":
+            name = "System default input"
         else:
-            return {"status": "error", "error": f"unknown device pref {pref!r}"}
-
-        # Persist so the restart applies it.
-        if not self.save_pref(pref):
-            return {"status": "error", "error": "failed to persist device pref"}
-        logger.info(f"[CAPTURE] Device pref persisted: {pref!r} ({name}) — restart will apply")
-        return {"status": "ok", "device": pref, "name": name,
+            hit = self._resolve_pref(selected)
+            if hit is None:
+                return {"status": "error", "error": "The selected physical input is not present in the capture device list"}
+            name = hit["name"]
+        try:
+            saved = self.save_pref(selected)
+        except OSError as exc:
+            return {"status": "error", "error": "Device preference save result is unconfirmed; inspect it before retrying",
+                    "committed": bool(getattr(exc, "committed", False))}
+        if not saved:
+            return {"status": "error", "error": "Failed to persist device preference"}
+        logger.info("[CAPTURE] Device preference saved; a clean restart will apply it")
+        return {"status": "ok", "device": selected, "name": name,
                 "note": "persisted; applying via clean restart"}
 
     def _apply_pending_switch(self):
@@ -341,6 +387,21 @@ class AudioCapture:
         # clean restart (in-place PortAudio swap SIGABRTs the process). If the
         # user picked a device, resolve it here and use it instead of analog.
         pref = self.load_pref()
+        if pref == "default":
+            try:
+                info = sd.query_devices(kind="input")
+                if int(info.get("max_input_channels", 0)) <= 0:
+                    raise RuntimeError("System default has no input channels")
+                self.device = None
+                self.native_rate = int(info["default_samplerate"])
+                self._device_label = "default"
+                self._device_name = str(info.get("name") or "")
+                self._device_kind = "default"
+                self._open_stream()
+                return
+            except Exception as exc:
+                logger.warning("[CAPTURE] System default unavailable (%s); using physical fallback", type(exc).__name__)
+                pref = None
         if pref is not None:
             hit = self._resolve_pref(pref)
             if hit is not None:
@@ -408,6 +469,14 @@ class AudioCapture:
             logger.error(f"[CAPTURE] soundcard not available: {e}")
             return None
         mics = [m for m in sc.all_microphones() if not getattr(m, "ismonitor", False)]
+        def physical_default():
+            try:
+                chosen = sc.default_microphone()
+                return chosen if chosen is not None and not getattr(chosen, "ismonitor", False) else None
+            except Exception:
+                return None
+        if self._device_label == "default":
+            return physical_default() or (mics[0] if mics else None)
         want = (self._device_name or "").lower()
         # exact-ish name match first
         for m in mics:
@@ -428,10 +497,7 @@ class AudioCapture:
             if "bluez" in mid or "bluetooth" in mid:
                 return m
         # last resort: default mic
-        try:
-            return sc.default_microphone()
-        except Exception:
-            return mics[0] if mics else None
+        return physical_default() or (mics[0] if mics else None)
 
     def _open_stream(self):
         """Open + start the capture stream on self.device/self.native_rate.
@@ -446,6 +512,31 @@ class AudioCapture:
 
         # soundcard backend (PipeWire-native) — preferred for all devices.
         mic = self._find_soundcard_mic()
+        if mic is not None and native_aec.enabled():
+            route=None
+            stream=None
+            try:
+                # Never publish the playback route before the exact cleaned
+                # capture source has been opened and warmed successfully.
+                import soundcard as sc
+                route=native_aec.NativeRoute(mic.id).start()
+                cleaned=next((x for x in sc.all_microphones()
+                              if x.id==route.source and not getattr(x,"ismonitor",False)),None)
+                if cleaned is None:raise RuntimeError("Cleaned source not available to soundcard")
+                stream=_SoundcardStream(cleaned,samplerate=self.native_rate,channels=self.channels)
+                if self._device_kind=="analog":_punch_capture_gains()
+                route.activate()
+                self.stream=stream
+                self._native_route=route
+                self._backend="soundcard-native-aec"
+                self._sc_mic=cleaned
+                self.running=True
+                logger.info("[CAPTURE] Native PipeWire WebRTC route active")
+                return
+            except Exception as exc:
+                if stream is not None:stream.close()
+                if route is not None:route.close()
+                logger.warning("[CAPTURE] Optional native AEC unavailable (%s); using normal capture",type(exc).__name__)
         if mic is not None:
             try:
                 self.stream = _SoundcardStream(
@@ -460,6 +551,7 @@ class AudioCapture:
                 logger.info(
                     f"[CAPTURE] Stream started (soundcard/PipeWire): "
                     f"'{getattr(mic,'name',mic.id)}' native={self.native_rate}Hz "
+                    f"ch={self.channels} dtype=float32 "
                     f"chunk={native_chunk} → target={self.target_rate}Hz"
                 )
                 return
@@ -468,11 +560,13 @@ class AudioCapture:
         else:
             logger.error("[CAPTURE] no soundcard mic matched — trying PortAudio")
 
-        if self._device_kind == "bluetooth":
-            # fall through to analog/PortAudio
+        if self._device_kind in ("bluetooth", "default"):
+            # PortAudio is only a physical-input fallback for routed devices.
             self._device_kind = "analog"
             self._device_label = "analog"
             dev_idx, dev_info = self._pick_input_device()
+            if dev_idx is None or dev_info is None:
+                raise RuntimeError("No physical microphone is available for capture fallback")
             if dev_idx is not None and dev_info is not None:
                 self.device = dev_idx
                 self.native_rate = 16000  # 44.1/48k capture is bass-mangled on ALC257 (2026-09-01)
@@ -525,14 +619,25 @@ class AudioCapture:
             int16_chunk: np.ndarray of shape (chunk_samples,) dtype int16
             rms: float RMS level of the chunk (0.0-1.0)
         """
-        # Apply any queued device switch (from HTTP /mic) — audio thread only.
+        # A native route is tied to its explicit physical devices.
+        # Device preferences are applied through a clean service restart.
+        if self._native_route is not None and self._pending_switch is not None:
+            self._pending_switch=None
+            logger.warning("[CAPTURE] Native AEC device change requires restart")
         if self._pending_switch is not None:
             self._apply_pending_switch()
         if not self.stream:
             raise RuntimeError("Capture not started")
-
+        route=self._native_route
+        if route is not None and not route.active():
+            # Never treat a dead cleaned source as usable raw microphone.
+            # Leave the stale heartbeat for the service watchdog.
+            time.sleep(.08)
+            raise RuntimeError("Native AEC route lost")
         native_chunk = int(self.native_rate * self.chunk_ms / 1000)
         data, overflowed = self.stream.read(native_chunk)
+        if route is not None and not route.active():
+            raise RuntimeError("Native AEC route lost during capture")
         # freeze-watchdog heartbeat: a successful read means the audio thread
         # is alive. If this stops advancing while running=True, the blocking
         # read has wedged (PortAudio/PipeWire) and the watchdog restarts us.
@@ -555,6 +660,40 @@ class AudioCapture:
         # RMS meter (float32, before int16 conversion)
         self.rms_meter = float(np.sqrt(np.mean(resampled ** 2)))
         self.peak_meter = float(np.max(np.abs(resampled)))
+
+        # DEAD-MIC GUARD: reset sampling whenever the stream object changes
+        # (start / device switch / restore), then evaluate ONCE after ~5s.
+        if self._rms_guard_stream is not self.stream:
+            self._rms_guard_stream = self.stream
+            self._rms_guard_n = 0
+            self._rms_guard_sum = 0.0
+            self._rms_guard_peak = 0.0
+            self._rms_guard_done = False
+        if not self._rms_guard_done:
+            self._rms_guard_n += 1
+            self._rms_guard_sum += self.rms_meter
+            if self.peak_meter > self._rms_guard_peak:
+                self._rms_guard_peak = self.peak_meter
+            guard_target = max(1, int(5000.0 / self.chunk_ms))
+            if self._rms_guard_n >= guard_target:
+                self._rms_guard_done = True
+                mean = self._rms_guard_sum / self._rms_guard_n
+                src = self._device_name or self._device_label
+                if mean < 0.0005:
+                    logger.warning(
+                        "[CAPTURE] MIC APPEARS DEAD: mean rms=%.5f peak=%.5f "
+                        "over first %d chunks (~5s) — device=%r rate=%s "
+                        "ch=%d backend=%s. Digital silence is reaching the "
+                        "pipeline: check mixer mute/gain (amixer), routing "
+                        "(wpctl status), or a broken PipeWire aggregate "
+                        "(all-zero input).",
+                        mean, self._rms_guard_peak, self._rms_guard_n,
+                        src, self.native_rate, self.channels, self._backend)
+                else:
+                    logger.info(
+                        "[CAPTURE] mic health OK: mean rms=%.4f peak=%.4f "
+                        "over first %d chunks (~5s), device=%r",
+                        mean, self._rms_guard_peak, self._rms_guard_n, src)
 
         # Convert to int16
         int16_chunk = (np.clip(resampled, -1.0, 1.0) * 32767).astype(np.int16)
@@ -590,16 +729,33 @@ class AudioCapture:
         return np.interp(indices, np.arange(len(data)), data)
 
     def stop(self):
-        """Stop and close the stream."""
+        """Release capture and native route even if an individual stop fails."""
         self.running = False
-        if self.stream:
+        stream, self.stream = self.stream, None
+        route, self._native_route = self._native_route, None
+        if stream is not None:
             try:
-                self.stream.stop()
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
+                stream.stop()
+            except Exception as exc:
+                logger.warning("[CAPTURE] Stream stop failed (%s); closing it", type(exc).__name__)
+            finally:
+                try:
+                    stream.close()
+                except Exception as exc:
+                    logger.warning("[CAPTURE] Stream close failed (%s)", type(exc).__name__)
+        if route is not None:
+            try:
+                route.close()
+            except Exception as exc:
+                logger.warning("[CAPTURE] Native route cleanup failed (%s)", type(exc).__name__)
         logger.info("[CAPTURE] Stopped")
+
+    def native_aec_active(self):
+        return bool(self._native_route and self._native_route.active())
+
+    def native_aec_healthy(self):
+        route=self._native_route
+        return route is None or route.graph_ready()
 
     def stats(self) -> dict:
         return {
@@ -610,5 +766,7 @@ class AudioCapture:
             "rms": round(self.rms_meter, 4),
             "peak": round(self.peak_meter, 4),
             "chunks_per_sec": round(self.chunks_per_sec, 1),
+            "native_aec": (self._native_route.status() if self._native_route else
+                           {"active":False,"requested":native_aec.enabled()}),
             "running": self.running,
         }

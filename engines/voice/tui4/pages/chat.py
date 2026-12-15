@@ -1,15 +1,35 @@
-"""F2 Chat & personas — transcript pane over the engine event log (v1 parity).
+"""F2 Chat & personas — conversation blocks + humanised Events card.
 
 Data: GET /events → engine ring buffer (ChatText, VoiceLoopComplete,
 VoiceLoopError …). Enter sends via POST /chat (speak in background).
 /persona switches the outbound persona; /mute stops outbound audio.
 
-Item-1 (round 5): a live one-line turn state machine (#chat-turn) above
-the input — listening → hearing you (gate truth) → thinking (with T+
-tick) → speaking, re-derived from engine truth every poll and updated
-in place; the RichLog stays a pure transcript. Item-2: a dim "↳"
-detail line under the metrics strip carrying the measured stages the
-strip doesn't (asr_ms, word count; grows with the engine payload).
+Kit F2 (2026-10-19): the transcript is conversation-only, one block per
+message in the kit's two lanes — `▎ you` indented 18 (cyan wide-border
+tick), `▎ persona` flush left under a `$surface` band that stops 18 cells
+before the right edge, text below in both. Blocks are back-to-back (the
+kit's `margin-bottom: 1` is cancelled by Textual's margin-longhand
+cascade, see _block). VoiceLoopComplete appends her
+per-reply latency chips (e2e + asr/llm/tts, design number format,
+stage-tinted values, band continued — written AFTER her text to keep the
+ReplyText ordering fix). Every other ring event is humanised into the
+Events card on the right — kind-coloured, cropped not wrapped (kit
+EventList), consecutive repeats folded ×N (speech cyan · silence grey ·
+wake pink · command lav · final mint · sysmon amber · config grey). `e`
+hides the card, `shift+e` dumps the raw syslog tail into the transcript,
+`y` copies her last reply.
+
+Item-1 (round 5): the live turn state above the input —
+listening → hearing → thinking (with T+ tick) → speaking, re-derived
+from engine truth every poll and updated in place; the RichLog stays a
+pure transcript. Hearing renders the kit PartialLine (round 2): `▎ ◉
+hearing  live` over a two-line block in the you lane on the secondary
+6% band — the prefix that persisted across partial updates is committed,
+the fresh tail provisional + cyan `▍` (glued, the leading space lives in
+the provisional, as in the kit render).
+
+Realtime-UX pass (2026-10-19): barge-in aborts render a "⏹ interrupted"
+frame (the engine publishes `aborted` on VoiceLoopComplete).
 
 Scrollback cap: the RichLog keeps the last SCROLLBACK (400) rendered
 lines — a gentle trim where the oldest lines fade out first. Nothing is
@@ -18,36 +38,212 @@ re-fetched or re-rendered; the widget just forgets lines past the cap.
 from __future__ import annotations
 
 import os
+import re
 import time
+from contextlib import suppress
 from collections import deque
 
+from rich.cells import cell_len
 from rich.text import Text
-from textual.app import ComposeResult
-from textual.containers import Horizontal
-from textual.widget import Widget
-from textual.widgets import Input, RichLog, Static
 from textual import work  # 0.89.1: `textual.work` module does not exist
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widget import Widget
+from textual.widgets import Input, Static
 
-from ..engine import ENGINE, EngineOffline
+from ..composer import Composer
+from ..engine import ENGINE
+from ..store import STORE
 from .. import theme
 from ..persona import PERSONA, PERSONAS
 from ..theme import STATUS_GLYPH
+from .dash import _f, _fmt_e2e   # shared lenient float reader + number format
 
 # Gentle scrollback cap — same policy as dash's EventFeed. RichLog drops
 # the OLDEST lines past this count (keep-last-N trim); 400 lines ≈ 100+
 # turns with separators.
 SCROLLBACK = 400
 
-# Placeholder rotation — one hint at a time in the input line.
-HINTS = ("speak — she replies out loud · Enter sends",
+# Placeholder rotation — one hint at a time in the input line (kit copy).
+HINTS = ("Speak or press Enter to type a message",
          "/persona moonlight | zero_two",
          "/memory — what she remembers",
          "/mute — quiet her voice",
          "/help — all commands")
 HINT_MS = 8000
 
-# Subtle turn break — written before a user line that follows a reply.
-_SEP = Text("· · ·", style=theme.TRACK)
+# Message blocks (kit F2): `▎` (the kit's wide border-left glyph) under
+# the committed-you cyan / her accent; the caption uses the same tick.
+# Bar + space are 2 cells, so bodies sit 2 deeper than the bar edge.
+# The transcript used to hard-code the night palette (70 sites) — so in
+# dawn / nord / rose-dawn the bars, the caption and the event rows stayed
+# night-coloured on a light page. The palette is now read from the app's
+# CURRENT theme and refreshed on every paint.
+_P: dict = {}
+# The palette values as plain module constants — the render helpers are
+# module-level, so they cannot reach pal(app) themselves.
+_C_CYAN = theme.CYAN
+_C_LAV = theme.LAV
+_C_PINK = theme.PINK
+_C_MINT = theme.MINT
+_C_AMBER = theme.AMBER
+_C_ROSE = theme.ROSE
+_C_FAINT = theme.NIGHT_FAINT
+_C_MUTED = theme.NIGHT_MUTED
+_C_SURFACE = theme.NIGHT_SURFACE
+_C_BG = theme.NIGHT_BG
+_C_TEXT = theme.NIGHT_TEXT
+
+
+def _sync_palette(app) -> None:
+    """Refresh the module palette from the app's live theme."""
+    from ..kitwidgets import pal
+    p = pal(app)
+    _P.update({
+        "cyan": p["cyan"], "lav": p["lav"], "pink": p["pink"],
+        "mint": p["mint"], "amber": p["amber"], "rose": p["rose"],
+        "text": p["text"], "muted": p["muted"], "faint": p["faint"],
+        "line": p["line"], "surface": p["surface"], "bg": p["bg"],
+        "panel": p["panel"], "signature": p["signature"],
+    })
+    global _BAR_YOU, _C_CYAN, _C_LAV, _C_PINK, _C_MINT, _C_AMBER
+    global _C_ROSE, _C_FAINT, _C_MUTED, _C_SURFACE, _C_BG, _C_TEXT
+    _C_CYAN, _C_LAV, _C_PINK = p["cyan"], p["lav"], p["pink"]
+    _C_MINT, _C_AMBER, _C_ROSE = p["mint"], p["amber"], p["rose"]
+    _C_FAINT, _C_MUTED = p["faint"], p["muted"]
+    _C_SURFACE, _C_BG, _C_TEXT = p["surface"], p["bg"], p["text"]
+    _BAR_YOU = theme.blend(p["cyan"], p["bg"], .70)
+
+
+_BAR_YOU = theme.blend(_C_CYAN, _C_BG, .70)
+# Lane geometry (kit app.tcss): `.msg.you { margin-left: 18 }`,
+# `.msg.her { margin-right: 18; background: $surface }`. RichLog has no
+# per-row CSS boxes, so the lanes are painted into the Text: margins as
+# padding, the her band as a base `on` style + right-fill to the lane
+# edge (a band that ends mid-row reads as a bug, not a style).
+_YOU_X = 18
+_HER_MARGIN = 18
+# The transcript's own chrome (theme.tcss `#chat-log`: no border, padding
+# 0 3 — the kit's convo is borderless), left and right. In-log lanes are
+# painted in the log's CONTENT frame; the #chat-turn Static sits outside
+# the log, so its caption adds _LOG_X to line up with the blocks above it.
+_LOG_X = 3
+
+# Events card filter — the transcript renders the conversation, the card
+# renders the bus. Conversation events never enter the card; per-sentence
+# TTS/LLM chatter and partial spam never enter either.
+_TRANSCRIPT_EVENTS = frozenset(
+    ("ChatText", "ReplyText", "VoiceLoopComplete", "VoiceLoopError"))
+_CARD_SKIP = _TRANSCRIPT_EVENTS | frozenset((
+    "VoiceLoopStart", "ASRPartial", "LLMStarted", "LLMToken", "LLMFinished",
+    "TTSStarted", "TTSFinished", "TTSSentencePlayed", "TurnComplete"))
+# Card row budget — 30 rows ≈ the tallest card the 120×40 target fits.
+EVENT_ROWS = 30
+
+
+def _ts(ev: dict) -> str:
+    """HH:MM:SS wall clock for a turn-opening line ('' when unstamped).
+
+    Turn gutter: boundaries get a dim timestamp so a long transcript is
+    scannable in time without stamping every metrics/detail row."""
+    ts = _f(ev.get("timestamp"))
+    return time.strftime("%H:%M:%S", time.localtime(ts)) if ts > 0 else ""
+
+
+def _wrap_plain(text: str, width: int) -> list[str]:
+    """Word-wrap plain text to `width` cells (hard-breaks long words).
+
+    RichLog would wrap for us, but a wrapped row loses the lane's right
+    fill — the her band would end mid-row. Message bodies are therefore
+    pre-wrapped inside their lane and each row right-filled to the lane
+    edge (cell_len, so emoji/CJK count what they occupy).
+    """
+    out: list[str] = []
+    for logical in (text or "").split("\n"):
+        cur = ""
+        for word in logical.split(" "):
+            cand = f"{cur} {word}" if cur else word
+            if cell_len(cand) <= width:
+                cur = cand
+                continue
+            if cur:
+                out.append(cur)
+            while cell_len(word) > width:
+                out.append(word[:width])
+                word = word[width:]
+            cur = word
+        out.append(cur)
+    return out
+
+
+def _lane_fill(line: Text, target: int, bg: str, start: int = 0) -> None:
+    """Right-fill one lane row to `target` cells under the band colour
+    (kit `.msg.her` background) — the fill is part of the band.
+
+    The band is a span from `start`, not the Text's base style: the
+    caption line is painted in the screen frame and its 21-cell inset
+    must stay page-background (kit `.msg.you` margin, not band)."""
+    pad = target - cell_len(line.plain)
+    if pad > 0:
+        line.append(" " * pad)
+    if bg:
+        line.stylize(f"on {bg}", start)
+
+
+def _block_text(name: str, name_style: str, bar: str, bar_style: str,
+                ts: str, body: str, *, width: int, left: int, right: int,
+                bg: str, chips: Text | None = None) -> Text:
+    """One message block: `bar name  HH:MM:SS` over the body at the
+    lane's content edge, wrapped + right-filled to the lane boundary.
+
+    Geometry mirrors the kit box: bar at `left`, content at `left + 2`
+    (border + padding), band out to `width - right`. A width too small
+    to lane (boot / unlaid-out page) degrades to the plain two-line form.
+    """
+    lane = width - left - right if width else 0
+    lines: list[Text] = []
+    head = Text(" " * left)
+    head.append(f"{bar} ", style=bar_style)
+    head.append(name, style=name_style)
+    if ts:
+        head.append(f"  {ts}", style=_C_FAINT)
+    if chips is not None:
+        # the kit inlines the latency chips on the header line
+        head.append_text(chips)
+    lines.append(head)
+    lanned = lane >= 12
+    rows = (_wrap_plain(body, lane - 2) if lanned
+            else (body or "").split("\n"))
+    # The kit's wide-left border paints the bar on EVERY row of the block
+    # (verified goal-02 pixels: the you body row still carries `▎` at
+    # col21) — so the body repeats bar + one-cell pad at `left`.
+    for ln in rows:
+        row = Text(" " * left)
+        row.append(f"{bar} ", style=bar_style)
+        row.append(ln)
+        lines.append(row)
+    if bg and lanned:
+        for row in lines:
+            _lane_fill(row, left + lane, bg)
+    out = Text()
+    for i, row in enumerate(lines):
+        if i:
+            out.append("\n")
+        out.append_text(row)
+    return out
+
+# Syslog, not conversation. These used to interleave with the transcript
+# (a real session read: ASRSwapRestart, SysmonAlert, ASRRecovered x3 each)
+# so the chat was half journal. They still arrive on the same ring and are
+# still counted — they just render as ONE tally line, and `E` flushes the
+# full text on demand (the hidden debug overlay).
+SYS_NOISE = frozenset(("ASRSwapRestart", "SysmonAlert", "ASRRecovered",
+                       "ConfigChanged", "DaemonRestart", "VRAMEvict"))
+# `E` dump cap — the raw syslog tail, bounded so a long ring can't flood
+# the transcript it is meant to keep clean.
+DEBUG_TAIL = 12
+# Leading-only, per line — mirrors voice_loop._WORKER_TAG_RE (issue #26).
+_VOICE_TAG_RE = re.compile(r"^\s*\[voice:\s*[a-zA-Z_0-9]+\s*\]\s*", re.I)
 
 
 def new_events(events: list, last_id: int, seen: deque | None = None,
@@ -77,7 +273,7 @@ def new_events(events: list, last_id: int, seen: deque | None = None,
     live = [i for i in ids if i]
     if live and max(live) < hi:
         hi = 0  # engine restarted — ring ids reset, start over
-    for ev, eid in zip(events, ids):
+    for ev, eid in zip(events, ids, strict=True):
         if eid:
             if eid > hi:
                 hi = eid
@@ -94,46 +290,146 @@ def new_events(events: list, last_id: int, seen: deque | None = None,
     return fresh, hi
 
 
-def _metrics_line(data: dict) -> Text | None:
-    """F2 live metrics strip (user request): dim stats line under her reply.
+def _lat_key(ms: float) -> str:
+    """Kit latency budget: ≤1.5 s mint · ≤3 s amber · else rose."""
+    return (_C_MINT if ms <= 1500 else
+            _C_AMBER if ms <= 3000 else _C_ROSE)
 
-    llm ttft · tts 1st-sentence · first audio out · tok/s · total — all
-    from the engine's stage_ms timeline (HOLO-DECK H2), so the numbers are
-    measured truth, not estimates.
+
+def _metrics_line(data: dict) -> Text | None:
+    """Per-reply latency chips (kit F2): the speech total + asr/llm/tts.
+
+    The headline is the sum of the stages the chip lists, so the
+    breakdown beside it adds up to the number above it; the engine's wall
+    `latency` (which also carries the audio residual) is the fallback
+    for a turn that reports no stages. The full turn is the dash
+    waterfall's row, which shows the residual as its own lane.
+
+    Stage values are tinted toward their stage colour, labels stay faint —
+    one colour = one meaning. Returns None when nothing was measured: an
+    empty strip would be noise.
+
+    Written by VoiceLoopComplete AFTER her text block (the ReplyText
+    ordering fix) — the chips land in her message's HEADER.
     """
     sm = data.get("stage_ms") or {}
-    lat = data.get("latency") or 0
-    parts = []
-    if sm.get("llm_ttft_ms") is not None:
-        parts.append(f"llm {sm['llm_ttft_ms']}ms")
-    if sm.get("tts_first_sentence_ms") is not None:
-        parts.append(f"tts 1st {sm['tts_first_sentence_ms']}ms")
-    if sm.get("first_audio_out_ms") is not None:
-        parts.append(f"audio {sm['first_audio_out_ms']}ms")
-    if lat and data.get("response"):
-        wps = len(data["response"].split()) / lat
-        parts.append(f"{wps:.1f} w/s" if wps >= 1
-                     else f"{wps * 1000:.0f} mw/s")
-    if lat:
-        parts.append(f"total {lat * 1000:.0f}ms")
-    return Text("  · ".join(parts), style=theme.DIM) if parts else None
+    lat = _f(data.get("latency"))
+    stages = (("asr", _f(sm.get("asr_ms")), _C_CYAN),
+              ("llm", _f(sm.get("llm_ttft_ms")), _C_LAV),
+              ("tts", _f(sm.get("tts_first_sentence_ms")), _C_PINK))
+    # The headline is the sum of the stages the chip LISTS (kit F2:
+    # '1.1 s  asr 31 ms  llm 702 ms  tts 388 ms' — 31+702+388), so the
+    # breakdown beside it adds up to the number above it. The FULL turn
+    # (the stages plus the audio residual) is the dash waterfall's row,
+    # which shows that residual as its own lane.
+    total = sum(v for _n, v, _c in stages if v > 0) or (
+        lat * 1000 if lat > 0 else 0)
+    parts: list = [("   ", "")]
+    if total > 0:
+        parts.append((_fmt_e2e(total), f"bold {_lat_key(total)}"))
+    for name, v, col in stages:
+        if v > 0:
+            parts.append((f"  {name} ", _C_FAINT))
+            parts.append((_fmt_e2e(v), theme.blend(col, _C_SURFACE,
+                                                   .75)))
+    if len(parts) == 1:
+        return None
+    return Text.assemble(*parts)
 
 
-def _metrics_detail(data: dict) -> Text | None:
-    """Item-2: dim detail line under the metrics strip — the measured
-    stages the strip does not already carry: ASR latency
-    (stage_ms.asr_ms) and the turn's word count. Grows as the engine's
-    VoiceLoopComplete payload gains fields (prompt/completion tokens,
-    tps, TTS engine + voice — pending engine-side add, spec on the
-    round-5 board); reads them defensively, shows nothing it lacks."""
-    sm = data.get("stage_ms") or {}
-    parts = []
-    if sm.get("asr_ms") is not None:
-        parts.append(f"asr {sm['asr_ms']}ms")
-    words = len((data.get("response") or "").split())
-    if words:
-        parts.append(f"{words} w")
-    return Text("↳ " + " · ".join(parts), style=theme.DIM) if parts else None
+def _caption_split(prev: str, cur: str) -> tuple[str, str]:
+    """Two-tone live caption (kit F2): the prefix of `cur` that survived
+    the previous partial is committed (plain text), the fresh tail is
+    provisional (italic muted) + `▍`. Snapped to a word boundary so the
+    committed half never ends mid-word; the boundary space stays with the
+    provisional (the kit's demo data has it there), which is why the
+    caret hugs the last word. No previous partial → the whole caption is
+    provisional (a first partial has proven nothing yet)."""
+    if not prev or not cur:
+        return "", cur
+    n = 0
+    for a, b in zip(prev, cur):
+        if a != b:
+            break
+        n += 1
+    cut = cur.rfind(" ", 0, min(n + 1, len(cur)))
+    if cut < 0:
+        return "", cur
+    return cur[:cut], cur[cut:]
+
+
+def _event_row(ev: dict) -> tuple[str, str, str] | None:
+    """One ring event → (kind, colour, humanised detail) for the Events
+    card, or None when the event belongs elsewhere (conversation,
+    per-sentence chatter — see _CARD_SKIP). Rounded numbers, honest
+    labels, one colour per kind; unknown events stay visible, quietly."""
+    name = ev.get("event", "")
+    if name in _CARD_SKIP:
+        return None
+    d = ev.get("data") or {}
+    if name == "SpeechDetected":
+        return "speech", _C_CYAN, f"conf {_f(d.get('confidence')):.2f}"
+    if name == "SilenceDetected":
+        sem = d.get("semantic_complete")
+        tail = (" · complete" if sem else
+                " · not complete") if sem is not None else ""
+        return "silence", _C_FAINT, f"{_f(d.get('duration')):.2f} s{tail}"
+    if name == "WakeDetected":
+        return ("wake", _C_PINK,
+                f"{d.get('persona', '?')} · {_f(d.get('confidence')):.2f}")
+    if name == "ClapWake":
+        return "wake", _C_PINK, f"{d.get('claps', '?')} claps"
+    if name == "WakeMiss":
+        heard = str(d.get("transcript") or "")[:20]
+        return "wake", _C_PINK, f"miss · {heard}" if heard else "miss"
+    if name == "SpeakerVerified":
+        det = f"{_f(d.get('score')):.2f}" + (" · cached" if d.get("cached")
+                                             else "")
+        return "verify", _C_FAINT, det
+    if name == "SpeakerRejected":
+        return "verify", _C_ROSE, f"{_f(d.get('score')):.2f} rejected"
+    if name == "CommandReady":
+        dur = _f(d.get("duration"))
+        det = f"{dur:.2f} s" if dur > 0 else "ready"
+        smp = d.get("samples")
+        if isinstance(smp, int) and smp > 0:
+            det += f" · {smp:,}".replace(",", " ") + " samples"
+        return "command", _C_LAV, det
+    if name == "ASRCompleted":
+        lat = _f(d.get("latency_ms")) or _f(d.get("latency")) * 1000
+        return "final", _C_MINT, (f"{lat:.0f} ms · flush" if lat > 0
+                                     else "flush")
+    if name == "ASRTimeout":
+        return "asr", _C_AMBER, "timeout"
+    if name == "ASRRetry":
+        return "asr", _C_FAINT, "retry"
+    if name == "ASRSwapRestart":
+        return "asr", _C_FAINT, "swap restart"
+    if name == "ASRRecovered":
+        return "asr", _C_MINT, "recovered"
+    if name == "UserInterrupted":
+        return "barge", _C_AMBER, str(d.get("reason") or "interrupted")[:24]
+    if name == "AgentProgress":
+        return "agent", _C_LAV, str(d.get("text") or "working")[:60]
+    if name == "VoiceLoopOff":
+        heard = str(d.get("transcript") or "")[:20]
+        return "voice", _C_AMBER, f"off · {heard}" if heard else "off"
+    if name == "SysmonAlert":
+        return ("sysmon", _C_AMBER,
+                str(d.get("text") or d.get("key") or "")[:30])
+    if name == "voice_load_alert":
+        return "sysmon", _C_AMBER, str(d.get("text") or "load")[:30]
+    if name == "ConfigChanged":
+        k = next(iter(d.items()), None)
+        if k is None:
+            return "config", _C_MUTED, "changed"
+        v = str(k[1]).lower() if isinstance(k[1], bool) else str(k[1])
+        return "config", _C_MUTED, f"{k[0]}={v}"
+    if name == "VRAMEvict":
+        return "gpu", _C_AMBER, "vram evict"
+    first = next(iter(d.items()), None)
+    det = "" if first is None else f"{first[0]}={str(first[1])[:24]}"
+    return name[:8].lower(), _C_FAINT, det
 
 
 def _idle_turn_line() -> Text:
@@ -141,74 +437,177 @@ def _idle_turn_line() -> Text:
     listening. Rendered at mount so the compose-only frame (and the
     frozen golden, which never ticks a poll on a non-active page) shows
     a truthful state instead of a blank line; the first live poll
-    re-derives it from engine truth."""
-    return Text("○ listening", style=theme.DIM)
+    re-derives it from engine truth. Leads with the log's own inset
+    (_LOG_X) so every turn line sits in the transcript's text column."""
+    return Text(" " * _LOG_X + "○ listening", style=_C_FAINT)
 
 
-def _line(ev: dict, persona_key: str = "moonlight") -> Text:
-    """One event → a styled Text row.
+def _clean_reply(text: str) -> str:
+    """Strip the engine's per-line `[voice: name]` routing directive from
+    displayed text. The tag is a TTS-routing control line — voice_loop's
+    own docstring: 'stripped and never spoken aloud' — but the engine
+    logs the RAW LLM output in ReplyText / VoiceLoopComplete, so it was
+    leaking into the transcript (live repro: `[voice: Qiqi] telemetry`).
+    Leading-only per line, same shape as voice_loop._WORKER_TAG_RE:
+    mid-sentence brackets are user text, not directives."""
+    if "[voice:" not in text.lower():
+        return text
+    return "\n".join(
+        _VOICE_TAG_RE.sub("", ln) for ln in text.splitlines())
+
+
+def _line(ev: dict, persona_key: str = "moonlight", width: int = 0,
+          chips: Text | None = None) -> Text:
+    """One conversation event → a styled message block (kit F2).
 
     Text objects (not markup strings) so user/engine text can never
     inject Rich markup — a stray `[x]` used to raise MarkupError.
-    Speaker styles are distinct: cyan `▸ you` vs the persona accent
-    (purple moonlight / pink zero_two) on her reply.
-    """
+    Header: `▎ you` cyan / `▎ persona` in the persona accent + faint
+    HH:MM:SS; body under the bar. `width` is the transcript's content
+    width in cells — lanes need it (you indented 18, her banded); 0
+    degrades to the flush two-line form (boot / unlaid-out page)."""
     name = ev.get("event", "?")
     data = ev.get("data") or {}
     if name == "ChatText":
-        return Text.assemble(
-            ("▸ you  ", theme.ACCENT), (data.get("text") or "", ""))
+        return _block_text(
+            "you", f"bold {_C_CYAN}", "▎", _BAR_YOU, _ts(ev),
+            data.get("text") or "", width=width, left=_YOU_X, right=0,
+            bg="")
     if name == "ReplyText":
         # F2 ORDERING FIX: reply text event, fired by voice_loop the moment
-        # the LLM finishes — BEFORE TTS playback joins. Renders her line
-        # immediately; the later VoiceLoopComplete renders metrics only
-        # (see ChatPage._poll) so the text never duplicates.
+        # the LLM finishes — BEFORE TTS playback joins. Renders her block
+        # immediately; the later VoiceLoopComplete AMENDS that same block
+        # with the latency chips (kit: the chips sit in the header), so
+        # the text never duplicates.
         p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
-        body = data.get("text") or ""
-        return Text.assemble((f"{p.glyph} {p.key}  ", p.accent), (body, ""))
+        return _block_text(
+            p.key, f"bold {_C_PINK if _P.get('signature') else p.accent}", "▎", _C_PINK, _ts(ev),
+            _clean_reply(data.get("text") or ""), width=width, left=0,
+            right=_HER_MARGIN, bg=_C_SURFACE, chips=chips)
     if name == "VoiceLoopComplete":
         p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
-        body = data.get("response") or data.get("transcript") or ""
-        return Text.assemble((f"{p.glyph} {p.key}  ", p.accent), (body, ""))
+        response = data.get("response") or ""
+        if not response:
+            # Empty turn (wake-miss / dropped utterance): the payload's
+            # transcript is what the ENGINE HEARD from the user — never her
+            # reply. Rendering it under her name+accent made the user's own
+            # STT read as "zero_two speaking" (2026-10-18). It is still
+            # the user's voice, so it sits in the you lane.
+            heard = _clean_reply(data.get("transcript") or "")
+            if heard:
+                head = Text(" " * _YOU_X)
+                head.append("▎ ", style=_BAR_YOU)
+                head.append("◉ heard", style=_C_FAINT)
+                head.append(f"  {heard}", style=_C_MUTED)
+                if chips is not None:
+                    # the turn's own timing — this note is the only trace
+                    # of a turn she did not answer
+                    head.append_text(chips)
+                return head
+            return Text(f"· {name}", style=_C_FAINT)
+        return _block_text(
+            p.key, f"bold {_C_PINK if _P.get('signature') else p.accent}", "▎", _C_PINK, _ts(ev),
+            _clean_reply(response), width=width, left=0,
+            right=_HER_MARGIN, bg=_C_SURFACE, chips=chips)
     if name == "VoiceLoopError":
-        return Text.assemble(("✗ ", theme.FAILED),
-                             (data.get("error") or "", theme.MUTED))
+        return Text.assemble(("✗ ", _C_ROSE),
+                             (data.get("error") or "", _C_MUTED))
     misc = " ".join(f"{k}={v}" for k, v in list(data.items())[:2])
-    return Text(f"· {name} {misc[:60]}", style=theme.DIM)
+    return Text(f"· {name} {misc[:60]}", style=_C_FAINT)
+
+
+class _Message(Static):
+    """Keep just the fields needed to repaint a turn without replaying events."""
+
+    def __init__(self, event, width, metrics=None):
+        data = event.get("data") or {}
+        self.event = {"event": event["event"], "timestamp": event.get("timestamp"),
+                      "data": {k: data[k] for k in ("text", "response", "transcript", "error") if k in data}}
+        self.speaker = PERSONA.current.key
+        self.lane_width = width
+        self.metrics = metrics
+        super().__init__(self.formatted())
+
+    def formatted(self):
+        chips = _metrics_line(self.metrics) if self.metrics else None
+        return _line(self.event, self.speaker, self.lane_width, chips=chips)
 
 
 class ChatPage(Widget):
-    """Transcript of engine events + direct speak. Keys: Enter sends."""
+    """Conversation + direct speak, bus in the Events card.
+
+    Keys: Enter sends · e events (hide card) · y copy reply ·
+    ↑↓ scroll the transcript · shift+E raw syslog (app binding)."""
 
     # Focusable page (not Input): smoke presses digit keys with the page
     # focused — Input would swallow them as text. Tab cycle = the input
     # only (the log sets can_focus=False in compose).
     can_focus = True
 
+    BINDINGS = [
+        ("slash", "compose_message", "Type"),
+        ("e", "toggle_events", "events"),
+        ("y", "copy_reply", "copy reply"),
+        ("up", "scroll_log(-1)", "scroll up"),
+        ("down", "scroll_log(1)", "scroll down"),
+        # Enter on the PAGE: send what the field holds, else open it.
+        # The field submits on its own Enter (the Input's own binding) —
+        # this one only runs while the page has the focus.
+        ("enter", "chat_enter", "Send"),
+    ]
+
     def compose(self) -> ComposeResult:
         # max_lines=SCROLLBACK: gentle keep-last-400 trim (module doc).
-        log = RichLog(id="chat-log", markup=True, highlight=False,
-                      wrap=True, max_lines=SCROLLBACK)
-        log.can_focus = False  # view-only scrollback; Tab must reach input
-        yield log
-        # Item-1: live turn-state line — listening→thinking→speaking,
-        # updated in place every poll (the log stays a transcript).
-        yield Static("", id="chat-turn")
-        with Horizontal(id="chat-bar"):
-            yield Input(placeholder=HINTS[0], id="chat-input")
+        with Horizontal(id="chat-body"):
+            with Vertical(id="chat-main"):
+                # Kit F2: the transcript is a scroll of per-message
+                # widgets (kit pages.py: a VerticalScroll of Message
+                # widgets), NOT one append-only log. A widget per block
+                # is what lets the late VoiceLoopComplete AMEND her last
+                # message — the latency chips belong in its header, the
+                # way the kit draws them.
+                log = VerticalScroll(id="chat-log")
+                log.can_focus = False  # view-only scrollback; Tab → input
+                yield log
+                # Item-1: live turn-state line — listening→hearing→
+                # thinking→speaking, updated in place every poll (the log
+                # stays a transcript).
+                yield Static("", id="chat-turn")
+                with Composer(id="chat-bar"):
+                    yield Input(placeholder=HINTS[0], id="chat-input")
+                    yield Static("", id="chat-submit", classes="send-action")
+            # Kit F2: the Events card — the humanised bus (conversation
+            # lives in the transcript). Fed by _poll from the same ring.
+            with Vertical(id="chat-rail", classes="card") as rail:
+                yield Static("", id="chat-events")
+            rail.border_title = "Live events"
+            rail.border_subtitle = "E hide  ·  Shift+E raw"
 
     def on_mount(self) -> None:
+        _sync_palette(self.app)
         from .. import cadence
         self._last_id = 0
         self._seen = deque(maxlen=64)   # fingerprint ring ≥ engine's 50
         self._muted = False
         self._offline_shown = False
         self._primed = True              # boot hint still alone in the log
-        self._last_speaker = None
         self._pending_reply = False      # F2 ordering: ReplyText → VLC dedupe
-        self._cfg_run = 0                # ConfigChanged run counter (flood)
-        self._cfg_pending = False        # run open → flush before next line
+        # her last message (widget, persona, ts, body) — the late
+        # VoiceLoopComplete amends it with the latency chips
+        self._last_her = None
+        # the live caption (kit PartialLine) — a widget in the transcript
+        # scroll, always the LAST item, updated in place
+        self._caption = None
         self._hint_i = 0
+        # Kit F2 state: Events card rows + cached render, her last reply
+        # (y copy), the hearing caption's previous partial (two-tone split).
+        self._card_rows: deque = deque(maxlen=EVENT_ROWS)
+        self._card_cached = ""
+        self._events_on = True
+        self._events_override: bool | None = None
+        self.sync_shell_layout()
+        self._last_reply = ""
+        self._last_partial = ""
         # Item-1: turn state machine (listening→thinking→speaking→idle)
         self._turn_active = False      # a turn is in flight
         self._turn_start = 0.0         # wall time the turn opened
@@ -218,7 +617,7 @@ class ChatPage(Widget):
         # compose-only frame is never blank (the first poll re-derives it
         # from engine truth; see _idle_turn_line).
         self.query_one("#chat-turn", Static).update(_idle_turn_line())
-        self._turn_cached = "○ listening"
+        self._turn_cached = _idle_turn_line().plain
         self._sys("No messages yet — type below or /help")
         # P15: frozen mode (snapshot gate) skips every repeating timer so
         # goldens stay deterministic — the poll is NOT idempotent across
@@ -237,26 +636,219 @@ class ChatPage(Widget):
         self._timer = self.set_interval(period_s, self._poll)
 
     def _rotate_hint(self) -> None:
+        if not self.display or self.query_one("#chat-input", Input).has_focus:
+            return
         self._hint_i = (self._hint_i + 1) % len(HINTS)
         self.query_one("#chat-input", Input).placeholder = HINTS[self._hint_i]
 
     def _sys(self, msg: str, glyph: str = "○",
-             color: str = theme.DIM) -> None:
-        self.query_one("#chat-log", RichLog).write(
-            Text.assemble((f"{glyph} ", color), (msg, theme.MUTED)))
+             color: str | None = None) -> None:
+        self._append(Text.assemble((f"{glyph} ", color or _C_FAINT), (msg, _C_MUTED)))
+
+    def _log_width(self) -> int:
+        """Transcript content width in cells (inside border + padding).
+
+        Layout size when the page has been laid out; computed fallback
+        for the frozen harness, where the chat page is display-flipped
+        and polled before its first layout pass (size would read 0 and
+        every block would render in the unlanned form).
+        chat-main = page − rail 46 − 1 gutter; the log loses 6 horizontal
+        padding inside it (theme.tcss: borderless convo, 0 3)."""
+        w = self.query_one("#chat-log").content_region.size.width
+        if w > 0:
+            return w
+        return max(0, self.app.size.width - 53)
+
+    def _main_width(self) -> int:
+        """chat-main width — the partial-caption band spans the full
+        column (kit `.msg.partial` has margin-left only)."""
+        w = self.query_one("#chat-main").content_size.width
+        if w > 0:
+            return w
+        return max(0, self.app.size.width - 47)
+
+    def _caption_block(self, committed: str, provisional: str) -> Text:
+        """Kit PartialLine: `▎ ◉ hearing  live` over the two-tone text
+        in the you lane on the secondary 6% band (`.msg.partial`).
+
+        Painted in the transcript's content frame (_LOG_X) so the live
+        caption lines up with the `▎ you` blocks above it; the band runs
+        out to the content's right edge (partial has no margin-right).
+        The band starts at the bar (margin-left is page bg in the kit),
+        so `_lane_fill` spans from `left`, never the Text's base style.
+        The kit's `border-left` spans the whole PartialLine, so the bar
+        repeats on the body row."""
+        bg = theme.blend(_C_CYAN, _C_BG, .06)
+        # the caption now lives INSIDE the transcript (kit PartialLine),
+        # so it is painted in the log's own frame — no _LOG_X offset
+        # (that inset belongs to #chat-turn, which sits outside the log)
+        left = _YOU_X
+        end = max(left, self._log_width())
+        head = Text(" " * left)
+        head.append("▎ ", style=f"{_C_CYAN} on {bg}")
+        head.append("◉ hearing", style=f"bold {_C_CYAN} on {bg}")
+        head.append("  live", style=f"{_C_FAINT} on {bg}")
+        _lane_fill(head, end, bg, start=left)
+        body = Text(" " * left)
+        body.append("▎ ", style=f"{_C_CYAN} on {bg}")
+        body.append(committed)
+        body.append(provisional, style=f"italic {_C_MUTED}")
+        body.append("▍", style=_C_CYAN)
+        _lane_fill(body, end, bg, start=left)
+        out = Text()
+        out.append_text(head)
+        out.append("\n")
+        out.append_text(body)
+        return out
+
+    def _block(self, log, line: Text | _Message):
+        """Mount one conversation block; blocks are back-to-back.
+
+        kit app.tcss says `.msg { margin-bottom: 1 }`, but `.msg.you` and
+        `.msg.her` set `margin-left/right` in a more specific rule and
+        Textual 8's cascade replaces the WHOLE margin spacing from the
+        winning rule — so the kit (and the reference PNG) renders with
+        bottom=0. Verified in the kit's exported SVG: every block starts
+        on the row after the previous body.
+
+        One WIDGET per block (kit F2): the kit's transcript is a
+        VerticalScroll of Message widgets, and a widget is what lets the
+        late VoiceLoopComplete amend her last message with the latency
+        chips in its header."""
+        at_bottom = log.scroll_offset.y >= log.max_scroll_y - 1
+        st = line if isinstance(line, _Message) else Static(line)
+        if self._caption is not None:
+            # the live caption stays the LAST item (kit: the PartialLine
+            # follows the last message)
+            log.mount(st, before=self._caption)
+        else:
+            log.mount(st)
+        self._trim(log)
+        if at_bottom:
+            # stay pinned to the tail (what RichLog's auto_scroll did)
+            self.call_after_refresh(self._scroll_tail)
+        return st
+
+    def _append(self, line: Text) -> None:
+        """A plain transcript line (status, syslog, offline notice)."""
+        log = self.query_one("#chat-log")
+        self._block(log, line)
+
+    def _trim(self, log) -> None:
+        """Gentle keep-last-N trim — the old RichLog max_lines policy."""
+        kids = list(log.children)
+        if len(kids) > SCROLLBACK:
+            for k in kids[:len(kids) - SCROLLBACK]:
+                k.remove()
+
+    def _set_caption(self, line: Text | None) -> None:
+        """The live caption (kit PartialLine) as the transcript's last
+        item — mounted while she is hearing you, removed when she is
+        not, and updated in place while it lives."""
+        log = self.query_one("#chat-log")
+        if line is None:
+            if self._caption is not None:
+                self._caption.remove()
+                self._caption = None
+            return
+        if self._caption is None:
+            # no id: the widget is replaced when the state flips, and a
+            # re-used id would collide with the removal still in flight
+            self._caption = Static(line, classes="chat-caption")
+            log.mount(self._caption)
+        else:
+            self._caption.update(line)
+
+    def _scroll_tail(self) -> None:
+        with suppress(Exception):
+            self.query_one("#chat-log").scroll_end(animate=False)
+
+    def _clear_transcript(self) -> None:
+        """Drop every block (the old RichLog.clear())."""
+        log = self.query_one("#chat-log")
+        for k in list(log.children):
+            k.remove()
+        self._last_her = None
+        # the live caption (kit PartialLine) — a widget in the transcript
+        # scroll, always the LAST item, updated in place
+        self._caption = None
+
+    def _amend_her(self, metrics: dict) -> bool:
+        if self._last_her is None:
+            return False
+        self._last_her.metrics = metrics
+        self._last_her.update(self._last_her.formatted())
+        return True
+
+    def refresh_theme(self):
+        # Only recolor mounted conversation blocks. Never re-consume events,
+        # reset the transcript, or move a reader to the latest message.
+        _sync_palette(self.app)
+        for message in self.query(_Message):
+            message.update(message.formatted())
+        self._card_cached = self._turn_cached = ""
+        self._render_card()
+        if self.display:
+            self._turn_refresh(time.time())
+
+    def _push_card(self, ev: dict, kind: str, color: str,
+                   detail: str) -> None:
+        """Add a humanised bus row; consecutive identical kinds fold into
+        one row with the newest detail (kit F2: `config … · ×8`)."""
+        ts = _ts(ev)
+        rows = self._card_rows
+        color = next((role for role, ink in _P.items() if ink == color), color)
+        if rows and rows[-1][1] == kind:
+            # the row keeps the time it FIRST appeared (the kit's folded
+            # config row is stamped 24:58 — the first of its eight) and
+            # carries the newest detail
+            rows[-1] = (rows[-1][0], kind, color, detail, rows[-1][4] + 1)
+        else:
+            rows.append((ts, kind, color, detail, 1))
+
+    def _render_card(self) -> None:
+        """Paint the Events card; cached on plain text so a 2 Hz poll
+        over an unchanged ring costs one comparison, not a repaint.
+        `no_wrap` + ellipsis (kit EventList): a long sysmon/probe detail
+        is cropped at the card edge instead of wrapping a second line."""
+        # the card is 46 wide: ts(6) + kind(8) + the detail + the fold
+        # counter. Textual re-wraps a long Rich Text even with no_wrap, so
+        # the detail is cropped HERE (kit EventList: one row per event).
+        # the card's own padding eats 2 more cells than the widget width
+        width = max(20, (self.query_one("#chat-events").size.width or 44) - 2)
+        t = Text(no_wrap=True, overflow="ellipsis")
+        for ts, kind, color, detail, n in self._card_rows:
+            counter = f" · ×{n}" if n > 1 else ""
+            head = f"{ts[3:] if ts else '--:--'} "
+            room = max(8, width - len(head) - 8 - len(counter) - 1)
+            t.append(head, style=_C_FAINT)
+            t.append(f"{kind:<8}", style=f"bold {_P.get(color, color)}")
+            cropped = detail[:room]
+            if len(detail) > room:
+                cropped = cropped[:-1] + "…"
+            t.append(cropped, style=_C_MUTED)
+            t.append(counter, style=_C_FAINT)
+            t.append("\n")
+        if t.plain.endswith("\n"):
+            t.rstrip()      # NB: Text.rstrip() mutates in place, returns None
+        plain = t.plain
+        if plain != self._card_cached:
+            self._card_cached = plain
+            self.query_one("#chat-events", Static).update(t)
 
     def _poll(self) -> None:
         if not self.display:
             return  # hidden page — don't poll or render
-        log = self.query_one("#chat-log", RichLog)
-        try:
-            payload = ENGINE.events()
-        except EngineOffline:
+        _sync_palette(self.app)
+        log = self.query_one("#chat-log")
+        w = self._log_width()
+        payload = STORE.get("events") or {}
+        if not payload:
             if not self._offline_shown:
                 self._offline_shown = True
-                log.write(Text.assemble(
-                    ("✗ ", theme.FAILED),
-                    ("Engine offline — messages cannot be sent", theme.MUTED)))
+                self._append(Text.assemble(
+                    ("✗ ", _C_ROSE),
+                    ("Engine offline — messages cannot be sent", _C_MUTED)))
             return
         self._offline_shown = False
         # Item-1: the live turn-state line runs on every poll — even with
@@ -270,7 +862,7 @@ class ChatPage(Widget):
         if not fresh:
             return
         if self._primed:
-            log.clear()          # drop the boot hint on the first events
+            self._clear_transcript()   # drop the boot hint on first events
             self._primed = False
         for ev in fresh:
             name = ev.get("event", "")
@@ -288,52 +880,85 @@ class ChatPage(Widget):
             elif name in ("VoiceLoopComplete", "VoiceLoopError"):
                 self._turn_active = False
                 self._llm_done = False
-            # CONFIG-FLOOD COLLAPSE (user report: 25+ ConfigChanged rows
-            # drown the conversation): consecutive config events count into
-            # ONE dim line "⚙ config ×N"; any other event flushes the open
-            # run first. Single config event still collapses to one line.
-            if name == "ConfigChanged":
-                self._cfg_run += 1
+                # F1/T4-001: this flag means "a ReplyText already went out
+                # for the turn in flight". VoiceLoopComplete must READ it
+                # before clearing (the branch below dedupes her text); it
+                # clears at the end of that branch. VoiceLoopError has no
+                # VLC branch, so it clears here — otherwise it would leak
+                # into the next turn's VLC and swallow its text.
+                if name == "VoiceLoopError":
+                    self._pending_reply = False
+            # Kit F2: the transcript is conversation-only — every other
+            # ring event (SpeechDetected, syslog, config …) is humanised
+            # into the Events card instead of interleaving dim rows. The
+            # raw ring stays one key away (shift+E, app.action_debug_dump).
+            if name not in _TRANSCRIPT_EVENTS:
+                row = _event_row(ev)
+                if row is not None:
+                    self._push_card(ev, *row)
                 continue
-            if self._cfg_run:
-                log.write(Text(f"⚙ config ×{self._cfg_run}",
-                               style=theme.DIM))
-                self._cfg_run = 0
-            speaker = ("you" if name == "ChatText"
-                       else "companion" if name in ("VoiceLoopComplete",
-                                                    "ReplyText")
-                       else "sys")
-            if (name == "ChatText"
-                    and self._last_speaker not in (None, "you")):
-                log.write(_SEP)   # subtle break between turns
+            if name == "ChatText":
+                self._block(log, _Message(ev, w))
+                continue
             if name == "ReplyText":
                 # F2 ORDERING: her text, rendered the moment the LLM
                 # finished — before TTS. The late VoiceLoopComplete for
-                # this turn then prints only the metrics strip.
+                # this turn then prints only the latency chips.
+                data = ev.get("data") or {}
                 self._pending_reply = True
-                self._last_speaker = "companion"
-                log.write(_line(ev, PERSONA.current.key))
+                self._last_reply = _clean_reply(data.get("text") or "")
+                widget = self._block(log, _Message(ev, w))
+                # remember it: the turn's metrics arrive later and amend
+                # this very block with the chips (kit F2 header)
+                self._last_her = widget
                 continue
             if name == "VoiceLoopComplete":
-                # F2 ORDERING: the reply bubble already printed (ReplyText);
-                # this late event carries the measured stage timings, so
-                # render the dim metrics strip instead of repeating text.
-                # _pending_reply survives across polls (TTS join can take
-                # longer than one poll cycle).
-                if self._pending_reply:
-                    data = ev.get("data") or {}
-                    stats = _metrics_line(data)
-                    if stats is not None:
-                        log.write(stats)
-                    # Item-2: measured stages the strip doesn't carry.
-                    detail = _metrics_detail(data)
-                    if detail is not None:
-                        log.write(detail)
-                    self._pending_reply = False
-                    self._last_speaker = "companion"
-                    continue
-            log.write(_line(ev, PERSONA.current.key))
-            self._last_speaker = speaker
+                # F2 ORDERING: her text renders the moment the LLM
+                # finishes (ReplyText, when the engine emits it — it
+                # does NOT on the text-input path); the late
+                # VoiceLoopComplete then contributes only the latency
+                # chips instead of repeating the text.
+                data = ev.get("data") or {}
+                metrics = {key: data[key] for key in ("stage_ms", "latency") if key in data}
+                chips = _metrics_line(metrics)
+                resp = _clean_reply(data.get("response") or "")
+                if not self._pending_reply:
+                    # No ReplyText for this turn: the engine answered
+                    # without one (the text path), or the turn was never
+                    # answered (a voice-path turn — those words are the
+                    # USER's, and they must never sit under her name).
+                    if resp:
+                        self._last_reply = resp
+                    widget = self._block(log, _Message(ev, w, metrics))
+                    # only a block that carries HER reply can be amended
+                    # with the chips later
+                    self._last_her = widget if resp else None
+                # Barge-in frame: the engine publishes `aborted` on turns
+                # the user interrupted (voice_loop result → VLC payload).
+                # Without it the transcript showed a normal, mysteriously
+                # truncated reply. Absent key on old engines = False.
+                if data.get("aborted"):
+                    self._append(Text.assemble(
+                        ("⏹ ", _C_AMBER),
+                        ("interrupted — she stopped mid-reply", _C_FAINT)))
+                if chips is not None and self._pending_reply:
+                    # The kit inlines the chips on her message HEADER. Her
+                    # text lands before the metrics (the turn completes
+                    # after TTS), so the block is re-rendered now that the
+                    # numbers are known — the text never moves.
+                    if not self._amend_her(metrics):
+                        # no block to amend (a turn the engine reported
+                        # without a reply event) — fall back to a chips
+                        # line in her lane
+                        row = Text("▎ ", style=_C_PINK)
+                        row.append_text(chips)
+                        _lane_fill(row, w - _HER_MARGIN, _C_SURFACE)
+                        self._append(row)
+                self._pending_reply = False
+                continue
+            # VoiceLoopError
+            self._block(log, _Message(ev, w))
+        self._render_card()
         # no scroll_end call: RichLog auto_scroll pins the tail while
         # we're at the bottom, and leaves you alone when scrolled up.
 
@@ -344,22 +969,21 @@ class ChatPage(Widget):
         with the LLM-done moment and a T+ tick while thinking. Re-derived
         from engine truth every poll; the #chat-turn Static updates in
         place, so the transcript log stays a transcript (no flicker, no
-        log flooding). Mirrors the dash panel's gate-truth treatment
-        (vad_gate.is_speech from /debug/wake), degrading to the
+        log flooding). The hearing state carries the live two-tone
+        caption (kit F2): the prefix that survived the previous partial
+        is committed (plain), the fresh tail provisional (italic muted)
+        + cyan `▍` — the split is heuristic (_caption_split), the stats
+        carry only the whole partial. Mirrors the dash panel's gate-truth
+        treatment (vad_gate.is_speech from /debug/wake), degrading to the
         stats.vad confidence heuristic when no gate data arrives.
         """
-        try:
-            tts = bool(ENGINE.tts_playing())
-        except EngineOffline:
-            tts = False
-        try:
-            stats = ENGINE.stats() or {}
-        except EngineOffline:
-            stats = {}
-        try:
-            gate = ENGINE.vad_debug() or {}
-        except EngineOffline:
-            gate = {}
+        from ..activity_view import active,view,phase_label,elapsed
+        stats = STORE.get("stats") or {}
+        av=view(stats)
+        task=active(av)
+        asleep=bool(av and not av.get("stale") and av.get("assistant",{}).get("sleeping"))
+        tts = bool(STORE.get("tts_playing") or (stats.get("barge_in") or {}).get("is_playing"))
+        gate = STORE.get("vad_debug") or {}
         if not isinstance(gate, dict):
             gate = {}
         if not gate.get("vad_gate") and stats.get("vad_gate"):
@@ -367,69 +991,162 @@ class ChatPage(Widget):
         in_speech = bool((gate.get("vad_gate") or {}).get("is_speech"))
         gate_present = bool(gate.get("vad_gate") or stats.get("vad_gate"))
         hearing = (in_speech if gate_present
-                   else float((stats.get("vad") or {}).get("confidence", 0) or 0) > 0.5)
+                   else _f((stats.get("vad") or {}).get("confidence")) > 0.5)
+        if tts:
+            self._set_caption(None)
         if self._turn_active and not self._llm_done and tts:
             # Interleaved truth: TTS is speaking the first sentences while
             # the LLM is still generating the rest.
             line = Text.assemble(
-                ("✧ thinking ", theme.ACCENT),
-                ("· ", theme.DIM),
-                ("♪ speaking…", theme.HEALTHY))
+                (" " * _LOG_X + "✧ thinking ", _C_LAV),
+                ("· ", _C_FAINT),
+                ("♪ speaking…", _C_PINK))
         elif tts:
-            line = Text("♪ speaking…", style=theme.HEALTHY)
+            line = Text(" " * _LOG_X + "♪ speaking…", style=_C_PINK)
+        elif asleep:
+            self._set_caption(None)
+            line=Text(" " * _LOG_X + "☾ sleeping · say or type Moonlight wake up",style=_C_LAV)
+        elif task:
+            self._set_caption(None)
+            line=Text(" " * _LOG_X + f"◉ {phase_label(task)} · {task.get('label','')} · T+{elapsed(task,now):.1f}s",style=_C_LAV)
+        elif stats.get("mic_muted"):
+            line = Text(" " * _LOG_X + "○ microphone paused", style=_C_MUTED)
+            self._set_caption(None)
+        elif stats.get("voice_loop_enabled") is False:
+            line = Text(" " * _LOG_X + "○ voice replies disabled", style=_C_MUTED)
+            self._set_caption(None)
         elif self._turn_active and not self._llm_done:
-            elapsed = max(0.0, now - self._turn_start)
+            self._set_caption(None)
+            turn_elapsed = max(0.0, now - self._turn_start)
             line = Text.assemble(
-                ("✧ thinking… ", theme.ACCENT),
-                (f"T+{elapsed:.1f}s", theme.DIM))
+                (" " * _LOG_X + "✧ thinking… ", _C_LAV),
+                (f"T+{turn_elapsed:.1f}s", _C_FAINT))
         elif hearing:
-            line = Text("◉ hearing you", style=theme.WAITING)
+            partial = str((stats.get("live_asr") or {})
+                          .get("last_partial") or "").strip()
+            committed, provisional = _caption_split(self._last_partial,
+                                                    partial)
+            self._last_partial = partial
+            # the two-tone live caption is the kit's PartialLine — it
+            # lives IN the transcript, as the last item, and it IS the
+            # hearing readout. The state line below stays empty while the
+            # caption is up, so the state is never announced twice.
+            self._set_caption(self._caption_block(committed, provisional))
+            line = Text("")
+        elif stats.get("post_wake"):
+            line = Text(" " * _LOG_X + "… processing turn", style=_C_MUTED)
+            self._set_caption(None)
         else:
             line = _idle_turn_line()
+            self._set_caption(None)
+        if not hearing:
+            # The caption's history is per-utterance: stale across states.
+            self._last_partial = ""
         rendered = line.plain
         if rendered != self._turn_cached:
             self._turn_cached = rendered
             self.query_one("#chat-turn", Static).update(line)
 
+    def sync_shell_layout(self) -> None:
+        """Prefer the transcript on compact terminals; honor explicit E toggles."""
+        if not hasattr(self, "_events_override"):
+            return
+        desired = self._events_override
+        if desired is None:
+            desired = not self.app.has_class("compact")
+        self._events_on = desired
+        self.query_one("#chat-rail").display = desired
+
+    def action_compose_message(self):
+        self.query_one("#chat-input", Input).focus()
+
+    def action_toggle_events(self) -> None:
+        """Show or hide Events, without letting a later resize undo the choice."""
+        self._events_override = not self._events_on
+        self.sync_shell_layout()
+
+    async def action_chat_enter(self) -> None:
+        """Enter on the PAGE: send what the field holds, else open it.
+
+        The field submits on its own Enter (the Input's own binding) —
+        this only runs while the PAGE has the focus, which is where the
+        page's other keys live.
+
+        The page keeps the focus by default (like the dash and the
+        memory page): a focused Input DELETES every printable-key
+        binding from the chain above it (Input.check_consume_key), so
+        the "e events" and "y copy reply" chips were dead the moment
+        the field took the focus — and the kit's own F2 frame shows an
+        UNFOCUSED field, so this is the kit's shape too.
+        """
+        with suppress(Exception):
+            field = self.query_one("#chat-input", Input)
+            if field.has_focus:
+                return
+            if (field.value or "").strip():
+                await field.action_submit()
+            else:
+                field.focus()
+
+    def action_copy_reply(self) -> None:
+        """Kit F2 `y`: her last reply → clipboard (OSC52 — the terminal
+        forwards it; works over SSH, no pbcopy/xclip hop)."""
+        if not self._last_reply:
+            self.app.flash("no reply to copy yet")
+            return
+        self.app.copy_to_clipboard(self._last_reply)
+        self.app.flash("reply copied")
+
+    def action_scroll_log(self, step: int) -> None:
+        """Kit F2 ↑↓: scroll the transcript from the page (the log is not
+        focusable — Tab owns the input)."""
+        log = self.query_one("#chat-log")
+        (log.scroll_up if step < 0 else log.scroll_down)(animate=False)
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "chat-input":
             return
-        text = event.value.strip()
-        event.input.value = ""
-        if not text:
+        composer = self.query_one(Composer)
+        if composer.pending:
+            self.app.flash("Sending the previous message · draft kept")
             return
-        log = self.query_one("#chat-log", RichLog)
+        text = event.value.strip()
+        if not text:
+            event.input.focus()
+            return
+        event.input.value = ""
         if self._primed:
-            log.clear()
+            self._clear_transcript()
             self._primed = False
         # ── B5: slash commands (local logic; engine commands POST /chat) ──
         if text == "/help":
-            log.write(
+            self._append(Text.from_markup(
                 "[b]commands[/b]\n"
-                f"  [{theme.DIM}]/help[/]    this list\n"
-                f"  [{theme.DIM}]/persona[/] show · /persona <moonlight|"
+                f"  [{_C_FAINT}]/help[/]    this list\n"
+                f"  [{_C_FAINT}]/persona[/] show · /persona <moonlight|"
                 "zero_two> set\n"
-                f"  [{theme.DIM}]/mute[/]     toggle outbound audio\n"
-                f"  [{theme.DIM}]/memory[/]   what she remembers (live)\n"
-                f"  [{theme.DIM}]/clear[/]    clear transcript")
+                f"  [{_C_FAINT}]/mute[/]     toggle outbound audio\n"
+                f"  [{_C_FAINT}]/memory[/]   what she remembers (live)\n"
+                f"  [{_C_FAINT}]/clear[/]    clear transcript"))
             return
         if text == "/persona" or text.startswith("/persona "):
             # one persona code path: PERSONA engine (persist + crossfade +
             # engine /config notify) — the page keeps no drifting copy.
             want = text[9:].strip().lower()
             if not want:
-                log.write(f"{STATUS_GLYPH['idle']} persona is "
-                          f"{PERSONA.current.key}")
+                self._append(Text(
+                    f"{STATUS_GLYPH['idle']} persona is "
+                    f"{PERSONA.current.key}"))
             elif want not in PERSONAS:
                 # user text → Text object, never a markup string
-                log.write(Text.assemble(
-                    ("▲ ", theme.WAITING),
+                self._append(Text.assemble(
+                    ("▲ ", _C_AMBER),
                     (f"unknown persona {want!r} — moonlight | zero_two",
-                     theme.MUTED)))
+                     _C_MUTED)))
             else:
                 # PERSONA.set does file persist + engine /config POST
                 # (2s timeout) — off the UI thread; the ack lands async.
-                self._persona_worker(log, want)
+                self._persona_worker(want)
             return
         if text == "/mute":
             # Per-session override; the F5 board row "Chat audio replies"
@@ -437,77 +1154,47 @@ class ChatPage(Widget):
             self._muted = not self._muted
             state = "muted" if self._muted else "voice on"
             glyph = STATUS_GLYPH["warn"] if self._muted else STATUS_GLYPH["ok"]
-            log.write(f"{glyph} {state}")
+            self._append(Text(f"{glyph} {state}"))
             return
         if text == "/memory":
             # live /memory read (2s HTTP) — off the UI thread
-            self._memory_worker(log)
+            self._memory_worker()
             return
         if text == "/clear":
-            log.clear()
-            self._last_speaker = None
-            log.write(f"{STATUS_GLYPH['idle']} transcript cleared")
+            self._clear_transcript()
+            self._append(Text(
+                f"{STATUS_GLYPH['idle']} transcript cleared"))
             return
-        # user echo arrives via the poll (ChatText) — the engine ring is
-        # the single source of truth for the transcript. wait=False → the
-        # engine 202s immediately; the 2s HTTP timeout is the worst case,
-        # still off the UI thread (see _send_worker below).
-        self._send_worker(log, text)
+        # ChatText in the engine event stream remains the source of the echo.
+        composer.send(ENGINE, text, speak=not self._muted)
 
     @work(thread=True, exclusive=True)
-    def _send_worker(self, log: RichLog, text: str) -> None:
-        """Blocking engine POST — never on the UI thread (UI-freeze fix).
-
-        `log` is captured on the UI thread in on_input_submitted —
-        widgets are never queried from worker threads.
-        """
-        try:
-            ENGINE.chat(text, persona=PERSONA.current.key,
-                        speak=not self._muted, wait=False)
-            # LINKED SIGNAL (2026-09-13): the panels are one body — if the
-            # wake/voice engine is OFF while chatting, say so here instead
-            # of silently text-only (user: "if voice off ... persona tell
-            # that engine off").
-            if not self._muted:
-                try:
-                    import json as _json, urllib.request as _ur
-                    with _ur.urlopen("http://127.0.0.1:8760/config",
-                                     timeout=1) as _r:
-                        _st = _json.loads(_r.read())
-                    if not _st.get("voice_loop", True):
-                        self.app.call_from_thread(
-                            log.write,
-                            f"{STATUS_GLYPH['idle']} ⚡ voice engine OFF — "
-                            f"wake-word talk disabled; engine: "
-                            f"{_st.get('tts_engine', '?')}")
-                except Exception:
-                    pass
-        except EngineOffline:
-            self.app.call_from_thread(
-                log.write,
-                f"{STATUS_GLYPH['err']} send failed — engine offline")
-
-    @work(thread=True, exclusive=True)
-    def _persona_worker(self, log: RichLog, want: str) -> None:
+    def _persona_worker(self, want: str) -> None:
         """/persona <key> — PERSONA.set POSTs /config (2s) off the UI thread."""
-        PERSONA.set(want)  # no-op if already active
+        try:
+            PERSONA.set(want)
+        except OSError as exc:
+            state = "save result unconfirmed" if getattr(exc,"committed",False) else "save failed"
+            self.app.call_from_thread(
+                self._append, Text(f"✗ Persona {state}. Review the current preference before retrying."))
+            return
         self.app.call_from_thread(
-            log.write,
-            f"{STATUS_GLYPH['ok']} persona → {PERSONA.current.key}")
+            self._append,
+            Text(f"{STATUS_GLYPH['ok']} persona → {PERSONA.current.key}"))
 
     @work(thread=True, exclusive=True)
-    def _memory_worker(self, log: RichLog) -> None:
+    def _memory_worker(self) -> None:
         """/memory — 2s HTTP read rendered off the UI thread."""
-        try:
-            mem = ENGINE.memory() or {}
+        mem = STORE.ensure("memory") or {}
+        if mem:
             keys = [(k, v) for k, v in mem.items()
                     if not isinstance(v, (dict, list))]
             body = "  ".join(f"{k}={v}" for k, v in keys[:8]) \
                 or "(empty)"
-            line = Text.assemble(("◉ ", theme.HEALTHY),
-                                 ("memory — ", theme.MUTED),
+            line = Text.assemble(("◉ ", _C_MINT),
+                                 ("memory — ", _C_MUTED),
                                  (body, ""))
-        except EngineOffline:
-            line = Text.assemble(("✗ ", theme.FAILED),
-                                 ("memory — engine offline", theme.MUTED))
-        self.app.call_from_thread(log.write, line)
+        else:
+            line = Text.assemble(("✗ ", _C_ROSE),
+                                 ("memory — engine offline", _C_MUTED))
+        self.app.call_from_thread(self._append, line)

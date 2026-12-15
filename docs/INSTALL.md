@@ -1,60 +1,75 @@
-# 📖 Install
+# Installation · Starlight Engine
 
-## 📦 What's in the repo vs what isn't
+## Choose a path
 
-This repo is **code-only by design**. Model weights (multi-GB) are never committed — `.gitignore` blocks `*.pth *.bin *.onnx *.safetensors *.gguf *.ckpt` globally.
+| Profile | Command | Effect |
+|---|---|---|
+| Orbit preview | bash install.sh --preview | Offline interactive simulation; no installation |
+| Readiness check | bash install.sh --check | Checks local prerequisites; no setup writes |
+| Terminal application | bash install.sh --yes | Creates/reuses Python runtime and registers launcher |
+| Terminal application with sound | bash install.sh --sound | Real setup with opt-in Orbit event cues |
+| Existing environment | bash install.sh --python /absolute/venv/bin/python | Reuses Python 3.11 environment without pip changes |
+| Full voice stack | bash install.sh --full -- [options] | Explicitly registers/starts provisioned user services |
 
-☁️ **Voice weights are backed up privately on HuggingFace:** `pankajis95/moonlight-tts-qiqi` · `pankajis95/moonlight-tts-mi`
+Orbit 2.9 is in [scripts/orbit](../scripts/orbit/README.md). Its recovery drills, sound laboratory, guided setup, reduced-motion mode, and sample SHA-256 checks are simulations. The live installation uses real subprocess completion and never presents simulated progress as an actual successful install. The earlier preview is preserved at scripts/orbit-demo.sh for its existing tests.
 
----
+## Prerequisites
 
-## 1️⃣ Frontend modules (works anywhere with Node 18+)
+Use a regular Linux desktop user, not sudo. Install Python 3.11 with venv/ensurepip, Bash and Git. A full voice stack additionally requires compatible Parakeet and GSV-TTS-Lite environments, CUDA llama.cpp, PipeWire/PulseAudio, and the model files. System packages are intentionally not installed automatically.
 
-```bash
+Clone using an authorized GitHub credential helper:
+
+```sh
 git clone https://github.com/Starlightmii/starlight-engine.git
 cd starlight-engine
-npm install
-npm i -g ./packages/cli
-starlight hud          # 🎨 HUD dev server on :5199 (shows ENGINE OFFLINE without the core — by design)
+bash install.sh --check
+bash install.sh --yes
 ```
 
----
+The installer creates an isolated .venv only when needed, or accepts --python to reuse a prepared environment. It verifies the UI entry point before registering ~/.local/bin/starlight. It refuses to replace an unrelated launcher. Existing checkouts are not overwritten or pulled automatically. Use --plain or NO_COLOR=1 for no animation; sound is opt-in. A downloaded bootstrap supports --path and --ref to select a dedicated checkout and reviewed branch/tag.
 
-## 2️⃣ Full engine (Linux host with the model stack)
+If a current development checkout is running, do not run a new full installation on top of its existing service units. Review the units first; use a test user or a separate machine for fresh-install validation.
 
-🧾 Requirements: Python 3.10+ · Node 18+ · systemd user session · PipeWire
+## Provision models and runtimes
 
-```bash
-# 📦 model assets — symlink the live trees (see MANIFEST.md for the map)
-ln -s ~/.hermes/moonlight-tts/qiqi_tts engines/tts/qiqi_tts
-ln -s ~/.hermes/moonlight-tts/mi_tts   engines/tts/mi_tts
+See [Models](MODELS.md). Model downloads are explicit and must fit the destination and root filesystem headroom.
 
-# 🚀 boot
-starlight up           # or: python3 main.py engine
-starlight status       # ✅ verify the 22-service table
+The full installer validates imports, executable paths, model assets, and rendered systemd units before registering anything. Use your exact paths:
+
+```sh
+python3 scripts/install-local.py --check \
+  --voice-python /path/to/voice-venv/bin/python \
+  --asr-python /path/to/parakeet-venv/bin/python \
+  --tts-python /path/to/gsv-lite-venv/bin/python \
+  --asr-model /path/to/parakeet-unified-en-0.6b.nemo \
+  --llm-model /path/to/your-model.gguf \
+  --llama-server /path/to/llama-server \
+  --gsv-models /path/to/gsv-cache \
+  --voice-assets /path/to/voice-bundle
 ```
 
-🎛️ Services managed by the switchboard (systemd --user): `moonlight-tts` (:9880) · `starlight-asr` (:8765/:8766) · voice loop (:8760) · engine core (:8771) · dashboard (:4300) · watchdog · guardian · resource manager — `starlight status` lists them all.
+After inspecting preflight, use the same command without --check to install and start the five local user units. For a new coordinator environment, replace --voice-python with --bootstrap-voice /absolute/new/environment and run with Python 3.11. This does not build the GPU ASR/TTS environments or install CUDA. Existing differing units are not overwritten. For GPU dependencies, use the supported upstream packages and tested versions for your CUDA/driver combination.
 
----
+## Verify
 
-## 3️⃣ Verify ✅
-
-```bash
-curl -s localhost:8760/health     # 🎤 {"status":"ok","running":true}
-curl -s localhost:8771/health     # 🧠 engine core
-curl -s localhost:9880/admin/state  # 🗣️ voices loaded
-starlight cockpit                 # 🖥️ visual smoke test — 4 render modes
+```sh
+starlight status
+starlight ui
+curl -fsS http://127.0.0.1:8760/health
+curl -fsS http://127.0.0.1:8780/health/ready
+curl -fsS http://127.0.0.1:9880/health
 ```
 
----
+Use Doctor to inspect the selected model, microphone ownership, available GPU memory and readiness. Do not interpret a listening port as proof of physical audio or successful model generation. Use starlight off to stop configured services.
 
-## 🚑 Troubleshooting
+## Troubleshooting and updates
 
-| Symptom | Fix |
-|---|---|
-| 🎨 HUD shows ENGINE OFFLINE | engine core not running → `starlight up` or `python3 main.py engine` |
-| ⌨️ `starlight: command not found` after npm i -g | check `npm prefix -g`/bin is on PATH, or use `~/.local/bin/starlight` wrapper |
-| 🐢 TTS cold start ~19s | `moonlight-tts-warmup.service` pre-fires first synth at boot |
-| 🎮 VRAM pressure (6GB card) | quality governor (cockpit) + `resource_manager.py --watch` degrade gracefully |
-| ☁️ HF upload fails with Xet network error | `HF_HUB_DISABLE_XET=1` (classic LFS path) |
+- **Python:** use an explicit Python 3.11 path if the distribution defaults to a newer version.
+- **Storage:** bulk writes are blocked when the configured reserve would be breached. Reuse provisioned runtimes or free space deliberately; never delete model assets or private data automatically.
+- **GitHub:** authenticate before cloning a private repository. Do not embed tokens in URLs.
+- **Hugging Face:** authenticate in your own shell using the official client. Private model repositories require read permission.
+- **Existing services:** differing unit files require manual review rather than silent replacement.
+- **Updates:** fetch and review a new Git commit in the release checkout, then repeat preflight. Keep working configuration, model paths and backups.
+- **Uncertain actions:** recover by request ID with starlight chat --result ID; never rerun a command solely because its HTTP result was lost.
+
+Fresh-machine GPU installation and real acoustic testing are still open release gates.

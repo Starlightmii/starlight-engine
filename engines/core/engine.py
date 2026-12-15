@@ -24,6 +24,7 @@ import asyncio
 import json
 import os
 import re
+import urllib.parse as _u
 import subprocess
 import sys
 import time
@@ -39,8 +40,9 @@ import aiohttp
 ENGINE_PORT = int(os.environ.get("ENGINE_PORT", "8771"))
 LLM_ROUTER_URL = os.environ.get("LLM_ROUTER_URL", "http://127.0.0.1:20128/v1")
 LOCAL_LLM_URL = os.environ.get("LOCAL_LLM_URL", "http://127.0.0.1:8081/v1")
-ASR_URL = os.environ.get("ASR_URL", "ws://127.0.0.1:8765/ws")
-ASR_HTTP = os.environ.get("ASR_HTTP", "http://127.0.0.1:8766")
+ASR_URL = os.environ.get("ASR_URL", "ws://127.0.0.1:8780/v1/asr/stream")
+ASR_HTTP = os.environ.get("ASR_HTTP", "http://127.0.0.1:8780")
+ASR_HEALTH_PATH = os.environ.get("ASR_HEALTH_PATH", "/health/ready")
 TTS_QUALITY_URL = os.environ.get("TTS_QUALITY_URL", "http://127.0.0.1:9880")
 TTS_FAST_URL = os.environ.get("TTS_FAST_URL", "http://127.0.0.1:9881")
 
@@ -128,10 +130,12 @@ async def handle_status(request):
     """Aggregate health check across all known ports/services."""
     services = {
         "engine":        {"url": f"http://127.0.0.1:{ENGINE_PORT}", "critical": True},
-        # ASR health via the HTTP admin port (:8766) — a raw TCP probe of the
-        # WS port (:8765) makes the websockets server log "opening handshake
-        # failed" on every poll. (fixed 2026-08-17)
-        "asr_ws":        {"url": f"{ASR_HTTP}/health", "critical": True},
+        # ASR health via HTTP — :8780/health/ready (starlight-asr service) by
+        # default; legacy admin (:8766) needs ASR_HTTP/ASR_HEALTH_PATH env. A
+        # raw TCP probe of the WS port logs "opening handshake failed" on
+        # every poll. (fixed 2026-08-17, service wiring 2026-10-16)
+        "asr_ws":        {"url": f"{ASR_HTTP.rstrip('/')}{ASR_HEALTH_PATH}",
+                          "critical": True},
         "tts_quality":   {"url": TTS_QUALITY_URL, "critical": False},
         "tts_fast":      {"url": TTS_FAST_URL, "critical": False},
         "llm_router":    {"url": LLM_ROUTER_URL, "critical": False},
@@ -146,7 +150,7 @@ async def handle_status(request):
                     # WebSocket — check if TCP port is open
                     from urllib.parse import urlparse
                     u = urlparse(url)
-                    port = u.port or 8765
+                    port = u.port or 8780
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                     writer.close()
                     await writer.wait_closed()
@@ -320,16 +324,20 @@ async def handle_sse(request):
 
 # ── OpenAI-compatible LLM proxy ──────────────────────────────────────────────
 async def handle_llm_chat(request):
-    """OpenAI-compatible /v1/chat/completions. Routes to LLM Router (cloud)."""
+    """Forward local completions, including incremental SSE responses."""
     try:
         body = await request.json()
+        url = LOCAL_LLM_URL.rstrip("/") + "/chat/completions"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            async with session.post(LLM_ROUTER_URL, json=body) as resp:
-                if resp.status != 200:
-                    return web.Response(status=resp.status,
-                                        text=await resp.text())
-                return web.Response(status=200, body=await resp.read(),
-                                    content_type="application/json")
+            async with session.post(url, json=body) as resp:
+                response = web.StreamResponse(status=resp.status, headers={
+                    "Content-Type": resp.headers.get("Content-Type", "application/json"),
+                })
+                await response.prepare(request)
+                async for data in resp.content.iter_any():
+                    await response.write(data)
+                await response.write_eof()
+                return response
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
@@ -613,7 +621,8 @@ async def handle_resources(request):
                         cmd = f.read().decode(errors="replace")
                 except Exception:
                     cmd = ""
-                if "starlight_asr_gpu" in cmd:
+                if ("asr_service.run" in cmd or "parakeet_asr_server" in cmd
+                        or "starlight_asr_gpu" in cmd):
                     out["engines"]["asr"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
                 elif "moonlight_server" in cmd:
                     out["engines"]["tts"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
@@ -634,10 +643,12 @@ async def handle_resources(request):
         except Exception:
             out["engines"].setdefault("tts", {"vram_mb": None, "status": "down"})
         try:
-            async with s.get("http://127.0.0.1:8766/health") as r:
+            async with s.get(f"{ASR_HTTP.rstrip('/')}{ASR_HEALTH_PATH}") as r:
                 d = await r.json()
                 asr = out["engines"].setdefault("asr", {"vram_mb": None, "status": "ok"})
                 asr["status"] = d.get("status", "ok")
+                if "model_eval_ok" in d:
+                    asr["model_eval_ok"] = d.get("model_eval_ok")
         except Exception:
             out["engines"].setdefault("asr", {"vram_mb": None, "status": "down"})
     out["engines"].setdefault("llm", {"vram_mb": None, "status": "unknown"})
@@ -761,7 +772,8 @@ async def handle_capabilities(request):
                    "TTSSentencePlayed", "TTSFinished", "UserInterrupted",
                    "ResourceModeChanged", "EngineLoaded", "ASRTimeout",
                    "audio_level", "avatar_state", "ToggleChanged", "TurnComplete"],
-        "ports": {"engine": ENGINE_PORT, "voice_loop": 8760, "asr": 8765,
+        "ports": {"engine": ENGINE_PORT, "voice_loop": 8760,
+                  "asr": _u.urlparse(ASR_HTTP).port or 8780,
                   "tts_quality": 9880, "tts_fast": 9881, "llm_router": 20128,
                   "local_llm": 8081},
     })
@@ -807,7 +819,11 @@ async def handle_memory_recent(request):
         ts, title = m.group(1), m.group(2).strip()
         desc = b[m.end():].strip().split("\n")[0].strip()
         entries.append({"ts": ts, "title": title, "desc": desc[:200]})
-    entries = entries[-10:][::-1]  # newest first, last 10
+    try:
+        limit = max(1, min(200, int(request.query.get("limit", 10))))
+    except (TypeError, ValueError):
+        limit = 10
+    entries = entries[-limit:][::-1]  # newest first, last `limit`
     return web.json_response({"entries": entries, "count": len(entries)})
 
 

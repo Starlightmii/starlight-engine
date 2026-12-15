@@ -23,6 +23,7 @@ import time
 
 from rich.segment import Segment
 from rich.style import Style
+from textual.strip import Strip
 from textual.widget import Widget
 
 # textual ≥8.2 _apply_opacity calls style.color on every segment — a
@@ -73,6 +74,7 @@ SPECS = {
     "listening": StateSpec(rot=1.5, breath=0.06, ripple=2, moons=4),
     "hearing":   StateSpec(rot=2.2, breath=0.10, ripple=3, moons=5),
     "thinking":  StateSpec(rot=2.6, spiral=1.1, moons=8),
+    "tool":      StateSpec(rot=3.1, spiral=-.8, ripple=1, moons=6),
     "speaking":  StateSpec(rot=0.8, pulse=0.9, moons=5),
     "alert":     StateSpec(rot=3.2, chaos=1.0, ripple=2, moons=6),
     "offline":   StateSpec(rot=0.04, dim_all=1.0, moons=1),
@@ -89,8 +91,10 @@ class BrailleCore(Widget):
     def __init__(self, **kw) -> None:
         super().__init__(**kw)
         self._state = "idle"
-        self._cur = SPECS["idle"]
-        self._t0 = time.perf_counter()
+        import copy
+        self._cur = copy.copy(SPECS["idle"])
+        self._last_tick = None
+        self._elapsed = 0.
         self._theta = 0.0
         self._timer = None
         # cell buffer: (cx, cy) -> (mask:int, slot:int)
@@ -102,6 +106,8 @@ class BrailleCore(Widget):
     def feed(self, state: str) -> None:
         if state in SPECS and state != self._state:
             self._state = state
+            if os.environ.get("TUI4_FROZEN") == "1" and self.display:
+                self._frame(frozen=True)
 
     def resume(self) -> None:
         # P15: frozen mode (snapshot gate) never animates — dash's
@@ -113,39 +119,70 @@ class BrailleCore(Widget):
             self._timer = self.set_interval(1 / 30, self._tick)
 
     def halt(self) -> None:
+        self._last_tick = None
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
+
+    def on_resize(self, event) -> None:
+        # the frozen frame is painted after the layout: at mount the size
+        # is still zero, so the sphere would be a 3x3 dot in the corner
+        if os.environ.get("TUI4_FROZEN") == "1":
+            try:
+                self._frame(frozen=True)
+            except Exception:
+                pass
+            self.refresh()
 
     def on_mount(self) -> None:
         # P15: TUI4_FROZEN=1 (snapshot gate) stops the 30fps core tick so
         # goldens are deterministic; regular runs keep the sphere alive.
         if os.environ.get("TUI4_FROZEN") == "1":
-            self.refresh()  # paint one static frame, never animate
+            # paint one deterministic sphere — without this the buffer
+            # stays empty and the moon is invisible in the golden
+            try:
+                self._frame(frozen=True)
+            except Exception:
+                pass
+            self.refresh()
             return
         self.resume()
 
     # ── frame ─────────────────────────────────────────────────────
     def _tick(self) -> None:
-        try:
-            self._frame()
-        except Exception:
-            self.halt()
+        if (not self.display or self.screen is not self.app.screen
+                or getattr(self.app, "motion_paused", False)
+                or any(not parent.display for parent in self.ancestors)):
+            self._last_tick = None
+            return
+        self._frame()
 
-    def _frame(self) -> None:
-        t = time.perf_counter() - self._t0
+    def _frame(self, frozen: bool = False) -> None:
+        # the frozen frame pins t to 0 (and the rotation to 0) so the
+        # golden is a pure function of the point cloud
+        now = time.perf_counter()
+        dt = 1/30 if self._last_tick is None else min(.085, max(0., now-self._last_tick))
+        if not frozen:
+            self._last_tick = now
+            self._elapsed += dt
+        t = 0. if frozen else self._elapsed
         tgt = SPECS[self._state]
         cur = self._cur
-        k = 0.22  # lerp rate per frame @30fps ≈ 150ms settle
+        k = 1. - math.exp(-dt/.134)
         for f in ("rot", "breath", "spiral", "pulse", "chaos", "dim_all"):
             setattr(cur, f, _lerp(getattr(cur, f), getattr(tgt, f), k))
         cur.ripple = tgt.ripple
         cur.moons = tgt.moons
 
-        cols = max(8, self.size.width // 2)
-        rows = max(1, self.size.height // 4)
-        if (cols, rows) != (self._cols, self._rows):
-            self._cols, self._rows = cols, rows
+        # rows are CELL rows, not dot rows: one cell row holds 4 dot rows
+        # (gy>>2), so rows == height. The old `height // 4` divided twice
+        # and squashed the sphere into the top sixth of the widget.
+        # a braille cell is 2 dots wide × 4 tall: the dot space is
+        # 2*width × 4*height. Halving the columns (the old maths) put the
+        # sphere in the left quarter of the widget.
+        cols = max(8, self.size.width)
+        rows = max(1, self.size.height)
+        self._cols, self._rows = cols, rows
         self._buf.clear()
 
         # breathing radius + speaking pulse
@@ -160,7 +197,8 @@ class BrailleCore(Widget):
 
         tilt = 0.32
         sin_t, cos_t = math.sin(tilt), math.cos(tilt)
-        theta = self._theta = self._theta + cur.rot / 30
+        theta = self._theta = (0.0 if frozen
+                               else self._theta + cur.rot * dt)
 
         def put(gx: float, gy: float, slot: int) -> None:
             gxi, gyi = int(gx), int(gy)
@@ -224,45 +262,47 @@ class BrailleCore(Widget):
         self.refresh()
 
     # ── paint ─────────────────────────────────────────────────────
-    def render_line(self, y: int) -> "Strip":
-        from textual.strip import Strip
+    def render_line(self, y: int) -> Strip:
         width = self.size.width
-        if y // 4 >= self._rows:
+        if y >= self._rows:
             return Strip([Segment(" " * width, style=_NULL_STYLE)])
         text = []
-        for cx in range(min(width // 2, self._cols)):
-            cell = self._buf.get((cx, y // 4))
+        for cx in range(min(width, self._cols)):
+            cell = self._buf.get((cx, y))
             if not cell or cell[0] == 0:
-                text.append((" ", _NULL_STYLE))
+                text.append((" ", None))
             else:
                 text.append((chr(0x2800 + cell[0]), cell[1]))
+        from .theme import shell_pal
+        from .persona import PERSONA
+        ink = shell_pal(self.app)
+        if ink["signature"]:
+            colors = (ink["muted"], ink["cyan"], ink["pink"], ink["faint"])
+        else:
+            voice = PERSONA.colors()
+            colors = (voice.soft, voice.ring, voice.accent, voice.dim)
         # coalesce runs of same slot into styled runs
         out: list[Segment] = []
         run: list[str] = []
         run_slot: int | None = None
         for ch, slot in text:
             if slot != run_slot and run:
-                self._flush(out, run, run_slot)
+                self._flush(out, run, run_slot, colors)
                 run = []
             run_slot = slot
             run.append(ch)
         if run:
-            self._flush(out, run, run_slot)
-        pad = width - 2 * len(text)
+            self._flush(out, run, run_slot, colors)
+        pad = width - len(text)
         if pad > 0:
             out.append(Segment(" " * pad, style=_NULL_STYLE))
-        from textual.strip import Strip
         return Strip(out)
 
     @staticmethod
-    def _flush(out: list[Segment], run: list[str], slot: int | None) -> None:
-        from rich.style import Style
-        from .persona import PERSONA
-        p = PERSONA.colors()
-        hexes = {0: p.soft, 1: p.ring, 2: p.accent, 3: p.dim}
-        hx = hexes.get(slot)
+    def _flush(out: list[Segment], run: list[str], slot: int | None, colors) -> None:
+        hx = colors[slot] if slot is not None else None
         # textual ≥8.2 _apply_opacity dereferences style.color on every
         # segment — a style=None segment crashes the render cache when the
         # widget opacity is 0 (2026-09-23 dash boot crash). Never emit None.
         out.append(Segment("".join(run),
-                           style=Style(color=hx) if hx else Style()))
+                           style=Style(color=hx) if hx else _NULL_STYLE))

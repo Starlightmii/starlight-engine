@@ -1,6 +1,9 @@
 system:
-  data_dir: /run/media/starlight/Data Storage/MOONLIGHT V2
+  data_dir: ~/.local/share/starlight-engine/data
   vram_budget_mb: 5500
+  # Stability profile for 6 GiB with desktop applications resident.
+  # Raise to 16384 when verified free VRAM is sufficient.
+  llm_context_max: 8192
 toggles:
   semantic_vad: false
   barge_in: true
@@ -8,17 +11,17 @@ toggles:
   auto_ack_backchannel: true
 providers:
   asr: parakeet_unified
-  llm: cloud_omni
-  tts: gpt_sovits_opt
+  llm: local
+  tts: gsv_lite
   tts_endpoint: http://localhost:9880
-  asr_endpoint: ws://localhost:8765/ws
-  llm_endpoint: http://localhost:20128/v1
-  llm_model: alive
+  asr_endpoint: ws://127.0.0.1:8780/v1/asr/stream
+  llm_endpoint: http://127.0.0.1:8081/v1
+  llm_model: moonlight-minicpm5-2b
 fallbacks:
-  on_tts_oom: kokoro_base
-  on_llm_timeout: cloud_omni
+  on_tts_oom: report_error
+  on_llm_timeout: report_error
   on_asr_wedge: auto_restart
 fallback:
-  on_tts_oom: kokoro_base
-  on_llm_timeout: cloud_omni
+  on_tts_oom: report_error
+  on_llm_timeout: report_error
   on_asr_wedge: auto_restart

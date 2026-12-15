@@ -13,9 +13,42 @@ npm run build    # 🏗️ typecheck + production bundle
 npm run serve    # 🖼️ zero-dep static server :5174 WITH engine proxy
 ```
 
+## Mission Control
+
+The default browser entry is a lightweight, responsive console. It does not need
+WebGL, external fonts, or a paid browser API. The **Hologram** link preserves the
+original 3D HUD at `?view=holo`; the legacy `?simulate=1` test mode remains separate.
+
+- Choose Moonlight or Zero Two for the next real typed turn. Speak replies is off by
+  default. Turning it on requests the existing local TTS pipeline; no model settings
+  or weights are changed.
+- Activity, model, tool counts, desktop readiness, and pending review totals come
+  from the local services, not simulated data. When disconnected the UI keeps the
+  last snapshot; it blocks new sends and never replays a failed request.
+- Local review is read-only. Inspect command proposals in your own terminal with
+  `starlight desktop pending`. Open- and focus-style desktop tools still follow the
+  engine's own authorization rules.
+- The voice registry tile reports installed and loaded voices; it does not import,
+  train, or change voices.
+
+### Browser verification
+
+```bash
+cd packages/hud
+npm run build
+node verify_mission.cjs                 # Chromium against deterministic fixtures
+node verify_mission.cjs --live          # Read-only live telemetry through production proxy
+node verify_mission.cjs --live-chat     # Live telemetry + a silent, read-only greeting
+```
+
+The verifier starts a temporary loopback HTTP server and cleans it up; it doesn't
+restart any running engine. Set `CHROMIUM_PATH` to a local browser executable if
+the system Chromium isn't in `/usr/bin/chromium`. If no system browser exists,
+use `npx playwright install chromium`.
+
 ## 🔌 Connection layer
 
-**Frontend-only by contract** — the engine is strictly read-only. All backend access flows through proxy prefixes (vite dev proxy **and** the production `server.mjs` implement the same table):
+**No new backend endpoints.** The HUD observes existing telemetry and submits typed chat through the existing voice-loop endpoint. All backend access flows through proxy prefixes (vite dev proxy **and** the production `server.mjs` implement the same table):
 
 | Prefix | Target | Purpose |
 |---|---|---|

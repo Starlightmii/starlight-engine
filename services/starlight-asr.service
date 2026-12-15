@@ -1,21 +1,35 @@
 [Unit]
-Description=Starlight Nemotron ASR (Nemotron 3.5 0.6B GPU FP16, HTTP admin :8766, WS :8765)
-After=network.target
+Description=Starlight ASR service (Parakeet-Unified 0.6B buffered streaming, :8780)
+# Start order (step 3d 2026-10-17): starlight-asr -> moonlight-tts
+# -> starlight-llm. ASR is first because it is the VRAM anchor the
+# other two budget against (engines/voice/vram_budget.py).
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/home/starlight/Projects/starlight/engines/asr/run_gpu.sh
-WorkingDirectory=/home/starlight/Projects/starlight
-Restart=always
-RestartSec=5
-Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-Environment=PYTHONUNBUFFERED=1
-# P0 (Phase 8): model is fully cached locally. HF Hub is often unreachable
-# from this box, and NeMo/HF do a network check during restore_from that HANGS
-# forever when the hub is down. Force offline so it loads from cache instantly.
+TimeoutStartSec=300
+ExecStart=/opt/starlight-venvs/parakeet-asr/bin/python3 -u -m asr_service.run
+WorkingDirectory=/home/starlight/Projects/starlight/engines
+Environment=TMPDIR=/home/starlight/tmp
 Environment=HF_HUB_OFFLINE=1
-Environment=TRANSFORMERS_OFFLINE=1
-Environment=HF_DATASETS_OFFLINE=1
+# Step 6(d) 2026-10-17: GPU phrase boosting on. Phrases come from
+# config/asr_keyphrases.txt (CAPITALIZED only) - see
+# tools/asr_keyword_recall.py for the A/B.
+#
+# CUDA-graph decoder: benchmarked and REJECTED in step D. Time to first
+# audio over 30 requests: full_graph p50 216.9 ms vs no_graphs p50
+# 237.9 ms = 8.8% better, below the >=10% bar, and it cost 104 MiB
+# of VRAM. Line removed; the checkpoint default (false) stands.
+Environment=ASR_BOOSTING=1
+Environment=ASR_BOOSTING_ALPHA=0.5
+Environment=ASR_KEYPHRASES_FILE=/home/starlight/Projects/starlight/config/asr_keyphrases.txt
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# waits for free VRAM internally (ASR_MIN_FREE_MIB, ASR_VRAM_WAIT_S) instead of failing fast
+Restart=on-failure
+RestartSec=10
+MemoryHigh=8G
+MemoryMax=10G
 
 [Install]
 WantedBy=default.target

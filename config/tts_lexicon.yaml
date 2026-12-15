@@ -1,0 +1,77 @@
+# TTS text front-end (step B, 2026-10-17).
+#
+# WHY: measured with tools/tts_quality.py, the TTS mispronounces project
+# names and fuses ordinary words:
+#   "MiniCPM"     -> heard "many CPM"      (acronym not spelled)
+#   "llama.cpp"   -> heard "MSCP"          (dots mangled)
+#   "GPT-SoVITS"  -> heard "GPT so V I T S"
+#   "and run"     -> heard "undrun"        (join, no articulation)
+#   "two point four" -> heard "to 0.4"     (first word swallowed)
+#
+# This file feeds nlp_tts.normalize, which runs BEFORE synthesis. Applied in
+# this order: join_protection -> acronyms -> number_words -> versions.
+#
+# acronym: written -> spoken, so the model never has to guess letter names
+acronyms:
+  MiniCPM: "Mini C P M"
+  GPT-SoVITS: "G P T So VITS"
+  SoVITS: "So VITS"
+  ASR: "A S R"
+  TTS: "T T S"
+  VAD: "V A D"
+  LLM: "L L M"
+  CUDA: "C U D A"
+  API: "A P I"
+  CPU: "C P U"
+  GPU: "G P U"
+  VRAM: "V R A M"
+  OK: "okay"
+  FAQ: "F A Q"
+
+# dotted / underscored names -> spoken with separators, never glued
+dotted_names:
+  "llama.cpp": "llama dot C P P"
+  "gpt-sovits": "G P T So VITS"
+  "nemo.run": "nemo dot run"
+  "config.yaml": "config dot yaml"
+  "moonlight-voice": "moonlight voice"
+  "vram_budget": "V R A M budget"
+
+# "2.4" -> "two point four" already works; these are the ones it misses
+versions:
+  "1.9": "one point nine"
+  "0.4.7": "zero point four point seven"
+  "v2": "version two"
+
+# Join protection: a word followed by punctuation must keep a break, so
+# "and run" cannot fuse into "undrun". Keys are the fused forms seen in
+# round-trip output; the value is the corrected spelling.
+join_protection:
+  undrun: "and run"
+  inrunning: "in running"
+  tothe: "to the"
+  foryou: "for you"
+  withme: "with me"
+  inthe: "in the"
+
+# --- respelling candidates (step 6, measured by ASR round-trip) ---
+# MiniCPM:
+#   0: 'Mini C P M'
+#   1: 'Min I C P M'
+#   2: 'Mini See Pea Em'
+# GPT-SoVITS:
+#   0: 'G P T So VITS'
+#   1: 'G P T S O VITS'
+#   2: 'G P T Sovee Ts'
+# llama.cpp:
+#   0: 'llama dot C P P'
+#   1: 'llama C P P'
+#   2: 'llama dot sea pea pea'
+# Moonlight:
+#   0: 'Moonlight'
+#   1: 'Moon light'
+#   2: 'Mun light'
+# Starlight:
+#   0: 'Starlight'
+#   1: 'Star light'
+#   2: 'Star rite'

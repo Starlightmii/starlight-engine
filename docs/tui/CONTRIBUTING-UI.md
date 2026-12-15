@@ -1,12 +1,76 @@
 # Contributing to the Starlight Voice TUI (`tui4`)
 
-The default terminal UI is **tui4** — a Textual rewrite of the v1 dashboard,
-built to the Monospace TUI Design Standard
-(`docs/tui/monospace-tui-design-standard.md`). v1 (`voice_tui.py`) remains
-as a fallback; the flip lives in `engines/voice/realtime_voice.py` (`ui`
-branch). Launch surfaces: `starlight ui [dash|chat|workers|miclab|settings|
-doctor]` (top-level), `starlight voice ui`, and `starlight voice` (no args
-→ interactive voice menu).
+**Starlight UI** is the supported terminal interface. Run `starlight ui`
+or `starlight ui [dash|chat|workers|miclab|settings|doctor|memory|stt]`.
+The implementation remains in `engines/voice/tui4`; legacy dashboards
+are retired. The same command starts the five local runtime units.
+The Monospace design standard and original design kit remain the visual reference.
+
+## Opening sequence and voice view
+
+Run `starlight ui` in Kitty for the animated eclipse and the Prism voice
+view. Enter, Esc or a click skips the four-second opening. Use
+`starlight ui --skip-intro` to go directly to the workspace. Press B on
+the dashboard to inspect startup checks again.
+
+F10 expands the voice view. Ctrl+S switches visualizers and Ctrl+G pauses
+motion. The microphone trace uses captured input levels. Playback is
+indicated by outgoing waves because the engine reports playback state.
+
+The image renderer uses NumPy, Pillow and Kitty graphics. When graphics
+are unavailable, the terminal draws the eclipse and voice traces using
+Unicode cells. The startup artwork runs independently of the service
+checks. Only measured voice loading steps can produce a progress percentage.
+
+The [opening preview](starlight-intro.mp4), [dashboard](starlight-dashboard-preview.png),
+[80×24 dashboard](starlight-compact-preview.png) and [voice view](starlight-voice-preview.png)
+use sample telemetry.
+
+## Themes and controls
+
+Ctrl+T opens the [theme picker](starlight-themes-preview.png). Use the arrow
+keys or click a swatch to preview it. Enter saves the choice for future
+launches, including the opening sequence. Esc restores the previous theme.
+Changing the theme leaves the active voice alone.
+
+| Theme | Appearance |
+| --- | --- |
+| [Moonlight](starlight-moonlight.png) | Blue glass, a luminous crescent and gold highlights |
+| [Zero Two](starlight-zero-two.png) | Paired crimson arcs, blush light and seafoam input meters |
+| [Pitch Black](starlight-pitch-black.png) | Pure black surfaces, silver edges and grayscale graphics |
+
+The [motion preview](starlight-themes.mp4) shows the three themes in Kitty
+with sample activity and test tones. [Starlight Dawn](starlight-dawn-preview.png)
+remains available for daylight use.
+
+The picker has 12 themes. Starlight and Tokyo Night resolve to the default
+Starlight Night, Zero Signal resolves to Zero Two, and Graphite resolves
+to Pitch Black. The saved name lives beside the setup marker in
+`$XDG_STATE_HOME/starlight/tui/theme` or `~/.local/state/starlight/tui/theme`.
+Frozen UI tests skip preference reads and writes.
+
+On Dashboard and Chat, press / to type, Enter to send, and Esc to keep a draft. If a send fails while you are writing a new message, clear the field and use Ctrl+R to recover the failed message. Click a footer shortcut to run it. Ctrl+H opens the scrollable shortcut reference.
+
+## Output spectrum
+
+On the dashboard, press V or enter `/viz` to replace the timing tiles with
+the [output spectrum](starlight-spectrum.png). V restores the tiles.
+The orb keeps its size in the [compact layout](starlight-spectrum-compact.png)
+and F10 voice view. Shift+V or a click switches between bars and
+[frequency history](starlight-spectrum-history.png). New samples appear at
+the bottom. Ctrl+G pauses motion.
+
+CAVA monitors system playback across 64 bands from 50 Hz to 8 kHz.
+The microphone has its own meter. The bars use a square-root height scale
+and briefly hold falling peaks. Silence settles to zero. If the source
+disconnects, click the panel to retry. Hiding the spectrum or leaving
+the dashboard stops the monitor. Returning to the dashboard restarts it
+if V was enabled.
+
+The [motion preview](starlight-spectrum.mp4) uses sample engine activity
+and CAVA measurements of generated test tones. The recording is silent.
+
+Kitty receives one image placement per geometry. Subsequent frames update the existing root frame in place. Keep the previous image visible during chunked transfers and ensure the first frame after a theme switch matches the background. The renderer and palette checks live in `test_theme_frames.py`.
 
 ## Architecture map
 
@@ -14,6 +78,11 @@ doctor]` (top-level), `starlight voice ui`, and `starlight voice` (no args
 engines/voice/tui4/
 ├── app.py           StarlightApp — topbar, page switching, bindings, help
 │                    overlay; action_command_palette override (ctrl+p)
+├── fx.py            Intro layout, service grid and animation lifecycle
+├── horizon.py       Procedural eclipse, starfield and title animation
+├── lightfield.py    Kitty graphics transport and character-cell rendering
+├── prism.py         Voice shader and orbital markings
+├── spectrum.py      Output bars, peak decay and scrolling frequency history
 ├── engine.py        EngineClient — ONLY door to the voice engine (:8760).
 │                    Pages never call HTTP directly
 ├── theme.py         STATUS_GLYPH pairs (§R3.4 color+symbol), palette refs

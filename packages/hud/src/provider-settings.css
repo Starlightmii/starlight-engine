@@ -1,0 +1,29 @@
+.provider-settings{min-width:0;padding:16px;border:1px solid var(--border-standard,#314052);border-radius:12px;background:var(--surface-1,#111c28);color:var(--text,#e7eef6);font-size:13px}
+.provider-settings header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.provider-settings h2{font-size:15px;margin:0;font-weight:650}
+.provider-settings button{font:inherit;color:inherit;border:1px solid var(--border-standard,#42556b);border-radius:6px;background:var(--surface-2,#1b2b3c);padding:8px 10px;cursor:pointer}
+.provider-settings button:disabled{opacity:.5;cursor:default}
+.provider-settings :focus-visible{outline:2px solid var(--cyan,#62d6e8);outline-offset:2px}
+.provider-state{display:grid;grid-template-columns:minmax(95px,.8fr) minmax(0,1.2fr);gap:7px 12px;margin:0 0 14px}
+.provider-state dt{color:var(--text-dim,#a8bacb)}
+.provider-state dd{margin:0;overflow-wrap:anywhere;white-space:normal}
+.provider-editor{border-top:1px solid var(--border-subtle,#26384b);padding-top:12px}
+.provider-editor summary{cursor:pointer;font-weight:600;padding:3px 0}
+.provider-editor form{display:grid;gap:12px;padding-top:14px}
+.provider-editor label{display:grid;gap:5px;color:var(--text,#e7eef6)}
+.provider-editor input:not([type=checkbox]),.provider-editor select{width:100%;min-width:0;box-sizing:border-box;border:1px solid var(--border-standard,#42556b);border-radius:6px;background:var(--surface-2,#1b2b3c);color:inherit;font:inherit;padding:9px}
+.provider-editor .provider-checkbox{display:flex;align-items:flex-start;gap:8px;font-size:12px}
+.provider-checkbox input{margin-top:3px;flex:none}
+.provider-help{font-size:12px;line-height:1.5;color:var(--text-dim,#a8bacb);margin:0}
+.provider-actions{display:flex;flex-wrap:wrap;gap:8px}
+.provider-actions button{flex:1;min-width:110px}
+.provider-message{margin:12px 0 0;line-height:1.5;font-size:12px;overflow-wrap:anywhere}
+.provider-message.error{color:var(--alert,#ffaaa2)}
+@media(max-width:480px){.provider-settings{padding:12px}.provider-state{grid-template-columns:1fr;gap:3px}.provider-state dd{margin-bottom:7px}}
+
+.mission-systems > .provider-settings{grid-column:1/-1}
+.provider-toggles{display:grid;gap:8px}
+.provider-toggle{display:flex;align-items:center;gap:8px;justify-content:space-between}
+.provider-toggle span{flex:1;min-width:0}
+.provider-toggle input{width:auto;flex:none}
+.provider-toggle small{color:var(--text-dim,#9aabba)}

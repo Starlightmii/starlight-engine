@@ -2,16 +2,14 @@
 
 · NebulaShader — full-area ANSI starfield + drifting nebula.
   One instance inside #pages paints the environment for EVERY page
-  automatically ("automatic envs"); login + intro mount their own.
+  when the environment effect is enabled.
   15fps tick, skipped when the widget has no region (hidden pages).
   Motion is three parallax planes — far bright stars (slowest drift),
   mid-plane clouds, near faint stars (fastest) — each star twinkling
   at its own rate, plus one shooting star per ~24s cycle. Star/dust
   colors are graded to the live persona palette (roses under ZERO TWO).
-· IntroScreen — the living moon (BrailleCore) + letter-by-letter
-  STARLIGHT reveal. Skippable with any key; typed
-  characters flow THROUGH into the login passphrase — typing
-  `starlight⏎` from frame zero logs you in without touching the gate.
+· IntroScreen — a centered animated welcome with measured startup checks and a Kitty title sequence.
+  Enter or Escape opens the workspace directly.
 
 TUI4_FROZEN=1 (snapshot gate): no timers, t frozen at 0 — every
 motion term is proportional to t and the palette is pinned to the
@@ -19,17 +17,26 @@ original violet set, so goldens stay a pure function of (x, y).
 """
 from __future__ import annotations
 
+import asyncio
+from functools import lru_cache
 import math
 import os
+import time
 from typing import NamedTuple
 
+from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
+from textual import work
 from textual.screen import Screen
+from textual.strip import Strip
+from textual.containers import Vertical
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import theme
-from .core import BrailleCore
+from . import lightfield, theme
+from .boot import boot_snapshot
+from .kitwidgets import call_ui
 from .persona import PERSONA, _mix
 
 APP_TITLE = "STARLIGHT"  # mirrors app.APP_TITLE (late import avoids a cycle)
@@ -219,7 +226,7 @@ class NebulaShader(Widget):
         self.set_interval(1 / self._fps, self._tick)
 
     def _tick(self) -> None:
-        if self.size.width < 2:  # zero region → page hidden, skip work
+        if not self.display or self.size.width < 2 or getattr(self.app, "motion_paused", False):
             return
         self._t += 1
         self.refresh()
@@ -244,86 +251,331 @@ class NebulaShader(Widget):
         return txt
 
 
+@lru_cache(maxsize=4)
+def _eclipse_mask(width, height):
+    """Sample the disc and tilted band at the terminal's 2×4 dot resolution."""
+    radius = min(height*.38, width*.11)
+    if radius < 1.5:
+        return ()
+    rx, ry = 4*radius/width, 2*radius/height
+    angles = (math.tau*i/512 for i in range(513))
+    rim = [(rx*math.cos(a), ry*math.sin(a)) for a in angles]
+    band = []
+    for i in range(2*width):
+        x = (i+.5)/width - 1
+        y = ry*(.09 + .40/(1+(x/rx)**2) - .16*x/rx)
+        if abs(y) < 1:
+            band.append((x, y))
+    strokes = [(path, None, .01) for path in (rim, band)]
+    return tuple(line for line, _ in lightfield.dot_grid(strokes, width, height))
+
+
+def _terminal_title(w: int, h: int, t: float, p: dict) -> list[Text]:
+    """A character-cell eclipse and stencil lettering for ordinary terminals."""
+    name = (
+        "╭─── ──┬──  ╱╲   ┌──╮  ╷     ╷  ╭───  ╷  ╷ ──┬──",
+        "╰──╮   │   ╱──╲  ├─┬╯  │     │  │ ─┐  ├──┤   │  ",
+        "───╯   ╵  ╱    ╲ ╵ ╰─  └───  ╵  ╰──╯  ╵  ╵   ╵  ",
+    ) if w >= 54 and h >= 6 else ("S T A R L I G H T" if w >= 17 else APP_TITLE,)
+    top = max(0, min(h-len(name), round(h*.72)-len(name)//2))
+    mask = _eclipse_mask(w, top)
+    radius = min(top*.38, w*.11)
+    cy = (top-1)*.5
+    out = []
+    for y in range(h):
+        row = Text(no_wrap=True, overflow="crop")
+        out.append(row)
+        if top <= y < top+len(name):
+            letters = name[y-top]
+            row.append(" "*max(0, (w-len(letters))//2))
+            for i, ch in enumerate(letters):
+                k = max(0., 1-abs(i/len(letters) - (t-.5)*.65)*5)
+                row.append(ch, style="bold " + theme.blend(p["lav"], p["text"], k))
+            continue
+        for x in range(w):
+            dx, dy = (x-(w-1)/2)*.5, y-cy
+            d = math.hypot(dx, dy)
+            noise = _hash(x, y)
+            ch, color = " ", p["panel"]
+            if y < len(mask) and mask[y][x] != " ":
+                ch = mask[y][x]
+                color = p["cyan" if dx < 0 else "lav"]
+                if abs(x/w-(t-.15)*.5) < .06:
+                    color = p["text"]
+            elif d > radius+1 and noise % 31 == 0:
+                ch = "✦" if noise % 13 == 0 else "·"
+                color = p["muted"] if math.sin(t*2+noise) > .68 else p["faint"]
+            row.append(ch, style=color if ch != " " else None)
+    return out
+
+
+class LaunchArt(Widget):
+    """Stable text placement, one off-thread render at a time, no frame queue."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.canvas = lightfield.KittyCanvas()
+        self._frame_job = None
+        self._frame_lines = []
+        self._frame_size = None
+        self._epoch = None
+
+    def on_mount(self):
+        self._rose = PERSONA.current.key == "zero_two"
+        self._signature = theme.shell_pal(self.app)["signature"]
+        self.call_after_refresh(self._start_intro)
+
+    def on_resize(self):
+        self.call_after_refresh(self._start_intro)
+
+    def _start_intro(self):
+        if self.is_mounted and (self._frame_job is None or self._frame_job.done()):
+            self._frame_job = asyncio.create_task(self._play_intro())
+
+    def _encode(self, scene, size, pixels, t):
+        from .horizon import Horizon
+        if scene is None:
+            scene = Horizon(pixels, self._rose, self._signature)
+        return scene, self.canvas.upload(scene.frame(t), *size, rgb=True,
+                                         update=self.canvas.sent and self._frame_size == size)
+
+    async def _play_intro(self):
+        scene = None
+        scene_size = None
+        pixels = None
+        deadline = 0.
+        while self.is_mounted:
+            w, h = size = self.size
+            if not w or not h:
+                return
+            paused = _FROZEN or self.app.motion_paused
+            if self.screen is not self.app.screen or (paused and size == self._frame_size):
+                if _FROZEN:
+                    return
+                await asyncio.sleep(.08)
+                continue
+            start = time.monotonic()
+            native = self.canvas.available(self.app) and w >= 30 and h >= 6
+            target = max(start, deadline) if native else start
+            t = 2.1 if paused else target - (self._epoch or target)
+            if native:
+                if scene_size != size:
+                    scene_size = size
+                    cw, ch = lightfield._cell_size()
+                    scale = min(1., 1000/(w*cw), 464/(h*ch))
+                    pixels = (max(1, round(w*cw*scale)), max(1, round(h*ch*scale)))
+                    scene = None
+                try:
+                    scene, data = await asyncio.to_thread(self._encode, scene, size, pixels, t)
+                    if not self.is_mounted or self.size != size or self.screen is not self.app.screen:
+                        continue
+                    # Deliver at a regular interval even if the compressor
+                    # finishes early. Do not catch up after a slow frame.
+                    if self.canvas.sent:
+                        delay = deadline - time.monotonic()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        if self.size != size or self.screen is not self.app.screen:
+                            continue
+                    self.app._driver.write(data)
+                    deadline = time.monotonic() + 1/lightfield.PRISM_FPS
+                    if not self.canvas.sent or size != self._frame_size:
+                        self.canvas.sent = True
+                        bg = theme.shell_pal(self.app)["bg"]
+                        self._frame_lines = lightfield._place(w, h, self.canvas.image_id, bg)
+                        self.refresh()
+                except (ImportError, OSError, ValueError, AttributeError):
+                    self.canvas.disabled = True
+                    continue
+            else:
+                self.canvas.release(self.app)
+                lines = _terminal_title(w, h, t, theme.shell_pal(self.app))
+                self._frame_lines = [
+                    Strip(row.render(self.app.console)).adjust_cell_length(w) for row in lines
+                ]
+                self.refresh()
+            self._frame_size = size
+            if self._epoch is None:
+                self._epoch = time.monotonic()
+            if _FROZEN:
+                return
+            if not native:
+                await asyncio.sleep(max(0, .1 - (time.monotonic()-start)))
+
+    def render_line(self, y):
+        if self._frame_size != self.size or y >= len(self._frame_lines):
+            # The first frame may still be importing the graphics libraries.
+            # Keep a single fixed point of light at the centre of the eclipse.
+            if self.size.width >= 17 and y == int(self.size.height*.348):
+                p = theme.shell_pal(self.app)
+                lead = (self.size.width-17)//2
+                return Strip.join([Strip.blank(lead), Strip([
+                    Segment("╶────── ", Style(color=p["panel"])),
+                    Segment("✦", Style(color=p["cyan"])),
+                    Segment(" ──────╴", Style(color=p["panel"])),
+                ]), Strip.blank(self.size.width-lead-17)]).apply_style(self.rich_style)
+            return Strip.blank(self.size.width, self.rich_style)
+        return self._frame_lines[y].apply_style(self.rich_style)
+
+    def on_unmount(self):
+        if self._frame_job is not None:
+            self._frame_job.cancel()
+        self.canvas.release(self.app)
+
+
+_CHECKS = {
+    "done": ("mint", "●", "Ready"),
+    "wait": ("muted", "○", "Waiting"),
+    "run": ("cyan", "◌", "Loading"),
+    "fail": ("rose", "×", "Failed"),
+    "skip": ("faint", "–", "Skipped"),
+}
+_NAMES = {"llama.cpp": "Local service", "local api": "Local model", "parakeet asr": "Speech recognition",
+          "gsv_lite tts": "Voice synthesis", "vad": "Speech detection",
+          "microphone": "Microphone", "wake words": "Wake words", "conversation": "Direct listening"}
+_SHORT = {"llama.cpp": "LLM", "local api": "LLM", "parakeet asr": "ASR", "gsv_lite tts": "TTS",
+          "vad": "VAD", "microphone": "Mic", "wake words": "Wake", "conversation": "Direct"}
+
+
+def _summary(rows, loop_up):
+    if not rows:
+        return "amber", "△  Checks unavailable"
+    states = [row[2] for row in rows]
+    if "fail" in states:
+        return "rose", "×  Service failure"
+    if not loop_up:
+        return "amber", "○  Waiting for voice loop"
+    if any(state not in ("done", "skip") for state in states):
+        return "cyan", "◌  Checking services"
+    if "done" not in states:
+        return "muted", "–  Checks skipped"
+    return "mint", "●  Voice loop online"
+
+
+class StartupChecks(Widget):
+    """Show measured status in a fixed grid. B opens detailed checks after launch."""
+
+    rows = ()
+
+    def render(self):
+        p = theme.shell_pal(self.app)
+        w = min(self.size.width, 132)
+        cols = 2 if w < 64 else 3
+        gap = 5 if w >= 108 else 3 if w >= 64 else 1
+        width = max(1, (w-(cols-1)*gap)//cols)
+        grid = Text(no_wrap=True, overflow="crop")
+        for i, (name, _, state, _, percent) in enumerate(self.rows):
+            if i and i % cols == 0:
+                grid.append("\n\n" if self.size.height >= 5 and cols == 3 else "\n")
+            elif i:
+                grid.append(" "*(gap//2) + "│" + " "*(gap//2), style=p["line"])
+            role, icon, caption = _CHECKS.get(state, ("muted", "?", "Unknown"))
+            if state == "run" and percent is not None:
+                caption = f"{percent:.0%}"
+            label = (_NAMES if width >= 29 else _SHORT).get(name, name)
+            cell = Text(icon+" ", style=p[role])
+            title = Text(label, style=p["text"])
+            title.truncate(max(1, width-len(caption)-3), overflow="ellipsis")
+            cell.append_text(title)
+            cell.append(" "*max(1, width-cell.cell_len-len(caption)))
+            cell.append(caption, style=p[role])
+            cell.truncate(width)
+            grid.append_text(cell)
+        return grid
+
+
 class IntroScreen(Screen):
-    """Living moon + STARLIGHT letter reveal. Any key skips; typed
-    characters flow through into the login passphrase."""
+    """A skippable four-second title sequence, independent of service latency."""
 
     BINDINGS = [("escape", "finish", "Skip")]
 
     def compose(self):
-        yield NebulaShader(id="intro-fx")
-        yield Static(f"[{theme.DIM}]✦ · ˚ summoning ˚ · ✦[/{theme.DIM}]",
-                     id="intro-summon")
-        yield BrailleCore(id="intro-core")
-        yield Static("", id="intro-art", markup=True)
-        yield Static("", id="intro-sub", markup=True)
-        yield Static(theme.astra_rule(56), id="intro-rule", markup=True)
-        yield Static("", id="intro-hint", markup=True)
+        from .boot import subtitle
+        from .pages.setup import setup_done
+        self._first_run = not setup_done().get("completed")
+        p = theme.shell_pal(self.app)
+        header = Text(p["mark"] + "  STARLIGHT ENGINE", style="bold " + p["cyan"])
+        header.append("   /   ", style=p["faint"])
+        header.append(PERSONA.current.label.upper(), style=p["lav"])
+        hardware = subtitle().partition(" · ")[2].upper()
+        if hardware:
+            header.append("   /   ", style=p["faint"])
+            header.append(hardware, style=p["muted"])
+        keys = Text("ENTER", style="bold " + p["cyan"])
+        keys.append("  Begin setup" if self._first_run else "  Open workspace", style=p["text"])
+        keys.append("     ╱     ", style=p["faint"])
+        keys.append("ESC", style="bold " + p["lav"])
+        keys.append("  Skip intro", style=p["muted"])
+        with Vertical(id="intro-stack"):
+            yield Static(header, id="intro-eyebrow")
+            yield LaunchArt(id="intro-core")
+            yield Static(self._status("muted", "Reading service status…"), id="intro-status")
+            yield StartupChecks(id="intro-boot")
+            yield Static(keys, id="intro-keys")
+
+    def _status(self, role, caption):
+        p = theme.shell_pal(self.app)
+        line = Text("━━  ", style=p["brand"])
+        line.append(caption, style="bold " + p[role])
+        line.append("  ━━", style=p["cyan"])
+        return line
 
     def on_mount(self) -> None:
-        self._t = 0
-        self._typed: list[str] = []
         self._done = False
-        self.query_one("#intro-core", BrailleCore).feed("idle")
+        self._boot_pending = False
         if _FROZEN:
-            self._paint()
+            self._apply_boot(*boot_snapshot())
             return
-        self.set_interval(1 / 12, self._paint)
-        self.set_timer(4.2, self._finish)
+        self._refresh_boot()
+        self.set_interval(1.0, self._refresh_boot)
+        self.set_timer(4.0, self._finish)
 
-    def _paint(self) -> None:
+    def _refresh_boot(self):
+        if not self._boot_pending and not self._done:
+            self._boot_pending = True
+            self._load_boot()
+
+    @work(thread=True, exclusive=True, group="intro-boot")
+    def _load_boot(self):
+        try:
+            rows, up, loop_up = boot_snapshot()
+        except Exception:
+            rows, up, loop_up = [], "", False
+        call_ui(self.app, self._apply_boot, rows, up, loop_up)
+
+    def _apply_boot(self, rows, up: str, loop_up: bool = False):
+        self._boot_pending = False
         if self._done:
             return
-        self._t += 1
-        t = self._t
-        parts = []
-        for i, ch in enumerate(APP_TITLE):
-            if t > i * 2 + 2:    # landed — gradient letter
-                parts.append(theme.astra_wordmark(ch, offset=t // 4 + i))
-            elif t > i * 2:      # materializing
-                parts.append(f"[{theme.ACCENT}]✧[/{theme.ACCENT}]")
-            else:                # not yet
-                parts.append(f"[{theme.DIM}]·[/{theme.DIM}]")
-        self.query_one("#intro-art", Static).update(" ".join(parts))
-        # subtitle fades in after the name lands
-        sub = self.query_one("#intro-sub", Static)
-        if t > len(APP_TITLE) * 2 + 4:
-            sub.update(f"[{theme.DIM}]moonlight voice companion"
-                       f"[/{theme.DIM}]")
-        hint = self.query_one("#intro-hint", Static)
-        if t > len(APP_TITLE) * 2 + 7:
-            hint.update(f"[{theme.DIM}]press any key — or type your "
-                        f"passphrase to flow straight in[/{theme.DIM}]")
+        grid = self.query_one(StartupChecks)
+        grid.rows = rows
+        grid.refresh()
+        self.query_one("#intro-status", Static).update(self._status(*_summary(rows, loop_up)))
 
-    def on_key(self, event) -> None:
-        key = event.key
-        if key == "enter":
-            event.stop(); event.prevent_default()
-            self._finish()
-        elif key in ("tab", "space"):
-            event.stop(); event.prevent_default()
-            self._finish()
-        elif len(key) == 1:  # a passphrase char — buffer it, flow through
-            event.stop(); event.prevent_default()
-            self._typed.append(key)
+    def on_key(self, event):
+        if event.key in ("enter", "tab", "space") or len(event.key) == 1:
+            event.stop()
+            event.prevent_default()
             self._finish()
 
-    def action_finish(self) -> None:
+    def on_click(self, event):
+        if event.button == 1:
+            event.stop()
+            self._finish()
+
+    def action_finish(self):
         self._finish()
 
-    def _finish(self) -> None:
+    def on_unmount(self):
+        self._done = True
+
+    def _finish(self):
         if self._done:
             return
-        self._done = True
-        try:
-            self.query_one("#intro-core", BrailleCore).halt()
-        except Exception:
-            pass
-        typed = "".join(self._typed)
-        from .app import LOGIN_PASSWORD, LoginGate
-        self.app.pop_screen()          # dash is already alive underneath
-        if typed == LOGIN_PASSWORD:    # typed straight through — logged in
+        if self.app.screen is not self:
+            self.set_timer(.15, self._finish)
             return
-        gate = LoginGate()             # skip / wrong-or-partial → the gate
-        gate._intro_typed = typed      # applied in gate.on_mount (no race)
-        self.app.push_screen(gate)
+        self._done = True
+        self.app.pop_screen()
+        self.app.call_after_refresh(self.app._restore_workspace_layout)
+        self.app.call_after_refresh(self.app.maybe_first_run_setup)

@@ -1,6 +1,6 @@
 [Unit]
-Description=Starlight Voice Loop (Wake -> ASR -> LLM -> TTS)
-After=network.target moonlight-tts.service starlight-asr.service starlight-engine.service
+Description=Starlight Voice Loop (VAD -> ASR -> LLM -> TTS)
+After=network.target gsv-lite-tts.service starlight-asr.service starlight-engine.service
 
 [Service]
 Type=simple

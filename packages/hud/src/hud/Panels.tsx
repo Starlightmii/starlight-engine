@@ -4,20 +4,41 @@
  * endpoints, gated behind the EXPERIMENTAL toggle (off by default).
  */
 import { useEffect, useState, type CSSProperties } from "react";
-import { useHolo, type PersonaId } from "../store/holo";
+import { useHolo, type PersonaId, type ServiceState } from "../store/holo";
 import Sparkline from "./Sparkline";
+import {useVoiceStatsFeed,feedLabel} from "../providerFeed";
+import {object} from "../settingsTransport";
 
 const fmtClock = (d: Date) =>
   d.toLocaleTimeString("en-GB", { hour12: false });
+
+function useVitalsObservation() {
+  const vitals = useHolo((state) => state.vitals);
+  const receivedAt = useHolo((state) => state.vitalsReceivedAt);
+  const connected = useHolo((state) => state.vitalsConnected);
+  const [now,setNow] = useState(Date.now());
+  useEffect(() => {
+    const tick=()=>setNow(Date.now());
+    const timer=setInterval(tick,1000);
+    document.addEventListener("visibilitychange",tick);
+    return()=>{clearInterval(timer);document.removeEventListener("visibilitychange",tick);};
+  },[]);
+  const sampleAge = vitals && typeof vitals.ts === "number" ? now/1000-vitals.ts : Infinity;
+  const fresh = connected && receivedAt > 0 && now-receivedAt < 6000 && sampleAge >= -5 && sampleAge < 10;
+  return {vitals,now,fresh};
+}
+function measured(value:unknown):number|null {
+  return typeof value==="number" && Number.isFinite(value) && value>=0 ? value : null;
+}
 
 // ─── TopBarVitals — AUDIT §54 ───────────────────────────────────────────────
 // The top bar should carry live vitals at a glance: FPS, GPU%, VRAM.
 // Compact mono chips; values go warn/alert colored when they cross thresholds.
 function TopBarVitals() {
   const fps = useHolo((s) => s.fps);
-  const vitals = useHolo((s) => s.vitals);
-  const gpu = vitals?.gpu.util ?? null;
-  const vramMb = vitals?.gpu.vram_used_mb ?? null;
+  const {vitals,fresh} = useVitalsObservation();
+  const gpu = fresh ? measured(vitals?.gpu.util) : null;
+  const vramMb = fresh ? measured(vitals?.gpu.vram_used_mb) : null;
   const vram = vramMb !== null ? `${(vramMb / 1024).toFixed(2)}G` : "--";
   const chip: CSSProperties = {
     fontSize: 10, letterSpacing: "0.03em", padding: "2px 8px",
@@ -29,7 +50,7 @@ function TopBarVitals() {
         FPS {fps}
       </span>
       <span className="mono" style={{ ...chip, color: gpu !== null && gpu > 90 ? "var(--warn)" : "var(--text-dim)" }} title="GPU utilization">
-        GPU {gpu !== null ? `${gpu}%` : "--"}
+        GPU {gpu !== null ? `${gpu}%` : fresh ? "Unknown" : "stale"}
       </span>
       <span className="mono" style={{ ...chip, color: "var(--text-dim)" }} title="GPU memory in use">
         VRAM {vram}
@@ -85,6 +106,7 @@ export function TopBar() {
       <span className="head-font" style={{ fontSize: 15, fontWeight: 550, letterSpacing: "-0.01em", color: "var(--text)" }}>
         MOONLIGHT OS
       </span>
+      <a className="micro-label" href="?view=mission" style={{ color: "var(--cyan)", whiteSpace: "nowrap" }}>Mission Control ↗</a>
       <span className="mono" style={{ fontSize: 13, color: "var(--text-dim)" }}>{clock}</span>
       {/* AUDIT §36 — MODE and STATE are different things; label them
           separately instead of letting "WAVE" read like a system state.
@@ -183,73 +205,48 @@ export function TopBar() {
 
 // ─── Vitals: VRAM bar + service dots ────────────────────────────────────────
 export function Vitals() {
-  const vitals = useHolo((s) => s.vitals);
+  const {vitals,fresh,now} = useVitalsObservation();
   const services = useHolo((s) => s.services);
+  const serviceObservedAt = useHolo((s) => s.serviceObservedAt);
   const vramHist = useHolo((s) => s.vramHist);
-
-  const used = vitals?.gpu.vram_used_mb ?? 0;
-  const total = vitals?.gpu.vram_total_mb ?? 6144;
-  const budget = vitals?.gpu.vram_budget_mb ?? 5500;
-  const pct = total ? Math.min(100, (used / total) * 100) : 0;
-  const overBudget = used > budget;
-  // AUDIT §58 — fresh = vitals polled within the last 10s
-  const fresh = vitals !== null && Date.now() / 1000 - vitals.ts < 10;
-
-  const dots: Array<[string, boolean]> = [
-    ["ENG", services.engine],
-    ["TTS", services.tts],
-    ["FAST", services.fast],
-    ["ASR", services.asr],
-    ["RTR", services.router],
-  ];
-
+  const used = measured(vitals?.gpu.vram_used_mb);
+  const total = measured(vitals?.gpu.vram_total_mb);
+  const budget = measured(vitals?.gpu.vram_budget_mb);
+  const pct = total && used!==null ? Math.min(100,(used/total)*100) : 0;
+  const overBudget = used!==null && budget!==null && used>budget;
+  const dots:Array<[string,keyof ServiceState]>=[["ENG","engine"],["TTS","tts"],["FAST","fast"],["ASR","asr"],["RTR","router"]];
   return (
-    <div className="shard" style={{ width: 230 }}>
-      {/* AUDIT §58 — status lives in the header: ● LIVE when vitals are fresh */}
-      <div className="micro-label" style={{ marginBottom: 6, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span>VITALS · VRAM</span>
-        <span className="mono" style={{ fontSize: 9, color: fresh ? "var(--ok)" : "var(--text-faint)", display: "flex", alignItems: "center", gap: 4 }}>
-          <span style={{ width: 5, height: 5, borderRadius: "50%", background: fresh ? "var(--ok)" : "var(--text-faint)" }} />
-          {fresh ? "LIVE" : "STALE"}
-        </span>
+    <div className="shard" style={{width:230}} data-testid="local-resource-card">
+      <div className="micro-label" style={{marginBottom:6,display:"flex",justifyContent:"space-between"}}>
+        <span>LOCAL GPU · VRAM</span>
+        <span data-testid="resource-feed-status" style={{color:fresh?"var(--ok)":"var(--warn)"}}>{fresh?"LIVE":vitals?"STALE":"UNAVAILABLE"}</span>
       </div>
-      <div
-        role="meter"
-        aria-label="VRAM usage"
-        aria-valuenow={Math.round(pct)}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        style={{ height: 6, background: "var(--surface-3)", position: "relative" }}
-      >
-        <div
-          style={{
-            height: "100%", width: `${pct}%`,
-            background: overBudget ? "var(--alert)" : "var(--cyan)",
-            boxShadow: "0 2px 12px rgba(0,0,0,0.35)",
-            transition: "width 0.5s",
-          }}
-        />
-        {/* budget tick */}
-        <div style={{ position: "absolute", top: -2, bottom: -2, left: `${(budget / total) * 100}%`, width: 1, background: "var(--warn)" }} />
+      <div role="meter" aria-label="VRAM usage" aria-valuenow={used!==null&&total?Math.round(pct):undefined}
+           aria-valuemin={0} aria-valuemax={100} style={{height:6,background:"var(--surface-3)",position:"relative"}}>
+        <div style={{height:"100%",width:`${pct}%`,background:overBudget?"var(--alert)":"var(--cyan)"}}/>
+        {budget!==null && !!total && <div style={{position:"absolute",top:-2,bottom:-2,left:`${Math.min(100,budget/total*100)}%`,width:1,background:"var(--warn)"}}/>}
       </div>
-      <div className="mono" style={{ fontSize: 11, marginTop: 4, color: overBudget ? "var(--alert)" : "var(--text)" }}>
-        {used} / {total} MiB <span style={{ color: "var(--text-dim)" }}>· budget {budget}</span>
+      <div className="mono" style={{fontSize:11,marginTop:4}}>
+        {used??"Unknown"} / {total??"Unknown"} MiB
+        {budget!==null && <span style={{color:"var(--text-dim)"}}> · budget {budget}</span>}
       </div>
-      <div className="mono" style={{ fontSize: 11, color: "var(--text-dim)" }}>
-        GPU {vitals?.gpu.util ?? "--"}% · {vitals?.gpu.temp ?? "--"}°C
+      <div className="mono" style={{fontSize:11,color:"var(--text-dim)"}}>
+        GPU {measured(vitals?.gpu.util)??"Unknown"}% · {measured(vitals?.gpu.temp)??"Unknown"}°C
       </div>
-      {/* VRAM trend — 90s sparkline */}
-      <div style={{ marginTop: 6, borderTop: "1px solid var(--glass-border)", paddingTop: 4 }}>
-        <div className="micro-label" style={{ marginBottom: 2 }}>VRAM · 90s</div>
-        <Sparkline data={vramHist} width={214} height={22} color={overBudget ? "var(--alert)" : "var(--cyan)"} min={0} max={total} label={`VRAM trend over 90s, latest ${used} MiB`} />
+      {!fresh && vitals && <div className="micro-label">Last confirmed resource reading</div>}
+      <div style={{marginTop:6,borderTop:"1px solid var(--glass-border)",paddingTop:4}}>
+        <div className="micro-label" style={{marginBottom:2}}>VRAM · RECENT SAMPLES</div>
+        <Sparkline data={vramHist} width={214} height={22} color={overBudget?"var(--alert)":"var(--cyan)"}
+                   min={0} max={total??undefined} label="Historical local VRAM samples"/>
       </div>
-      <div style={{ display: "flex", gap: 10, marginTop: 8 }}>
-        {dots.map(([label, up]) => (
-          <span key={label} className="mono" style={{ fontSize: 9, color: "var(--text-dim)", display: "flex", alignItems: "center", gap: 3 }}>
-            <span style={{ width: 6, height: 6, borderRadius: "50%", background: up ? "var(--ok)" : "var(--alert)" }} />
-            {label}
-          </span>
-        ))}
+      <div style={{display:"flex",gap:10,marginTop:8}}>
+        {dots.map(([label,key])=>{
+          const known=now-(serviceObservedAt[key]||0)<10000;
+          return <span key={key} className="mono" title={known?(services[key]?"Last check reachable":"Last check unavailable"):"Service check stale or unavailable"}
+                       style={{fontSize:9,color:"var(--text-dim)",display:"flex",alignItems:"center",gap:3}}>
+            <span style={{width:6,height:6,borderRadius:"50%",background:!known?"var(--text-faint)":services[key]?"var(--ok)":"var(--alert)"}}/>{label}
+          </span>;
+        })}
       </div>
     </div>
   );
@@ -257,73 +254,43 @@ export function Vitals() {
 
 // ─── WakeMeter: live scores vs threshold ────────────────────────────────────
 export function WakeMeter() {
-  const wake = useHolo((s) => s.wake);
-  const rmsHist = useHolo((s) => s.rmsHist);
-  const [flash, setFlash] = useState(false);
-  const [phrases, setPhrases] = useState<Record<string, string>>({});
-
-  // wake phrases from pre-existing /capabilities
-  useEffect(() => {
-    fetch("/engine/capabilities")
-      .then((r) => r.json())
-      .then((d) => {
-        const p: Record<string, string> = {};
-        for (const [id, info] of Object.entries(d.personas ?? {})) {
-          p[id] = (info as { wake_phrase?: string }).wake_phrase ?? id;
-        }
-        setPhrases(p);
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (wake.spike) {
-      setFlash(true);
-      const t = setTimeout(() => setFlash(false), 300);
-      return () => clearTimeout(t);
-    }
-  }, [wake.spike]);
-
-  const personas: PersonaId[] = ["moonlight", "zero_two"];
-  return (
-    <div className="shard" style={{ width: 230, borderColor: flash ? "var(--warn)" : undefined }}>
-      <div className="micro-label" style={{ marginBottom: 6 }}>WAKE CORES · RMS {wake.rms.toFixed(3)}</div>
-      {personas.map((p) => {
-        const score = wake.scores[p] ?? 0;
-        const th = wake.thresholds[p] ?? 0.3;
-        const pct = Math.min(100, (score / 1) * 100);
-        const thPct = th * 100;
-        const hot = score >= th;
-        return (
-          <div key={p} style={{ marginBottom: 6 }}>
-            <div className="mono" style={{ fontSize: 9, color: hot ? "var(--warn)" : "var(--text-dim)", display: "flex", justifyContent: "space-between" }}>
-              <span>{p === "zero_two" ? "ZERO_TWO" : "MOONLIGHT"}{phrases[p] ? ` · "${phrases[p]}"` : ""}</span>
-              <span>{score.toFixed(3)}</span>
-            </div>
-            <div
-              role="meter"
-              aria-label={`${p === "zero_two" ? "Zero Two" : "Moonlight"} wake score`}
-              aria-valuenow={Math.round(score * 100)}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              style={{ height: 4, background: "var(--surface-3)", position: "relative" }}
-            >
-              <div style={{ height: "100%", width: `${pct}%`, background: hot ? "var(--warn)" : "var(--moonlight)", transition: "width 0.1s" }} />
-              <div style={{ position: "absolute", top: -2, bottom: -2, left: `${thPct}%`, width: 1, background: "var(--alert)" }} />
-            </div>
-          </div>
-        );
-      })}
-      {Object.keys(wake.scores).length === 0 && (
-        <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)" }}>scores not emitted — rms only</div>
-      )}
-      {/* RMS trend — 90s sparkline */}
-      <div style={{ marginTop: 6, borderTop: "1px solid var(--glass-border)", paddingTop: 4 }}>
-        <div className="micro-label" style={{ marginBottom: 2 }}>RMS · 90s</div>
-        <Sparkline data={rmsHist} width={214} height={22} color="var(--warn)" min={0} max={0.3} label="wake-core RMS level trend over 90 seconds" />
-      </div>
+  const feed = useVoiceStatsFeed();
+  const data = feed.data || {};
+  const wake = object(data.wake), words = object(data.wake_words), capture = object(data.capture);
+  const scores = object(wake.last_scores), thresholds = object(wake.threshold);
+  const rms = measured(capture.rms);
+  const [history,setHistory] = useState<number[]>([]);
+  useEffect(()=>{
+    const value=measured(object(feed.data?.capture).rms);
+    if(value!==null)setHistory(previous=>[...previous,value].slice(-45));
+  },[feed.data]);
+  const personas: PersonaId[] = ["moonlight","zero_two"];
+  return <div className="shard" style={{width:230}} data-testid="wake-settings-card" aria-label="Wake settings">
+    <div className="micro-label" style={{marginBottom:6}}>VOICE WAKE · RMS {rms===null?"Unknown":rms.toFixed(3)}</div>
+    <div className="mono" style={{fontSize:9,color:feed.status==="live"?"var(--ok)":"var(--warn)",marginBottom:6}} data-testid="wake-feed-status">{feedLabel(feed)}</div>
+    {feed.status!=="live" && feed.data && <div className="micro-label">Last confirmed wake settings · stale</div>}
+    {personas.map(persona=>{
+      const score=measured(scores[persona]), threshold=measured(thresholds[persona]);
+      const phrases=Array.isArray(words[persona])?(words[persona] as unknown[]).filter((item):item is string=>typeof item==="string").slice(0,8).join(", ").slice(0,180):"";
+      const hot=score!==null && threshold!==null && score>=threshold;
+      return <div key={persona} style={{marginBottom:6}}>
+        <div className="mono" style={{fontSize:9,color:hot?"var(--warn)":"var(--text-dim)"}}>
+          {persona==="zero_two"?"ZERO TWO":"MOONLIGHT"} · <span data-testid={"wake-phrase-"+persona}>{phrases||"Phrases not reported"}</span>
+        </div>
+        <div className="mono" style={{fontSize:9,color:"var(--text-dim)"}}>Score {score===null?"Unknown":score.toFixed(3)} · threshold {threshold===null?"Unknown":threshold.toFixed(2)}</div>
+        <div role="meter" aria-label={(persona==="zero_two"?"Zero Two":"Moonlight")+" wake score"}
+             aria-valuenow={score===null?undefined:Math.round(score*100)} aria-valuemin={0} aria-valuemax={100}
+             style={{height:4,background:"var(--surface-3)",position:"relative"}}>
+          <div style={{height:"100%",width:`${score===null?0:Math.min(100,score*100)}%`,background:hot?"var(--warn)":"var(--moonlight)"}}/>
+          {threshold!==null && <div style={{position:"absolute",top:-2,bottom:-2,left:`${Math.min(100,threshold*100)}%`,width:1,background:"var(--alert)"}}/>}
+        </div>
+      </div>;
+    })}
+    <div style={{marginTop:6,borderTop:"1px solid var(--glass-border)",paddingTop:4}}>
+      <div className="micro-label" style={{marginBottom:2}}>RMS · RECENT MEASURED SAMPLES</div>
+      <Sparkline data={history} width={214} height={22} color="var(--warn)" min={0} label="Historical voice capture RMS samples"/>
     </div>
-  );
+  </div>;
 }
 
 // ─── Transcript: rolling partial + LLM tokens + final boxed ─────────────────
@@ -435,7 +402,7 @@ export function LatencyPanel() {
     <div className="shard" style={{ width: 230 }}>
       {/* AUDIT §58 — the headline number lives in the header */}
       <div className="micro-label" style={{ marginBottom: 6, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span>LATENCY · LAST / P95</span>
+        <span>PAST RESPONSES · LAST / P95</span>
         <span className="mono" style={{ fontSize: 9, color: latency.last?.total != null ? "var(--moonlight)" : "var(--text-faint)" }}>
           {ms(latency.last?.total ?? null)}
         </span>
@@ -455,7 +422,7 @@ export function LatencyPanel() {
       {/* stage waterfall — real pipeline breakdown from VoiceLoopComplete.stage_ms */}
       {stages.length > 0 && (
         <div style={{ marginTop: 8, borderTop: "1px solid var(--glass-border)", paddingTop: 6 }}>
-          <div className="micro-label" style={{ marginBottom: 5 }}>STAGE WATERFALL</div>
+          <div className="micro-label" style={{ marginBottom: 5 }}>LAST TIMED RESPONSE · STAGES</div>
           {/* stacked bar — each stage is a labeled meter segment */}
           <div style={{ display: "flex", height: 8, width: "100%", overflow: "hidden", marginBottom: 5 }}>
             {stages.map(([k, v]) => (

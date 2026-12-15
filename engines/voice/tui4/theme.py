@@ -1,24 +1,101 @@
-"""tui4 theme — v1's proven visual language (09372c1) on Mono semantic roles.
-
-Every status color ships with a symbol (§R3.4). Hexes come from v1's
-build_palette so tui4 inherits the dashboard Starlight approved.
-"""
+"""Shared colors for the Starlight shell, terminal widgets and voice graphics."""
 from __future__ import annotations
 
-from textual.theme import Theme as TextualTheme
+from .cockpit_themes import BY_NAME, DEFAULT, MARKS, PALETTES as ALL_THEMES, canonical
 
-# v1 palette — purple moonlight brand, pink zero_two, cyan accent
-MOONLIGHT = "#C4B5FD"   # purple — brand, primary state
-ZERO_TWO = "#F472B6"    # pink — persona 2, verify stage
-HEALTHY = "#86EFAC"     # green — on / ok
-FAILED = "#FCA5A5"      # red — off / error
-WAITING = "#FDE047"     # yellow — attention / mid
-DIM = "#6B7280"         # gray — secondary
-ACCENT = "#67E8F9"      # cyan — highlights, selection
-MUTED = "#A1A1AA"       # zinc-400 body text
-TRACK = "#3F3F46"       # unfilled bar track
-BG = "#1E1B2E"          # v1 deep background (borders/panels)
-NOVA = "#A78BFA"        # violet — cycle/held-choice rows (moonlight spec #2)
+# Legacy imports refer to the same objects as their replacements. Picker
+# order is independent of public names and the initial palette.
+STARLIGHT_THEME = STARLIGHT_NIGHT_THEME = TOKYO_NIGHT_THEME = BY_NAME[DEFAULT]
+STARLIGHT_DAWN_THEME = BY_NAME["starlight-dawn"]
+MOONLIGHT_THEME = BY_NAME["moonlight"]
+ZERO_TWO_THEME = BY_NAME["zero-two"]
+GRAPHITE_THEME = PITCH_BLACK_THEME = BY_NAME["pitch-black"]
+ASTRA_THEME = BY_NAME["astra"]
+MOONWELL_THEME = BY_NAME["moonwell"]
+RUNEFIRE_THEME = BY_NAME["runefire"]
+NORD_THEME = BY_NAME["nord"]
+ROSE_DAWN_THEME = BY_NAME["rose-dawn"]
+CATPPUCCIN_MOCHA_THEME = BY_NAME["catppuccin-mocha"]
+_night = STARLIGHT_NIGHT_THEME
+NIGHT_BG, NIGHT_SURFACE = _night.background, _night.surface
+NIGHT_PANEL, NIGHT_TEXT = _night.panel, _night.foreground
+LAV, CYAN, PINK = _night.primary, _night.secondary, _night.accent
+MINT, AMBER, ROSE = _night.success, _night.warning, _night.error
+MOONLIGHT, ZERO_TWO, HEALTHY, FAILED, WAITING = LAV, PINK, MINT, ROSE, AMBER
+ACCENT, BG, NOVA = CYAN, NIGHT_BG, LAV
+
+
+def blend(fg: str, bg: str, t: float) -> str:
+    """Mix two #rrggbb hexes: t=0 → bg, t=1 → fg (kit §3)."""
+    f, b = fg.lstrip("#"), bg.lstrip("#")
+    out = []
+    for i in (0, 2, 4):
+        lo, hi = int(b[i:i + 2], 16), int(f[i:i + 2], 16)
+        out.append(f"{round(lo + (hi - lo) * t):02x}")
+    return "#" + "".join(out)
+
+
+NIGHT_MUTED = MUTED = TEXT_MUTED = blend(NIGHT_TEXT, NIGHT_SURFACE, .72)
+NIGHT_FAINT = DIM = blend(NIGHT_TEXT, NIGHT_SURFACE, .56)
+TRACK = blend(NIGHT_TEXT, NIGHT_SURFACE, .20)
+
+
+def auto_muted(fg: str, bg: str) -> str:
+    """Textual's `$text-muted` — the AUTO colour at 60% over the background.
+
+    "auto" means black or white, whichever gives the contrast; the kit's
+    inactive tabs use `$text-muted`, so the tab strip's tone has to be
+    exactly this and not a grey blend: on the dawn theme the blend gave
+    #726f81 where the reference reads #646366.
+    """
+    b = bg.lstrip("#")
+    lum = 0.2126 * int(b[0:2], 16) + 0.7152 * int(b[2:4], 16) \
+        + 0.0722 * int(b[4:6], 16)
+    base = (0, 0, 0) if lum > 127 else (255, 255, 255)
+    out = []
+    for i in (0, 2, 4):
+        lo = int(b[i:i + 2], 16)
+        out.append(f"{round(base[i // 2] * 0.6 + lo * 0.4):02x}")
+    return "#" + "".join(out)
+
+
+def palette(th) -> dict:
+    """Map a Textual theme to the semantic roles shared by all surfaces."""
+    th = th or _night
+    bg = getattr(th, "background", None) or NIGHT_BG
+    fg = getattr(th, "foreground", None) or NIGHT_TEXT
+    surface = getattr(th, "surface", None) or bg
+    primary = getattr(th, "primary", None) or LAV
+    # Darken secondary ink on the two daylight surfaces. Use the actual
+    # panel as a base so the same ink also reads on the outer canvas.
+    light = not getattr(th, "dark", True)
+    muted = blend(fg, surface, .80 if light else .72)
+    name = getattr(th, "name", "")
+    return {
+        "signature": name if name in MARKS else "",
+        "mark": MARKS.get(name, "✦"),
+        "bg": bg, "surface": surface, "panel": getattr(th, "panel", None) or surface,
+        "text": fg, "text_muted": muted, "muted": muted,
+        "faint": blend(fg, surface, .68 if light else .56),
+        "line": blend(fg, surface, .20),
+        "brand": primary, "lav": primary,
+        "cyan": getattr(th, "secondary", None) or primary,
+        "pink": getattr(th, "accent", None) or primary,
+        "mint": getattr(th, "success", None) or fg,
+        "amber": getattr(th, "warning", None) or fg,
+        "rose": getattr(th, "error", None) or fg,
+    }
+
+
+def shell_pal(app) -> dict:
+    return palette(getattr(app, "current_theme", None))
+
+
+def key_chip(key: str, label: str) -> str:
+    """HintBar chip (kit §4): key on a tinted slot + muted label."""
+    return (f"[b {LAV} on {blend(LAV, NIGHT_SURFACE, .16)}] {key} [/]"
+            f" [{NIGHT_MUTED}]{label}[/{NIGHT_MUTED}]")
+
 
 STATUS_GLYPH = {  # all tokens defined above this line — import-time safe
     "ok": f"[{HEALTHY}]◉[/{HEALTHY}]",
@@ -52,133 +129,11 @@ def bar(frac: float, width: int, color: str, track: str = TRACK) -> str:
             + f"[{track}]" + "░" * (width - filled) + f"[/{track}]")
 
 
-# ── Textual 0.89 Theme object (RESEARCH §3.1) ────────────────────────
-# Single source of truth: $primary/$accent/$success… in TCSS resolve here.
-STARLIGHT_THEME = TextualTheme(
-    name="starlight",
-    primary=MOONLIGHT,
-    secondary=ZERO_TWO,
-    accent=ACCENT,
-    warning=WAITING,
-    error=FAILED,
-    success=HEALTHY,
-    background=BG,
-    surface="#26233A",
-    panel="#2A2740",
-    dark=True,
-)
-
-
-# ── B6: alternate palettes — same Textual Theme object, swapped colors ──
-# Registered alongside starlight; cycle via settings (ui_theme action).
-NORD_THEME = TextualTheme(
-    name="nord",
-    primary="#88C0D0",      # nord8 frost
-    secondary="#81A1C1",    # nord9
-    accent="#8FBCBB",       # nord10
-    warning="#EBCB8B",      # nord13
-    error="#BF616A",        # nord11
-    success="#A3BE8C",      # nord14
-    background="#2E3440",
-    surface="#3B4252",
-    panel="#434C5E",
-    dark=True,
-)
-
-ROSE_DAWN_THEME = TextualTheme(
-    name="rose-dawn",
-    primary="#EB6F92",      # rose
-    secondary="#C4A7E7",    # iris
-    accent="#9CCFD8",       # foam
-    warning="#F6C177",      # gold
-    error="#EB6F92",
-    success="#31748F",      # pine
-    background="#191724",
-    surface="#1F1D2E",
-    panel="#26233A",
-    dark=True,
-)
-
-GRAPHITE_THEME = TextualTheme(
-    name="graphite",
-    primary="#A8B3CF",
-    secondary="#8B93A7",
-    accent="#7DC4E4",
-    warning="#E5C890",
-    error="#E78284",
-    success="#A6D189",
-    background="#17181C",
-    surface="#1E2025",
-    panel="#24262C",
-    dark=True,
-)
-
-ALL_THEMES = (STARLIGHT_THEME, NORD_THEME, ROSE_DAWN_THEME, GRAPHITE_THEME)
-
-
-# ── B8: ASTRA — vivid cosmic layer (GPT-6 Astra day: star/quantum motifs) ──
-# Vivid saturated accents on deep space; the "astra" theme is a real registered
-# palette, the rest are markup helpers any theme can use.
-# (NOVA moved to the top palette block — STATUS_GLYPH["sel"] needs it at
-# import time; same hex, single definition.)
-PULSE = "#22D3EE"        # cyan-400   — signal/energy
-FLUX = "#F472B6"         # pink-400   — persona/voice
-ION = "#818CF8"          # indigo-400 — compute/LLM
-QUANTA = "#34D399"       # emerald-400 — success/live
-SOLAR = "#FBBF24"        # amber-400  — TTS/speaking
-ASTRA_ROSE = "#FB7185"   # rose-400   — errors
-ASTRA_BG = "#0B0518"     # deep space violet-black
-ASTRA_SURFACE = "#150A2E"
-ASTRA_PANEL = "#1B0F3B"
-ASTRA_TRACK = "#2E1F52"  # rule/track tone
-
-ASTRA_THEME = TextualTheme(
-    name="astra",
-    primary=NOVA,
-    secondary=ION,
-    accent=PULSE,
-    warning=SOLAR,
-    error=ASTRA_ROSE,
-    success=QUANTA,
-    background=ASTRA_BG,
-    surface=ASTRA_SURFACE,
-    panel=ASTRA_PANEL,
-    dark=True,
-)
-
-# ── MOONWELL — silver-on-midnight, the moon pool at 3am ─────────────
-MOONWELL_THEME = TextualTheme(
-    name="moonwell",
-    primary="#BAC8E8",     # moonlit silver-blue
-    secondary="#7C6BAE",   # dusk violet — persona 2
-    accent="#6EDCD8",      # well-water teal
-    warning="#E8C87A",     # lantern gold
-    error="#E88A9A",       # rose-ember
-    success="#93DCB0",     # pale jade
-    background="#0A0E1C",  # midnight navy
-    surface="#111827",
-    panel="#182236",
-    dark=True,
-)
-
-# ── RUNEFIRE — carved amber glow on warm charcoal ────────────────────
-RUNEFIRE_THEME = TextualTheme(
-    name="runefire",
-    primary="#F0B45A",     # rune-lit amber
-    secondary="#D97757",   # terracotta glow
-    accent="#8FD4C8",      # verdigris patina
-    warning="#FDE047",     # spark yellow
-    error="#F27D72",       # cinder red
-    success="#B7D96F",     # lichen green
-    background="#141009",  # warm charcoal
-    surface="#1E1810",
-    panel="#292117",
-    dark=True,
-)
-
-ALL_THEMES = (STARLIGHT_THEME, ASTRA_THEME, MOONWELL_THEME,
-              RUNEFIRE_THEME, NORD_THEME,
-              ROSE_DAWN_THEME, GRAPHITE_THEME)
+# Color aliases for older Astra banners and the STT speaker strip.
+PULSE, FLUX, ION = ASTRA_THEME.secondary, ASTRA_THEME.accent, ASTRA_THEME.primary
+QUANTA, SOLAR, ASTRA_ROSE = ASTRA_THEME.success, ASTRA_THEME.warning, ASTRA_THEME.error
+ASTRA_BG, ASTRA_SURFACE, ASTRA_PANEL = ASTRA_THEME.background, ASTRA_THEME.surface, ASTRA_THEME.panel
+ASTRA_TRACK = blend(ASTRA_THEME.foreground, ASTRA_SURFACE, .2)
 
 # per-letter wordmark gradient cycle
 ASTRA_CYCLE = (NOVA, PULSE, FLUX, ION)
@@ -219,4 +174,3 @@ def astra_banner(width: int) -> str:
     return (astra_rule(width) + "\n "
             + stars + "  " + astra_wordmark() + "  " + stars
             + "\n" + astra_rule(width))
-

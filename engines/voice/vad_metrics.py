@@ -12,7 +12,9 @@ Provides a lightweight collector that instruments the wake-path VAD gate
     events), count VAD "speech" verdicts. The ratio of speech frames
     during silence ≈ false alarm rate. This is a *proxy* — ground-truth
     labeling requires manual annotation sessions (see
-    ``engines/voice/tests/annotate_vad.py``).
+    ``engines/voice/tests/annotate_vad.py``). Rates are WINDOW-scoped:
+    numerator and denominator both come from the rolling window (the
+    cumulative counters are still exposed as ``total_*``).
 
   - **Miss proxy**: During known speech periods (wake word fired and
     wake ONNX scored > threshold), count VAD "non-speech" verdicts
@@ -58,6 +60,7 @@ class VADSample:
     prob: float
     is_speech: bool
     chunk_len: int
+    rms: float = 0.0                 # normalized RMS of the chunk (dead-air ctx)
     wake_score: float | None = None  # None = unknown / outside wake window
 
 
@@ -109,12 +112,14 @@ class VADTelemetry:
         now = time.time()
         prob = vad_result.get("prob", 0.0)
         is_speech = vad_result.get("is_speech", False)
+        rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
 
         sample = VADSample(
             ts=now,
             prob=prob,
             is_speech=is_speech,
             chunk_len=len(chunk),
+            rms=rms,
             wake_score=wake_score,
         )
 
@@ -130,12 +135,10 @@ class VADTelemetry:
             self.total_frame_inferences += 1
         else:
             # If no wake inference ran (VAD gate said silence + not heartbeat)
-            rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
             if rms < 0.02 and not is_speech:
                 self.total_skip += 1
 
         # Proxy false alarm: VAD says speech during low-RMS silence
-        rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
         if is_speech and rms < 0.02:
             self.total_false_alarm_proxy += 1
 
@@ -180,9 +183,39 @@ class VADTelemetry:
         # (the heartbeat cadence in wakeword.py runs wake inference on every 4th
         # silent chunk, so the denominator is silent chunks minus heartbeats)
         skip_ratio = self.total_skip / self.total_chunks if self.total_chunks else 0.0
-        false_alarm = self.total_false_alarm_proxy / max(n_silence, 1)
-        miss = self.total_miss_proxy / max(
-            sum(1 for s in samples if s.wake_score is not None and s.wake_score > 0.0), 1
+
+        # WINDOW-SCOPED RATES (2026-10-18 FIX): these used to divide
+        # CUMULATIVE counters by the window's sample count — after hours
+        # of uptime a tiny window read as "491 transitions/min" and
+        # "90% false alarms" while the live gate was healthy. Numerators
+        # and denominators now both live inside the rolling window.
+        low_rms = [s for s in samples if s.rms < 0.02]
+        false_alarm = (
+            sum(1 for s in low_rms if s.is_speech) / len(low_rms)
+            if low_rms else 0.0
+        )
+        wake_scored = [s for s in samples if s.wake_score is not None]
+        miss = (
+            sum(1 for s in wake_scored
+                if s.wake_score > 0.5 and not s.is_speech) / len(wake_scored)
+            if wake_scored else 0.0
+        )
+        transitions_window = sum(
+            1 for a, b in zip(samples, samples[1:]) if a.is_speech != b.is_speech
+        )
+        span_min = (
+            (samples[-1].ts - samples[0].ts) / 60.0 if len(samples) > 1 else 0.0
+        )
+        transitions_per_min = (
+            round(transitions_window / span_min, 2) if span_min > 0 else 0.0
+        )
+        speech_on_window = sum(
+            1 for a, b in zip(samples, samples[1:])
+            if not a.is_speech and b.is_speech
+        )
+        speech_off_window = sum(
+            1 for a, b in zip(samples, samples[1:])
+            if a.is_speech and not b.is_speech
         )
 
         avg_frame_ms = (
@@ -224,13 +257,14 @@ class VADTelemetry:
                 "p50": _pct(probs_speech, 50),
                 "p95": _pct(probs_speech, 95),
             },
-            # Transition rates
-            "speech_on_events": getattr(self.gate, "speech_on_events", 0),
-            "speech_off_events": getattr(self.gate, "speech_off_events", 0),
-            "transitions_per_min": round(
-                (getattr(self.gate, "speech_on_events", 0) +
-                 getattr(self.gate, "speech_off_events", 0)) / (self.window_s / 60), 2
-            ) if self.window_s else 0,
+            # Transition rates — WINDOW-scoped; *_total keeps the lifetime
+            # counters for trend views.
+            "speech_on_events": speech_on_window,
+            "speech_off_events": speech_off_window,
+            "transitions_per_min": transitions_per_min,
+            "transitions_window": transitions_window,
+            "speech_on_events_total": getattr(self.gate, "speech_on_events", 0),
+            "speech_off_events_total": getattr(self.gate, "speech_off_events", 0),
             # Backend info
             "backend": getattr(self.gate, "_backend_name", "unknown"),
             "model_sha": getattr(self.gate, "_sha", "unknown"),

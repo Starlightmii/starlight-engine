@@ -1,7 +1,8 @@
 """tui4 live check — real pages against the real machine (no mocks).
 
-Verifies: dash polls the real engine :8760 (pipeline chips, listen panel,
-event feed all populate); workers reads real systemd units; chat page mounts.
+Verifies: dash polls the real engine :8760 (orb state, pipeline strip,
+event feed all populate; rail + gpu card carry the machine truth);
+workers reads real systemd units; chat page mounts.
 """
 import asyncio
 import sys
@@ -14,7 +15,7 @@ sys.path.insert(0, ".")
 def main() -> int:
     from engines.voice.tui4.app import StarlightApp
     from engines.voice.tui4.pages.dash import DashPage, EventFeed
-    from engines.voice.tui4.pages.dash import ListenPanel
+    from engines.voice.tui4.kitwidgets import OrbCaption, PipelineStrip
     from textual.widgets import Static
 
     async def run() -> list:
@@ -32,39 +33,48 @@ def main() -> int:
             dash = app.query_one("#page-dash", DashPage)
             # poll until the state machine has settled (service may still be
             # initializing right after a restart — startup race flake)
+            # Engine states by design: LISTENING / HEARING / TRANSCRIBING /
+            # SPEAKING / RECORDING (command-buffer conversation window).
+            STATES = ("LISTENING", "SPEAKING", "HEARING", "RECORDING",
+                      "TRANSCRIBING")
+            cap_body = ""
             for _ in range(15):
                 dash._poll()
                 await pilot.pause()
-                body = app.query_one("#listen-panel", ListenPanel)._render_body
-                if any(s in body for s in ("LISTENING", "SPEAKING",
-                                           "HEARING", "RECORDING")):
+                cap = app.query_one("#orb-cap", OrbCaption)
+                cap_body = str(cap.render())
+                if any(s in cap_body for s in STATES):
                     break
                 await _sleep(0.4)
 
-            # pipeline chips: 7 real widgets, engine live marks the first
-            chips = list(app.query("PipeChip"))
-            check("pipeline chips rendered", len(chips) == 7
-                  and all("MIC" == c._label or c._label for c in chips))
-            mic = app.query_one("#chip-mic")
-            check("chips show engine live (● not ○)",
-                  mic.has_class("-active")
-                  and str(mic.renderable).startswith("●"))
+            # pipeline strip: one widget, the live stage is lit — engine up
+            # means the mic stage is live (position pill `◉ mic`), never all
+            # seven dim
+            strip = app.query_one("#pipeline", PipelineStrip)
+            check("pipeline strip renders",
+                  strip is not None and len(strip.STEPS) == 7)
+            check("strip shows the live stage",
+                  "◉" in str(strip.render()), f"strip={str(strip.render())[:70]!r}")
 
-            # sysrow: all-parameters strip populated with real telemetry
-            sysrow = str(app.query_one("#sysrow").renderable)
-            check("sysrow telemetry", ":8765" in sysrow and "GPU" in sysrow)
+            # rail: services line — healthy services are quiet (`● name`),
+            # a down service shows its port + the word (kit §3)
+            rail = str(app.query_one("#rail", Static).renderable)
+            check("rail services line",
+                  "services" in rail and "voice" in rail and "asr" in rail,
+                  f"rail[:90]={rail[:90]!r}")
 
-            # sparkline mounted with real RMS data
-            check("rms sparkline has data",
-                  len(app.query_one("#rms-spark").data) > 0)
+            # gpu card has real util samples
+            check("gpu spark has data",
+                  len(app.query_one("#gpu-spark").data) > 0)
 
-            # listen panel has state + meta + wake bars
-            body = app.query_one("#listen-panel", ListenPanel)._render_body
-            check("listen panel state line", "LISTENING" in body
-                  or "SPEAKING" in body or "HEARING" in body,
-                  f"body[:90]={body[:90]!r}")
-            check("wake bars present", "moonlight" in body
-                  and "zero_two" in body)
+            # orb caption state word (verbatim engine state)
+            check("orb caption state line",
+                  any(s in cap_body for s in STATES),
+                  f"cap[:90]={cap_body[:90]!r}")
+
+            # the last exchange lands in the caption (you / persona rows)
+            check("caption exchange rows", "you  " in cap_body,
+                  f"cap[:90]={cap_body[:90]!r}")
 
             # event feed actually updated (v1 regression: computed, not set)
             feed = app.query_one("#event-feed", EventFeed)
@@ -76,10 +86,17 @@ def main() -> int:
             rows = [app.query_one(f"#w-{i}", Static) for i in range(5)]
             rendered = all(w.renderable for w in rows)
             check("workers rows rendered", rendered)
-            row0 = str(rows[1].renderable)
+            # registry re-ordered (LOOP group first ≠ index 1) — find the
+            # voice-loop row wherever it sits, don't hardcode rows[1]
+            loop_row = next((str(w.renderable) for w in rows
+                             if "starlight-voice-loop" in str(w.renderable)),
+                            "")
+            # rows speak state through the glyph (◉ live ○ idle ✗ down);
+            # the word appears only for non-running states by design.
             check("voice loop row shows state",
-                  "starlight-voice-loop" in row0 and
-                  ("active" in row0 or "running" in row0))
+                  bool(loop_row) and ("◉" in loop_row or "running" in loop_row
+                                      or "active" in loop_row),
+                  f"row={loop_row[:90]!r}")
 
             # chat page mounts with input focusable
             app.action_page("chat")

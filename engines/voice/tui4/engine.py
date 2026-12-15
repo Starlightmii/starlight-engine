@@ -27,11 +27,14 @@ Transport hardening (2026-09-11):
 from __future__ import annotations
 
 import json
+import secrets
 import statistics
 import threading
 import time
 import urllib.error
 import urllib.request
+
+from .. import runtime_control
 
 BASE = "http://127.0.0.1:8760"
 TIMEOUT = 2.0        # baseline until an endpoint has latency history
@@ -41,10 +44,16 @@ LAT_WINDOW = 10     # successful round-trips per endpoint in the median
 
 # P8.5: single source for the sysrow port band (display order). 8081 is
 # starlight-llm (Qwen llama.cpp-cuda, offline fallback) — verified against
-# the systemd unit description 2026-09-04. The engine probes :8766 (HTTP
-# admin) for ASR health and reports it under the "8765" key — never raw-TCP
-# the WS port itself (opening-handshake log spam; engines/voice/main.py).
-KNOWN_PORTS = (8771, 8765, 9880, 9881, 8081, 20128)
+# the systemd unit description 2026-09-04. :8780 = starlight-asr (the P1
+# streaming service, default backend); :8765 = legacy parakeet (the engine
+# probes :8766 HTTP admin and reports it under the "8765" key — never
+# raw-TCP the WS port; opening-handshake log spam; engines/voice/main.py).
+# :8760 LAST (2026-10-17): the voice loop's own port is the one the TUI talks
+# to (BASE above) and the engine's /stats `ports` map has no key for it — the
+# dot is driven by the loop's /health instead (dash._port_dot), so it can't
+# sit permanently dead while the whole pipeline is running.
+KNOWN_PORTS = (8771, 8765, 8780, 9880, 9881, 9890, 8081, 20128,
+                8760)
 
 
 class EngineOffline(Exception):
@@ -143,10 +152,31 @@ def _get(path: str, base: str = BASE) -> dict:
     return _fetch(url, path, urllib.request.Request(url), coalesce=True)
 
 
-def _post(path: str, body: dict, base: str = BASE) -> dict:
+def _post(path: str, body: dict, base: str = BASE, *, request_id=None) -> dict:
+    if path == "/config":
+        # The voice service fences every config POST. Chat and caption
+        # sessions have their own transport and must not receive this nonce.
+        result = runtime_control.post_config(body, timeout=4., base_url=base)
+        if "mic_muted" in body:
+            changed = result["changed"]
+            owner = body.get("owner") or body.get("mic_owner") or "unknown"
+            lease_owner = changed.get("mic_lease_owner", changed.get("mic_muted_owner"))
+            if (("mic_lease_owner" not in changed and changed.get("mic_muted") is not body["mic_muted"])
+                    or "mic_muted_owner" not in changed
+                    or lease_owner != (owner if body["mic_muted"] else None)):
+                raise runtime_control.ControlError(
+                    "The microphone lease was not acknowledged for this owner.",
+                    response=result, uncertain=True)
+        if "mic_user_muted" in body:
+            if (result["changed"].get("mic_user_muted") is not body["mic_user_muted"]
+                    or result.get("persisted") is not True):
+                raise runtime_control.ControlError("Persistent microphone mute was not acknowledged.",
+                                                   response=result, uncertain=True)
+        return result
     req = urllib.request.Request(
         f"{base}{path}", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"}, method="POST")
+        headers={"Content-Type": "application/json",
+                 **({"X-Starlight-Request-ID":request_id} if request_id else {})}, method="POST")
     return _fetch(f"{base}{path}", path, req, coalesce=False)
 
 
@@ -161,6 +191,13 @@ class EngineClient:
 
     def stats(self) -> dict:
         return _get("/stats", self.base)
+
+    def capture_status(self) -> dict:
+        """Read after a command without joining an older in-flight stats poll."""
+        return runtime_control.get_json("/stats", base_url=self.base, timeout=2.)
+
+    def providers(self) -> dict:
+        return _get("/providers", self.base)
 
     def vad_debug(self) -> dict:
         """GET /debug/wake — wake + vad_gate (FireRed) + vad_telemetry.
@@ -198,6 +235,24 @@ class EngineClient:
     def timeline(self) -> dict:
         return _get("/timeline", self.base)
 
+    def caption_session(self, action: str, token: str | None = None) -> dict:
+        payload = {"action": action, "owner": "tui4:stt"}
+        if token is not None:
+            payload["token"] = token
+        return _post("/stt/session", payload, self.base)
+
+    def voice_diagnostics(self) -> dict:
+        """Audio-only timing/health; may be unavailable on older daemons."""
+        return _get("/voice/diagnostics", self.base)
+
+    def perf(self) -> dict:
+        """Rolling per-turn telemetry: turns[], avg/best/worst, system.
+
+        This is the ONLY endpoint carrying stage_ms (asr/llm_ttft/
+        tts_first/first_audio) — /stats does not expose it, and
+        /resources does not exist (404)."""
+        return _get("/perf", self.base)
+
     def heartbeat(self) -> dict:
         return _get("/heartbeat", self.base)
 
@@ -206,8 +261,15 @@ class EngineClient:
 
     def chat(self, text: str, persona: str = "moonlight",
              speak: bool = True, wait: bool = True) -> dict:
-        return _post("/chat", {"text": text, "persona": persona,
-                               "speak": speak, "wait": wait}, self.base)
+        ident=secrets.token_hex(16)
+        try:
+            result=_post("/chat", {"text":text,"persona":persona,
+                                  "speak":speak,"wait":wait},self.base,request_id=ident)
+        except EngineOffline as exc:
+            # A lost POST must never be resent automatically.
+            exc.request_id=ident
+            raise
+        return {**result,"request_id":ident}
 
 
 ENGINE = EngineClient()

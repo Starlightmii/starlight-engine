@@ -2,7 +2,7 @@
 
 Terminal-native realtime AI cockpit. Architecture:
 
-    Poller (tui3.data)  ->  snapshot
+    Poller (ui_data)  ->  snapshot
     snapshot            ->  AppState.on_event  (reactive state machine)
     Scene + Persona     ->  VisualField        (coherent, state-driven)
     VisualField         ->  Renderer           (ASCII/WAVE/HOLO/CONSTRUCT)
@@ -22,7 +22,7 @@ Keys:
 import curses
 import time
 
-from ..tui3.data import Poller, SpectrumFeed
+from ..ui_data import Poller, SpectrumFeed
 from . import panels as P
 from .commands import CommandSystem
 from .field import VisualField

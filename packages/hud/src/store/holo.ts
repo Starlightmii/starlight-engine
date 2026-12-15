@@ -174,6 +174,9 @@ export interface HoloState {
   // data
   events: HoloEvent[];    // cap 50
   vitals: Vitals | null;
+  vitalsReceivedAt: number;
+  vitalsConnected: boolean;
+  serviceObservedAt: Partial<Record<keyof ServiceState, number>>;
   wake: WakeInfo;
   services: ServiceState;
   latency: { last: LatencyTurn | null; p95: { ack: number | null; first_audio: number | null; total: number | null } };
@@ -364,6 +367,9 @@ export const useHolo = create<HoloState>((set, get) => ({
 
   events: [],
   vitals: null,
+  vitalsReceivedAt: 0,
+  vitalsConnected: false,
+  serviceObservedAt: {},
   wake: { rms: 0, gain: null, scores: {}, thresholds: { moonlight: 0.3, zero_two: 0.3 }, spike: 0 },
   services: { engine: false, tts: false, fast: false, asr: false, router: false },
   latency: { last: null, p95: { ack: null, first_audio: null, total: null } },
@@ -646,9 +652,9 @@ export const useHolo = create<HoloState>((set, get) => ({
     set(patch);
   },
 
-  setVitals: (v) => set({ vitals: v }),
+  setVitals: (v) => set({ vitals: v, vitalsReceivedAt: Date.now(), vitalsConnected: true }),
   setWake: (w) => set({ wake: { ...get().wake, ...w } }),
-  setService: (k, up) => set({ services: { ...get().services, [k]: up } }),
+  setService: (k, up) => set({ services: { ...get().services, [k]: up }, serviceObservedAt: {...get().serviceObservedAt, [k]:Date.now()} }),
   setOnline: (o) => {
     set({ online: o });
     set({ lifeState: deriveLife(get()) });

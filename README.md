@@ -1,163 +1,133 @@
 <div align="center">
 
-# 🌙 Starlight Engine
+# ✦ Starlight Engine
 
-### ✨ Moonlight OS — your realtime AI voice + visual companion ✨
+**A local-first, real-time voice and desktop assistant for Linux.**
 
-*Python engine core 🧠 + npm-modular frontend 🎨 — one repo, one command*
+Moonlight · Zero Two · Orbit Setup · Terminal Mission Control
 
-[![Python](https://img.shields.io/badge/Python-3.10+-3776ab?logo=python&logoColor=white)](https://python.org)
-[![Node](https://img.shields.io/badge/Node-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
-[![License](https://img.shields.io/badge/license-Private-ff69b4)](#)
-[![Status](https://img.shields.io/badge/status-alive-success)](#)
+[![Linux](https://img.shields.io/badge/platform-Linux-1793D1?logo=linux&logoColor=white)](docs/INSTALL.md)
+[![Python](https://img.shields.io/badge/runtime-Python%203.11-3776AB?logo=python&logoColor=white)](docs/INSTALL.md)
+[![Models](https://img.shields.io/badge/models-Bring%20your%20own-FFCC4D)](docs/MODELS.md)
+[![Release](https://img.shields.io/badge/status-Development%20preview-8B5CF6)](docs/RELEASE.md)
 
-**🌙 Moonlight** *calm cyan companion* · **💗 Zero Two** *playful magenta energy*
-
-</div>
-
----
-
-## 🎬 See it live
-
-<div align="center">
-
-| 🖥️ **The HUD** — Jarvis-style holographic frontend (React + three.js) |
-|:--:|
-| ![HUD live](docs/assets/hud-live.png) |
-
-| 🎭 **Mode tour** — one entity, four materials: `ASCII → WAVE → HOLO → CONSTRUCT` |
-|:--:|
-| ![Mode tour](docs/assets/cockpit-modes.gif) |
-
-| 💓 **State response** — the entity breathes: `IDLE → LISTENING → THINKING → SPEAKING` |
-|:--:|
-| ![State tour](docs/assets/cockpit-states.gif) |
-
-| 🎀 **Persona switch** — `moonlight ⇄ zero_two` |
-|:--:|
-| ![Personas](docs/assets/cockpit-personas.gif) |
+[Installation](docs/INSTALL.md) · [Architecture](docs/ARCHITECTURE.md) · [Model setup](docs/MODELS.md) · [Release notes](docs/RELEASE.md)
 
 </div>
 
----
+## What is Starlight Engine?
 
-## 🚀 Quickstart
+Starlight Engine is a Linux-native assistant that turns natural speech or typed requests into conversational answers and real, model-selected computer actions. Its terminal interface provides live activity, voice and model settings, microphone diagnostics, conversation history, and resource monitoring.
+
+- **Voice:** FireRed VAD, Parakeet Unified ASR, configurable local llama.cpp or cloud inference, and GSV-TTS-Lite.
+- **Agent:** native shell, file, browser, desktop, and process capabilities, with bounded execution, receipts, cancellation, and independent verification.
+- **Conversation:** turn-scoped feedback can acknowledge slow requests and report observed progress while execution continues. Quick replies remain concise.
+- **Recovery:** encrypted local chat response recovery, persistent request-ID fencing, and explicit uncertain outcomes rather than automatic command replay.
+- **UI:** Textual terminal cockpit, Moonlight and Zero Two personas, and optional web/HUD clients.
+
+No mandatory wake word or speaker verification is required for natural voice turns. The microphone can be muted independently. Voice, model, and access settings remain under the local user's control.
+
+## Quick start
+
+This repository is currently access-controlled. Authenticate to GitHub before cloning; keep credentials in your normal Git credential manager, never in a command URL.
 
 ```bash
 git clone https://github.com/Starlightmii/starlight-engine.git
 cd starlight-engine
-npm install                    # 📦 all workspaces (packages/*)
-npm i -g ./packages/cli        # 🌍 global `starlight` command
 
-starlight up                   # 🌙 engine + HUD, one process group
-starlight cockpit              # 🖥️ terminal cockpit
-starlight status               # 📊 22-service table
+# Explore the supplied Orbit 2.9 experience without changing the system.
+bash install.sh --preview
+
+# Real, read-only install preflight.
+bash install.sh --check
+
+# Install the terminal interface in an isolated Python 3.11 environment.
+bash install.sh --yes
+
+# Optional original Orbit sound cues during real interactive installation.
+bash install.sh --sound
 ```
 
-> 💡 **Heads up:** the Python core expects the local model stack (TTS/ASR/wake weights — multi-GB, not in git). See [📖 docs/INSTALL.md](docs/INSTALL.md). The HUD degrades gracefully to an `ENGINE OFFLINE` state without it.
+The default installer provisions the terminal app and its launcher, not GPU model runtimes. It does not start inference services, download model weights, install system packages, or grant root. Full local voice setup requires the compatible Python runtimes, llama.cpp binary, ASR checkpoint, GGUF model, and voice assets described in [Installation](docs/INSTALL.md) and [Models](docs/MODELS.md).
 
----
+If Python 3.11 dependencies are already installed, reuse the environment:
 
-## 🧩 What's inside
-
-```
-🌙 STARLIGHT ENGINE
-│
-├── 🐍 Python core (stdlib-only, no pip deps)
-│   ├── 🧠 EventBus + Toggles + Watchdog      core/
-│   ├── 🔌 Engine service :8771 (REST/WS/SSE)  engines/core/
-│   ├── 🎤 Voice loop :8760                    engines/voice/
-│   │      wake → VAD → ASR → LLM → TTS → speak
-│   ├── 🖥️ Cockpit TUI (4 render modes)        engines/voice/cockpit/
-│   └── 🎛️ Switchboard CLI (22 services)       cli/switchboard.py
-│
-└── 📦 npm workspaces (packages/)
-    ├── 🎨 @starlight/hud   React 18 + three.js holographic HUD
-    └── ⚡ @starlight/cli   zero-dep global launcher (codex-style)
+```bash
+bash install.sh --python /absolute/path/to/voice-venv/bin/python
+starlight ui
 ```
 
-| Package | Path | What it is | Install |
-|---|---|---|---|
-| ⚡ `@starlight/cli` | `packages/cli` | Global launcher — `starlight up/hud/cockpit/status/…` | `npm i -g ./packages/cli` |
-| 🎨 `@starlight/hud` | `packages/hud` | Holographic HUD — SSE-driven, read-only vs engine | `npm run hud:dev` |
-| 🐍 engine core | `main.py` | Voice runtime + telemetry + watchdog | `starlight up` |
-| 🖥️ cockpit | `engines/voice/cockpit/` | Terminal cockpit: 4 modes × 7 states × personas | `starlight cockpit` |
+For an inspectable release bootstrap, download the installer from a reviewed GitHub revision and execute it locally. Use the same tag with the installer’s --ref option. Do not pipe unaudited network content directly into a shell.
 
-📚 **Deep dives:** [🏗️ Architecture](docs/ARCHITECTURE.md) · [📦 Modules](docs/MODULES.md) · [🔌 API](docs/API.md) · [📖 Install](docs/INSTALL.md) · [⚡ Realtime pipeline](docs/REAL-TIME-PIPELINE.md)
+## Use the engine
 
----
+| Command | Purpose |
+|---|---|
+| starlight ui | Start the configured engine and open Mission Control |
+| starlight ui --setup | Reopen setup |
+| starlight on | Start configured services |
+| starlight off | Stop configured services |
+| starlight status | Inspect configured services |
+| starlight chat --help | Typed chat and durable request-result recovery |
 
-## 🎭 Personas
+F1 opens the dashboard, F2 chat, F4 microphone diagnostics, F5 settings, F6 Doctor, F7 memory and F8 speech-to-text in the current terminal UI. Consult the displayed key bindings for the installed version.
 
-| | 🌙 Moonlight | 💗 Zero Two |
-|---|---|---|
-| **Vibe** | calm, warm, soft cyan | playful, bold, magenta |
-| **Voice** | Qiqi (GPT-SoVITS) | Mi / Hu Tao (GPT-SoVITS) |
-| **Launch** | `starlight cockpit` | `starlight cockpit zero_two` |
-| **VRAM** | ~1.5 GB FP16 | ~1.3 GB FP16 |
+## Architecture
 
-Both voices dual-reside on a single 6GB GPU (~4.3 GB total with ASR). 🎯
+```text
+Microphone / typed input
+           |
+     VAD + streaming ASR
+           |
+    Conversation supervisor
+      |                   |
+  Progress feedback       Native-tool agent / selected LLM
+      |                   |
+      +--- Speech queue --+--- Verified receipts / local memory
+                  |
+             GSV-Lite TTS
+```
 
----
+The execution loop is model-driven; the progress observer does not execute tools or expose hidden reasoning. Speech and task state use bounded queues and cancellation ownership. A separate conversation observer can report active status without replacing the underlying task.
 
-## 🗺️ Port map
+## Requirements and model assets
 
-| Port | Service | Emoji |
-|---|---|---|
-| `:8760` | voice loop (health/stats/events/perf) | 🎤 |
-| `:8765` | ASR WebSocket (Parakeet-Unified EN) | 👂 |
-| `:8771` | engine core (REST/WS/SSE) | 🧠 |
-| `:9880` | TTS **GPT-SoVITS** — primary (Qiqi + Mi trained voices) | 🗣️ |
-| `:9881` | TTS **Pocket TTS persona adapter** — CPU fallback (persona-aware) | 🔋 |
-| `:9890` | TTS **Pocket TTS** engine (kyutai 100M, quantized, CPU-only) | 🎧 |
-| `:20128` | LLM router (OmniRouter) | 🤖 |
-| `:4300` | status dashboard | 📊 |
-| `:5199` / `:5174` | HUD dev / prod | 🎨 |
+- Linux desktop with a systemd user session for the full stack.
+- Python 3.11 for the coordinator and terminal application; compatible separate ASR and TTS environments.
+- CUDA-enabled llama.cpp and a supported NVIDIA GPU for the documented GPU profile.
+- PipeWire or PulseAudio, PortAudio, Git, and optional Bubblewrap for isolated workspace programs.
+- Sufficient disk and GPU memory for the chosen models. The development target is a 6 GiB NVIDIA GPU; this is not a minimum specification or a guarantee.
 
-### 🎭 Persona system
+The LLM model and voices are provisioned separately. The repository includes only the small pre-existing FireRed vendor assets documented under engines/voice/vendor, not multi-gigabyte model bundles. See [Models](docs/MODELS.md) for selecting an existing Hugging Face repository and pinned revision.
 
-Three personas, one registry (`~/.hermes/moonlight-tts/voices.yaml` + `engines/voice/persona.py`):
+## Development
 
-| Persona | GPT-SoVITS (:9880) | Pocket fallback (:9881) |
-|---|---|---|
-| **Moonlight** | Qiqi (trained ckpt) | Qiqi clone |
-| **Mi** | Hu Tao (trained ckpt) | built-in `lola` |
-| **Zero Two** | borrows Mi engine (placeholder) | real Zero Two clone |
+```bash
+# Orbit's own offline state-machine and terminal tests.
+python3 scripts/orbit/test_orbit.py
 
-Each persona carries its own LLM system prompt, emotion vocabulary, and fast-reply banks.
-Wake models exist for Moonlight + Zero Two (`moonlight_v2`, `zero_two_v1`); a Mi wakeword model is future work.
-If the GPU engine dies, the voice loop transparently falls back to Pocket TTS on CPU — same personas, zero code changes.
-**Worker delegation:** personas can hand individual lines to their staff — a reply line
-starting with `[voice: javert]` is spoken in that worker's Pocket voice (max 2/reply).
-Direct voice command: *"have cosette say good night"*. All 26 workers + roles: see `/voices` on :9880 or `voices.yaml`.
+# Read-only plan and simulated recovery checks.
+bash scripts/orbit/orbit-demo.sh --verify-demo
 
-**Emotion engine** (2026-09-11): :9880 speaks with the Web-UI-trained models
-(`qiqi_web` / `hu_tao_web`) and auto-routes every line to an emotion reference
-clip — explicit `[sad]` tags, lexicon+punctuation detection, or `"emotion"` in the
-API call. Details: [docs/EMOTION_ENGINE.md](docs/EMOTION_ENGINE.md).
+# Backend regression tests in a prepared Python 3.11 environment.
+PYTHONPATH="$PWD:$PWD/engines/voice:$PWD/engines/audio:$PWD/engines/voice/tests" \
+  python3.11 -m pytest -q engines/voice/tests/test_conversation_feedback.py \
+  engines/voice/tests/test_durable_chat_receipts.py \
+  engines/voice/tests/test_speech_scheduler.py
+```
 
-**Per-voice switches:** `starlight voice voices [qiqi|hu_tao|both] [on|off]`
-(or `GET :9880/voice-state`, `POST :9880/voice/disable {"voice":"qiqi"}`).
-Off voices free their VRAM and speak via Pocket fallback instead; state persists
-across restarts (`voice_state.json`).
+Do not run tests against a production user workspace or live desktop. Use isolated test environments. See [Release notes](docs/RELEASE.md) for measured results and remaining limitations.
 
----
+## Security, privacy, and release status
 
-## 🛠️ Requirements
+Starlight Engine is a development preview, not a production-grade autonomous system. Computer actions can have real side effects. Use the workspace execution mode for untrusted experiments and the system mode only when you intend to allow ordinary user-level host actions. Administrative requests require the configured authorization flow. Native AEC remains experimental; physical interruption and broad task reliability are not fully validated.
 
-- 🐍 Python 3.10+ (engine core — stdlib only)
-- 🟢 Node 18+ (HUD + CLI)
-- 🐧 Linux + systemd user session + PipeWire (built on Arch + Hyprland)
-- 🎮 6GB GPU recommended (RTX 3050 class)
+Cloud inference, when configured, can send request data to the chosen provider. Local response encryption protects stored ciphertext but not an already compromised local user account. Keep provider credentials, private voice assets, logs, conversation archives, and model weights outside Git.
 
-## 📜 License
-
-🔒 Private — © Starlight. Not for redistribution.
-
----
+No open-source license has been selected for the project itself. Do not infer redistribution rights from repository access. Third-party components and models retain their respective licenses.
 
 <div align="center">
 
-*made with 💜 by Starlight — the companion that builds herself*
+**Built as Starlight Engine by Starlightmii.**
 
 </div>

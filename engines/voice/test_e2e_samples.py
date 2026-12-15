@@ -26,7 +26,6 @@ print(f"pankaj_16k.wav: {pj_sr}Hz, {len(pj_data)} samples ({len(pj_data)/pj_sr:.
 pipeline = VoicePipeline()
 
 # Load modules (no mic capture)
-pipeline.vad.load()
 pipeline.wake.load_models()
 pipeline.verifier.load()
 
@@ -55,9 +54,12 @@ def feed_audio(audio_int16, label):
     vad_speech_count = 0
     for i in range(chunks):
         chunk = audio_int16[i*CHUNK_SIZE:(i+1)*CHUNK_SIZE]
-        # VAD
-        vad_result = pipeline.vad.process_chunk(chunk)
-        vad_state = vad_result["is_speech"] if isinstance(vad_result, dict) else bool(vad_result)
+        # VAD: FireRed gate decides, VADEngine times the turn end
+        # (single feed per chunk — check_wake below only READS the verdict)
+        pipeline.vad_gate.process_chunk(chunk.astype(np.float32) / 32768.0)
+        vad_result = pipeline.vad.feed(
+            pipeline.vad_gate.in_speech, pipeline.vad_gate.last_prob)
+        vad_state = vad_result["is_speech"]
         if vad_state:
             vad_speech_count += 1
         # Wake — ONNX mode runs on ALL chunks (rolling buffer), verifier mode VAD-gated
