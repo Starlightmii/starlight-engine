@@ -18,7 +18,7 @@ Use the exact repository ID and revision shown by the authenticated model page/A
 
 ## Explicit Hugging Face retrieval
 
-Install \`huggingface_hub\` in a separate, prepared environment. Authenticate with the official CLI (\`hf auth login\`), or use an already configured \`HF_TOKEN\` environment variable. Never paste credentials into source files. A read-access credential is enough for model retrieval; source publication requires a credential with the appropriate write access.
+Install `huggingface_hub` in a separate, prepared environment. Authenticate with the official CLI (`hf auth login`), or use an already configured `HF_TOKEN` environment variable. Never paste credentials into source files. A read-access credential is enough for model retrieval; source publication requires a credential with the appropriate write access.
 
 ```sh
 # Metadata / capacity review, no asset downloads.

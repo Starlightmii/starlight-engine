@@ -12,7 +12,7 @@ A local-first voice assistant and autonomous desktop agent for Linux.
 
 [![Status](https://img.shields.io/badge/Release-Development%20preview-64748B?style=flat-square)](docs/RELEASE.md)
 
-[**Get started**](#-get-started) · [**Architecture**](#-architecture) · [**Model assets**](docs/MODELS.md) · [**Documentation**](docs/README.md)
+[**Get started**](#get-started) · [**Architecture**](#architecture) · [**Model assets**](docs/MODELS.md) · [**Documentation**](docs/README.md)
 
 </div>
 
@@ -45,7 +45,7 @@ Run the core pipeline locally with your own models. Connect an optional cloud in
 | 🖥️ Mission Control | Terminal dashboard, chat, live activity, microphone diagnostics, settings, memory, and Doctor. |
 | ◉ Orbit setup | Interactive installation preview, accessibility options, and opt-in original sound cues. |
 
-## ✧ Get started
+## Get started
 
 **01 · Acquire the source**
 
@@ -90,7 +90,7 @@ starlight ui
 > [!TIP]
 > Keep one canonical checkout named `starlight-engine`. Reuse existing environments and model files rather than creating duplicate installations. A fresh GPU host still requires manual runtime provisioning and verification.
 
-## ✧ Architecture
+## Architecture
 
 ```mermaid
 flowchart TD
