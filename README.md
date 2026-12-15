@@ -1,133 +1,196 @@
 <div align="center">
 
-# ✦ Starlight Engine
+# ✦ STARLIGHT ENGINE
 
-**A local-first, real-time voice and desktop assistant for Linux.**
+### Your voice. Your computer. Your intelligence.
 
-Moonlight · Zero Two · Orbit Setup · Terminal Mission Control
+A local-first voice assistant and autonomous desktop agent for Linux.
 
-[![Linux](https://img.shields.io/badge/platform-Linux-1793D1?logo=linux&logoColor=white)](docs/INSTALL.md)
-[![Python](https://img.shields.io/badge/runtime-Python%203.11-3776AB?logo=python&logoColor=white)](docs/INSTALL.md)
-[![Models](https://img.shields.io/badge/models-Bring%20your%20own-FFCC4D)](docs/MODELS.md)
-[![Release](https://img.shields.io/badge/status-Development%20preview-8B5CF6)](docs/RELEASE.md)
+**Moonlight · Zero Two · Mission Control · Orbit 2.9**
 
-[Installation](docs/INSTALL.md) · [Architecture](docs/ARCHITECTURE.md) · [Model setup](docs/MODELS.md) · [Release notes](docs/RELEASE.md)
+[![Platform](https://img.shields.io/badge/Linux-Desktop-1793D1?style=flat-square&logo=linux&logoColor=white)](docs/INSTALL.md) [![Runtime](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)](docs/INSTALL.md) [![Inference](https://img.shields.io/badge/Inference-llama.cpp-8267DD?style=flat-square)](docs/MODELS.md) [![Orbit](https://img.shields.io/badge/Orbit-2.9-9D7FEA?style=flat-square)](scripts/orbit/README.md) [![Hugging Face](https://img.shields.io/badge/Models-Starlightmii-FFCC4D?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/Starlightmii)
+
+[![Status](https://img.shields.io/badge/Release-Development%20preview-64748B?style=flat-square)](docs/RELEASE.md)
+
+[**Get started**](#-get-started) · [**Architecture**](#-architecture) · [**Model assets**](docs/MODELS.md) · [**Documentation**](docs/README.md)
 
 </div>
 
-## What is Starlight Engine?
+---
 
-Starlight Engine is a Linux-native assistant that turns natural speech or typed requests into conversational answers and real, model-selected computer actions. Its terminal interface provides live activity, voice and model settings, microphone diagnostics, conversation history, and resource monitoring.
+## ✧ A different kind of assistant
 
-- **Voice:** FireRed VAD, Parakeet Unified ASR, configurable local llama.cpp or cloud inference, and GSV-TTS-Lite.
-- **Agent:** native shell, file, browser, desktop, and process capabilities, with bounded execution, receipts, cancellation, and independent verification.
-- **Conversation:** turn-scoped feedback can acknowledge slow requests and report observed progress while execution continues. Quick replies remain concise.
-- **Recovery:** encrypted local chat response recovery, persistent request-ID fencing, and explicit uncertain outcomes rather than automatic command replay.
-- **UI:** Textual terminal cockpit, Moonlight and Zero Two personas, and optional web/HUD clients.
+Starlight Engine is built for a computer that feels conversational, not just a chatbot that returns text. Speak naturally, ask for real work, and follow the assistant as it reasons, executes tools, checks results, and speaks back.
 
-No mandatory wake word or speaker verification is required for natural voice turns. The microphone can be muted independently. Voice, model, and access settings remain under the local user's control.
+Run the core pipeline locally with your own models. Connect an optional cloud inference endpoint when you need it. Choose a voice persona, keep control of your microphone, and inspect what the engine is doing from Mission Control.
 
-## Quick start
+> [!NOTE]
+> Starlight Engine is an actively developed preview. The goal is natural, responsive interaction with reliable computer actions; fully independent spoken conversation during long tasks and physical acoustic interruption still need validation.
 
-This repository is currently access-controlled. Authenticate to GitHub before cloning; keep credentials in your normal Git credential manager, never in a command URL.
+## ✧ Experience
+
+| **Moonlight** | **Zero Two** |
+|:---|:---|
+| A calm conversational persona. | An expressive alternate persona. |
+| Natural voice, local memory, and the same agent capabilities. | Switch voices while keeping the engine and tools consistent. |
+
+| Capability | What the engine provides |
+|:---|:---|
+| 🎙️ Natural voice | FireRed VAD and Parakeet Unified ASR; no mandatory wake word or speaker verification. |
+| 🧠 Local intelligence | Configurable llama.cpp inference, with an optional cloud provider and fallback routing. |
+| ⚡ Real computer actions | Model-selected shell, file, process, browser, and desktop tools with execution receipts. |
+| 💬 Conversational feedback | Short acknowledgments and observed progress while substantial tasks continue. |
+| 🔊 Expressive speech | GSV-TTS-Lite, ordered speech segments, and turn-scoped cancellation. |
+| 🛡️ Recovery and control | Encrypted typed-chat response recovery, duplicate request fencing, and explicit uncertain outcomes. |
+| 🖥️ Mission Control | Terminal dashboard, chat, live activity, microphone diagnostics, settings, memory, and Doctor. |
+| ◉ Orbit setup | Interactive installation preview, accessibility options, and opt-in original sound cues. |
+
+## ✧ Get started
+
+**01 · Acquire the source**
+
+The repository is access-controlled. Sign in to GitHub using your normal credential manager before cloning.
 
 ```bash
 git clone https://github.com/Starlightmii/starlight-engine.git
 cd starlight-engine
-
-# Explore the supplied Orbit 2.9 experience without changing the system.
-bash install.sh --preview
-
-# Real, read-only install preflight.
-bash install.sh --check
-
-# Install the terminal interface in an isolated Python 3.11 environment.
-bash install.sh --yes
-
-# Optional original Orbit sound cues during real interactive installation.
-bash install.sh --sound
 ```
 
-The default installer provisions the terminal app and its launcher, not GPU model runtimes. It does not start inference services, download model weights, install system packages, or grant root. Full local voice setup requires the compatible Python runtimes, llama.cpp binary, ASR checkpoint, GGUF model, and voice assets described in [Installation](docs/INSTALL.md) and [Models](docs/MODELS.md).
+**02 · Explore Orbit**
 
-If Python 3.11 dependencies are already installed, reuse the environment:
+```bash
+bash install.sh --preview --sound
+```
+
+Orbit 2.9 is an offline interactive preview of the setup experience. It does not install dependencies, transfer models, or modify services. Use `--plain` for reduced motion and omit `--sound` for silent setup.
+
+**03 · Install the terminal application**
+
+```bash
+bash install.sh --check
+bash install.sh --yes
+```
+
+Already have a prepared Python 3.11 voice environment? Reuse it instead of creating another one:
 
 ```bash
 bash install.sh --python /absolute/path/to/voice-venv/bin/python
+```
+
+**04 · Provision the voice stack**
+
+The default installer sets up the terminal app and launcher only. It does **not** download inference weights or install GPU runtimes. The [full installation guide](docs/INSTALL.md) covers the explicit model paths, compatible ASR/TTS environments, llama.cpp binary, and systemd user-service preflight.
+
+After configuring the local stack:
+
+```bash
 starlight ui
 ```
 
-For an inspectable release bootstrap, download the installer from a reviewed GitHub revision and execute it locally. Use the same tag with the installer’s --ref option. Do not pipe unaudited network content directly into a shell.
+> [!TIP]
+> Keep one canonical checkout named `starlight-engine`. Reuse existing environments and model files rather than creating duplicate installations. A fresh GPU host still requires manual runtime provisioning and verification.
 
-## Use the engine
+## ✧ Architecture
 
-| Command | Purpose |
-|---|---|
-| starlight ui | Start the configured engine and open Mission Control |
-| starlight ui --setup | Reopen setup |
-| starlight on | Start configured services |
-| starlight off | Stop configured services |
-| starlight status | Inspect configured services |
-| starlight chat --help | Typed chat and durable request-result recovery |
-
-F1 opens the dashboard, F2 chat, F4 microphone diagnostics, F5 settings, F6 Doctor, F7 memory and F8 speech-to-text in the current terminal UI. Consult the displayed key bindings for the installed version.
-
-## Architecture
-
-```text
-Microphone / typed input
-           |
-     VAD + streaming ASR
-           |
-    Conversation supervisor
-      |                   |
-  Progress feedback       Native-tool agent / selected LLM
-      |                   |
-      +--- Speech queue --+--- Verified receipts / local memory
-                  |
-             GSV-Lite TTS
+```mermaid
+flowchart TD
+    MIC["Microphone"] --> VAD["FireRed VAD"]
+    VAD --> ASR["Parakeet Unified ASR"]
+    TEXT["Typed input"] --> TURN["Conversation coordinator"]
+    ASR --> TURN
+    TURN --> BRAIN["Configured LLM / native-tool agent"]
+    TURN --> FEEDBACK["Turn-owned feedback observer"]
+    BRAIN --> TOOLS["Shell · files · browser · desktop · processes"]
+    TOOLS --> RECEIPTS["Observed results and receipts"]
+    RECEIPTS --> BRAIN
+    RECEIPTS --> FEEDBACK
+    BRAIN --> QUEUE["Ordered speech scheduler"]
+    FEEDBACK --> QUEUE
+    QUEUE --> TTS["GSV-TTS-Lite"]
+    TTS --> OUT["Audio output"]
+    BRAIN --> STATE["Local conversation and task state"]
+    STATE --> UI["Mission Control"]
+    RECEIPTS --> UI
 ```
 
-The execution loop is model-driven; the progress observer does not execute tools or expose hidden reasoning. Speech and task state use bounded queues and cancellation ownership. A separate conversation observer can report active status without replacing the underlying task.
+The conversational feedback observer runs independently of model/tool execution. It does not invent results, dispatch tools, or reveal hidden reasoning. The speech scheduler bounds queued updates and prioritizes the final response.
 
-## Requirements and model assets
+Read the [architecture guide](docs/ARCHITECTURE.md) for service responsibilities, turn ownership, and recovery boundaries.
 
-- Linux desktop with a systemd user session for the full stack.
-- Python 3.11 for the coordinator and terminal application; compatible separate ASR and TTS environments.
-- CUDA-enabled llama.cpp and a supported NVIDIA GPU for the documented GPU profile.
-- PipeWire or PulseAudio, PortAudio, Git, and optional Bubblewrap for isolated workspace programs.
-- Sufficient disk and GPU memory for the chosen models. The development target is a 6 GiB NVIDIA GPU; this is not a minimum specification or a guarantee.
+## ✧ Mission Control
 
-The LLM model and voices are provisioned separately. The repository includes only the small pre-existing FireRed vendor assets documented under engines/voice/vendor, not multi-gigabyte model bundles. See [Models](docs/MODELS.md) for selecting an existing Hugging Face repository and pinned revision.
+| Key / command | Purpose |
+|:---|:---|
+| `F1` | Dashboard and live engine status |
+| `F2` | Chat |
+| `F4` | Microphone diagnostics |
+| `F5` | Settings and providers |
+| `F6` | Doctor and readiness checks |
+| `F7` | Memory |
+| `F8` | Speech-to-text |
+| `starlight ui --setup` | Reopen onboarding |
+| `starlight status` | Inspect configured services |
+| `starlight on` / `starlight off` | Start / stop configured services |
+| `starlight chat --help` | Typed chat and request recovery |
 
-## Development
+Use the UI’s displayed bindings for the installed version. See the [documentation hub](docs/README.md) for the complete guide map.
 
-```bash
-# Orbit's own offline state-machine and terminal tests.
-python3 scripts/orbit/test_orbit.py
+## ✧ Models & hardware
 
-# Read-only plan and simulated recovery checks.
-bash scripts/orbit/orbit-demo.sh --verify-demo
+**Model hub:** [huggingface.co/Starlightmii](https://huggingface.co/Starlightmii)
 
-# Backend regression tests in a prepared Python 3.11 environment.
-PYTHONPATH="$PWD:$PWD/engines/voice:$PWD/engines/audio:$PWD/engines/voice/tests" \
-  python3.11 -m pytest -q engines/voice/tests/test_conversation_feedback.py \
-  engines/voice/tests/test_durable_chat_receipts.py \
-  engines/voice/tests/test_speech_scheduler.py
-```
+| Layer | Development stack |
+|:---|:---|
+| Speech detection | FireRedVAD |
+| Speech recognition | Parakeet Unified English 0.6B |
+| Language model | Configurable GGUF; LFM3 1.7B and MiniCPM5 2B exercised during development |
+| Inference backend | llama.cpp / optional configured cloud API |
+| Speech generation | GSV-TTS-Lite with separately provisioned persona assets |
 
-Do not run tests against a production user workspace or live desktop. Use isolated test environments. See [Release notes](docs/RELEASE.md) for measured results and remaining limitations.
+The engine does not require one hardcoded LLM. Large model weights and private voice bundles are managed separately from the source repository. Check model availability and access on Hugging Face using your own authenticated client, then follow [the pinned model retrieval guide](docs/MODELS.md).
 
-## Security, privacy, and release status
+The current development hardware target is an NVIDIA GPU with 6 GiB VRAM. Actual memory requirements depend on the model, context length, speech runtimes, driver overhead, and other applications. Linux, Python 3.11, Git, compatible audio services, and sufficient disk headroom are required for the documented setup.
 
-Starlight Engine is a development preview, not a production-grade autonomous system. Computer actions can have real side effects. Use the workspace execution mode for untrusted experiments and the system mode only when you intend to allow ordinary user-level host actions. Administrative requests require the configured authorization flow. Native AEC remains experimental; physical interruption and broad task reliability are not fully validated.
+## ✧ Evidence, not promises
 
-Cloud inference, when configured, can send request data to the chosen provider. Local response encryption protects stored ciphertext but not an already compromised local user account. Keep provider credentials, private voice assets, logs, conversation archives, and model weights outside Git.
+The December 15 development release was tested against the following focused checks. These are historical results from the development machine, not a guarantee for every system or every task.
 
-No open-source license has been selected for the project itself. Do not infer redistribution rights from repository access. Third-party components and models retain their respective licenses.
+| Verification | Recorded result |
+|:---|:---|
+| Release checkout regression gate | 217 passing tests |
+| Orbit 2.9 offline tests | 34 passing tests (included in the release gate) |
+| Isolated agent acceptance sample | 47 of 65 cases passed; 40 task families covered |
+| Conversation feedback | First update at about 1.62 s in a live test |
+| Virtual WebRTC echo test | 12.73 dB echo reduction; target not reached |
+
+Open validation gates include fresh GPU installation, physical echo cancellation and barge-in, fully concurrent spoken follow-ups, and broader independent agent benchmarks. See [release notes](docs/RELEASE.md) for scope and caveats.
+
+## ✧ Documentation
+
+| Guide | Start here for… |
+|:---|:---|
+| [Documentation hub](docs/README.md) | Complete navigation by topic |
+| [Installation](docs/INSTALL.md) | Setup, preflight, model paths, service registration |
+| [Models](docs/MODELS.md) | Hugging Face assets and pinned retrieval |
+| [Architecture](docs/ARCHITECTURE.md) | Pipeline and service boundaries |
+| [Orbit 2.9](scripts/orbit/README.md) | Interactive setup preview |
+| [Release notes](docs/RELEASE.md) | Tests, limitations, and release scope |
+| [Changelog](CHANGELOG.md) | Development history |
+
+## ✧ Privacy & responsible execution
+
+Starlight Engine can perform real user-level computer actions. Review the access mode before granting host access and keep administrative operations behind the configured authorization flow. Local mode does not require a cloud provider; configured cloud inference can send request data to that provider. Encrypted response storage is not protection against a compromised local account. Never commit API keys, private recordings, logs, conversation history, or large model files.
+
+No project-wide open-source license has been selected. Third-party code and model assets retain their respective licenses. Repository access is not permission to redistribute them.
+
+---
 
 <div align="center">
 
-**Built as Starlight Engine by Starlightmii.**
+**✦ Built by [Starlightmii](https://github.com/Starlightmii)**
+
+Local intelligence. Natural conversation. Real execution.
+
+[GitHub](https://github.com/Starlightmii/starlight-engine) · [Hugging Face](https://huggingface.co/Starlightmii)
 
 </div>
