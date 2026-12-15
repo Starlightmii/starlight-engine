@@ -16,11 +16,16 @@ def git(*args):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo",help="Authenticated owner/starlight-engine (dataset)")
-    p.add_argument("--revision",default="HEAD")
+    p.add_argument("--revision",help="Explicit reviewed commit SHA; default HEAD requires a clean tracked tree")
     p.add_argument("--apply",action="store_true")
     a=p.parse_args()
-    rev=git("rev-parse","--verify",a.revision+"^{commit}")
-    if git("status","--porcelain","--untracked-files=no"):p.error("Commit the reviewed source first")
+    if a.revision is not None and not re.fullmatch(r"[a-f0-9]{40}",a.revision):
+        p.error("Use an explicit full reviewed commit SHA")
+    rev=git("rev-parse","--verify",(a.revision or "HEAD")+"^{commit}")
+    if a.revision is None and git("status","--porcelain","--untracked-files=no"):
+        p.error("Commit the reviewed source or select its exact SHA with --revision")
+    # git archive below reads only the explicitly committed tree; local
+    # configuration and runtime changes cannot enter the source mirror.
     names=git("ls-tree","-r","--name-only",rev).splitlines()
     deny=(".aws/",".hermes/",".codex/",".pi/","local/","logs/","reports/","models/","tests/asr_fixtures/")
     if any(n.startswith(deny) or n.endswith((".gguf",".safetensors",".ckpt",".sqlite3",".jsonl")) for n in names):

@@ -2,7 +2,7 @@
 # moonvoice — launch the Starlight voice TUI (tui4) in a kitty window.
 # start/stop/status manage the voice-stack services.
 VENV=/opt/starlight-venvs/moonlight-v2/bin/python3
-ROOT=/home/starlight/Projects/starlight   # miclab imports engines.* — needs repo root
+ROOT="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd -P)"   # resolve the actual checkout
 TUI="engines.voice.tui4.app"
 case "${1:-}" in
   start)

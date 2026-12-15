@@ -73,3 +73,5 @@ Use Doctor to inspect the selected model, microphone ownership, available GPU me
 - **Uncertain actions:** recover by request ID with starlight chat --result ID; never rerun a command solely because its HTTP result was lost.
 
 Fresh-machine GPU installation and real acoustic testing are still open release gates.
+
+For an existing local development checkout, use a single canonical repository directory named starlight-engine. Keep private model assets and host-specific service configuration local. Moving an existing installation requires updating its service paths, launcher and external asset symlinks; do not install a second checkout over the running configuration.

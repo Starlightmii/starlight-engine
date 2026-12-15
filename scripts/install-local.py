@@ -2,6 +2,7 @@
 """Install the local Linux voice stack from explicitly provisioned runtimes and models."""
 import argparse
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -88,7 +89,7 @@ def main():
     for name, folder in UNITS.items():
         body = (root / folder / f"{name}.service").read_text()
         template_root = "@STARLIGHT_TEMPLATE_ROOT@"
-        body = body.replace("/home/starlight/Projects/starlight", template_root)
+        body = re.sub(r"/home/starlight/Projects/starlight(?:-engine)?(?=$|[/\s\"'\\:;])", lambda _m: template_root, body)
         # Quote executable paths and systemd assignments separately.
         body = body.replace('"@STARLIGHT_TEMPLATE_ROOT@/models/MiniCPM5-2B-Q4_K_M.gguf"',
                             f'"{paths["llm_model"]}"')

@@ -44,3 +44,5 @@ Use authorized compatible checkpoints and reference recordings. Third-party righ
 ## Hardware notes
 
 The engine was developed with a 6 GiB NVIDIA GPU. Model memory plus KV cache, ASR, TTS, driver overhead, and desktop applications must fit concurrently. Start with a conservative context size and verify actual peak memory. Do not infer compatibility from GGUF file size alone.
+
+To mirror the published source from a working installation with local configuration changes, pass the exact reviewed GitHub commit to scripts/publish-hf-source.py --revision COMMIT_SHA --apply. The mirror archives only that committed tree, never the uncommitted workspace.
