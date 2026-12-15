@@ -2,9 +2,13 @@
 
 # ✦ STARLIGHT ENGINE
 
+<img src="docs/assets/starlight-banner.png" width="100%" alt="Starlight Engine concept artwork: a glowing moon and orbital voice interface against a midnight-blue landscape." />
+
 ### Your voice. Your computer. Your intelligence.
 
 A local-first voice assistant and autonomous desktop agent for Linux.
+
+<sub>Header artwork is a concept illustration; use the documented commands below.</sub>
 
 **Moonlight · Zero Two · Mission Control · Orbit 2.9**
 
@@ -28,6 +32,14 @@ Run the core pipeline locally with your own models. Connect an optional cloud in
 > Starlight Engine is an actively developed preview. The goal is natural, responsive interaction with reliable computer actions; fully independent spoken conversation during long tasks and physical acoustic interruption still need validation.
 
 ## ✧ Experience
+
+<div align="center">
+
+<img src="docs/assets/mission-control-art.png" width="880" alt="Concept illustration of Mission Control with a luminous AI orb, voice waveforms, and desktop tool panels." />
+
+<sub>Mission Control — concept artwork, not a live screenshot.</sub>
+
+</div>
 
 | **Moonlight** | **Zero Two** |
 |:---|:---|
@@ -118,6 +130,15 @@ The conversational feedback observer runs independently of model/tool execution.
 Read the [architecture guide](docs/ARCHITECTURE.md) for service responsibilities, turn ownership, and recovery boundaries.
 
 ## ✧ Mission Control
+
+<div align="center">
+
+<img src="docs/assets/mission-control-orbit.gif" width="550" alt="Animated concept artwork of the Starlight orb, softly pulsing waveforms and orbital rings." />
+
+<sub>Animated Orbit concept · <a href="docs/assets/mission-control-art.png">static illustration</a></sub>
+
+</div>
+
 
 | Key / command | Purpose |
 |:---|:---|
