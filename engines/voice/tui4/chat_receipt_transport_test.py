@@ -3,7 +3,7 @@ import pytest
 
 def test_chat_passes_unique_request_id_and_retains_it(monkeypatch):
     seen=[]
-    def post(path,body,base,*,request_id=None):
+    def post(path,body,base,*,request_id=None,timeout=None):
         seen.append(request_id)
         return {"status":"accepted","request_id":request_id}
     monkeypatch.setattr(E,"_post",post)
@@ -15,7 +15,7 @@ def test_chat_passes_unique_request_id_and_retains_it(monkeypatch):
 
 def test_lost_chat_does_not_repeat_post(monkeypatch):
     seen=[]
-    def post(path,body,base,*,request_id=None):
+    def post(path,body,base,*,request_id=None,timeout=None):
         seen.append(request_id)
         raise E.EngineOffline("connection lost")
     monkeypatch.setattr(E,"_post",post)

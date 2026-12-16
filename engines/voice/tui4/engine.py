@@ -40,6 +40,8 @@ BASE = "http://127.0.0.1:8760"
 TIMEOUT = 2.0        # baseline until an endpoint has latency history
 MIN_TIMEOUT = 1.0    # floor — offline detection stays fast
 MAX_TIMEOUT = 8.0    # ceiling — a poll must never wedge a page thread
+POST_CHAT_TIMEOUT = 4.0  # /chat admission can serialize behind the receipt DB
+LOOKUP_TIMEOUT = 4.0     # one bounded /chat/result reconciliation read
 LAT_WINDOW = 10     # successful round-trips per endpoint in the median
 
 # P8.5: single source for the sysrow port band (display order). 8081 is
@@ -67,8 +69,11 @@ class EngineOffline(Exception):
                  elapsed: float = 0.0) -> None:
         self.path = path
         self.elapsed = elapsed
+        self.reason = reason
         msg = (f"offline ({elapsed:.1f}s {path})" if path
                else (reason or "engine unreachable"))
+        if path and reason and reason != "engine unreachable":
+            msg = f"{msg}: {reason}"
         super().__init__(msg)
 
 
@@ -100,7 +105,7 @@ def _timeout(url: str) -> float:
 
 
 def _fetch(url: str, path: str, req: urllib.request.Request,
-           coalesce: bool) -> dict:
+           coalesce: bool, timeout: float | None = None) -> dict:
     fly: _Flight
     join = False
     if coalesce:
@@ -126,7 +131,7 @@ def _fetch(url: str, path: str, req: urllib.request.Request,
         raise EngineOffline("transport failed", path=path)
     t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=_timeout(url)) as r:
+        with urllib.request.urlopen(req, timeout=timeout or _timeout(url)) as r:
             payload = json.loads(r.read().decode())
         with _LOCK:
             hist = _LATENCY.setdefault(url, [])
@@ -152,7 +157,8 @@ def _get(path: str, base: str = BASE) -> dict:
     return _fetch(url, path, urllib.request.Request(url), coalesce=True)
 
 
-def _post(path: str, body: dict, base: str = BASE, *, request_id=None) -> dict:
+def _post(path: str, body: dict, base: str = BASE, *, request_id=None,
+          timeout: float | None = None) -> dict:
     if path == "/config":
         # The voice service fences every config POST. Chat and caption
         # sessions have their own transport and must not receive this nonce.
@@ -177,7 +183,7 @@ def _post(path: str, body: dict, base: str = BASE, *, request_id=None) -> dict:
         f"{base}{path}", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json",
                  **({"X-Starlight-Request-ID":request_id} if request_id else {})}, method="POST")
-    return _fetch(f"{base}{path}", path, req, coalesce=False)
+    return _fetch(f"{base}{path}", path, req, coalesce=False, timeout=timeout)
 
 
 class EngineClient:
@@ -264,12 +270,41 @@ class EngineClient:
         ident=secrets.token_hex(16)
         try:
             result=_post("/chat", {"text":text,"persona":persona,
-                                  "speak":speak,"wait":wait},self.base,request_id=ident)
+                                  "speak":speak,"wait":wait},self.base,
+                         request_id=ident,
+                         timeout=max(POST_CHAT_TIMEOUT, _timeout(f"{self.base}/chat")))
         except EngineOffline as exc:
             # A lost POST must never be resent automatically.
             exc.request_id=ident
             raise
         return {**result,"request_id":ident}
+
+    def chat_result(self, request_id: str) -> dict:
+        """Read-only reconciliation of an ambiguous /chat POST.
+
+        Fetch a fresh control nonce (never reused), then ask the durable
+        receipt ledger whether this exact request was accepted, is still
+        running, or is unknown. This never re-sends the message.
+        """
+        ident = str(request_id or "").strip()
+        if len(ident) != 32 or any(c not in "0123456789abcdef" for c in ident):
+            raise ValueError("request_id must be 32 lowercase hex characters")
+        try:
+            permissions = runtime_control.get_json("/permissions", timeout=2.,
+                                                   base_url=self.base)
+        except runtime_control.ControlError as exc:
+            raise EngineOffline(str(exc), path="/permissions") from exc
+        token = permissions.get("control_token") if isinstance(permissions, dict) else None
+        if not isinstance(token, str) or not token:
+            raise EngineOffline("permissions returned no control token",
+                                path="/permissions")
+        path = f"/chat/result?id={ident}"
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            headers={"Accept": "application/json",
+                     "X-Starlight-Control": token}, method="GET")
+        return _fetch(f"{self.base}{path}", path, req, coalesce=False,
+                      timeout=LOOKUP_TIMEOUT)
 
 
 ENGINE = EngineClient()

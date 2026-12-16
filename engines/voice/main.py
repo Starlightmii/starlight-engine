@@ -3212,6 +3212,33 @@ def _warm_selected_tts(pipeline):
     return tts_preload(voice)
 
 
+def _memory_consolidation_busy() -> bool:
+    """Sleep-time consolidation only runs when the live voice path is idle."""
+    try:
+        from brain import frontend
+    except Exception:
+        return False
+    if not frontend._pipeline_idle(
+            globals().get("_PIPELINE") or globals().get("PIPELINE")):
+        return True
+    for persona in ("moonlight", "zero_two", "mi"):
+        if any(getattr(job, "state", "") == "running"
+               for job in frontend._running_jobs(persona)):
+            return True
+    return False
+
+
+def _start_memory_consolidator() -> None:
+    try:
+        import memory_consolidator
+        thread = memory_consolidator.start_background(
+            busy_fn=_memory_consolidation_busy)
+        if thread is not None:
+            logger.info("[MEMORY] hybrid sleep consolidator watcher started")
+    except Exception as e:
+        logger.warning(f"[MEMORY] could not start consolidator: {e}")
+
+
 def main():
     global PIPELINE
     import runtime_settings
@@ -3420,6 +3447,7 @@ def main():
                          result.get("status", "ok" if result.get("ok") else "unconfirmed"))
         except Exception as e:
             logger.debug(f"[WARMUP] tts: {e}")
+        _start_memory_consolidator()
     threading.Thread(target=_warmup, daemon=True, name="warmup").start()
 
     try:

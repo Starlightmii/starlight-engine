@@ -49,7 +49,9 @@ def test_exact_prior_preserved_without_public_reasoning(tmp_path):
     cloud=P.Provider("cloud","http://127.0.0.1:8081/v1","spark-x2.6-4b",llama_cpp=True)
     assert C.prior(cloud,path,"zero_two",history,"Hi")==[]
     assert C.prior(p,path,"moonlight",history,"Hi")==[]
-    assert C.prior(p,path,"zero_two",history,"Delete old files")==[]
+    # A fresh destructive request still receives the earlier exchange as
+    # quoted context; the latest message alone authorizes any action.
+    assert C.prior(p,path,"zero_two",history,"Delete old files")==prior
     assert C.prior(p,path,"zero_two",[],"Hi")==[]
     # A false / stale completion never adds a record.
     C.stage(p,path,"zero_two","Bye",msg,"Hello!")

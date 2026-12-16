@@ -170,7 +170,7 @@ def test_provider_failure_preserves_request(monkeypatch, tmp_path):
     assert 0 < row["meta"]["request_ts"] <= row["ts"]
 
 
-def test_full_owner_fresh_request_does_not_preload_old_program_logic(tmp_path):
+def test_full_owner_fresh_request_keeps_quoted_dialogue_without_reusing_it(tmp_path):
     from desktop import access
     access.set_mode("system")
     path=tmp_path/"history"
@@ -180,7 +180,12 @@ def test_full_owner_fresh_request_does_not_preload_old_program_logic(tmp_path):
     fresh="Create a new original Python program to add integers from one through twenty and execute the saved program."
     messages=U.messages_for(fresh,"moonlight",history,path,True,False)
     assert messages[-1]=={"role":"user","content":fresh}
-    assert "unique obsolete formula" not in messages[0]["content"]
+    system=messages[0]["content"]
+    # Earlier dialogue is remembered, but only as quoted context: it is never
+    # authorization to re-run the earlier action in a fresh request.
+    assert "unique obsolete formula" in system
+    assert "quoted context only" in system
+    assert "Use earlier context only to interpret the latest explicit request" in system
     assert memory.previous_utterance(path,request=True)[0]==past
     followup="Change it so the program adds integers instead of the previous operation."
     assert "unique obsolete formula" in U.messages_for(followup,"moonlight",history,path,True,False)[0]["content"]
@@ -204,10 +209,15 @@ def test_referential_conversation_recovers_context_without_contaminating_new_wor
     assert memory.wants_prior_turn_context(followup)
     assert "Nova" in U.messages_for(followup,"moonlight",history,path,True,False)[0]["content"]
     fresh="Create a new standalone program to calculate the sum of the integers from one to twenty."
-    assert "Nova" not in U.messages_for(fresh,"moonlight",history,path,True,False)[0]["content"]
+    fresh_messages=U.messages_for(fresh,"moonlight",history,path,True,False)
+    assert fresh_messages[-1]=={"role":"user","content":fresh}
+    # A new task still remembers the conversation, quoted as context, while
+    # the latest request remains the only executable instruction.
+    assert "Nova" in fresh_messages[0]["content"]
+    assert "quoted context only" in fresh_messages[0]["content"]
 
 
-def test_cloud_dialogue_uses_only_same_route_latest_public_exchange(tmp_path):
+def test_cloud_dialogue_uses_only_same_route_public_exchanges(tmp_path):
     path=tmp_path/"history"
     def row(stamp,user,assistant,route=None,**meta):
         return {"ts":stamp,"persona":"moonlight","user":user,"assistant":assistant,
@@ -217,7 +227,14 @@ def test_cloud_dialogue_uses_only_same_route_latest_public_exchange(tmp_path):
     followup="And what was the name I just suggested for that cat?"
     system=U.messages_for(followup,"moonlight",[],path,True,True,cloud_key="same")[0]["content"]
     assert "CLOUD Nova" in system and "LOCAL SECRET" not in system
+    # A different route or no route never receives this exchange.
     assert "CLOUD Nova" not in U.messages_for(followup,"moonlight",[],path,True,True,cloud_key="different")[0]["content"]
-    assert "CLOUD Nova" not in U.messages_for("Write a new original Python program to calculate one hundred factorials in an independent file","moonlight",[],path,True,True,cloud_key="same")[0]["content"]
+    assert "CLOUD Nova" not in U.messages_for(followup,"moonlight",[],path,True,True)[0]["content"]
+    # A fresh cloud task still remembers the same-route conversation, quoted.
+    fresh=U.messages_for("Write a new original Python program to calculate one hundred factorials in an independent file","moonlight",[],path,True,True,cloud_key="same")
+    assert fresh[-1]["content"].startswith("Write a new original Python program")
+    assert "CLOUD Nova" in fresh[0]["content"]
+    assert "quoted context only" in fresh[0]["content"]
+    assert "LOCAL SECRET" not in fresh[0]["content"]
     archive(path,history+[row(3,"newer local dialogue","private reply")])
     assert not memory.recent_cloud_dialogue(path,"moonlight","same")

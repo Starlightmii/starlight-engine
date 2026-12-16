@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly Starlight memory sleep consolidation (03:30 local)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=120
+Unit=starlight-memory-sleep.service
+
+[Install]
+WantedBy=timers.target

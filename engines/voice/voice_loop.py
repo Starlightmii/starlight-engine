@@ -1062,7 +1062,8 @@ TTS_ENGINE = os.environ.get("STARLIGHT_TTS_ENGINE", "gsv_lite")
 
 def llm_stream_guarded(user_text: str, persona: str,
                        conversation_history: "list | None" = None,
-                       speaker: "str | None" = None):
+                       speaker: "str | None" = None,
+                       cancelled=None):
     """llm_stream + one retry when the whole reply is non-lexical garbage.
 
     Measured live (2026-10-18): MiniCPM5-2B produced a literal "``" for a
@@ -1076,7 +1077,8 @@ def llm_stream_guarded(user_text: str, persona: str,
     from brain import universal
     if universal.enabled():
         # Never re-run a tool-using turn to repair a text completion.
-        yield from llm_stream(user_text,persona,conversation_history,speaker)
+        yield from llm_stream(user_text,persona,conversation_history,speaker,
+                              cancelled=cancelled)
         return
     _prompt = user_text
     for _attempt in range(2):
@@ -1084,7 +1086,7 @@ def llm_stream_guarded(user_text: str, persona: str,
         _seen_text = False
         for chunk in llm_stream(_prompt, persona,
                                 conversation_history=conversation_history,
-                                speaker=speaker):
+                                speaker=speaker, cancelled=cancelled):
             if _seen_text:
                 yield chunk
                 continue
@@ -1110,7 +1112,8 @@ def llm_stream_guarded(user_text: str, persona: str,
 
 def llm_stream(user_text: str, persona: str,
                conversation_history: "list | None" = None,
-               speaker: "str | None" = None):
+               speaker: "str | None" = None,
+               cancelled=None):
     """Stream LLM response, yield text chunks for TTS.
 
     Uses mode-aware endpoint (local/omni/both) from realtime_voice.
@@ -1119,10 +1122,13 @@ def llm_stream(user_text: str, persona: str,
     """
     from brain import universal
     if universal.enabled():
-        for answer in universal.generate(user_text,persona,conversation_history,CONVO_LOG_PATH,
-                        speaker=speaker,reasoning=LLM_REASONING_ENABLED,stream_transport=LLM_STREAM_ENABLED):
-            # Preserve exact text; sentence segmentation belongs to TTS.
-            yield answer
+        # Three-tier speak frontend: lean chat, one quick desktop action, or
+        # a non-blocking worker. The heavy 23-tool agent is never exposed to
+        # an ordinary chat turn.
+        from brain import frontend
+        yield from frontend.stream_reply(
+            user_text, persona, conversation_history, CONVO_LOG_PATH,
+            speaker=speaker, cancelled=cancelled)
         return
     from realtime_voice import get_mode, _ensure_local_llm_running
     if get_mode()=="local":
@@ -2610,7 +2616,7 @@ class VoiceLoop:
                     enabled=_universal and speaker=="starlight" and not strict_output(transcript),
                     speak=speak)
                 with feedback, universal.progress_context(agent_progress,agent_cancelled,preparation.offer if preparation else None,feedback):
-                    for chunk in llm_stream_guarded(transcript,persona,conversation_history=history,speaker=speaker):
+                    for chunk in llm_stream_guarded(transcript,persona,conversation_history=history,speaker=speaker,cancelled=agent_cancelled):
                         # As soon as final content arrives, no new progress
                         # may compete with the user's answer.
                         feedback.close()

@@ -1,0 +1,17 @@
+# Starlight hybrid memory (sleep-time consolidation + semantic recall)
+# Install into /opt/starlight-venvs/moonlight-v2:
+#   /opt/starlight-venvs/moonlight-v2/bin/python3 -m pip install -r engines/voice/requirements-memory.txt
+#
+# CPU-only quantized ONNX embedder (~25-45 MB process RAM, 0 VRAM).
+# Model files live under:
+#   ~/.local/share/starlight-engine/models/bge-small-en-v1.5-int8/
+#     model_quantized.onnx  (34,014,426 bytes, sha256 6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4)
+#     tokenizer.json        (711,396 bytes)
+#     config.json
+#     tokenizer_config.json
+# Override the model directory with STARLIGHT_EMBED_MODEL_DIR, or force
+# FTS-only mode with STARLIGHT_EMBED_DISABLE=1.
+sqlite-vec==0.1.9
+onnxruntime==1.27.0
+tokenizers==0.21.4
+numpy==2.4.6

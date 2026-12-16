@@ -1,0 +1,10 @@
+[Unit]
+Description=Starlight nighttime memory sleep consolidation (local Spark distillation)
+After=starlight-llm.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/starlight/Projects/starlight-engine/engines/voice
+ExecStart=/opt/starlight-venvs/moonlight-v2/bin/python3 /home/starlight/Projects/starlight-engine/engines/voice/memory_consolidator.py --all --force --sync-vault
+Nice=10
+TimeoutStartSec=600

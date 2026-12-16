@@ -208,6 +208,67 @@ def recent_history(path,persona,limit=12):
     rows=[(u,a) for u,a,p,_,_ in archive(path) if p==persona and a and not is_recent_query(u)][-limit:]
     return [m for u,a in rows for m in ({"role":"user","content":u},{"role":"assistant","content":a})]
 
+def recent_clean_dialogue(path,persona,limit=8,*,cloud=False,cloud_key=None):
+    """Last clean owner turns for real multi-turn context, local or cloud.
+
+    Completion rows without an assistant reply are skipped (an action receipt
+    is not dialogue). A cloud prompt excludes rows flagged private, diagnostic,
+    errored or aborted. With a route fingerprint it accepts only exchanges
+    that were themselves completed on that exact cloud endpoint/model, so
+    local-only speech can never leak into an external prompt. The tail read
+    is bounded; no full archive scan.
+    """
+    if not path:return []
+    if cloud and not cloud_key:return []
+    try:
+        with Path(path).open("rb") as f:
+            f.seek(0,2)
+            size=f.tell()
+            f.seek(max(0,size-131072))
+            data=f.read().splitlines()
+            if size>131072:data=data[1:]
+    except OSError:
+        return []
+    rows=[]
+    for line in data:
+        try:
+            e=json.loads(line)
+        except (ValueError,TypeError):
+            continue
+        if not isinstance(e,dict):continue
+        meta=e.get("meta") or {}
+        if not isinstance(meta,dict):continue
+        if e.get("persona")!=persona:continue
+        if meta.get("speaker","starlight")!="starlight" or meta.get("diagnostic"):continue
+        if meta.get("error") or meta.get("aborted"):continue
+        if meta.get("path") in ("llm_error","owner_request","desktop_control"):continue
+        if cloud:
+            if meta.get("private"):continue
+            if meta.get("path")!="llm":continue
+            if meta.get("conversation_route")!=cloud_key:continue
+        u,a=e.get("user"),e.get("assistant")
+        if (not isinstance(u,str) or not u.strip()
+                or not isinstance(a,str) or not a.strip() or bad_reply(a)):
+            continue
+        stamp=meta.get("request_ts",e.get("ts",0))
+        if type(stamp) not in (int,float) or not 0<stamp<10**12:
+            stamp=0
+        complete=meta.get("path")=="worker"
+        rows.append((stamp,{"user":safe(u,400),"assistant":safe(a,900)},complete))
+    rows.sort(key=lambda item:item[0])
+    out=[]
+    for _,pair,complete in rows:
+        if out and out[-1]["user"]==pair["user"]:
+            # A worker's finished summary outranks its spoken acknowledgement,
+            # even when the request completed before that ack was persisted.
+            if complete or not out[-1]["complete"]:
+                out[-1]={**pair,"complete":complete}
+        else:
+            out.append({**pair,"complete":complete})
+    for pair in out:pair.pop("complete",None)
+    return out[-max(1,min(12,int(limit))):]
+
+
 def wants_prior_turn_context(text):
     """Conservative retrieval budget, not an intent or action router.
 
@@ -350,17 +411,37 @@ def conversation_hits(query,path,limit=4):
         result.append(text)
     return result
 
+def _hybrid_vault_hits(query, limit=3):
+    try:
+        import hybrid_memory
+        hits = hybrid_memory.recall(query, limit=limit, cloud=False)
+    except Exception as exc:
+        log.debug("Hybrid memory recall unavailable: %s", type(exc).__name__)
+        return []
+    result = []
+    for hit in hits:
+        try:
+            line = hybrid_memory._format_memory_line(hit, body_limit=600).lstrip("- ")
+        except Exception:
+            continue
+        if line:
+            result.append(line)
+    return result[:limit]
+
+
 def vault_hits(query,limit=3):
     q=words(query)
     if not q: return []
+    result=_hybrid_vault_hits(query,limit)
+    if len(result)>=limit:
+        return result[:limit]
     try:
         import vault_index
         root=vault_index.VAULT.resolve()
         candidates=vault_index.recall(query,max_results=10)
     except Exception as exc:
         log.warning("Vault search unavailable: %s",type(exc).__name__)
-        return []
-    result=[]
+        return result
     for hit in candidates:
         try:
             raw=Path(str(hit.get("path") or "").lstrip("/"))
@@ -380,11 +461,14 @@ def vault_hits(query,limit=3):
             if scores[idx]==0: idx=0
             snippet=safe(" ".join(lines[max(0,idx-1):idx+4]),700)
             if not snippet: continue
-            result.append(f"Vault note {safe(hit.get('title') or path.stem,100)}: {snippet}")
+            line=f"Vault note {safe(hit.get('title') or path.stem,100)}: {snippet}"
+            if line in result:
+                continue
+            result.append(line)
             if len(result)>=limit: break
         except (OSError,ValueError,TypeError):
             continue
-    return result
+    return result[:limit]
 
 def recall(query,path,max_chars=2600):
     from .self_control import recall as saved_recall

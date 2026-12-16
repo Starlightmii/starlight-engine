@@ -77,10 +77,8 @@ def _matched(key,history):
 
 def prior(p,path,persona,history,text):
     if not supported(p):return []
-    # Do not feed raw past dialogue into a fresh explicit computer task.
-    # Existing memory and task evidence still handle its references.
-    if effort([{"role":"user","content":text}],True)=="high" or _TASK.search(text):
-        return []
+    # Keep the exact earlier prefix for every local turn. The request itself
+    # decides what to act on; history is quoted context, never authorization.
     pairs=_matched(route(p,path,persona),history)
     return [m for user,visible,assistant in pairs for m in ({"role":"user","content":user},dict(assistant))]
 

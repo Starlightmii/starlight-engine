@@ -68,6 +68,13 @@ def stage_index() -> dict:
         out["ok"] = True
         out["entries"] = s["entries"]
         out["tokens"] = s["tokens"]
+        try:
+            import hybrid_memory
+            memory_stats = hybrid_memory.stats()
+            out["hybrid_memories"] = memory_stats.get("active_memories", 0)
+            out["hybrid_episodes"] = memory_stats.get("episodes", 0)
+        except Exception as exc:
+            logger.debug(f"[PIPELINE] hybrid memory stats unavailable: {exc}")
     except Exception as e:
         out["error"] = str(e)
         logger.warning(f"[PIPELINE] index failed: {e}")
