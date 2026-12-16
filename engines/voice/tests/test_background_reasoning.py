@@ -303,6 +303,11 @@ def test_dead_attempt_recovery_marks_interrupted(tmp_path):
     with store.connect() as db:
         assert tuple(db.execute("SELECT status,issue FROM reasoning_attempts WHERE job_id=?",(ident,)).fetchone())==("interrupted","process_ended")
 
+def test_stream_total_timeout_is_retryable_request_timeout():
+    assert B._failure(P.ProviderError("Provider stream total timeout"))=="request_timeout"
+    assert B._failure(P.ProviderError("Provider request failed (TimeoutError)"))=="request_timeout"
+    assert B._failure(P.ProviderError("Local server changed models during the turn; no new action was accepted"))=="provider_error"
+
 def test_stream_protocol_failure_never_falls_back_to_buffered(tmp_path):
     def bad():raise P.ProviderError("Provider stream closed without completion")
     p=Model(background=bad)

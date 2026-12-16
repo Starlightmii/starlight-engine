@@ -1,10 +1,10 @@
 [Unit]
-Description=Set Mic Capture Gain to 56% (one-shot, post PipeWire)
+Description=Apply calibrated ALSA mic capture gain (one-shot, defaults untouched)
 After=pipewire.service wireplumber.service
 
 [Service]
 Type=oneshot
-ExecStart=/home/starlight/Projects/starlight/engines/audio/run.sh
+ExecStart=/home/starlight/Projects/starlight-engine/engines/audio/run.sh
 RemainAfterExit=yes
 
 [Install]

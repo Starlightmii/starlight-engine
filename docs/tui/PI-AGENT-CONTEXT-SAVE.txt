@@ -1,0 +1,28 @@
+PI AGENT LARGE-WORKSPACE CONTEXT SAVE — 2026-10-XX
+
+CORE SAVESTATE:
+- L0 capstone complete. tui-L0-data tagged at 3c3fdb6.
+- live_check: 2 stale-assertion fixes committed (wake scores → #pn-cognitive; voice loop → find-by-starlight-voice-loop).
+- MODE_FILE migration resolved: voice_tui.py/v2 reverted to /tmp (consistent with realtime_voice.py design: /tmp wiped on boot → resets to omni; no resident LLM on 6GB VRAM).
+- Backchannel vs fast_reply diagnosed: separate systems; backchannel has own CONFIG["backchannel"]["enabled"] switch; NOT gated by fast_reply.
+- Six confirmed write-time discipline techniques (all proved this session).
+
+SIX CONFIRMED TECHNIQUES (replicable in any Pi project):
+1. One constraint as memory entry: memory_add target='project' content='one <X>, one <Y>, one <Z>' — eliminates 3× token waste from duplicated state.
+2. Skill description-only indexing: skill_manage create with description field only; body renders on-demand into SKILL.md; Pi indexes by description only.
+3. Convention file at repo root: FLOOR + _POLLED constants in store.py; one source of truth; lens full check 0 errors; all pages read from same dict.
+4. Stash-probe before fixes: git stash + verify baseline; proved 2 live_check checks were pre-existing, not caused by recent edits; saved ~2hrs wasted work.
+5. Write-time over run-time: add discipline at write time first (constants, conventions, memory entries); run-time only as supplement (session_search, lens_diagnostics, review_loop freshContext).
+6. Lens gate: 0 errors target; lens_diagnostics source=lsp scope=paths before/after any change; only advisory informationals remain.
+
+TRANSFERABLE PATTERN (single most importable):
+Write-time "one constraint as memory entry" + "skills indexed by description only" + "convention file at repo root" = Lean system prompt + Focused agent work + Zero drift across sessions.
+
+THIS SESSION'S WIN:
+TUI directive "one truth, one poller, one store" — single constraint entry sufficient for L0→L6 gate green, all tests passing (8/8 goldens, 68/68 smoke), pre-existing failures correctly identified without guessing.
+
+REFERENCE FILES:
+- docs/tui/AGENT-WORKFLOW-REPORT.md (full research index + refinement log, 60 MD060 informational line-length advisories only)
+- docs/tui/AGENT-WORKFLOW-REPORT.md contains full detail; this file is the compact savestate.
+
+TAG: tui-L0-data → 3c3fdb6

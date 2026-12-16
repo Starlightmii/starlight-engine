@@ -1,5 +1,5 @@
 system:
-  data_dir: ~/.local/share/starlight-engine/data
+  data_dir: /run/media/starlight/Data Storage/MOONLIGHT V2
   vram_budget_mb: 5500
   # Stability profile for 6 GiB with desktop applications resident.
   # Raise to 16384 when verified free VRAM is sufficient.
@@ -16,7 +16,7 @@ providers:
   tts_endpoint: http://localhost:9880
   asr_endpoint: ws://127.0.0.1:8780/v1/asr/stream
   llm_endpoint: http://127.0.0.1:8081/v1
-  llm_model: moonlight-minicpm5-2b
+  llm_model: spark-x2.6-4b
 fallbacks:
   on_tts_oom: report_error
   on_llm_timeout: report_error

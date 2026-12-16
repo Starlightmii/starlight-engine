@@ -1,0 +1,73 @@
+PASS boots to dash
+PASS chat hidden
+PASS topbar present
+PASS footer gone (AGI §0)
+PASS sysrow band renders
+PASS 7 pipeline chips
+PASS chips carry offline glyph
+PASS event feed is RichLog, not focusable
+PASS rms sparkline mounted
+PASS key 4 → miclab
+PASS miclab hints
+PASS miclab scope hero mounted
+PASS miclab instruments rail mounted
+PASS miclab takes board mounted
+PASS miclab keybar retired (hints is the only key strip)
+PASS ? opens key map overlay
+PASS key map closes
+PASS R → record wizard
+PASS 1 sets takes target
+PASS F2 → chat
+PASS dash hidden again
+PASS key 1 → dash
+PASS help opens
+PASS help closes
+PASS help covers new surface
+PASS speak input focusable
+PASS F5 → settings page
+PASS settings rows render registry
+PASS settings groups ordered
+PASS F6 → doctor page
+PASS doctor rows render checks
+PASS doctor llm rows
+PASS doctor esc → dash
+PASS ctrl+p opens palette
+PASS palette filters
+PASS palette enter closes + runs
+PASS topbar health glyph real
+PASS api chip matches probe state
+PASS health state cached
+PASS palette NAV covers workers
+PASS refresh row shows cadence
+PASS cadence cycles 250→500→1000→2000
+PASS KNOWN_PORTS constant used
+PASS event icons single-cell
+PASS host sampler fills cpu/ram
+PASS service toggle is thread worker
+PASS critical units confirm first
+PASS workers panes mount
+PASS worker rows rendered
+PASS detail vitals render
+PASS counts line format
+PASS critical Enter pops confirm modal
+PASS modal aborts on n
+PASS dedupe drops seen ids
+PASS dedupe resumes after restart (wrap)
+PASS dedupe tolerates missing id
+PASS context bar is page-aware
+PASS miclab visible before esc
+PASS esc returns to dash from miclab
+PASS settings visible before esc
+PASS esc returns to dash from settings
+PASS doctor visible before esc
+PASS esc returns to dash from doctor
+PASS memory visible before esc
+PASS esc returns to dash from memory
+PASS fuzzy rank unit
+PASS deep-link --page workers
+PASS intro shown
+PASS login gate shown
+PASS wrong pass rejected
+PASS correct pass enters app
+
+ALL PASS

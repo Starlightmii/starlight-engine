@@ -1,6 +1,6 @@
 [Unit]
 Description=Starlight GSV-TTS-Lite engine (:9880) — lightweight TTS, replaces GPT-SoVITS
-Documentation=file:/home/starlight/Projects/starlight/docs/TTS-MIGRATION-P0-REPORT.md
+Documentation=file:/home/starlight/Projects/starlight-engine/docs/TTS-MIGRATION-P0-REPORT.md
 After=network.target
 # GPT-SoVITS (moonlight-tts) and this unit both bind :9880 and both want the
 # 6GB GPU — only one may run. Conflict=stop is the guard, not a comment.
@@ -8,8 +8,8 @@ Conflicts=moonlight-tts.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/starlight/Projects/starlight/engines/tts
-ExecStart=/opt/starlight-venvs/gsv-tts-lite-env/bin/python -u /home/starlight/Projects/starlight/engines/tts/lite_server.py
+WorkingDirectory=/home/starlight/Projects/starlight-engine/engines/tts
+ExecStart=/opt/starlight-venvs/gsv-tts-lite-env/bin/python -u /home/starlight/Projects/starlight-engine/engines/tts/lite_server.py
 Restart=on-failure
 RestartSec=5
 # MEMORY CAP (2026-10-22, the 12 GB leak). The engine was reloading the
@@ -28,6 +28,7 @@ RestartSec=5
 MemoryHigh=4G
 MemoryMax=6G
 Environment=PYTHONUNBUFFERED=1
+Environment=STARLIGHT_EXPERIMENTAL_NATIVE_AEC=1
 Environment=LITE_TTS_HOST=127.0.0.1
 Environment=LITE_TTS_PORT=9880
 # fp16 + flash-attn: measured ~2x faster than fp32 on this GPU, and flash-attn

@@ -221,3 +221,67 @@ def test_native_audio_gate_rejects_noise_blips_mute_and_stale_lease(pipeline):
     assert not p._on_barge_in({"phase":"native_audio"},expected_native_lease=a,pre_buffer=[])
     assert not cut and not b.cancelled.is_set()
     p.release_tts_playback(b)
+
+
+def test_confirmed_quiet_gap_interrupts_but_pending_or_stale_audio_never_does(pipeline,monkeypatch):
+    m,p,events,cut,done,started,asr=pipeline
+    now=[100.0]
+    monkeypatch.setattr(m.time,"monotonic",lambda:now[0])
+    lease=p.claim_tts_playback(51)
+    assert p.mark_tts_submitted(lease)
+    for _ in range(8):
+        assert not p._check_quiet_interrupt(frame(),False)
+        assert not p._check_quiet_interrupt(frame(9),True)
+    assert not lease.quiet_gate.armed
+    assert p.finish_tts_submission(lease,{"played":True})
+    import io,json
+    def status(req,timeout):
+        return io.BytesIO(json.dumps({"playing":False,"busy":False,"pending_segments":0,"waiting_gap":False}).encode())
+    monkeypatch.setattr(m.urllib.request,"urlopen",status)
+    p.observe_tts_playback(lease)
+    now[0]+=.4
+    p.observe_tts_playback(lease)
+    assert p.speech_turn_status()["phase"]=="quiet_gap"
+    arm(p)
+    # A second submission invalidates even a fully armed quiet gate.
+    assert p.mark_tts_submitted(lease)
+    assert not p._check_quiet_interrupt(frame(9),True)
+    assert not lease.quiet_gate.armed
+    assert p.finish_tts_submission(lease,{"played":True})
+    p.observe_tts_playback(lease)
+    now[0]+=.4
+    p.observe_tts_playback(lease)
+    arm(p)
+    now[0]+=1
+    assert not p._check_quiet_interrupt(frame(9),True)
+    assert not lease.quiet_gate.armed
+    # Fresh verified idle -> preserved leading samples and actual speech.
+    p.observe_tts_playback(lease)
+    now[0]+=.4
+    p.observe_tts_playback(lease)
+    arm(p)
+    for x in (3,4):assert not p._check_quiet_interrupt(frame(x),True)
+    assert p._check_quiet_interrupt(frame(5),True)
+    assert done.wait(1) and cut==[51]
+    assert events[-1][1]["phase"]=="quiet_gap"
+
+
+def test_busy_or_unavailable_playback_observation_never_arms_quiet_gate(pipeline,monkeypatch):
+    m,p,events,cut,done,started,asr=pipeline
+    import io,json
+    now=[100.0]
+    monkeypatch.setattr(m.time,"monotonic",lambda:now[0])
+    lease=p.claim_tts_playback(52)
+    assert p.mark_tts_submitted(lease)
+    assert p.finish_tts_submission(lease,{"played":True})
+    for state in ({"playing":True,"busy":True,"pending_segments":0,"waiting_gap":False},
+                  {"playing":False,"busy":False,"pending_segments":1,"waiting_gap":False},
+                  {"playing":False}):
+        monkeypatch.setattr(m.urllib.request,"urlopen",lambda *a,**kw:io.BytesIO(json.dumps(state).encode()))
+        p.observe_tts_playback(lease)
+        now[0]+=.5
+        for _ in range(4):
+            assert not p._check_quiet_interrupt(frame(),False)
+            assert not p._check_quiet_interrupt(frame(10),True)
+    assert not cut and not lease.cancelled.is_set()
+    p.release_tts_playback(lease)

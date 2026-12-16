@@ -4,6 +4,19 @@
 
 Starlight Engine discovers and uses configurable local or cloud inference endpoints. It does not require one hardcoded LLM. The development configuration has exercised LFM3 1.7B and MiniCPM5 2B GGUF models, Parakeet Unified 0.6B, and GSV-TTS-Lite with Moonlight and Zero Two voices.
 
+## Verified live configuration (2026-12-16)
+
+Production stack measured on the owner's 6 GiB GPU with ASR + TTS + LLM resident concurrently:
+
+- **LLM (:8081)** — llama-dspark (`llama.cpp` PR #31372, commit `6253e3e`) running `model-Paretrix-Nano-27pc.gguf` (Soulfate24/Spark-X2.6-4B-DSpark-Paretrix-GGUF, IQ4_XS, 2,306,870,752 bytes, SHA-256 `e4282204497d59456ad08d77e49cb3cceef642480569711c6770b243056b4bcd`) with draft `dspark-lite32K-Paretrix-Balanced.gguf`; `--spec-type draft-dspark --spec-draft-sampling greedy --spec-draft-n-max 4 --spec-draft-p-min 0`, `-ngl 999 -ngld 999` (100% GPU, no CPU layer offloading), q5_1 KV for target and draft, 8192 context, alias `spark-x2.6-4b`, launched by `engines/llm/run.sh`. Warm decode **96.1 tok/s**, draft acceptance **49.3%** (169/343), peak VRAM **5,209 MiB** for solo 256-token generation and **5,277 MiB** under simultaneous ASR transcription + TTS playback + LLM generation at 8K context.
+- **`reasoning_effort` quality** — on a non-trivial coding prompt (iterative Fibonacci): low first-visible-token 4.6 s with an off-by-one bug in the generated code; high 7.1 s (+58% reasoning) with correct code. Trivial arithmetic (`17*19+3=326`) at both efforts is correct.
+- **Background reasoning** — cooperative foreground preemption handoff 15 ms (<200 ms budget); `high`-effort background job completed in 21.0 s on Nano/DSpark vs 48.5 s on the previous Q4_K_M target, without blocking foreground voice replies.
+- **Prompt / KV prefix cache** — live universal prompt 2,495 tokens (system prefix byte-identical across turns, dynamic notes appended last); multi-turn cache hits `cache_n=2,494→2,517` tokens on the previous target and 365→380 on Nano. Exact-prior `reasoning_content` is retained through `spark_context.prior()`.
+- **ASR + TTS latency** — `ASR_SMART_ENDPOINT=1` with first-clause TTS flush (`SentenceBuffer(fast_first_clause=True)`): first-clause time-to-first-audio 1.75 s vs 4.40 s full-sentence (~2.5×).
+- **Native AEC** — PipeWire WebRTC echo-cancel sidecar route (`STARLIGHT_EXPERIMENTAL_NATIVE_AEC=1` in voice + TTS services): ~39 dB tone suppression on the cleaned source, correlation ≈ 0 during playback, barge-in `paplay` stop 9.1 ms. Idle listen-all additionally requires ~400 ms of sustained speech above an adaptive ambient RMS floor, so steady room noise does not open turns, while the 800 ms pre-roll preserves the first word.
+
+LFM3/MiniCPM5 above are historical development configurations, not the active default. Active default: `config/master.yaml` `llm_model: spark-x2.6-4b`. Keep `/usr/bin/llama-server` untouched; large weights live on Data Storage with symlinks under `/opt/starlight-venvs/models/`.
+
 ## Model hub
 
 **Project account:** [Starlightmii](https://huggingface.co/Starlightmii)

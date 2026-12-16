@@ -1,0 +1,10 @@
+PASS tui4 boots to miclab page
+PASS i opens TRAIN
+PASS i opens path input
+PASS ESC from input → TRAIN (the reported bug)
+PASS ESC from TRAIN → lab root
+PASS ESC at lab root → F1 page
+PASS F4 returns to miclab
+PASS t opens AUTOTUNE with hints
+
+ALL PASSES

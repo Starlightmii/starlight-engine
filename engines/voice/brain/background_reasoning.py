@@ -5,6 +5,7 @@ or automatically spoken/executed. Foreground inference preempts the client
 lease; a discarded incomplete analysis may be regenerated, never replaying
 an effect. This is not a general background agent.
 """
+from contextlib import nullcontext
 from dataclasses import dataclass,field
 import hashlib
 import ipaddress
@@ -19,8 +20,11 @@ ACTIVE=("queued","running","yielding","stopping")
 MAX_LIVE=12
 MAX_ATTEMPTS=5
 MAX_PREEMPTIONS=3
-MAX_SECONDS=60
-BASE_TOKENS=1024
+MAX_SECONDS=90
+REQUEST_TIMEOUT_SECONDS=55
+# Spark high-effort reasoning needs room for hidden reasoning plus a concise
+# final answer. A repair disables thinking and gets the same bounded budget.
+BASE_TOKENS=1536
 REPAIR_TOKENS=1536
 MIN_TOKENS=384
 CANCEL_POLL_SECONDS=.03
@@ -216,13 +220,16 @@ def _failure(exc):
     if isinstance(exc,provider.ProviderError):
         # Only retry an explicitly typed transport timeout, not arbitrary
         # provider errors (including changed model identity or bad protocol).
-        if re.fullmatch(r"Provider (?:request|stream) failed \((?:TimeoutError|ServerTimeoutError|SocketTimeoutError|ConnectionTimeoutError)\)",str(exc)):
+        message=str(exc)
+        if (message in ("Provider stream total timeout","Provider stream first token timeout",
+                        "Provider stream idle timeout")
+                or re.fullmatch(r"Provider (?:request|stream) failed \((?:TimeoutError|ServerTimeoutError|SocketTimeoutError|ConnectionTimeoutError)\)",message)):
             return "request_timeout"
         return "provider_error"
     return "worker_request_error"
 
 def _work(j):
-    from . import provider
+    from . import provider,spark_context
     deadline=j.started+MAX_SECONDS
     repair=None
     try:
@@ -248,9 +255,11 @@ def _work(j):
                         # while emitting tokens, rather than waiting for its
                         # buffered-response disconnect check. No candidate
                         # callback, tools, or partial answer delivery.
-                        with provider.interruptible(cancelled,poll_interval=CANCEL_POLL_SECONDS):
-                            choice=j.provider.request_stream(messages,[],thinking,budget,
-                                                             min(20,max(.1,deadline-time.monotonic())))
+                        effort=spark_context.force_effort("high") if thinking else nullcontext()
+                        with effort:
+                            with provider.interruptible(cancelled,poll_interval=CANCEL_POLL_SECONDS):
+                                choice=j.provider.request_stream(messages,[],thinking,budget,
+                                                                 min(REQUEST_TIMEOUT_SECONDS,max(.1,deadline-time.monotonic())))
                         if not cancelled():answer=_answer(choice)
                     except Exception as exc:
                         if not cancelled():issue=_failure(exc)

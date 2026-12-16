@@ -4,8 +4,8 @@ After=network.target gsv-lite-tts.service starlight-asr.service starlight-llm.se
 
 [Service]
 Type=simple
-ExecStart=/home/starlight/Projects/starlight/engines/core/run_engine.sh
-WorkingDirectory=/home/starlight/Projects/starlight
+ExecStart=/home/starlight/Projects/starlight-engine/engines/core/run_engine.sh
+WorkingDirectory=/home/starlight/Projects/starlight-engine
 Restart=always
 RestartSec=3
 Environment=ENGINE_PORT=8771

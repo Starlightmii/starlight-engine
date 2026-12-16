@@ -1,103 +1,18 @@
 [Unit]
-Description=MiniCPM5-2B LLM Server (llama.cpp-cuda :8081, local voice assistant)
+Description=Starlight Spark X2.6 4B LLM Server (llama.cpp CUDA :8081)
 After=network.target starlight-asr.service gsv-lite-tts.service
-# Wants=, not Requires= (measured 2026-10-17). With Requires=, systemd
-# PROPAGATES THE STOP: every `systemctl restart gsv-lite-tts` also stopped
-# starlight-llm and left it dead, which took tools/llm_quality_probe.py to
-# 0/11 (connection refused). After= still gives the required ordering;
-# Wants= still starts them but does not couple their lifetimes.
 Wants=starlight-asr.service gsv-lite-tts.service
 
 [Service]
 Type=simple
-# Bound host prompt history independently of the model's context and GPU KV.
-# The 8192 MiB server default competed with ASR, TTS and desktop processes.
 Environment=LLAMA_ARG_CACHE_RAM=512
-# Model: MiniCPM5-2B-Q4_K_M (1.45 GB file, swapped in from Qwen3.5-0.8B on
-# 2026-09-25 per user). Canonical copy also in /opt/starlight-venvs/models/
-# — survives Data Storage unmounts.
-#
-# Flags per user spec, adapted to llama.cpp build 10433:
-#   --no-cb removed (not a valid flag; context-shift is the modern equivalent)
-#   --cache-prompt is default-on but kept explicit.
-#   KV TYPE IS SET HERE AND NOWHERE ELSE (2026-10-17 step 2b): this build
-#   IGNORES LLAMA_ARG_CTK / LLAMA_ARG_CTV in the EnvironmentFile — measured,
-#   both env values gave 2132 MiB VRAM (default f16) vs 1828 MiB for the CLI
-#   q8_0. So the flags below are the single source of truth, and
-#   engines/voice/vram_budget.py PARSES THIS FILE for them instead of
-#   hardcoding a bytes-per-token constant (it used to assume q4_0 while the
-#   server ran q8_0 — a silent 1.8x budget error).
-#   One slot, full GPU offload, FlashAttention, and quantized GPU KV are kept:
-#   this fallback is single-user. Batch threads use the P cores (8 threads);
-#   generation threads stay at 6 because token decode is GPU-bound.
-# --parallel 1 REQUIRED: multiple slots split the KV cache and tank tok/s.
-# VRAM budget governor (2026-09-23, fixed 2026-09-24): context size comes ONLY
-# from env file config/llm_ctx.env (written by engines/voice/vram_budget.py).
-# Do NOT add -c back to ExecStart: llama.cpp CLI args override
-# LLAMA_ARG_CTX_SIZE (the binary warns "will be overwritten by command line
-# argument -c"), which silently made the governor inert.
-# One TTS voice resident → leftover VRAM = full KV (32768 ctx);
-# 2nd voice → governor downsizes ctx to ~19894 and restarts when idle;
-# ctx floor 8192 only reachable at 3+ voices (which cannot fit this card).
-# Math: policy 5500 - ASR 1400 - voices*1500 - base 794 = KV MB;
-# ctx = KV MB * 2^20 / 16128 B-per-token, clamped [8192, 32768].
-EnvironmentFile=/home/starlight/Projects/starlight/config/llm_ctx.env
-# llama.cpp tuning (2026-10-17, measured on this 12-core box):
-#   -b 512 -ub 128   was -b 64 -ub 32 — a 64-token prompt batch throttles
-#                    prefill; prefill IS the latency budget for a voice
-#                    turn, and it hurts most as the conversation grows.
-#   -t 2 -tb 4       2026-10-17 step 2: was -t 10 -tb 10. llama.cpp BUSY-WAITS
-#                    its threads (spin) even with -ngl 99, so 10 generation
-#                    threads parked the whole box at ~0% load while burning
-#                    CPU. Measured with tools/llm_thread_bench.py:
-#                    -t 10 -tb 10 -> ttft 185 ms, 77.6 tok/s, idle CPU 0.0%
-#                    -t 2  -tb 4  -> see docs/baseline + final report; kept
-#                    only if it did not regress TTFT/tok-s.
-#                    Original note (-ngl 99 offloads matmuls but tokenisation,
-#                    sampling and the server loop stay on CPU) still holds.
-#   CPU pinning     2026-10-17 step 2: --cpu-range 8-11 --cpu-strict 1 was
-#                    tried and is INERT on this build - with -ngl 99 there is
-#                    no CPU compute threadpool, so ggml never calls
-#                    sched_setaffinity (measured: every thread still 0-11).
-#                    Real pinning is done by systemd CPUAffinity= in
-#                    starlight-llm.d/10-cpu.conf (E-cores only, so the ASR and
-#                    TTS keep the P-cores). llama.cpp flags stay off.
-#   kept on purpose: 32k ctx via LLAMA_ARG_CTX_SIZE (verified applied,
-#   n_ctx_slot 32768), -np 1 (single speaker, no KV splitting),
-#   --cache-prompt (each turn reuses the previous prefix), -fa on, and
-#   --repack so LLM + ASR + TTS fit in 6GB together.
-#   -ctk/-ctv q8_0  was q4_0. At 16k ctx (voice_loop keeps 8-16 messages,
-#                 so 32k was ~8x more than she uses) q8_0 KV costs the
-#                 same memory as q4_0 at 32k and attends more faithfully.
-#   --temp 0.7 --top-p 0.9 --repeat-penalty 1.1
-#                 the 2B model had NO repetition penalty (1.0) and
-#                 defaulted to temp 1.0 whenever a caller omitted it —
-#                 the classic small-model loop. The voice loop still
-#                 overrides temperature per request.
-ExecStart=/usr/bin/llama-server \
-  -m "/home/starlight/Projects/starlight/models/MiniCPM5-2B-Q4_K_M.gguf" \
-  --host 127.0.0.1 \
-  --port 8081 \
-  --alias moonlight-minicpm5-2b \
-  -ngl 99 \
-  -b 512 \
-  -ub 128 \
-  -fa on \
-  -ctk q8_0 \
-  -ctv q8_0 \
-  -kvo \
-  --repack \
-  -np 1 \
-  --cache-prompt \
-  --reasoning auto \
-  --reasoning-format deepseek \
-  --reasoning-budget 256 \
-  --temp 0.7 \
-  --top-p 0.9 \
-  --repeat-penalty 1.1 \
-  --warmup \
-  -t 2 \
-  -tb 4
+# The verified Spark launcher owns its fixed 8192-token context and GPU
+# allocation policy. Its active KV quantization is -ctk q5_1 -ctv q5_1.
+# A fixed context is owned by the launcher; do not let the legacy
+# MiniCPM governor rewrite it or restart the live service.
+ExecStart=/home/starlight/Projects/starlight-engine/engines/llm/run.sh
+ExecStartPost=-/usr/bin/python3 -B /home/starlight/Projects/starlight-engine/engines/llm/warmup.py --timeout 145
+TimeoutStartSec=180
 WorkingDirectory=/home/starlight
 Restart=always
 RestartSec=3

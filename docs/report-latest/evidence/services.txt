@@ -1,0 +1,8 @@
+  moonlight-tts.service                                 loaded active running Moonlight TTS engine (Qiqi + Mi, :9880)
+  neurostar.service                                     loaded active running Neurostar Memory Server (Starlight Root)
+  omniroute.service                                     loaded active running OmniRoute Daemon — LLM router proxy (:20128)
+  starlight-asr.service                                 loaded active running Starlight ASR service (Parakeet-Unified 0.6B buffered streaming, :8780)
+  starlight-engine.service                              loaded active running Starlight Engine Core Orchestrator (:8771)
+  starlight-llm.service                                 loaded active running MiniCPM5-2B LLM Server (llama.cpp-cuda :8081, offline fallback)
+  starlight-voice-loop.service                          loaded active running Starlight Voice Loop (Wake -> ASR -> LLM -> TTS)
+● starlight-wiki-dreaming.service                       loaded failed failed  Starlight Wiki Weekly Dreaming (pi agent)

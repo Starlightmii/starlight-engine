@@ -1814,7 +1814,7 @@ def tts_prepare_candidate(text,voice,turn_id,*,cancelled,endpoint=None):
 
 
 def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
-              seq: "int | None" = None, *, cancelled=None, endpoint=None) -> dict:
+              seq: "int | None" = None, *, cancelled=None, endpoint=None, behavior=None) -> dict:
     """Submit one sentence once to its frozen TTS endpoint.
 
     Managed speech requires a turn and sequence. A lost response is reported
@@ -1822,6 +1822,10 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
     """
     _endpoint = (endpoint or tts_base()).rstrip("/")
     from brain.self_control import sleeping
+    from speech_behavior import extract_tags,validate
+    text,tagged=extract_tags(text)
+    try:behavior=validate({**tagged,**(behavior or {})})
+    except ValueError:return {"status":"error","played":False,"error":"Invalid speech behavior"}
     managed=cancelled is not None
     if managed and (turn_id is None or seq is None):
         return {"status":"error","error":"Managed speech requires a valid turn and sequence"}
@@ -1869,7 +1873,8 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
         # (2026-09-12); sending the synced value with matching global = one
         # reload per deliberate toggle, none mid-turn.
         return json.dumps({"text": text, "voice": v, "streaming_mode": TTS_STREAM_ENABLED,
-                           "play": True, "file": False, "turn_id": turn_id, "seq": seq}).encode()
+                           "play": True, "file": False, "turn_id": turn_id, "seq": seq,
+                           **behavior}).encode()
 
     last_err = None
     tts_register_spoken(text)  # self-echo guard (2026-08-18)
@@ -2480,12 +2485,15 @@ class VoiceLoop:
                          and os.getenv("STARLIGHT_EXPERIMENTAL_SPEECH_PREPARE")=="1"
                          and TTS_ENGINE=="gsv_lite")
         if speak and turn_id is not None and turn_id>0:
-            def send_sentence(sentence,seq):
+            def send_sentence(sentence,seq,behavior=None):
                 if agent_cancelled():return {"status":"cancelled","played":False}
                 mark=getattr(pipeline,"mark_tts_submitted",None)
                 if lease is not None and callable(mark) and not mark(lease):
                     return {"status":"cancelled","played":False}
-                return tts_speak(sentence,voice,turn_id=turn_id,seq=seq,cancelled=agent_cancelled,endpoint=speech_endpoint)
+                receipt=tts_speak(sentence,voice,turn_id=turn_id,seq=seq,cancelled=agent_cancelled,endpoint=speech_endpoint,**({"behavior":behavior} if behavior else {}))
+                finish=getattr(pipeline,"finish_tts_submission",None)
+                if lease is not None and callable(finish):finish(lease,receipt)
+                return receipt
             def progress_idle():
                 # Only the speech worker probes the server, never inference.
                 # Drop intermediate narration if previous audio is still queued.
@@ -2496,16 +2504,24 @@ class VoiceLoop:
                             and not state.get("pending_segments") and not state.get("waiting_gap"))
                 except Exception:return False
             speech=SpeechTurn(send_sentence,
-                agent_cancelled,self._timeline,preserve_first=prepare_enabled,progress_idle=progress_idle)
-            watch=TurnWatch(lambda:tts_turn_aborted(turn_id,timeout=.35,endpoint=speech_endpoint),local_cancelled,cancel_turn_audio)
+                agent_cancelled,self._timeline,preserve_first=prepare_enabled,progress_idle=progress_idle,send_behavior=send_sentence)
+            observe=getattr(pipeline,"observe_tts_playback",None)
+            watch=TurnWatch(lambda:tts_turn_aborted(turn_id,timeout=.35,endpoint=speech_endpoint),
+                local_cancelled,cancel_turn_audio,
+                observe=(lambda:observe(lease)) if lease is not None and callable(observe) else None)
             decision=request_voice_preload(voice,turn_id,cancelled=agent_cancelled,endpoint=speech_endpoint)
             self._timeline("gpu_preload",{"decision":decision})
 
+        delivery_state={}
         def queue_sentence(raw, *, progress=False):
+            from speech_behavior import extract_tags
             sentence=_WORKER_TAG_RE.sub("",raw).strip()
+            if not progress:
+                sentence,attrs=extract_tags(sentence)
+                if not sentences:delivery_state.update(attrs)
             if not any(ch.isalnum() for ch in sentence) or agent_cancelled():return False
             if not progress:sentences.append(sentence)
-            if speech is not None:return speech.submit(sentence,progress=progress)
+            if speech is not None:return speech.submit(sentence,progress=progress,behavior=delivery_state if not progress and delivery_state else None)
             return not speak
 
         def drain_speech():
@@ -2527,6 +2543,7 @@ class VoiceLoop:
                     idle=tts_wait_done(timeout=max(0,deadline-time.monotonic()),
                                        cancelled=agent_cancelled,trace_key=self._trace_key,endpoint=speech_endpoint)
                     aborted=agent_cancelled()
+                    if idle and not aborted and lease is not None:lease.playback_complete.set()
                     if not idle and not aborted:speech.stop("playback drain deadline")
                 if aborted or speech.snapshot()["error"]:
                     speech.stop()
@@ -2617,6 +2634,9 @@ class VoiceLoop:
                 # speech-segmentation buffer. Preserve indentation, braces,
                 # punctuation-only lines and newlines in code and JSON.
                 response = _WORKER_TAG_RE.sub("",all_text).strip()
+                if speak:
+                    from speech_behavior import extract_tags
+                    response,_=extract_tags(response)
                 if _universal and universal.last_meta().get("sleep"):
                     response="Sleeping. VAD and ASR remain on for wake requests."
 
@@ -2759,6 +2779,9 @@ class VoiceLoop:
                 )))
         from desktop.actions import is_plan as _desktop_plan
         if not _is_fallback and not llm_failed and not _turn_aborted and not _desktop_plan(transcript) and not _temporary_context and not self_control.interrupted(_assistant_epoch):
+            if _universal and speaker=="starlight" and meta.get("outcome")=="completed" and not meta.get("tool_calls"):
+                from brain import spark_context
+                spark_context.commit(CONVO_LOG_PATH,persona,transcript,stored_response,history)
             history.append({"role":"user","content":transcript})
             history.append({"role":"assistant","content":stored_response})
         # SPEAKER GUARD (2026-08-18): only Starlight's turns persist to the
@@ -2801,7 +2824,9 @@ class VoiceLoop:
         return result
     
     def reset_history(self, persona: "str | None" = None):
-        """Clear conversation history."""
+        """Clear conversation history and its process-only Spark prefix."""
+        from brain import spark_context
+        spark_context.clear(CONVO_LOG_PATH,persona)
         if persona:
             self.conversation_history.pop(persona, None)
         else:

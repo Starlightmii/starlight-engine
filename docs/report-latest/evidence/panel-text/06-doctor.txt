@@ -1,0 +1,41 @@
+◉ core  ◉ asr  ◉ ttsapi 1mscpu 20%ram 89%🌙 STARLIGHT☾ zero_twoup 11s  22:54:01
+STARLIGHT
+⟨F1⟩ dash⟨F2⟩ chat⟨F3⟩ workers⟨F4⟩ miclab⟨F5⟩ settings⟨F6⟩ doctor⟨F7⟩ · 1–8 pages · ? keys
+DOCTOR  —  11 ok · 1 warn · 0 fail12 checks · sweep just now · fresh probe beats event · events ≤5m
+▲◉◉◉◉◉◉◉◉◉◉◉one glyph per check · severity order
+
+›▲pocket TTS :9890        downtcp :9890 · just now
+◉HF token                presentstat ~/.hf_token · just now
+◉asr backend             up (starlight-asr :8780)GET :8780/health/ready · just now
+◉llm local :8081         uptcp :8081 · just now
+◉llm router :20128       uptcp :20128 · just now
+◉mic capture switch      capture onamixer Capture · just now
+◉orchestrator :8771      upGET :8771/status · just now
+◉sovits TTS :9880        uptcp :9880 · just now
+◉vad gate (FireRed)      FireRed (omnivad/NCNN)GET :8760/debug/wake · just now
+◉voice engine :8760      runningGET :8760/health · just now
+◉voice-loop service      activesystemctl is-active · just now
+◉wake thresholds         moon 0.22 / zt 0.08GET :8760/stats · just now
+
+LOGengine's own view · live faults only, age-stamped
+ports80818765877187809880988120128
+gpu    0% util · 4.3/6G VRAM
+llm    local
+▲warn 4m ago  Crash prediction: ram at 81%, rising 4.9/hour — exhausted in about 4 hours.
+▲warn 3m ago  Crash prediction: swap at 71%, rising 6.0/hour — exhausted in about 5 hours.
+▲warn 3m ago  Memory pressure: only 14% of RAM available (swap 71% used).
+heart♥ alive
+r re-run · enter restart · w watch · d detail · x report · esc back
+
+
+
+
+
+
+
+
+
+
+
+
+DOCTOR  ·  ↑↓ check   Enter restart (confirm)   R re-run   W watch   D detail   X report   │ 2 turns · avg 0.0s · best

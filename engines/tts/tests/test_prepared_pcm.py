@@ -65,6 +65,7 @@ def live(monkeypatch,tmp_path):
     monkeypatch.setattr(S,"_cfg_for",lambda voice:{"ref_text":"reference"})
     monkeypatch.setattr(S,"_sample_kwargs",lambda voice:{})
     monkeypatch.setattr(S,"_SAMPLE_OVERRIDE",{})
+    monkeypatch.setattr(S,"_BEHAVIOR_OVERRIDE",{})
     monkeypatch.setattr(S,"ensure_loaded",lambda voice:{"ok":True})
     def infer(tts,text,args):
         synth.append(("prepare",text));return (b"\x00\x01"*16,32000),None
@@ -178,3 +179,30 @@ def test_invalid_sequence_is_rejected_before_synthesis(live):
             commit(post,seq=seq)
         assert err.value.code==400
     assert not synth and not play and not writes
+
+def test_behavior_api_applies_real_reference_and_pace(live,monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    post,synth,play,writes=live
+    calls=[]
+    def plan(text,**kw):
+        assert kw["persona_id"]=="moonlight"
+        e=kw["requested_emotion"] or "neutral"
+        return SimpleNamespace(emotion=e,to_dict=lambda:{"emotion":e,"style_profile_id":"moonlight."+e,"text":text})
+    monkeypatch.setattr(S,"_get_planner",lambda:SimpleNamespace(plan=plan))
+    style=tmp_path/"expressive.wav";style.write_bytes(b"fixture")
+    monkeypatch.setattr(S,"_resolve_for_tts",lambda p:{"prompt_audio_path":str(style),"prompt_audio_text":"reference style"})
+    monkeypatch.setattr(S,"_infer_bounded",lambda model,text,args,cancelled:(calls.append(dict(args)) or b"\\x01\\x02"*16,32000))
+    result=post("/behavior",voice="moonlight",emotion="happy",delivery="slow")
+    assert result["current"]=={"emotion":"happy","delivery":"measured"}
+    a=post("/say",text="A joyful hello.",voice="moonlight",play=False,file=False)
+    assert a["behavior"]["emotion"]=="happy" and a["behavior"]["speed"]<1.15
+    assert calls[-1]["spk_audio_path"]==str(tmp_path/"ref_audio/ref.wav")
+    assert calls[-1]["prompt_audio_path"]==str(style)
+    assert "text" not in S._STATE["last_emotion"]
+    fast=post("/say",text="A joyful hello.",voice="moonlight",delivery="fast",play=False,file=False)
+    assert fast["behavior"]["speed"]>1.15
+    assert calls[-1]["speed"]==fast["behavior"]["speed"]
+    assert post("/behavior",voice="moonlight",reset=True)["current"]["delivery"]=="conversational"
+    for payload in ({"speed":10},{"delivery":"made-up"},{"emotion":"made-up"}):
+        with pytest.raises(urllib.error.HTTPError) as err:post("/behavior",voice="moonlight",**payload)
+        assert err.value.code==400

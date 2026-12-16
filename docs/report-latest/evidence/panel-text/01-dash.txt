@@ -1,0 +1,41 @@
+◉ core  ◉ asr  ◉ ttsapi 1mscpu 36%ram 95%🌙 STARLIGHT☾ zero_twoup 5s  22:43:54
+STARLIGHT
+⟨F1⟩ dash⟨F2⟩ chat⟨F3⟩ workers⟨F4⟩ miclab⟨F5⟩ settings⟨F6⟩ doctor⟨F7⟩ · r re-runs doctor
+ ✦ · ˚  STARLIGHT  ✦ · ˚
+● MIC● WAKE● VERIFY● ASR● LLM LOCAL● TTS● SPEAK·persona zero_two
+✦ SESSION·turns5·e2e—·avg3.8s·ttft—·best1ms·worst7.6s·up2h42m
+
+LISTENING
+⢀⣀⣀⣤⣤⣤⡦⡤⣤⡄⣄⣀✦ TURN STAGES
+⣀⣴⡾⡟⡏⢷⠱⡝⢍⡪⣛⢗⢽⢱⡭⣟⡶⣤⡀asr   █░░░░░░░░░░░░░░░░░  24ms
+⢀⣴⢾⠿⡰⠣⢑⠌⣒⠅⢎⠣⢑⣣⢡⢗⣰⠺⡅⡳⡫⢜⢧⣄llm   ██████████████████ 687ms
+⡀⠠⠐⡰⣿⡩⡎⡯⣽⢼⠒⣜⠢⠣⣂⠣⢕⢊⠵⢔⡲⢕⠥⢃⣎⢭⣇⢿⣢⡐⠄⡀tts   ░░░░░░░░░░░░░░░░░░     —
+⣼⣯⢻⡳⣚⢔⡐⣄⠢⢌⢆⠝⢂⡊⢌⡒⡌⠰⣘⢐⠩⠑⣰⢨⢸⠟⢵⣳⡄audio ░░░░░░░░░░░░░░░░░░     —
+⡐⠈⣴⠿⡪⡪⠪⡜⠤⡱⠌⡰⡅⠒⡜⠰⡉⠤⡐⢀⠅⣆⠪⣑⠜⠂⡇⡃⠯⠨⣒⣪⠌⠐⠠┃COGNITIVE
+⢐⡿⡣⡪⢊⠓⡌⢢⠑⢨⠒⡠⠓⢌⠡⢌⡱⠠⠊⡘⠤⢑⡒⠨⢨⢐⡰⡩⢕⢵⣺⣧┃LISTENING· persona zero_two
+⢸⣽⢳⢙⣥⢙⡌⠢⡑⠢⣉⢢⢁⢆⢁⠆⠢⣉⠢⠰⢁⠣⠰⢁⢣⠣⠜⡘⡘⡣⠭⢿┃moonlight░░░░░░░░░░0.00/0.22
+⢹⢷⡱⠔⠶⣈⠆⡡⢊⡰⢈⡰⠐⠬⡐⢌⡡⠂⢆⢡⠂⢆⢁⢆⢆⢡⢡⢒⢲⢪⠭⣵⠂┃HARDWARE
+⢸⡳⡭⡺⡓⡱⢊⠴⢡⠔⢅⠂⣁⠂⡡⢆⠢⡈⡔⠡⠌⡄⢂⠪⠄⣃⣂⠇⠭⣳⣑⡿⠠┃asr service · tts gsv_lite
+⠈⣯⣳⢍⠎⡠⢁⠞⡐⢕⡄⡍⡄⠮⡐⡊⠤⢑⡘⠥⢘⡘⠄⡎⡱⡰⢰⢨⢡⣕⣒⠍⢀┃vram 4.3/6G · gpu 0%
+⠑⢀⠸⣧⣗⢛⡠⢂⠖⡴⢐⡢⡐⣪⠨⡘⡈⢖⡡⠔⣉⢆⢢⠡⢑⢘⠨⢱⡕⣵⣳⡾⠠⠐┃BIOMETRIC
+⢀⠙⣾⠼⢬⢩⢼⡠⠃⡬⢢⠢⣑⠑⠵⡐⡤⡉⡒⣁⠜⢌⡢⡒⠬⣌⣲⢾⡟⠈⠄┃████████████████████0.000
+⠁⠌⢫⣟⡚⣸⢙⠔⡣⢕⠴⢑⠃⠵⣢⢪⠱⢎⠢⠧⢪⡣⡜⢽⣰⣮⠟⠐⠈┃vad 0.00 · idle · verify on
+⠉⢫⣯⣏⡾⡲⣃⡵⣣⢪⡖⣍⡚⡕⡖⡫⠸⣘⡢⢝⡿⠛┃aec simple · barge-in 6
+⠈⠙⠛⠿⣪⢟⣷⢽⣞⣕⣔⣵⢷⣽⡷⠿⠛⠉○ vad-gateFireRed (omnivad/NCNN)
+⠈⠈⠉⠉⠋⠋⠉⠉⠁█░░░░░░░░░░░░░░░░░0.00on≥0.50 off<0.20
+
+say it again. i like how you sound▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+  ≈ AUD███████████0.000
+  ⌇ ASRlast final 54ms
+  ✧ LLMidle · ttft 0.7s rms 0.000 · lo 0.000 · hi 0.000 · avg
+  ♪ TTSidle
+╭────────────────────────────────────────────╮
+│ now  · · ConfigChanged     │
+│▉│
+╰────────────────────────────────────────────╯
+◉:8771○:8765◉:8780◉:9880○:9881◉:8081◉:20128◉:8760  ·  GPU0%4.3/6.0GB  ·  LLM local ·
+
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│type to talk · enter sends│
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+DASH  ·  Enter send   /viz visualizer · /mute   F1–F8 pages   ? help   │ 5 turns · avg 3.8s · best 0.0s

@@ -443,7 +443,7 @@ def _asr_stream_flags() -> dict:
         from service_asr import get_stream_flags
         return get_stream_flags()
     except Exception:
-        return {"vad_gate": True, "smart_endpoint": False}
+        return {"vad_gate": True, "smart_endpoint": True}
 
 
 # ── Pipeline ────────────────────────────────────────────
@@ -585,6 +585,8 @@ class VoicePipeline:
         self.tts_cooldown = 2.0  # seconds after TTS stops before wake resumes
         self.conversation_window = 10.0  # 10s conversation mode after TTS (no wake needed)
         self._conv_speech_streak = 0  # consecutive speech chunks (echo-proof auto-trigger)
+        self._ambient_rms_ema = 0.0  # idle listen-all ambient floor (non-speech chunks only)
+        self._listen_peak_rms = 0.0  # peak chunk RMS since the current speech streak began
 
         self.running = False
         self._thread = None
@@ -738,9 +740,12 @@ class VoicePipeline:
                 # audio. Do not train the acoustic echo detector on that quiet
                 # reasoning phase. The VAD-based fresh-onset gate runs below.
                 lease=self._tts_lease
+                # RMS alone cannot distinguish a user from speaker echo or
+                # ordinary room noise. For managed turns, use the native AEC
+                # VAD gate or the confirmed-quiet VAD gate below. Legacy
+                # unowned playback retains its existing detector.
                 if (not CONFIG.get("mic_user_muted", False)
-                        and self.barge_in.is_playing and (lease is None or lease.audio_possible.is_set())
-                        and not (lease is not None and self.capture.native_aec_active())):
+                        and self.barge_in.is_playing and lease is None):
                     if self.barge_in.check_barge_in(clean_rms):
                         self.barge_in.handle_barge_in()
                     # DO NOT run wake word detection during TTS — the TTS audio
@@ -794,7 +799,8 @@ class VoicePipeline:
                         self._on_silence({"forced": True})
 
                 # 4. Wake word detection — ONLY when TTS NOT playing AND post-TTS cooldown passed
-                in_tts_cooldown = (time.time() - self._tts_stop_time) < self.tts_cooldown if self._tts_stop_time > 0 else False
+                cooldown=getattr(self,"_active_tts_cooldown",self.tts_cooldown)
+                in_tts_cooldown = (time.time() - self._tts_stop_time) < cooldown if self._tts_stop_time > 0 else False
                 
                 # Conversational mode: after TTS, stay listening for follow-ups (no wake needed)
                 # ChatGPT Live Voice / Gemini Live approach — 10s window after TTS
@@ -985,6 +991,33 @@ class VoicePipeline:
                 logger.info(f"[PIPELINE] Conversation mode: sustained speech ({self._conv_speech_streak} chunks), starting recording")
                 self._on_wake({"persona": self.last_wake_persona or "moonlight", "confidence": 0.5, "conversation": True})
 
+    def _listen_all_speech_ready(self, clean_chunk, vad_state):
+        """Idle listen-all gate: sustained speech above the ambient floor.
+
+        Steady room noise reaches FireRed ``in_speech`` easily, so VAD
+        onset alone is not evidence of a person talking. Require ~400 ms
+        of consecutive VAD speech (5 x 80 ms chunks; the 800 ms pre-roll
+        still seeds the turn, so the first word is not clipped) AND a peak
+        chunk RMS above ``max(0.012, 1.8 * ambient_ema)``, where the EMA is
+        tracked from non-speech chunks only. Wake-word mode, caption and
+        sleep turns, the post-TTS conversation window, and the native
+        barge-in gate are separate paths and unaffected.
+        """
+        if len(clean_chunk) == 0:
+            return False
+        rms = float(np.sqrt(np.mean(clean_chunk.astype(np.float32) ** 2))) / 32768.0
+        if not vad_state:
+            ema = getattr(self, "_ambient_rms_ema", 0.0)
+            self._ambient_rms_ema = rms if ema <= 0 else 0.95 * ema + 0.05 * rms
+            self._listen_peak_rms = 0.0
+            return False
+        peak = max(rms, getattr(self, "_listen_peak_rms", 0.0))
+        self._listen_peak_rms = peak
+        if not self.vad_gate.in_speech or self._conv_speech_streak < 5:
+            return False
+        floor = max(0.012, 1.8 * getattr(self, "_ambient_rms_ema", 0.0))
+        return peak >= floor
+
     def _wake_and_clap(self, vad_state, clean_chunk, in_tts_cooldown,
                        in_conversation=None):
         """Normal wake-word + clap detection (extracted verbatim from the
@@ -1008,14 +1041,29 @@ class VoicePipeline:
         # Open on that transition so an extra 80 ms capture chunk cannot
         # suppress a short utterance.
         if getattr(self, "listen_all", False) or CAPTIONS.token() or _assistant_sleeping():
+            # Idle listen-all (no caption session, not asleep) needs sustained
+            # speech above the ambient floor — steady room noise must not open
+            # a turn. Caption/sleep turns keep their immediate onset path.
+            idle_listen_all = (bool(getattr(self, "listen_all", False))
+                               and not CAPTIONS.token()
+                               and not _assistant_sleeping())
+            ready = (self._listen_all_speech_ready(clean_chunk, vad_state)
+                     if idle_listen_all else
+                     (self.vad_gate.in_speech and self._conv_speech_streak >= 1))
             if (not self.post_wake and not self.barge_in.is_playing
-                    and not in_tts_cooldown
-                    and self.vad_gate.in_speech
-                    and self._conv_speech_streak >= 1):
+                    and not in_tts_cooldown and ready):
                 self._conv_speech_streak = 0
+                self._listen_peak_rms = 0.0
                 self._on_wake({"persona": self.last_wake_persona or "moonlight",
                                "confidence": 1.0, "conversation": True})
-            elif self._conv_speech_streak == 2:
+            elif idle_listen_all and self._conv_speech_streak == 5:
+                logger.info(
+                    "[WAKE] idle listen-all gate held: peak_rms=%.4f ambient_ema=%.4f streak=%d",
+                    getattr(self, "_listen_peak_rms", 0.0),
+                    getattr(self, "_ambient_rms_ema", 0.0),
+                    self._conv_speech_streak)
+                return
+            elif not idle_listen_all and self._conv_speech_streak == 2:
                 # Diagnostic (2026-10-18): silent gate drops made "she
                 # ignored me" invisible in logs. Fires once per utterance
                 # (streak crosses 3 exactly once while the gate stays shut).
@@ -1178,7 +1226,7 @@ class VoicePipeline:
         t.start()
 
     def _smart_endpoint(self, fire_after: float) -> float:
-        """P1 smart endpoint (ASR_SMART_ENDPOINT, default off).
+        """P1 smart endpoint (ASR_SMART_ENDPOINT, default on).
 
         Delegates to service_asr.smart_endpoint_after with the live partial:
         transcript ending in . ? ! can fire after 250 ms of silence (never
@@ -1476,8 +1524,12 @@ class VoicePipeline:
             lease=self._tts_lease
             if lease is not None:
                 lease.native_gate.reset()
-                if not lease.audio_possible.is_set():
-                    lease.quiet_gate.reset()
+                lease.quiet_gate.reset()
+
+    def _quiet_phase_allowed(self,lease):
+        return bool(lease is not None and not lease.cancelled.is_set()
+                    and (not lease.audio_possible.is_set()
+                         or lease.quiet_after_audio(time.monotonic())))
 
     def _native_interrupt_allowed(self,lease):
         return bool(lease is not None and not lease.cancelled.is_set()
@@ -1503,7 +1555,8 @@ class VoicePipeline:
     def _check_quiet_interrupt(self,chunk,vad_state):
         with self._tts_state_lock:
             lease=self._tts_lease
-            if lease is None or lease.cancelled.is_set() or lease.audio_possible.is_set():
+            if not self._quiet_phase_allowed(lease):
+                if lease is not None:lease.quiet_gate.reset()
                 return False
             if (not lease.listen or not self.barge_in.enabled or CONFIG.get("mic_muted")
                     or not CONFIG["vad"].get("enabled",True) or CAPTIONS.token()
@@ -1515,7 +1568,8 @@ class VoicePipeline:
         if pre is None:return False
         # Revalidate ownership in the handoff: a TTS worker might have
         # submitted audio or a new turn might have claimed the latch.
-        return self._on_barge_in({"phase":"thinking","timestamp":time.time()},
+        phase="quiet_gap" if lease.audio_possible.is_set() else "thinking"
+        return self._on_barge_in({"phase":phase,"timestamp":time.time()},
                                  expected_quiet_lease=lease,pre_buffer=pre)
 
     def _on_barge_in(self, event: dict, *, expected_quiet_lease=None, expected_native_lease=None, pre_buffer=None):
@@ -1532,8 +1586,8 @@ class VoicePipeline:
             lease=self._tts_lease
             stop_endpoint=self.tts_playback_endpoint()
             if expected_quiet_lease is not None:
-                if (lease is not expected_quiet_lease or lease.cancelled.is_set()
-                        or lease.audio_possible.is_set() or not lease.listen
+                if (lease is not expected_quiet_lease or not self._quiet_phase_allowed(lease)
+                        or not lease.listen
                         or CONFIG.get("mic_muted") or CAPTIONS.token()
                         or not self.barge_in.enabled or not CONFIG["vad"].get("enabled",True)
                         or self.cmd_buf.is_recording or self.backchannel.is_muted()
@@ -1646,19 +1700,59 @@ class VoicePipeline:
         """Fence first audio submission against a quiet-phase interrupt."""
         with self._tts_state_lock:
             if self._tts_lease is not lease or lease.cancelled.is_set():return False
+            lease.quiet_gate.reset()
+            lease.submission_epoch+=1
+            lease.submission_pending=True
+            lease.playback_observed_at=0.0
+            lease.playback_idle_since=0.0
             if not lease.audio_possible.is_set():
-                lease.quiet_gate.reset()
                 lease.native_gate.reset()
-                # Arm the legacy echo detector at possible acoustic output,
-                # rather than when LLM reasoning started.
-                self.barge_in.set_playing(True,listen=lease.listen)
+                # Managed speech uses VAD with native AEC or verified silence,
+                # not the legacy RMS-only detector.
                 lease.audio_possible.set()
             return True
+
+    def finish_tts_submission(self,lease,result):
+        """Only an acknowledged enqueue can be followed by an idle probe."""
+        with self._tts_state_lock:
+            if self._tts_lease is not lease or lease.cancelled.is_set():return False
+            if isinstance(result,dict) and result.get("played") is True:
+                lease.submission_pending=False
+            return True
+
+    def observe_tts_playback(self,lease):
+        """Called on the speech watcher, NEVER the capture/LLM thread."""
+        with self._tts_state_lock:
+            if (self._tts_lease is not lease or lease.cancelled.is_set()
+                    or not lease.audio_possible.is_set() or lease.submission_pending):
+                return
+            epoch=lease.submission_epoch
+            endpoint=lease.endpoint
+        try:
+            with urllib.request.urlopen(endpoint+"/playing",timeout=.25) as response:
+                state=json.loads(response.read())
+            idle=(state.get("playing") is False and state.get("busy") is False
+                  and state.get("pending_segments")==0 and state.get("waiting_gap") is False)
+        except Exception:idle=False
+        with self._tts_state_lock:
+            if (self._tts_lease is not lease or lease.cancelled.is_set()
+                    or lease.submission_epoch!=epoch or lease.submission_pending):
+                return
+            now=time.monotonic()
+            if not idle:
+                lease.playback_idle_since=0.0
+                lease.quiet_gate.reset()
+            elif (not lease.playback_idle_since
+                    or now-lease.playback_observed_at>.8):
+                lease.playback_idle_since=now
+                lease.quiet_gate.reset()
+            lease.playback_observed_at=now
 
     def speech_turn_status(self):
         with self._tts_state_lock:
             lease=self._tts_lease
-            phase=("audio_possible" if lease.audio_possible.is_set() else "thinking"
+            phase=(("quiet_gap" if lease.quiet_after_audio(time.monotonic()) else "audio_possible")
+                   if lease.audio_possible.is_set() else "thinking"
                    ) if lease is not None else ("legacy_audio" if self.barge_in.is_playing else "idle")
             return {"phase":phase,"turn_id":lease.turn_id if lease else None,
                     "interruptible":bool(lease and lease.listen and self.barge_in.enabled),
@@ -1670,6 +1764,8 @@ class VoicePipeline:
             if self._tts_lease is not lease:return False
             self._tts_lease=None
             self.set_tts_playing(False)
+            if lease.playback_complete.is_set():
+                self._active_tts_cooldown=.50
             return True
 
     def tts_playback_endpoint(self):
@@ -1711,6 +1807,7 @@ class VoicePipeline:
                 # resets it after VoiceLoopComplete.
             else:
                 self._tts_endpoint=None
+                self._active_tts_cooldown=getattr(self,"tts_cooldown",2.0)
                 self._tts_playing_since = 0.0
                 if self.barge_in.is_playing:
                     self._tts_stop_time = time.time()  # track when TTS stopped for cooldown
@@ -1754,6 +1851,9 @@ class VoicePipeline:
                     return False
                 self.live_asr = candidate
                 self._live_asr_capture = (capture_generation, candidate)
+                confirm=getattr(candidate,"accept_confirmed_capture",None)
+                if callable(confirm) and (self.listen_all or getattr(self,"_caption_turn_token",None) or _assistant_sleeping()):
+                    confirm()
                 for chunk in pre_roll:
                     candidate.send_chunk(chunk)
             return True
@@ -1876,7 +1976,9 @@ class VoicePipeline:
             "semantic_vad": self.semantic_vad.stats(),
             "live_asr": self.live_asr.stats(),
             "stt_session": {**CAPTIONS.status(),
-                            "caption_turn": bool(CAPTIONS.token() and CAPTIONS.token()==getattr(self,"_caption_turn_token",None))},
+                            "caption_turn": bool(self.post_wake and CAPTIONS.token() and CAPTIONS.token()==getattr(self,"_caption_turn_token",None)),
+                            "waiting": bool(CAPTIONS.token() and CAPTIONS.token()!=getattr(self,"_caption_turn_token",None)
+                                            and (self.post_wake or self.barge_in.is_playing))},
             "verifier": self.verifier.stats(),
             "barge_in": self.barge_in.stats(),
             "speech_turn": self.speech_turn_status(),
@@ -2775,8 +2877,9 @@ class DebugHandler(BaseHTTPRequestHandler):
             PIPELINE.set_tts_playing(playing, listen=bool(body.get("listen", True)))
             self._send_json(200, {"status": "ok", "playing": playing})
         elif path == "/stt/session":
-            busy=(bool(CONFIG.get("mic_muted")) or bool(getattr(PIPELINE,"post_wake",False))
-                  or bool(getattr(getattr(PIPELINE,"barge_in",None),"is_playing",False)))
+            # Reserve the next caption turn even while an existing reply
+            # finishes. Do not steal its recording, playback or task.
+            busy=(bool(CONFIG.get("mic_muted")) or getattr(PIPELINE,"_tap_chunks",None) is not None)
             status,payload=CAPTIONS.request(body.get("action"),body.get("owner"),body.get("token"),busy=busy)
             self._send_json(status,payload)
         elif path == "/mic":

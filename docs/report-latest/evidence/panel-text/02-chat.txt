@@ -1,0 +1,41 @@
+◉ core  ◉ asr  ◉ ttsapi 1mscpu 37%ram 95%🌙 STARLIGHT☾ zero_twoup 6s  22:43:56
+STARLIGHT
+⟨F1⟩ dash⟨F2⟩ chat⟨F3⟩ workers⟨F4⟩ miclab⟨F5⟩ settings⟨F6⟩ doctor⟨F7⟩ · f7 what she remembers · f8 live
+╭────────────────────────────────────────────────────────────────────────────────────╮│
+│││✦ TURN TELEMETRY
+│· heard He did, what are you doing?││turns5 · shown 5
+│src LOCAL││avg  3.8s
+│· SpeechDetected confidence=0.5967239737510681││best 1ms · worst7.6s
+│· SilenceDetected duration=2.0039563179016113 semantic_complete=False││
+│· SpeechDetected confidence=0.7739185690879822││✦ STAGE AVERAGES
+│· SilenceDetected duration=2.033079147338867 semantic_complete=False││asr   █░░░░░░░░░  24ms
+│· SpeechDetected confidence=0.9860844612121582││llm   ██████████ 687ms
+│⚙ SysmonAlert ×1  ·  E for detail││tts   ░░░░░░░░░░     —
+│· SilenceDetected duration=1.7433650493621826 semantic_complete=False││audio ░░░░░░░░░░     —
+│· SpeechDetected confidence=0.6463372111320496││
+│⚙ SysmonAlert ×1  ·  E for detail▆▆││
+│· SilenceDetected duration=2.0427660942077637 semantic_complete=False││
+│· SpeechDetected confidence=0.5930477380752563││
+│· SilenceDetected duration=2.9539690017700195 semantic_complete=False││
+│· SpeechDetected confidence=0.9801429510116577││
+│⚙ SysmonAlert ×1  ·  E for detail││
+│· SilenceDetected duration=1.3590989112854004 semantic_complete=False││
+│· SpeechDetected confidence=0.7610341906547546││
+│· SilenceDetected duration=2.038721799850464 semantic_complete=False││
+│⚙ ConfigChanged ×8  ·  E for detail││
+│· SpeechDetected confidence=0.7250880002975464││
+│· WakeDetected persona=zero_two confidence=1.0││
+│· SpeechDetected confidence=0.7684721350669861││
+│· SilenceDetected duration=2.0250296592712402 semantic_complete=False││
+│· CommandReady duration=18.24 samples=291840││
+│· SpeechDetected confidence=0.5224655270576477││
+│· SilenceDetected duration=2.036729097366333 semantic_complete=False││
+│⚙ ConfigChanged ×2  ·  E for detail││
+│⚙ ConfigChanged ×1  ·  E for detail││███████▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+│││
+╰────────────────────────────────────────────────────────────────────────────────────╯│
+○ listening│███████▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎│
+▊speak — she replies out loud · Enter sends▎│
+▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎│
+CHAT  ·  Enter send   / commands   Esc dashboard   ? help   │ 5 turns · avg 3.8s · best 0.0s

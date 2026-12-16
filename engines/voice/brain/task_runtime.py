@@ -153,7 +153,10 @@ class Store:
         if self.read_only:
             db=sqlite3.connect(self.path.absolute().as_uri()+"?mode=ro",uri=True,timeout=.25)
         else:
-            db=sqlite3.connect(self.path,timeout=2)
+            # Concurrent UI turns serialize on the WAL writer lock; a 2 s
+            # busy timeout spuriously failed whole turns with "database
+            # is locked". 15 s absorbs recover()/begin() contention.
+            db=sqlite3.connect(self.path,timeout=15)
         db.row_factory=sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")

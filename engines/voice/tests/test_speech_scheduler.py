@@ -18,6 +18,106 @@ def test_streaming_sentence_buffer_preserves_decimal_and_bounds():
     assert b.flush()==["Next "]
     assert max(map(len,b.feed("a"*1000)+b.flush()))<=240
 
+
+def test_fast_first_clause_flushes_only_the_first_segment():
+    b=SentenceBuffer()
+    opening="This opening clause is deliberately long enough, and this second part keeps going"
+    comma=opening.index(", ")
+    assert comma>=35 and len(opening)>=45
+    assert b.feed(opening)==[opening[:comma+1]]
+    later=" and it continues for a while without any sentence ending yet, but this comma must wait"
+    assert b.feed(later)==[]
+    assert b.flush()==[opening[comma+2:]+later]
+    # Flag off keeps the normal sentence-only behavior.
+    off=SentenceBuffer(fast_first_clause=False)
+    assert off.feed(opening)==[]
+    assert off.flush()==[opening]
+
+
+def test_fast_first_clause_ignores_early_comma_and_short_text():
+    b=SentenceBuffer()
+    early="Sure, this opening line is long enough overall but has no late clause boundary"
+    assert early.index(", ")<35 and len(early)>=45
+    assert b.feed(early)==[]
+    assert b.flush()==[early]
+    short="A short line, with a comma after thirty-five characters or so"[:44]
+    assert SentenceBuffer().feed(short)==[]
+    assert SentenceBuffer().feed("Short, clause.")==[]
+
+    c=SentenceBuffer()
+    assert c.feed("This text is forty-four characters long, x.")==[]
+    assert c.flush()
+
+
+def test_fast_first_clause_protects_numbers_abbreviations_urls_and_decimals():
+    # Numeric range with spaced hyphen is not a clause boundary.
+    numeric=("The measured sensor range came in at 10 - 20 and that is still within "
+             "the safe band, which means we continue.")
+    b=SentenceBuffer()
+    out=b.feed(numeric)
+    assert out==[numeric[:numeric.index(", which")+1]]
+    assert "10 - 20" in out[0]
+    assert b.flush()==[numeric[numeric.index(", which")+2:]]
+
+    decimal=("The range between 1.5 - 2.5 in that formula is not a clause, but the "
+             "next phrase keeps going.")
+    b=SentenceBuffer()
+    out=b.feed(decimal)
+    assert out==[decimal[:decimal.index(", but")+1]]
+    assert "1.5 - 2.5" in out[0]
+
+    # Abbreviation comma after e.g. must not become the fast split.
+    abbrev=("In a deliberately long preamble for context e.g., hammers and wrenches are "
+            "the tools, and then we finish.")
+    b=SentenceBuffer()
+    out=b.feed(abbrev)
+    assert out==[abbrev[:abbrev.index(", and")+1]]
+    assert "e.g., hammers" in out[0]
+
+    # A comma inside a URL token does not split the URL.
+    url=("Please fetch https://example.com/data?x=1, and then open the dashboard, "
+         "where the graph is shown.")
+    b=SentenceBuffer()
+    out=b.feed(url)
+    assert out==[url[:url.index(", where")+1]]
+    assert "https://example.com/data?x=1," in out[0]
+
+    # Numeric colon (time/ratio) is also protected.
+    ratio=("The aspect ratio for the display was set to 16: 9 in the config, and it "
+           "stayed that way.")
+    b=SentenceBuffer()
+    out=b.feed(ratio)
+    assert out==[ratio[:ratio.index(", and")+1]]
+    assert "16: 9" in out[0]
+
+
+def test_fast_first_clause_reverts_to_sentence_split_after_segment_zero():
+    b=SentenceBuffer()
+    first="This opening clause is deliberately long enough, and the tail follows"
+    assert b.feed(first)==[first[:first.index(", ")+1]]
+    tail=" and then a sentence completes. A second full sentence. Last "
+    assert b.feed(tail)==["and the tail follows and then a sentence completes.","A second full sentence."]
+    assert b.flush()==["Last "]
+
+
+def test_preserve_first_never_merges_into_synthesizing_segment():
+    entered=threading.Event();release=threading.Event();calls=[]
+    def send(text,seq):
+        calls.append((text,seq))
+        if seq==0:
+            entered.set();assert release.wait(2)
+        return {"played":True}
+    q=SpeechTurn(send,lambda:False,preserve_first=True)
+    q.submit("First clause,")
+    assert entered.wait(1)
+    try:
+        q.submit("second clause.")
+        q.submit("third clause.")
+        q.finish()
+    finally:release.set()
+    assert q.wait(2)
+    assert calls==[("First clause,",0),("second clause. third clause.",1)]
+
 def test_final_answer_supersedes_pending_progress_and_preserves_order():
     entered=threading.Event();release=threading.Event();calls=[]
     def send(text,seq):

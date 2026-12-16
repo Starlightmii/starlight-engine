@@ -7,8 +7,8 @@ Wants=network-online.target
 Type=simple
 TimeoutStartSec=300
 ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do curl -sf http://127.0.0.1:9880/health 2>/dev/null | grep -q qiqi && exit 0; sleep 2; done; exit 0'
-ExecStart=/opt/starlight-venvs/parakeet-asr/bin/python3 -u /home/starlight/Projects/starlight/engines/asr/parakeet_asr_server.py
-WorkingDirectory=/home/starlight/Projects/starlight/engines/asr
+ExecStart=/opt/starlight-venvs/parakeet-asr/bin/python3 -u /home/starlight/Projects/starlight-engine/engines/asr/parakeet_asr_server.py
+WorkingDirectory=/home/starlight/Projects/starlight-engine/engines/asr
 Environment=TMPDIR=/home/starlight/tmp
 Environment=HF_HUB_OFFLINE=1
 Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True

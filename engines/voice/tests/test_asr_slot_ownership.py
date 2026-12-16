@@ -270,16 +270,19 @@ class TestIdempotentHandoff(unittest.TestCase):
         tree = ast.parse(src)
         branches = [node for node in ast.walk(tree)
                     if isinstance(node, ast.If)
-                    and ast.unparse(node.test) == "'mic_muted' in body"]
-        self.assertEqual(len(branches), 1, "mic ownership branch must be unambiguous")
-        return ast.unparse(branches[0])
+                    and "'mic_muted' in body" in ast.unparse(node.test)]
+        self.assertTrue(branches, "mic ownership branch not found")
+        # The outer ownership branch contains the nested lease check;
+        # it is the largest match and the unambiguous owner.
+        outer = max(branches, key=lambda n: len(ast.unparse(n)))
+        return ast.unparse(outer)
 
     def test_handoff_runs_on_every_muted_update(self):
         import ast
         block = self._block()
         tree = ast.parse(block)
-        branch = tree.body[0].body
-        muted = [n for n in branch if isinstance(n,ast.If) and ast.unparse(n.test) == "CONFIG['mic_muted']"]
+        muted = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.If) and ast.unparse(n.test) == "CONFIG['mic_muted']"]
         self.assertEqual(len(muted),1)
         self.assertIn("_release.stop()",ast.unparse(muted[0]))
 

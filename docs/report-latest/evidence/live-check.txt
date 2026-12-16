@@ -1,0 +1,12 @@
+PASS pipeline chips rendered
+PASS chips show engine live (● not ○)
+PASS sysrow telemetry
+PASS rms sparkline has data
+PASS listen panel state line
+PASS wake scores in cognitive panel
+PASS event feed populated
+PASS workers rows rendered
+PASS voice loop row shows state
+PASS chat page focused
+
+ALL PASS

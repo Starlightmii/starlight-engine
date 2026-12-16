@@ -25,10 +25,26 @@ UNIT = vb.LLM_UNIT_FILE
 def _flags(text):
     """Independent (test-side) parse of -ctk/-ctv, so the test does not just
     call the implementation it is testing."""
+    text = "\n".join(line for line in text.splitlines()
+                     if not line.lstrip().startswith("#"))
     def grab(flag):
         m = re.search(r"(?<![\w-])" + flag + r"\s+(\S+)", text)
-        return m.group(1) if m else None
+        return m.group(1).rstrip(".,;") if m else None
     return grab("-ctk"), grab("-ctv")
+
+
+def _unit_flags():
+    """Flags the unit actually launches with: its own text, or the
+    ExecStart launcher script it delegates to (engines/llm/run.sh)."""
+    with open(UNIT, encoding="utf-8") as fh:
+        text = fh.read()
+    flags = _flags(text)
+    if flags == (None, None):
+        m = re.search(r"^ExecStart=\s*(\S+)", text, re.M)
+        assert m, "unit has no ExecStart to follow"
+        with open(m.group(1), encoding="utf-8") as fh:
+            flags = _flags(fh.read())
+    return flags
 
 
 class TestKvTypeComesFromUnit(unittest.TestCase):
@@ -38,16 +54,14 @@ class TestKvTypeComesFromUnit(unittest.TestCase):
                                                    "starlight-llm.service")))
 
     def test_parses_the_kv_type_the_unit_actually_passes(self):
-        with open(UNIT, encoding="utf-8") as fh:
-            want_k, want_v = _flags(fh.read())
+        want_k, want_v = _unit_flags()
         self.assertIsNotNone(want_k, "unit no longer sets -ctk")
         self.assertIsNotNone(want_v, "unit no longer sets -ctv")
         got_k, got_v = vb.kv_type_from_unit()
         self.assertEqual((got_k, got_v), (want_k, want_v))
 
     def test_every_type_in_the_unit_is_known_to_the_governor(self):
-        with open(UNIT, encoding="utf-8") as fh:
-            k, v = _flags(fh.read())
+        k, v = _unit_flags()
         for t in (k, v):
             self.assertIn(t, vb.KV_BYTES_PER_ELEM,
                           f"unit uses KV type {t!r} that vram_budget cannot cost")

@@ -42,6 +42,7 @@ from pathlib import Path
 _resource_dir=str(Path(__file__).resolve().parents[1])
 if _resource_dir not in sys.path:sys.path.insert(0,_resource_dir)
 from gpu_admission import optional_allowed,playback_idle,COLD_MIB,RECOVER_MIB
+import speech_behavior as _behavior
 
 logging.basicConfig(
     level=logging.INFO,
@@ -486,6 +487,16 @@ from http.server import BaseHTTPRequestHandler  # noqa: E402
 OUT_DIR = Path(__file__).resolve().parent / "output"
 
 _SAMPLE_OVERRIDE: dict[str, dict] = {}
+_BEHAVIOR_OVERRIDE: dict[str, dict] = {}
+_BEHAVIOR_LOCK=threading.RLock()
+
+def _behavior_defaults(voice):
+    with _BEHAVIOR_LOCK:
+        return {"emotion":"auto" if _EMOTION_ON else "neutral","delivery":"conversational",**_BEHAVIOR_OVERRIDE.get(voice,{})}
+
+def _behavior_snapshot():
+    return {"supported_emotions":list(_behavior.EMOTIONS),"deliveries":list(_behavior.DELIVERIES),"speed_range":[.65,1.6],"defaults":{v:_behavior_defaults(v) for v in PERSONAS},"persistence":"process","last":_STATE.get("last_emotion")}
+
 
 # ── Emotion Engine wiring ────────────────────────────────────────────────────
 # Enabled by default. Set MOONLIGHT_EMOTION=0 to force the neutral reference.
@@ -660,6 +671,9 @@ class Handler(BaseHTTPRequestHandler):
                 "port": PORT,
             })
             return
+        if p == "/behavior":
+            self._json(200,_behavior_snapshot())
+            return
         if p == "/config":
             self._json(200, {
                 "engine": "gsv_lite",
@@ -671,11 +685,12 @@ class Handler(BaseHTTPRequestHandler):
                 "prepared_speech": _PREPARE_ENABLED,
                 "streaming_mode": False,
                 "playback_granularity": "sentence",
-                "auto_emotion": True,
+                "auto_emotion": _EMOTION_ON,
+                "behavior": _behavior_snapshot(),
                 "voices_loaded": _STATE["voices_loaded"],
                 "voices_enabled": _STATE["enabled"],
                 "personas": list(PERSONAS),
-                "sampling": {v: _sample_kwargs(v) for v in PERSONAS},
+                "sampling": {v: {**_sample_kwargs(v),**_SAMPLE_OVERRIDE.get(v,{})} for v in PERSONAS},
                 "models_dir": MODELS_DIR,
             })
             return
@@ -731,12 +746,39 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": "custom voice not registered"})
             return
 
+        if p == "/behavior":
+            voice=resolve_voice(body.get("voice"))
+            try:
+                if voice not in PERSONAS:raise ValueError("behavior profiles require a built-in persona")
+                if set(body)-{"voice","emotion","delivery","speed","reset"}:raise ValueError("unknown behavior field")
+                if "reset" in body and type(body["reset"]) is not bool:raise ValueError("reset must be boolean")
+                update=_behavior.validate(body,defaults=True)
+                if not update and body.get("reset") is not True:raise ValueError("no behavior changes")
+                if not _EMOTION_ON and update.get("emotion") not in (None,"neutral"):raise ValueError("emotion engine disabled at startup")
+            except ValueError as exc:
+                self._json(400,{"ok":False,"error":str(exc)})
+                return
+            with _BEHAVIOR_LOCK:
+                if body.get("reset"):_BEHAVIOR_OVERRIDE.pop(voice,None)
+                _BEHAVIOR_OVERRIDE.setdefault(voice,{}).update(update)
+                current=_behavior_defaults(voice)
+            _PREPARED.clear()
+            self._json(200,{"ok":True,"applied":update,"voice":voice,"current":current,"persistence":"process"})
+            return
         if p == "/config":
             voice = resolve_voice(body.get("voice"))
             allowed = {"top_k", "top_p", "temperature",
                        "repetition_penalty", "speed"}
             upd = {k: body[k] for k in body if k in allowed}
             if upd:
+                try:
+                    ranges={"top_k":(1,100),"top_p":(.01,1),"temperature":(.05,2),"repetition_penalty":(.5,2),"speed":(.65,1.6)}
+                    for k,value in upd.items():
+                        _behavior.number(value,*ranges[k])
+                        if k=="top_k" and type(value) is not int:raise ValueError("top_k must be integer")
+                except ValueError as exc:
+                    self._json(400,{"ok":False,"error":str(exc)})
+                    return
                 _SAMPLE_OVERRIDE.setdefault(voice, {}).update(upd)
                 _PREPARED.clear()
                 self._json(200, {"ok": True, "applied": upd, "voice": voice})
@@ -751,7 +793,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True, "applied": {}, "ignored": ignored,
                     "read_only": sorted(ignored),
                     "note": ("dtype/streaming are fixed when the model loads; "
-                             "auto_emotion has no Lite equivalent. Restart "
+                             "Use /behavior for delivery and emotion defaults. Restart "
                              "with LITE_TTS_HALF=0|1 to change dtype."),
                     "current": {"is_half": HALF, "dtype": _STATE["dtype"]},
                 })
@@ -854,17 +896,21 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._json(400,{"error":"seq must be a nonnegative integer"})
                 return
-            emo_requested = body.get("emotion")
-            emo_requested = (str(emo_requested).strip().lower()
-                             if emo_requested not in (None, "") else None)
-            if emo_requested in ("none", "neutral_off"):
-                emo_requested = None
-            emo_persona = str(body.get("persona") or voice)
+            # Accept explicit logical controls only, never reference paths.
+            # Persona is bound to the selected checkpoint, not caller input.
             try:
-                emo_intensity = body.get("intensity")
-            except Exception:
-                emo_intensity = None
-            emo_confidence = body.get("confidence")
+                if body.get("emotion") in ("none","neutral_off",""):
+                    body={**body,"emotion":"neutral"}
+                requested=_behavior.validate(body)
+            except ValueError as exc:
+                self._json(400,{"ok":False,"error":str(exc)})
+                return
+            behavior={**_behavior_defaults(voice),**requested}
+            emo_requested=behavior["emotion"]
+            emo_persona=voice
+            emo_intensity=behavior.get("intensity")
+            emo_confidence=behavior.get("confidence")
+            delivery=behavior["delivery"]
             # Fence ALL already admitted playback requests against a
             # global stop, including unsequenced/backchannel speech.
             # Numeric managed turns additionally retain the original
@@ -932,25 +978,33 @@ class Handler(BaseHTTPRequestHandler):
                     cf = _cfg_for(voice)
                     kw = _sample_kwargs(voice)
                     kw.update(_SAMPLE_OVERRIDE.get(voice, {}))
+                    kw["speed"]=_behavior.effective_speed(kw.get("speed",1.15),delivery,behavior.get("speed"))
                     # EMOTION ENGINE (2026-10-18). spk_audio_path ALWAYS stays
                     # the persona's own clip - emotion only ever swaps the
                     # STYLE reference, never the speaker. Any planning or
                     # resolution failure falls back to the neutral profile
                     # rather than failing the request.
                     emo_plan = None
-                    if _EMOTION_ON and emo_requested and voice not in _CUSTOM_VOICES:
+                    if _EMOTION_ON and not prepare and voice in PERSONAS and emo_requested!="neutral":
                         try:
                             _planner = _get_planner()
                             emo_plan = _planner.plan(
                                 text, persona_id=emo_persona,
-                                requested_emotion=emo_requested,
+                                requested_emotion=None if emo_requested=="auto" else emo_requested,
                                 intensity=emo_intensity,
                                 confidence=emo_confidence)
-                            _res = _resolve_for_tts(emo_plan)
-                            style_ref = Path(_res["prompt_audio_path"])
-                            style_txt = _res["prompt_audio_text"]
+                            if emo_plan.emotion=="neutral":
+                                # Neutral matches the actual default voice
+                                # reference, including prepared PCM identity.
+                                style_ref=ref
+                                style_txt=str(cf.get("ref_text") or "i forgot my umbrella again")
+                            else:
+                                _res = _resolve_for_tts(emo_plan)
+                                style_ref = Path(_res["prompt_audio_path"])
+                                style_txt = _res["prompt_audio_text"]
                         except Exception as _ee:  # noqa: BLE001
-                            logger.warning("emotion fallback: %s", _ee)
+                            logger.warning("emotion fallback: %s",type(_ee).__name__)
+                            emo_plan = None
                             style_ref, style_txt = ref, str(
                                 cf.get("ref_text") or "i forgot my umbrella again")
                     else:
@@ -958,10 +1012,10 @@ class Handler(BaseHTTPRequestHandler):
                         style_txt = str(cf.get("ref_text")
                                         or "i forgot my umbrella again")
                     if not prepare:
-                        _STATE["last_emotion"] = (
-                            emo_plan.to_dict() if emo_plan else
-                            {"emotion": "neutral", "style_profile_id": f"{voice}.neutral",
-                             "fallback_reason": "emotion routing disabled"})
+                        meta=(emo_plan.to_dict() if emo_plan else
+                              {"emotion":"neutral","style_profile_id":f"{voice}.neutral",
+                               "fallback_reason":"neutral reference or unavailable style"})
+                        meta.pop("text",None)
                     def cancelled():
                         with _TURN_LOCK:
                             return stale_speech_locked()
@@ -971,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                                 text_language="en",
                                 prompt_language=str(cf.get("ref_language") or "en"), **kw)
                     key=None
-                    if _PREPARE_ENABLED and not emo_requested and eligible_text(text) and (
+                    if _PREPARE_ENABLED and not requested and (emo_plan is None or emo_plan.emotion=="neutral") and eligible_text(text) and (
                             prepare or (p=="/say" and want_play and not want_file and
                                         _turn is not None and _turn.isdigit() and _seq is not None and _seq>=0)):
                         key=_prepared_key(_turn,voice,text,tts,args)
@@ -1005,6 +1059,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not pcm:
                         raise RuntimeError("TTS returned no audio")
                     _STATE["last_synth_error"] = None
+                    _STATE["last_emotion"]={**meta,"voice":voice,"delivery":delivery,"speed":kw["speed"]}
             except Exception as e:  # noqa: BLE001
                 if prepare:
                     logger.warning("optional preparation failed: %s",type(e).__name__)
@@ -1088,6 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                 "prepared_hit": prepared_hit,
                 "sample_rate": sr, "samples": len(pcm) // 2,
                 "played": played, "queued": queued, "file": fpath if want_file else None,
+                "behavior": {**meta,"voice":voice,"delivery":delivery,"speed":kw["speed"]},
             })
             return
 

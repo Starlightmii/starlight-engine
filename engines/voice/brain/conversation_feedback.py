@@ -2,8 +2,8 @@
 
 Only a validated next action or an observed operation receipt can supply
 a specific claim. No raw command, path, output or hidden reasoning enters
-the public status. A single delayed acknowledgement covers the period
-before the first model decision. This observer never dispatches tools.
+the public status. Feedback begins with a real model-selected action, not a timer-based
+acknowledgment. This observer never dispatches tools.
 """
 from __future__ import annotations
 import re
@@ -141,8 +141,6 @@ class ConversationFeedback:
     def __enter__(self):
         if self.enabled:
             with _LOCK:_ACTIVE.add(self)
-            with self.cv:
-                self._offer("ack","Got it. Give me a moment." if self.persona=="zero_two" else "Of course. Give me a moment.",0,self.start+self.first_ack)
             self.thread=threading.Thread(target=self._run,name="conversation-feedback",daemon=True)
             self.thread.start()
         return self
@@ -181,11 +179,10 @@ class ConversationFeedback:
             self.phase_text=desc[2] if desc else "I'm waiting for the current operation."
             if desc:
                 key,line,_=desc
-                # Do not narrate every short read once the initial acknowledgement
-                # has been made. Actual result transitions are more useful.
+                # Do not narrate every short read. Actual result transitions
+                # are more useful than repeated plans.
                 if self.delivered==0 or name not in ("read_file","list_files","find_apps"):
-                    if self.receipts==0:
-                        line=public_plan(name,visible) or line
+                    line=public_plan(name,visible) or line
                     self._offer("plan:"+key,line,1,now+self.grace)
             self.cv.notify_all()
     def observe(self,name,args,result,receipt,*,uncertain=False):
@@ -225,11 +222,11 @@ class ConversationFeedback:
                 if self.pending and now-self.pending[3]>MAX_AGE:self.pending=None
                 # One honest stalled-phase notice at most; never a looping
                 # "checking/working" heartbeat. A new receipt wins over it.
-                if not self.pending and not self.stall_used and now-self.phase_at>=self.stall_after:
+                if (not self.pending and not self.stall_used and self.phase=="tool"
+                        and now-self.phase_at>=self.stall_after):
                     self.stall_used=True
-                    line=("The current operation hasn't returned yet." if self.phase=="tool"
-                          else "This part is taking a little longer.")
-                    self._offer("stall",line,0,now)
+                    # Only an actual in-flight operation merits a wait notice.
+                    self._offer("stall",self.phase_text,0,now)
                 if self.pending:
                     key,text,priority,offered,due=self.pending
                     ready=max(due,self.last+self.min_gap if self.last is not None else self.start+self.first_ack)

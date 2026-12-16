@@ -45,7 +45,7 @@ const PROXY = {
   "/engine": { host: "127.0.0.1", port: 8771 },
   "/tts":    { host: "127.0.0.1", port: 9880 },
   "/fast":   { host: "127.0.0.1", port: 9881 },
-  "/asr":    { host: "127.0.0.1", port: 8765 },
+  "/asr":    { host: "127.0.0.1", port: 8780 },
   "/router": { host: "127.0.0.1", port: 20128 },
   "/loop":   { host: "127.0.0.1", port: LOOP_PORT },
 };
@@ -53,7 +53,11 @@ const PROXY = {
 function matchProxy(pathname) {
   for (const [prefix, target] of Object.entries(PROXY)) {
     if (pathname === prefix || pathname.startsWith(prefix + "/")) {
-      return { prefix, target, rest: pathname.slice(prefix.length) || "/" };
+      let rest = pathname.slice(prefix.length) || "/";
+      // Frontend polls /asr/health; the :8780 service exposes readiness
+      // at /health/ready (its /health is not a route).
+      if (prefix === "/asr" && rest === "/health") rest = "/health/ready";
+      return { prefix, target, rest };
     }
   }
   return null;

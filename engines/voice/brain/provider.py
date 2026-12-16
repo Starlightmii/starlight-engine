@@ -19,7 +19,7 @@ import time
 import tempfile
 import urllib.error
 import urllib.request
-from . import model_discovery as discovery, inference_priority, provider_health
+from . import model_discovery as discovery, inference_priority, provider_health, spark_context
 from .stream_protocol import ChoiceStream, StreamProtocolError
 from urllib.parse import urlsplit,urlunsplit
 
@@ -328,7 +328,7 @@ class Provider:
         if not (self.llama_cpp or self.bundled):
             return None
         payload={"model":self.model,"messages":messages,
-                 "chat_template_kwargs":{"enable_thinking":bool(reasoning)}}
+                 **spark_context.template_fields(self,messages,reasoning)}
         if schemas:payload["tools"]=schemas
         try:
             result=_fetch_json(self.url+"/input_tokens",self.key,payload,timeout=4)
@@ -359,7 +359,7 @@ class Provider:
         if self.bundled or self.llama_cpp:
             payload.update(temperature=.2 if reasoning else .7,top_p=.9,min_p=.05,
                            repeat_penalty=1.1,cache_prompt=True,
-                           chat_template_kwargs={"enable_thinking":bool(reasoning)})
+                           **spark_context.template_fields(self,messages,reasoning))
         if (self.name=="local" and (self.bundled or self.llama_cpp)
                 and "lfm3" in self.model.casefold() and (schemas or response_schema is not None)):
             payload.update(temperature=.1,top_k=50,top_p=1.,min_p=0.,repeat_penalty=1.1)

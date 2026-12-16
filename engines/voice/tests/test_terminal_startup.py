@@ -1,5 +1,6 @@
 """Synthetic terminal startup failures; no real desktop process is opened."""
 import io
+from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from desktop import programs as P
@@ -23,6 +24,11 @@ def desktop(monkeypatch):
                                   terminate=lambda: None)
         def spawn(argv, **options):
             calls.append((argv, options))
+            # Emulate the child observer: it writes "started" to the
+            # status file named after the starlight-child-observer token.
+            if "starlight-child-observer" in argv:
+                status = Path(argv[argv.index("starlight-child-observer") + 1])
+                status.write_text("started\n", encoding="ascii")
             return process
         monkeypatch.setattr(P.subprocess, "Popen", spawn)
         return process
@@ -51,6 +57,7 @@ def test_wayland_failure_exposes_actual_bounded_stderr(tmp_path, desktop):
 
 
 def test_zero_exit_handoff_waits_for_its_own_window(monkeypatch, tmp_path, desktop):
+    monkeypatch.setattr(P, "STARTUP_GRACE_SECONDS", .1)
     desktop["install"](returncode=0)
     def windows():
         if desktop["clock"][0] < .2:

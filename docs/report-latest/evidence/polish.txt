@@ -1,0 +1,20 @@
+PASS 80x24 boots to dash
+PASS min 80x24 all pages render
+PASS resize 80x24 all pages render
+PASS resize 64x20 all pages render
+PASS 44x16 compact boots
+PASS 44x16 settings no crash
+PASS fade lands at opacity 1.0
+PASS /mute flips placeholder
+PASS /mute shows sysrow chip
+PASS unmute clears sysrow chip
+PASS miclab rail widgets mounted
+PASS snapshot dash.svg
+PASS snapshot chat.svg
+PASS snapshot workers.svg
+PASS snapshot miclab.svg
+PASS snapshot settings.svg
+PASS snapshot doctor.svg
+PASS snapshot stt.svg
+
+ALL PASS

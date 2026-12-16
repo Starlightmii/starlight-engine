@@ -1,0 +1,175 @@
+{
+  "capture": {
+    "device": 11,
+    "device_label": "analog",
+    "native_rate": 16000,
+    "target_rate": 16000,
+    "rms": 0.0001,
+    "peak": 0.0004,
+    "chunks_per_sec": 12.5,
+    "running": true
+  },
+  "aec": {
+    "enabled": true,
+    "mode": "simple",
+    "reference_buffered": 0
+  },
+  "vad": {
+    "is_speaking": false,
+    "confidence": 0.0025,
+    "silence_duration": 2.037,
+    "silence_threshold": 0.9,
+    "source": "FireRed gate (vad_gate_firered)",
+    "loaded": true
+  },
+  "wake": {
+    "mode": "onnx",
+    "threshold": {
+      "moonlight": 0.22,
+      "zero_two": 0.08
+    },
+    "cooldown": 3.0,
+    "consecutive_frames": 1,
+    "last_scores": {
+      "moonlight": 0.0,
+      "zero_two": 0.0
+    },
+    "models_loaded": [
+      "moonlight",
+      "zero_two"
+    ],
+    "buffer_len": 19200
+  },
+  "command_buffer": {
+    "recording": false,
+    "elapsed": 0,
+    "max_duration": 30.0,
+    "buffer_samples": 291840
+  },
+  "semantic_vad": {
+    "transcript": "",
+    "is_complete": false,
+    "min_silence": 0.3
+  },
+  "live_asr": {
+    "active": false,
+    "partial_count": 0,
+    "last_partial": "",
+    "last_final": "He did, what are you doing?",
+    "first_partial_ms": null,
+    "finish_latency_ms": 54,
+    "stream_total_ms": 3096,
+    "backend": "service",
+    "endpoint": "ws://127.0.0.1:8780/v1/asr/stream",
+    "vad_gate": "vad",
+    "gate_open_events": 2,
+    "sent_ms": 1000,
+    "suppressed_ms": 17680,
+    "short_speech_clears": 2,
+    "onset_offsets_ms": [
+      220.0,
+      220.0
+    ]
+  },
+  "verifier": {
+    "enabled": true,
+    "threshold": 0.02,
+    "last_score": 0.3992,
+    "cache_seconds": 120.0
+  },
+  "barge_in": {
+    "enabled": true,
+    "is_playing": false,
+    "listen_for_interrupt": false,
+    "rms_threshold": 0.06,
+    "rms_duration": 0.3,
+    "interrupt_count": 6,
+    "leak_baseline": 0.0032,
+    "leak_multiplier": 1.5,
+    "effective_threshold": 0.06,
+    "baseline_samples": 0
+  },
+  "post_wake": false,
+  "vad_telemetry": {
+    "window_s": 300,
+    "samples_in_window": 3699,
+    "total_chunks": 123343,
+    "inference_skip_ratio": 0.5511,
+    "total_skipped": 67972,
+    "false_alarm_proxy_rate": 0.9017,
+    "total_false_alarms": 3319,
+    "miss_proxy_rate": 0.0,
+    "total_misses": 0,
+    "avg_frame_ms": 0.0,
+    "mean_frame_ms_current": 0.768,
+    "silence_prob": {
+      "n": 3681,
+      "p05": 0.0023,
+      "p50": 0.003,
+      "p95": 0.0124
+    },
+    "speech_prob": {
+      "n": 18,
+      "p05": 0.5714,
+      "p50": 0.8433,
+      "p95": 0.996
+    },
+    "speech_on_events": 1228,
+    "speech_off_events": 1228,
+    "transitions_per_min": 491.2,
+    "backend": "FireRed (omnivad/NCNN)",
+    "model_sha": "backend=FireRed (omnivad/NCNN)"
+  },
+  "last_wake_persona": "zero_two",
+  "wake_words": {
+    "moonlight": [
+      "moonlight",
+      "moon lite",
+      "moon light",
+      "mel mite",
+      "melmite",
+      "melt mite",
+      "moon mite"
+    ],
+    "zero_two": [
+      "zero two",
+      "zero2",
+      "002",
+      "zero to",
+      "zero 2",
+      "jiro to",
+      "darling"
+    ]
+  },
+  "wake_scoring": "active",
+  "worker_speaking": null,
+  "llm_mode": "local",
+  "tts_engine": "gsv_lite",
+  "persona": "zero_two",
+  "uptime_s": 9898.975172758102,
+  "ports": {
+    "8771": true,
+    "8780": true,
+    "9880": true,
+    "9881": false,
+    "8081": true,
+    "20128": true,
+    "8765": false
+  },
+  "asr_backend": "service",
+  "asr_endpoint": "ws://127.0.0.1:8780/v1/asr/stream",
+  "gpu": {
+    "vram_used_gb": 4.3486328125,
+    "vram_total_gb": 6.0,
+    "util_pct": 0
+  },
+  "kv": {
+    "ctx_target": 16384,
+    "ctx_applied": 16384,
+    "pending": false,
+    "voices": 1,
+    "asr": true,
+    "full": true,
+    "at_floor": false
+  }
+}

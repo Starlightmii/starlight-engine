@@ -1,0 +1,71 @@
+# TUI Issue Log
+
+Running notes for bugs/frictions found while working on the TUI. Append, don't reformat.
+Fixed items move to the bottom section with the commit hash.
+
+Status: `open` | `known` (real, not fixing now) | `not-a-bug` (investigated, no change needed) | `fixed`
+
+---
+
+## Open
+
+| # | Where | Symptom | Cause (if known) | Sev | Status |
+|---|-------|---------|------------------|-----|--------|
+| 4 | tui4 golden gate | Pristine `master` FAILS `test_page_golden` for dash, workers and settings while chat/miclab/doctor/memory/stt pass. The documented CI gate is already red, so a real regression can hide behind "it was already failing". | Goldens stale vs. current default state; nobody re-ran `--snapshot-update`. Verified by stashing ALL tui4 changes and re-running per-page. | med | open |
+| 5 | `test_snapshots.py` docstring | Says `cd engines/voice/tui4` then `python -m pytest test_snapshots.py`, but that cwd fails `ModuleNotFoundError: No module named 'engines'`. Only works from repo root. | Stale docstring wording. | low | open |
+| 6 | tui4 core `alert` state | `SPECS["alert"]` (chaos jitter + double ripples) is unreachable — `feed()` is only ever called with `idle`, `offline`, and the 7 pipeline states. Dead motion spec. | No caller maps an error/interrupt event to `core.feed("alert")`. | low | open |
+| 7 | engines/voice -> cli | Layering violation: engine code imports from the CLI package (1 edge against the dominant `cli -> engines/voice` direction, 9 edges). `(root) <-> cli <-> engines/voice` cycle, 14 edges. | Voice TUI reaches back into CLI helpers instead of `core/` | low | open |
+| 8 | voice_tui.py (75KB) vs tui4 (3.3KB pkg) | Five TUI generations in-tree (`voice_tui.py`, `voice_tui_v2.py`, `jarvis_tui.py`, `tui3/`, `tui4/` + `staros/panels.py`). Only tui4 launches by default; the rest are fallbacks or museum code. | Accretion, nothing ever deleted | med | open |
+| 9 | tui4 `/stats` gaps | No `audio_level` and no emotion 6-axis over HTTP. `audio_level` exists in-process only (`engines/core/engine.py:396`, 20Hz, internal bus) — holo-deck gets it via SSE. Any waveform-ring / 6-axis work needs a new `GET /level` + `GET /emotion`. | Holo-deck H4 emits to SSE, never exposed as a plain GET. | low | open |
+| 17 | `engines/voice/main.py:1595` | `/perf` turns carry `"ts": ev.get("ts", 0)` but the engine's `log_event` writes the key `timestamp`, not `ts` (verified: `_tui4_cache` uses `ts`, ring events use `timestamp`). So every turn in `/perf` has `ts: 0` — turn ordering/age in the rail is unavailable and a time-axis sparkline is impossible. | Key mismatch, `ts` vs `timestamp`. Frontend cannot fix; needs an engine-side one-word change. | low | open |
+| 18 | `voice_loop._compute_stage_ms` | `tts_say_0` / `tts_done_0` are **never recorded** by `_timeline()` anywhere in `voice_loop.py` (grep: only referenced in `_compute_stage_ms` itself and its docstring). Therefore `tts_first_sentence_ms` and `first_audio_out_ms` can never be populated — the 🔊/audio fields of the F2 badge strip are permanently empty on every turn, voice or text. | The timeline events the metric derives from were never wired up. | med | open |
+| 19 | F2 text-input turns | `engines/voice/main.py:2145` emits `VoiceLoopComplete` from the `/chat` text path with **no preceding `ReplyText`** (that event only comes from `voice_loop.py:2313/2342`). F2's metrics branch was gated on `_pending_reply`, which only ReplyText sets — so typed turns never printed any per-turn timing. Fixed in F2 (see #5); engine side is fine as-is. | Implicit contract between two emitters that was never true for the text path. | med | fixed |
+
+## Known / accepted
+
+| # | Where | Note | Sev |
+|---|-------|------|-----|
+| 10 | tui4 dash panels | Any bracket color tag inside a multi-line f-string concat must itself be `f"..."` — one missing prefix raises MarkupError and kills the whole page. Guarded by `smoke_test.py`, still a live footgun for every new panel. | med |
+| 11 | lens/pyright on tui4 | (a) Sibling-package relative imports (`tui3` from `tui4`) don't resolve; (b) `soundfile`/`sounddevice` report missing; (c) 43 findings in `app.py` (resume/halt/transform/_t0/action_quit/`is True`/`query_one(f"#...")`) — ALL proven pre-existing by stash-probe, and (d) ast-grep flags `query_one(f"#{...}")` as a SQL-INJECTION sink because of the method name. | - |
+
+## Investigated — NOT bugs (do not "fix" these)
+
+| # | Reported as | Reality |
+|---|-------------|---------|
+| 12 | "Hero is an off-center flat dot-blob, no ring/ripples/waveform" | Sphere was **already horizontally centered**; it was squashed into 6 of 24 rows by a double `/4` (see #1). Orbit moons, sonar ripples, edge shading and the speaking pulse all already existed in `core.py` — merely invisible. |
+| 13 | "Second stray redundant input box mid-left" | It's `#event-feed`, an empty 4-row `RichLog` (0 events at the time), not an input. tui4 has exactly 3 `Input`s: login, chat, dash. |
+| 14 | "Top pips and bottom strip disagree about asr" | They agree. Top-left `eng` was the engine core `:8760` (UP); bottom `:8771` is the **orchestrator** (genuinely down). Two different services sharing the word "eng" — fixed by renaming the top one (#3). |
+| 15 | "No right PERFORMANCE/telemetry column, just void" | The column existed with COGNITIVE/HARDWARE/BIOMETRIC/sparkline/spectrum all present — every child was laid out **outside** the container's clip edge (see #2). |
+| 20 | F2 "blurry pink background" | Not our code. tui4 declares `background: transparent` on `#chat-log` and every panel color is opaque — the pink is the **kitty matugen theme** (`~/.config/kitty/kitty-colors.conf`: `background #1e1010`, included from `kitty.conf:6`), showing through. Changing tui4 CSS cannot fix it; the terminal must stop being transparent. | Terminal-level, not TUI-level. |
+| 21 | F2 "enormous unused void" / "3-column but code is 2-column" | Only the RIGHT void was real (fixed: `#chat-rail`). The transcript pane was already `1fr`; the apparent emptiness was an empty event log plus the rail not existing. | - : the "stray pink" and "half the screen" diagnoses were half right. |
+| 22 | F2 "no streaming / thinking visual" | Already exists: `#chat-turn` renders `✧ thinking... T+N.Ns` → `♪ speaking...` → `◉ hearing you`, re-derived from engine truth every 500ms poll (`_turn_refresh`). The screenshot caught it in its resting `○ listening` state. Live ⚡-during-streaming is NOT possible without engine token events (`ReplyText` has no token payload, and the text path emits no `ReplyText`). | - |
+| 23 | F2 "core DOWN" in the screenshot | The engine was UP the whole time I worked (`/health` → 200, uptime 1h41m). The ✕ was a transient at screenshot time, or the health probe's 2s cache. | - |
+| 24 | F2 "reply not in-character" | Cannot be fixed in the TUI: the reply text is the engine's LLM output. F2 can only LABEL which brain produced it (done: `src OMNI` from `stats.llm_mode`) — rewording is an engine/prompt concern. | - |
+| 26 | `engines/voice/voice_loop.py:2313` | **`[voice: name]` control tag leaks into the transcript.** `split_worker_lines` (voice_loop.py:1425) strips the tag for TTS — its own docstring says "stripped and never spoken aloud" — but `ReplyText` (L2313) logs the **raw** LLM output, so the directive renders in every transcript (live repro: reply came back as `[voice: Qiqi] telemetry`). Fixed at F2's render choke point (`_clean_reply`, leading-only per line, same shape as `_WORKER_TAG_RE`; mid-line brackets are user text). Engine-side root fix: log the already-split body instead of raw `response`. | Engine logs text it already knows is dirty. | low | open |
+| 27 | intent router, live | "what is the weather like?" → reply `In like?: Clear , +29°C…` — the router split on "what is the" and passed `In like?:` through as the reply prefix. Harmless here, but it mangles the sentence on every weather query. | Engine-side (intent router), out of TUI scope. | low | open |
+
+## Fixed
+
+| # | Where | Fix | Commit |
+|---|-------|-----|--------|
+| 1 | `tui4/core.py` `_frame` + `render_line` | Sphere squashed to 6 of 24 rows: `rows = size.height // 4` divided twice (rows are CELL rows but `put()` already does `gy>>2`). Now `rows = size.height`; guard/cell-lookup drop the extra `/4`. Hero went 18x9 cells -> full 73x24. | (6af505f) |
+| 2 | `tui4/theme.tcss` | Whole right telemetry column rendered blank: `#listen-panel` had no height rule so it claimed all 25 rows, pushing `.pn`/`#vad-gate-row`/`#rms-caption`/`#spectrum-row` past the clip edge. Added `#listen-panel { height: 1 }`. | (6af505f) |
+| 3 | `tui4/app.py` TopBar | `eng` label renamed to `core` — it reads engine `:8760` (`ENGINE.BASE`), not the `:8771` orchestrator the sysrow dot shows. | (6af505f) |
+| 5 | `tui4/pages/chat.py` P0 | **Per-turn timing never rendered on typed turns.** The `VoiceLoopComplete` branch required `_pending_reply` (only set by `ReplyText`, which the text path never emits) → fell through to the generic line and dropped `stage_ms`. Now renders the reply when needed and always prints the badge strip. Badges: `⚡ ttft` · `w/s` · `🔊 tts` · `audio` · `⏱ total` · `src <mode>`. `w/s` is honestly a words/s proxy — no token counts exist. | (6af505f) |
+| 6 | `tui4/pages/chat.py` P2 | **Transcript was half syslog.** `ASRSwapRestart`/`SysmonAlert`/`ASRRecovered`/`ConfigChanged` interleaved with conversation. Now collapsed to one dim tally line (`⚙ ConfigChanged ×47 · …`), with `E` dumping the raw tail on demand. Caught a follow-on bug: a 100%-noise ring (measured 50/50) left the pane blank because every event `continue`d — tally now flushes at end-of-pass. | (6af505f) |
+| 7 | `tui4/pages/chat.py` P1 | **Right void filled** with a TURN TELEMETRY rail from `GET /perf` (the only endpoint with `stage_ms` + avg/best/worst; `/stats` has no timings, `/resources` is 404) + 2 Sparklines (latency, ttft) over the last 10 turns. Text-cached so a 2 Hz poll against a static rail is one string compare. Hidden under `.narrow`. | (6af505f) |
+| 8 | `tui4/engine.py` | Added `perf()` client method. | (6af505f) |
+
+Bonus cleanups while in F2: reused `dash._f` instead of a second `float()` reader; replaced the raw `urllib` `/config` probe with the shared JSON reader; `zip(..., strict=True)`; fixed an `int()`-on-JSON in my own sparkline code. Remaining lens findings in `chat.py`/`engine.py`/`app.py` → stash-proved pre-existing (#11).
+
+Bonus cleanups in `core.py`: hoisted the doubly-imported `Strip` to module level (removed 2 function-local imports), and guarded the `hexes.get(slot)` `int | None` lookup. Both were pre-existing lens findings (#11c) that were cheap to actually fix.
+| 28 | `tui4/pages/workers.py` P0/P1 | **F3 rebuild: flat 10-row list → grouped list + detail pane.** 45% list | 55% detail (status · since/uptime · PID · RSS+VRAM · restarts · last exit · placement tag · live journal tail `-n 15` · RSS sparkline). Groups LOOP/ENGINE/TTS/ASR/LLM/ROUTER/POCKET with `▌` headers; CPU twins + pocket adapter indented `↳`. Dependency cascade: voice loop / pocket adapter dim with "↳ blocked by engine core · pocket TTS" when the dep is down (unknown dep state ≠ blocked — no alarm during probing). | (fb32c89) |
+| 29 | `tui4/pages/workers.py` P2 | **"(disabled at boot)" was a stale string in the desc** — voice loop is actually enabled. Now probes `systemctl is-enabled` per unit; active-but-disabled renders amber `▲ running · not-enabled-at-boot`. | (fb32c89) |
+| 30 | `tui4/pages/workers.py` P2/P5 | **Footer counts lied.** `unknown`/unprobed rows were dropped (10 rows → "4 running · 2 standby · 1 down"; sum never matched). Every non-running/standby state now counts toward `down`; keys live ONLY in the ContextBar (P5 de-dup). | (fb32c89) |
+| 31 | `tui4/pages/workers.py` P3 | **Enter was one keystroke from `systemctl stop` on the engine.** Critical units (engine core, voice loop) now push a ConfirmScreen (y confirm · n/Esc abort); others still toggle instantly. Toggle worker renamed `_toggle_worker` (smoke source-check retargeted). New UI checks never answer "y" — the modal is always aborted, no live service is touched by tests. | (fb32c89) |
+| 32 | `tui4/pages/workers.py` P6 | **Opaque void bg**: `Screen { background: #05070A; }` — every cell gets an explicit background so terminal transparency can't bleed through panels. All 8 goldens regenerated (bg is global). NOTE: if the pink bleed survives, it's kitty `background_opacity` fading even explicit cell colors (root of #20) — terminal-side one-liner, TUI side is done. | (fb32c89) |
+| 33 | `tui4/pages/workers.py` P7/P8 | **"/" inline filter** (substring on name/unit/desc; group headers hide when their group empties; Esc clears, then falls back to dashboard) + **P placement twin**: ASR/LLM rows cycle GPU↔CPU through the Settings registry (`asr_device`/`llm_device`, the tested exclusive-swap path); non-twin rows flash "no placement twin". | (fb32c89) |
+| 34 | `tui4/app.py` | **`action_quit` was a sync override of Textual 0.89's async `App.action_quit`** — the un-awaited `super()` coroutine never ran: ctrl+q muted the panel but never exited. Now awaits. Plus: `_t0` narrowed via assert-isinstance at the help use-site, and 3× `# pi-lens-ignore: python-sql-injection` (the rule misfires on `self.query(Widget)`; grep-proved zero SQL in app.py). | (fb32c89) |
+| 35 | `pyrightconfig.json` | `extraPaths: ["."]` — kills 16× `reportMissingImports` on repo-root absolute imports in smoke_test.py (editor LSPs started outside the repo root). CLI pyright from root already resolved them; the config now matches runtime truth. | (fb32c89) |
+
+F3 deviations (deliberate, lazy-ladder): row mini-metrics append dim after the name instead of pixel right-align (needs per-row containers; field order sel·glyph·name → metrics → unit·desc makes clipping eat the desc first). Detail sparkline is in-session RSS history (deque 24, resets on unit switch) — no persistent uptime/restart series exists to plot. Journal tail + 4s vitals tick gate on `self.display` (paused off-screen). `MemoryCurrent` sentinel (2^63) blanked — inactive units report systemd's "no memory" sentinel, not a real value. Smoke 52 → 60 checks.

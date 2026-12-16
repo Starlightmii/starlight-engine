@@ -5,7 +5,7 @@ After this, intent/fast/wake replies play INSTANTLY (cache hit skips GPT-SoVITS)
 """
 import os, sys, json, time, urllib.request
 os.environ.pop("PYTHONPATH", None)
-V = "/home/starlight/Projects/starlight/engines/voice"
+V = "/home/starlight/Projects/starlight-engine/engines/voice"
 sys.path.insert(0, V)
 
 # Collect all fixed reply strings

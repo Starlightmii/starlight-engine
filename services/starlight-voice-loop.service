@@ -4,11 +4,14 @@ After=network.target gsv-lite-tts.service starlight-asr.service starlight-engine
 
 [Service]
 Type=simple
-WorkingDirectory=/home/starlight/Projects/starlight/engines/voice
-ExecStart=/home/starlight/Projects/starlight/engines/voice/run.sh
+WorkingDirectory=/home/starlight/Projects/starlight-engine/engines/voice
+ExecStart=/home/starlight/Projects/starlight-engine/engines/voice/run.sh
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+Environment=STARLIGHT_EXPERIMENTAL_NATIVE_AEC=1
+Environment=ASR_SMART_ENDPOINT=1
+Environment=STARLIGHT_EXPERIMENTAL_BACKGROUND_REASONING=1
 
 [Install]
 WantedBy=default.target

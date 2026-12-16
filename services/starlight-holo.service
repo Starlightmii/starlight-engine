@@ -4,8 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/node /home/starlight/Projects/starlight/holo-deck/server.mjs
-WorkingDirectory=/home/starlight/Projects/starlight/holo-deck
+ExecStart=/usr/bin/node /home/starlight/Projects/starlight-engine/holo-deck/server.mjs
+WorkingDirectory=/home/starlight/Projects/starlight-engine/holo-deck
 Restart=always
 RestartSec=3
 Environment=HOLO_PORT=5174

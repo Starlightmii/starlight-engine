@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/home/starlight/Projects/starlight/engines/core/run_beacon.sh
+ExecStart=/home/starlight/Projects/starlight-engine/engines/core/run_beacon.sh
 Restart=always
 RestartSec=3
 

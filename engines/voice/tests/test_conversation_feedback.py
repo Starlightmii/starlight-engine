@@ -21,24 +21,25 @@ def test_quick_response_is_not_prefaced():
     time.sleep(.1)
     assert seen==[]
 
-def test_one_ack_then_real_milestones_during_work():
+def test_only_real_milestones_during_work():
     seen=[]
     with feedback(seen) as f:
-        await_count(seen,1)
+        time.sleep(.08)
+        assert seen==[]
         f.action("write_file",{"path":"/private/SECRET.py"},"I'll make a little clock.")
-        await_count(seen,2)
+        await_count(seen,1)
         f.observe("write_file",{"path":"/private/SECRET.py"},{"path":"/private/SECRET.py"},{"status":"completed"})
-        await_count(seen,3)
+        await_count(seen,2)
         f.action("terminal",{"command":"SECRET_COMMAND"})
-        await_count(seen,4)
+        await_count(seen,3)
         f.observe("terminal",{},{"returncode":0,"stdout":"SECRET_OUTPUT"},{"status":"completed"})
-        await_count(seen,5)
+        await_count(seen,4)
         assert f.snapshot()["observed_operations"]==2
-        assert f.snapshot()["updates"]==5
+        assert f.snapshot()["updates"]==4
         assert active_status("moonlight","How's the work going?")["observed_operations"]==2
-    assert seen[1]=="I'll make a little clock."
-    assert "Python script" in seen[2]
-    assert "successfully" in seen[4]
+    assert seen[0]=="I'll make a little clock."
+    assert "Python script" in seen[1]
+    assert "successfully" in seen[3]
     assert "SECRET" not in " ".join(seen)
     assert active_status("moonlight","what are you doing") is None
 
@@ -46,6 +47,9 @@ def test_cancel_and_no_duplicate_stalled_updates():
     seen=[];cancel=threading.Event()
     f=ConversationFeedback(seen.append,cancel.is_set,first_ack=.02,min_gap=.03,grace=.01,stall_after=.12)
     with f:
+        time.sleep(.18)
+        assert seen==[]
+        f.action("terminal",{"command":"fixture"})
         await_count(seen,2)
         time.sleep(.24)
         assert len(seen)==2
@@ -75,7 +79,9 @@ def test_actual_agent_feedback_runs_while_provider_is_blocked(monkeypatch,tmp_pa
            call("terminal",{"command":"python3 demo.py"},"b"),final("Done."))
     original=p.request
     def request(*args):
-        if len(p.requests)==0:await_count(seen,1)
+        if len(p.requests)==0:
+            time.sleep(.23)
+            assert seen==[]
         elif len(p.requests)==1:
             until=time.monotonic()+2
             while not any("saved the Python script" in x for x in seen) and time.monotonic()<until:time.sleep(.01)

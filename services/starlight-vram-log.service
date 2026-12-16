@@ -1,10 +1,10 @@
 [Unit]
 Description=Sample per-process VRAM into logs/vram.csv (step 3c, 2026-10-17)
-Documentation=file:///home/starlight/Projects/starlight/docs/ARCHITECTURE.md
+Documentation=file:///home/starlight/Projects/starlight-engine/docs/ARCHITECTURE.md
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/starlight/Projects/starlight
+WorkingDirectory=/home/starlight/Projects/starlight-engine
 ExecStart=/opt/starlight-venvs/moonlight-v2/bin/python tools/vram_log.py
 # A missed sample must never page anyone; keep it cheap and best-effort.
 MemoryLow=32M

@@ -1,0 +1,57 @@
+{
+  "turns": [
+    {
+      "ts": 1792342454.5410428,
+      "transcript": "hey hi",
+      "total_ms": 7646,
+      "stage_ms": {
+        "asr_ms": 0,
+        "llm_ttft_ms": 687
+      }
+    },
+    {
+      "ts": 1792342463.8518476,
+      "transcript": "I want to make it.",
+      "total_ms": 1,
+      "stage_ms": {
+        "asr_ms": 49
+      }
+    },
+    {
+      "ts": 1792342471.3550036,
+      "transcript": "What are you doing",
+      "total_ms": 0,
+      "stage_ms": {}
+    },
+    {
+      "ts": 1792342478.2353046,
+      "transcript": "What are you doing?",
+      "total_ms": 0,
+      "stage_ms": {}
+    },
+    {
+      "ts": 1792342490.5402632,
+      "transcript": "He did, what are you doing?",
+      "total_ms": 0,
+      "stage_ms": {}
+    }
+  ],
+  "turn_count": 5,
+  "avg_stage_ms": {
+    "asr_ms": 24,
+    "llm_ttft_ms": 687
+  },
+  "avg_total_ms": 3824,
+  "best_total_ms": 1,
+  "worst_total_ms": 7646,
+  "system": {
+    "disk_free_gb": 43.9,
+    "load_1m": 15.05,
+    "ram_used_gb": 21.5,
+    "ram_total_gb": 23.2,
+    "vram_used_mb": 4453,
+    "vram_free_mb": 1405,
+    "vram_total_mb": 6144,
+    "gpu_util_pct": 0
+  }
+}

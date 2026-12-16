@@ -81,20 +81,45 @@ _GGUF_EMBD_GQA = 256
 def kv_type_from_unit(path: str | None = None) -> tuple[str, str]:
     """(k_type, v_type) actually passed to llama-server by the unit file.
 
-    This is the single source of truth: services/starlight-llm.service. It
-    is parsed (not re-declared) so editing the unit cannot desync the budget.
-    Falls back to ("q8_0", "q8_0") = the current production pin.
+    This is the single source of truth: services/starlight-llm.service,
+    following its ExecStart launcher (engines/llm/run.sh) when the unit
+    delegates. It is parsed (not re-declared) so editing the launch
+    cannot desync the budget. Falls back to ("q8_0", "q8_0") only when
+    the flags cannot be found.
     """
     import re
+
+    def grab(text):
+        k = re.search(r"(?<![\w-])-ctk\s+(\S+)", text)
+        v = re.search(r"(?<![\w-])-ctv\s+(\S+)", text)
+        if k and v:
+            return (k.group(1).rstrip(".,;"), v.group(1).rstrip(".,;"))
+        return None
+
+    def strip_comments(fh):
+        return "\n".join(line for line in fh if not line.lstrip().startswith("#"))
+
     try:
         with open(path or LLM_UNIT_FILE, encoding="utf-8") as fh:
-            text = "\n".join(line for line in fh if not line.lstrip().startswith("#"))
+            text = strip_comments(fh)
     except Exception:
         log.warning("cannot read %s; assuming q8_0 KV", LLM_UNIT_FILE)
         return "q8_0", "q8_0"
-    k = re.search(r"(?<![\w-])-ctk\s+(\S+)", text)
-    v = re.search(r"(?<![\w-])-ctv\s+(\S+)", text)
-    return ((k.group(1) if k else "q8_0"), (v.group(1) if v else "q8_0"))
+    found = grab(text)
+    if found:
+        return found
+    # The unit delegates ExecStart to a launcher script (engines/llm/run.sh);
+    # the actual -ctk/-ctv flags live there now.
+    m = re.search(r"^ExecStart=\s*(\S+)", text, re.M)
+    if m:
+        try:
+            with open(m.group(1), encoding="utf-8") as fh:
+                found = grab(strip_comments(fh))
+            if found:
+                return found
+        except Exception:
+            pass
+    return "q8_0", "q8_0"
 
 
 def kv_bytes_per_token(n_layer: int | None = None,

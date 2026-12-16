@@ -300,3 +300,30 @@ def test_read_only_projects_dead_task_without_mutating_evidence(tmp_path):
     with store.connect() as db:
         assert db.execute("SELECT status FROM tasks WHERE id=?",("c"*12,)).fetchone()[0]=="running"
         assert db.execute("SELECT status FROM operations WHERE id='op'").fetchone()[0]=="running"
+
+
+def test_writer_waits_out_held_lock_instead_of_failing_turn(tmp_path):
+    # Concurrent UI turns serialize on the WAL writer lock (Store recover
+    # + begin). The old 2 s busy timeout failed whole turns with
+    # "database is locked"; writers must wait instead.
+    import sqlite3
+    store=T.Store()
+    locked=threading.Event()
+    def hold():
+        con=sqlite3.connect(store.path,timeout=15)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(2.5)
+            con.rollback()
+        finally:
+            con.close()
+    t=threading.Thread(target=hold); t.start()
+    assert locked.wait(5)
+    started=time.monotonic()
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE tasks SET updated=updated WHERE id=?",("none",))
+    elapsed=time.monotonic()-started
+    t.join(10)
+    assert elapsed>=2.4

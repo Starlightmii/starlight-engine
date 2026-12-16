@@ -42,13 +42,14 @@ VAD_GATE_ENABLED = os.environ.get("ASR_VAD_GATE", "1").strip().lower() not in (
     "0", "false", "no", "off")
 PREROLL_MS = float(os.environ.get("ASR_PREROLL_MS", "300"))
 KEEPALIVE_S = 30.0
-QUEUE_POLL_S = 0.25
+QUEUE_POLL_S = 0.05
 
-# P1 smart endpoint (opt-in, default off): when the live transcript already
-# ends in terminal punctuation there is no reason to hold the mic for the
-# incomplete-thought timeout — 250 ms of silence is enough. Never below the
-# semantic complete-thought floor (200 ms).
-SMART_ENDPOINT_ENABLED = os.environ.get("ASR_SMART_ENDPOINT", "0").strip().lower() not in (
+# P1 smart endpoint (on by default; F5 runtime toggle / ASR_SMART_ENDPOINT=0
+# can disable): when the live transcript already ends in terminal punctuation
+# there is no reason to hold the mic for the incomplete-thought timeout —
+# 250 ms of silence is enough. Never below the semantic complete-thought floor
+# (200 ms).
+SMART_ENDPOINT_ENABLED = os.environ.get("ASR_SMART_ENDPOINT", "1").strip().lower() not in (
     "0", "false", "no", "off")
 SMART_ENDPOINT_S = 0.25
 SMART_ENDPOINT_MIN_S = 0.20
@@ -88,7 +89,7 @@ def set_stream_flags(vad_gate=None, smart_endpoint=None) -> dict:
 def smart_endpoint_after(partial: str, fallback: float) -> float:
     """Return the silence-fire threshold for the current live partial.
 
-    Flag off (default) -> fallback unchanged. Flag on and the partial ends in
+    Flag off -> fallback unchanged. Flag on (default) and the partial ends in
     terminal punctuation -> 250 ms, clamped to never go below 200 ms and never
     longer than the current threshold.
     """
@@ -177,6 +178,7 @@ class ServiceASRStream:
         # P1-1 VAD gating state
         self._gate = None              # VADGateFireRed or None (passthrough)
         self._gate_mode = "uninit"     # vad | passthrough | disabled
+        self._capture_owned = False
         self._preroll_samples = int(PREROLL_MS * 16)
         self._ring = np.zeros(0, dtype=np.int16)
         self._gate_open = False
@@ -278,6 +280,7 @@ class ServiceASRStream:
                 if old.is_alive():
                     logger.warning("[LIVE_ASR] previous stream still closing; use batch fallback")
                     return False
+            self._capture_owned = False
             self._session_config = dict(self._next_config or get_asr_config())
             self._next_config = None
             self._generation += 1
@@ -326,13 +329,22 @@ class ServiceASRStream:
             # Incoming audio is queued during the handshake.
             return True
 
+    def accept_confirmed_capture(self):
+        """Use the capture owner's VAD decision; never discard its PCM twice."""
+        with self._lifecycle_lock:
+            if not self.active or self._sent_ms or self._abs_samples:
+                return False
+            self._capture_owned=True
+            return True
+
     def send_chunk(self, chunk: np.ndarray):
         with self._lifecycle_lock:
             if not self.active:
                 return
             try:
-                if self._gate is None:
-                    # Passthrough (gating disabled / omnivad missing): send all.
+                if self._capture_owned or self._gate is None:
+                    # The capture owner has already admitted the utterance;
+                    # preserve its pre-roll, quiet syllables and right context.
                     raw = chunk.astype(np.int16).tobytes()
                     if raw:
                         self._send_q.put_nowait(raw)
@@ -518,7 +530,7 @@ class ServiceASRStream:
             "backend": "service",
             "active_stream_backend": self.backend if self.active else None,
             "endpoint": (self._session_config or get_asr_config())["service_ws"],
-            "vad_gate": self._gate_mode,
+            "vad_gate": "capture" if self._capture_owned else self._gate_mode,
             "gate_open_events": self._gate_open_events,
             "sent_ms": round(self._sent_ms),
             "suppressed_ms": round(self._suppressed_ms),

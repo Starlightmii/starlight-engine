@@ -44,6 +44,32 @@ def test_adaptive_thinking():
     assert prompt.reasoning_for("Explain how to debug the engine",True)
     assert not prompt.reasoning_for("Explain how to debug the engine",False)
 
+def test_prompt_static_prefix_is_identical_and_dynamic_notes_stay_at_end(tmp_path,monkeypatch):
+    from brain import local_docs
+    monkeypatch.setattr(memory,"recall",lambda *a,**k:"PRIVATE_NOTE")
+    monkeypatch.setattr(local_docs,"lookup",lambda text:"MANUAL_DOC" if "linux command" in text else "")
+    turns=["hello","remember my project","Which linux command prints cwd? remember my project"]
+    prompts=[prompt.build(t,"moonlight",[],tmp_path/"empty")[0]["content"] for t in turns]
+    prefix=prompt._static_system("moonlight")
+    assert all(p.startswith(prefix) for p in prompts)
+    assert prompts[1].index("PRIVATE_NOTE")>len(prefix)
+    assert prompts[2].index("MANUAL_DOC")>len(prefix)
+    assert prompts[2].index("PRIVATE_NOTE")>len(prefix)
+    assert prompts[2].startswith(prefix)
+
+def test_prompt_history_window_is_bounded(tmp_path):
+    history=[]
+    for i in range(20):
+        history.extend([{"role":"user","content":f"user-{i} "+"x"*500},
+                        {"role":"assistant","content":f"assistant-{i} "+"y"*500}])
+    messages=prompt.build("follow up","moonlight",history,tmp_path/"empty")
+    assert messages[-1]=={"role":"user","content":"follow up"}
+    retained=messages[1:-1]
+    assert len(retained)<=12 and len(retained)%2==0
+    assert sum(len(m["content"]) for m in retained)<=4200
+    assert retained[-2]["content"].startswith("user-19")
+    assert messages[0]["content"].startswith(prompt._static_system("moonlight"))
+
 def test_calculator_safe():
     assert tools.calculate("123*47")==5781
     for expr in ("[1,2]","2**10000","1/0","abs(7)"):

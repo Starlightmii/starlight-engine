@@ -653,6 +653,12 @@ def actions(force: bool = False,
         ("VOICE", "TTS streaming",
          "native" if tc.get("streaming_mode") else "sentence chunks",
          "live", "tts_stream"),
+        *[("VOICE", f"Pace · {label}", str(((tc.get("behavior") or {}).get("defaults") or {}).get(who,{}).get("delivery","unavailable")),
+           "cycle" if who in ((tc.get("behavior") or {}).get("defaults") or {}) else "live", "pace_"+who)
+          for who,label in (("moonlight","Moonlight"),("zero_two","Zero Two"))],
+        *[("VOICE", f"Emotion · {label}", str(((tc.get("behavior") or {}).get("defaults") or {}).get(who,{}).get("emotion","unavailable")),
+           "cycle" if who in ((tc.get("behavior") or {}).get("defaults") or {}) else "live", "emotion_"+who)
+          for who,label in (("moonlight","Moonlight"),("zero_two","Zero Two"))],
         # WAKE SWITCH v2 (2026-09-21, regenerated row per user spec):
         # ON = wake-gated (only wake words respond, rest ignored);
         # OFF = listen-all (every word answered in realtime). Replaces the
@@ -1088,6 +1094,15 @@ def run(key: str, app=None) -> str:
     if kind == "live":  # read-only telemetry row — nothing to run
         return f"{key}: {val} (read-only)"
 
+    if key.startswith(("pace_","emotion_")):
+        kind,voice=key.split("_",1)
+        field="delivery" if kind=="pace" else "emotion"
+        options=("conversational","measured","soft","brisk") if kind=="pace" else ("auto","neutral","warm","happy","playful","curious","concerned","serious","excited")
+        if val not in options:return "Behavior capability unavailable"
+        nxt=options[(options.index(val)+1)%len(options)]
+        result=_tts("/behavior",{"voice":voice,field:nxt})
+        if not result or (result.get("current") or {}).get(field)!=nxt:return "Behavior change not confirmed"
+        return f"{voice} {field} → {nxt} ✓ (runtime)"
     if key == "desktop_access":
         if app is None:
             return "Open F5 Approval mode to choose Ask or Full system access."

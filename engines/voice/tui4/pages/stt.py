@@ -915,6 +915,8 @@ class SttPage(Widget):
             elif not self._bench and caption_state in ("linking", "unavailable"):
                 detail = ("Opening captions…" if caption_state == "linking"
                           else "Caption session unavailable · showing normal voice turns")
+            elif not self._bench and caption_state=="active" and ((STORE.get("stats") or {}).get("stt_session") or {}).get("waiting"):
+                detail = "Captions ready for the next turn · current reply finishing"
             elif not s.connected and s.last_close_reason:
                 detail = s.last_close_reason[:60]
             else:

@@ -9,6 +9,8 @@ export OPENBLAS_NUM_THREADS=1
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export MALLOC_ARENA_MAX=2
+# Native PipeWire WebRTC AEC route (sidecar + barge-in); units set this too.
+export STARLIGHT_EXPERIMENTAL_NATIVE_AEC="${STARLIGHT_EXPERIMENTAL_NATIVE_AEC:-1}"
 
 # §debug faulthandler: dump ALL python thread stacks to stderr on fatal
 # signals (SIGABRT/SIGSEGV) so the corrupting thread is identified.

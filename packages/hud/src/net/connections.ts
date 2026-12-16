@@ -245,10 +245,9 @@ export function startConnections() {
   // /fast/health 5s
   poll("/fast/health", 5000, () => {}, "fast");
 
-  // ASR: :8765 is WebSocket-only (GET fails). Probe the HTTP health twin on
-  // :8766 via the same proxy target family is NOT available through /asr,
-  // so we mark asr by SSE liveness of the engine instead (graceful degrade).
-  // We still attempt the proxy GET so a future HTTP health endpoint lights it.
+  // ASR: the /asr proxy targets the :8780 service and rewrites
+  // /health -> /health/ready (server.mjs), so this poll lights ASR
+  // from real readiness instead of graceful-degrade SSE liveness.
   poll("/asr/health", 5000, () => {}, "asr");
 
   // /router/healthz 5s — OmniRouter (Next.js) serves /healthz + /status (200);

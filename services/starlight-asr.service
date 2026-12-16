@@ -10,7 +10,7 @@ Wants=network-online.target
 Type=simple
 TimeoutStartSec=300
 ExecStart=/opt/starlight-venvs/parakeet-asr/bin/python3 -u -m asr_service.run
-WorkingDirectory=/home/starlight/Projects/starlight/engines
+WorkingDirectory=/home/starlight/Projects/starlight-engine/engines
 Environment=TMPDIR=/home/starlight/tmp
 Environment=HF_HUB_OFFLINE=1
 # Step 6(d) 2026-10-17: GPU phrase boosting on. Phrases come from
@@ -23,7 +23,7 @@ Environment=HF_HUB_OFFLINE=1
 # of VRAM. Line removed; the checkpoint default (false) stands.
 Environment=ASR_BOOSTING=1
 Environment=ASR_BOOSTING_ALPHA=0.5
-Environment=ASR_KEYPHRASES_FILE=/home/starlight/Projects/starlight/config/asr_keyphrases.txt
+Environment=ASR_KEYPHRASES_FILE=/home/starlight/Projects/starlight-engine/config/asr_keyphrases.txt
 Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # waits for free VRAM internally (ASR_MIN_FREE_MIB, ASR_VRAM_WAIT_S) instead of failing fast
 Restart=on-failure

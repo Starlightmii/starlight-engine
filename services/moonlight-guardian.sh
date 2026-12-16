@@ -13,7 +13,7 @@ PORT=9880
 LOG="$HOME/.hermes/moonlight-tts/guardian.log"
 UNIT="gsv-lite-tts.service"
 UNIT_FILE="$HOME/.config/systemd/user/gsv-lite-tts.service"
-REPO_UNIT="/home/starlight/Projects/starlight/runtime/gsv-lite-tts.service"
+REPO_UNIT="/home/starlight/Projects/starlight-engine/runtime/gsv-lite-tts.service"
 LEGACY="moonlight-tts.service"
 
 # Anti-resurrection: if the purged legacy engine is somehow running, stop it.

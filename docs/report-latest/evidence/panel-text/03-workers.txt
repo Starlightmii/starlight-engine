@@ -1,0 +1,41 @@
+◉ core  ◉ asr  ◉ ttsapi 1mscpu 42%ram 95%🌙 STARLIGHT☾ zero_twoup 8s  22:43:57
+STARLIGHT
+⟨F1⟩ dash⟨F2⟩ chat⟨F3⟩ workers⟨F4⟩ miclab⟨F5⟩ settings⟨F6⟩ doctor⟨F7⟩ · ctrl+alt+p persona
+▌LOOP
+▸ ◉ voice loop  up 2h42m · 57Mvoice loop◉running
+▌ENGINEunit starlight-voice-loop.service
+◉ engine core  up 36h57m · 11Mpipeline wake→ASR→LLM→TTS :8760
+▌TTSsince Sun 2026-10-18 20:01:17 IST   up 2h42m
+▲ moonlight TTS  up 2h18m · 2575M+1190 MiBpid 721791   restarts 0   last exit 0
+▌ASRmem 57M
+▲ starlight-asr (P1 service)  up 3h50m ·
+○   ↳ parakeet ASR (GPU, legacy)  ██████████████████████████████▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+○   ↳ parakeet ASR (CPU, legacy)
+▌LLM
+◉ local LLM (GPU)  up 12h03m · 606M+1840 MiB
+○   ↳ local LLM (CPU)  starlight-llm-cpu.service ·22:43:05  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+▌ROUTERpeak=0.0003
+◉ omniroute  up 10h30m · 7 rst · 396M22:43:10  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0003
+22:43:15  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0004
+22:43:20  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0004
+22:43:25  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0004
+22:43:30  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0004
+22:43:35  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0003
+22:43:40  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0004
+22:43:46  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0004
+22:43:49  INFO: EVENT: ConfigChanged {"mic_muted": false,
+"mic_muted_owner": "tu
+22:43:51  INFO: [CAPTURE] chunks/s=12.5 rms=0.0001
+peak=0.0004
+22:43:53  INFO: EVENT: ConfigChanged {"mic_muted": false,
+"mic_muted_owner": "tu
+◉ 4 running  ○ 3 standby  ✗ 2 down   7 rst ·
+WORKERS  ·  ↑↓ select   Enter start/stop (critical=confirm)   P place   / filter   R refresh   Esc dashboard   │ 5

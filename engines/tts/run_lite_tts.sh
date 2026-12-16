@@ -33,6 +33,8 @@ export GSV_MODELS_DIR="${GSV_MODELS_DIR:-/home/starlight/.cache/gsv}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 export PYTHONUNBUFFERED=1
+# Native PipeWire WebRTC AEC playback route; systemd unit sets this too.
+export STARLIGHT_EXPERIMENTAL_NATIVE_AEC="${STARLIGHT_EXPERIMENTAL_NATIVE_AEC:-1}"
 
 port_pid() {
   ss -ltnp 2>/dev/null | awk -v p=":${LITE_TTS_PORT}" '$4 ~ p {print $NF}' \

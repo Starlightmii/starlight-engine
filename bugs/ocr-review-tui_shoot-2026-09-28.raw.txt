@@ -1,0 +1,52 @@
+Review complete: 4 finding(s) across 1 selected item(s).
+
+─── scripts/tui_shoot.py:39-39 ───
+[bug · high] This regex can never match, so clip-path line-ID extraction is dead code. Textual emits
+the attribute quoted — `clip-path="url(#terminal-line-0)"` (verified against
+`engines/voice/tui4/__snapshots__/test_snapshots/test_page_golden[chat].svg`). `attrs.replace(" ",
+"")` only removes spaces; the `="` between `clip-path` and `url(` still breaks the required literal
+prefix `clip-path:url(`. Result: every row silently falls back to the y-coordinate estimate in
+`_row_index`, defeating exactly the mechanism the comments above this line describe as the source of
+truth for animation frames. Fix: match the real attribute form, e.g.
+`re.compile(r'clip-path="url\(#.*?line-(\d+)\)"')` (or strip quotes before applying the pattern).
+
+
+
+─── scripts/tui_shoot.py:58-58 ───
+[bug · medium] The y-fallback is misaligned with `_bg_rects` and internally inconsistent. In the
+actual Textual SVG, text baselines are `y = 20 + 24.4n` and chip rects are `y = 1.5 + 24.4n`. Here:
+`round((20+24.4n)/24.0)` → row `n+1`, while `_bg_rects` uses `round((1.5+24.4n)/24.4)` → row `n`. So
+in `svg_to_text`, `bgs.get(row, [])` attributes each row's chip colours to the wrong (adjacent) row
+across the whole frame. Additionally the 24.0 divisor vs the real 24.4 line step accumulates 0.4
+px/row, and near row ~40 of a 46-row capture the rounding tip inserts a spurious blank row in
+`.screen`/`.txt`. Fix: use the clip-path line id (see `_CLIP_RE`), or map both text and rects from
+the same cell boundary, e.g. `int((y - 1.5) // 24.4)`-style flooring instead of dividing baselines
+by two different constants.
+
+
+
+─── scripts/tui_shoot.py:276-277 ───
+[bug · low] rsvg-convert failures are swallowed (`check=False`, no returncode check) while the loop
+unconditionally prints `wrote <tag>.png/...`. The out dir (`~/.cache/.../round_live`) persists
+across runs, so a failing rasterization leaves the previous round's stale `.png` in place and the
+log still claims a fresh PNG was written — misleading for the vision agent this PNG is meant to
+feed. Check `subprocess.run(...).returncode` (or use `check=True` in a try/except) and report/skip
+per file on failure; optionally remove the stale `.png` before rasterising.
+
+
+
+─── scripts/tui_shoot.py:45-45 ───
+[style · low] Typo in the character set: `"a-zAZ%"` strips only the individual characters `{a, -, Z,
+A, %}` — the intended `"A-Z"` range is missing its hyphen, so real unit suffixes (px, em, pt) are
+not actually stripped as the docstring claims. Harmless today since Textual's SVG coordinates carry
+no units, but it silently mis-parses a value like `"3.5%"`'s sibling `"12px"` into garbage and falls
+back to the default. Use `rstrip("a-zA-Z%")` or a regex-based unit strip.
+
+
+
+LLM retry report summary: 1 of 47 requests affected -- 1 request cancelled
+
+Context compaction (1 request):
+- scripts/tui_shoot.py: cancelled
+
+Per-attempt detail: --format json (retry_report).

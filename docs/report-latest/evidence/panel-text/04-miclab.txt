@@ -1,0 +1,41 @@
+◉ core  ◉ asr  ◉ ttsapi 1mscpu 37%ram 95%🌙 STARLIGHT☾ zero_twoup 9s  22:43:58
+STARLIGHT
+⟨F1⟩ dash⟨F2⟩ chat⟨F3⟩ workers⟨F4⟩ miclab⟨F5⟩ settings⟨F6⟩ doctor⟨F7⟩ · ctrl+p commands
+
+MIC LAB · moonlightINPUT
+teach her to wake when YOU say the rms  █░░░░░░░░░░░
+word.0.000
+pk   0.000  mic analog
+R RECORD — she counts down, you idle
+speak, she gradesGATE
+   every take ✓/✗ and re-asks the silence  prob 0.00
+bad onesMODELS
+I TRAIN — give her recordings moonlight 0.00/0.22
+(import files or░░░░░░░░░░ ◂
+   record new), then she practices zero_two  0.00/0.08
+(trains) on them░░░░░░░░░░
+D DIAGNOSE — she's ignoring you? DATASET
+find out why:pool 112 wavs · ready
+   checks mic, speech-gate and both SCOPE  rms 0.000 · peak 0.000  (6×)4 takes
+word models○ silence · gate 0.00
+T AUTOTUNE — fixes mic loudness
+automatically│
+▲
+new here?  ○ T autotune  ◉ R record
+takes  ◉ I→G train  ○ V verify wake
+? all keys · esc back
+────────────────────────────────────
+
+TAKES · moonlight
+4/4 passavg gate 1.00 · word
+0.97 · targets >0.52/0.50
+ light_006  4.1s gate 0.99 word 0.91
+✓
+ light_005  4.1s gate 1.00 word 0.98
+✓
+ light_003 10.5s gate 1.00 word 1.00
+✓
+ light_002  8.2s gate 1.00 word 1.00
+
+R record · D diagnose · T autotune · I train · ? all keys · esc dashboard
+MICLAB  ·  R record · I train · D diagnose · T autotune · ? keys · Esc dashboard   │ 5 turns · avg 3.8s · best 0.0s

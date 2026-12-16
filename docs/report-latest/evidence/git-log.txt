@@ -1,0 +1,6 @@
+ee3de53 tui4: statistics surfaces on every page — session band, stage meters, fleet tally, vault band
+2f65745 voice: FireRed as the only VAD; persona + degenerate-reply fixes; drop AGC
+3470b36 tts: fix silent playback for unordered /say + close leaked TTS streams
+3055d0b voice loop: pipeline never restarts ASR — liveness guard recovers at the stream level
+248c3f3 agc: dynamic mic auto-gain in both capture paths (voice loop + STT panel)
+04276e5 tts: implement GET /playing — every reply held is_playing for 60s+ (she went deaf after answering)

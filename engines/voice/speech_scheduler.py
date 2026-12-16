@@ -31,11 +31,42 @@ class SpeechLease:
     native_gate:NativeInterruptGate=field(default_factory=NativeInterruptGate)
     # A turn id belongs to one server, even if the saved selection changes.
     endpoint:str|None=None
+    # Only the pipeline state lock may publish these observations. A /say
+    # submission invalidates any prior idle observation. No acoustic decision
+    # relies on an old HTTP reply or an in-flight synthesis request.
+    playback_complete:threading.Event=field(default_factory=threading.Event)
+    submission_epoch:int=0
+    submission_pending:bool=False
+    playback_observed_at:float=0.0
+    playback_idle_since:float=0.0
+
+    def quiet_after_audio(self,now):
+        return bool(self.audio_possible.is_set() and not self.submission_pending
+                    and self.playback_idle_since>0
+                    and 0<=now-self.playback_observed_at<=.8
+                    and now-self.playback_idle_since>=.35)
 
 class SentenceBuffer:
     """Segment natural speech without changing the original text response."""
-    def __init__(self):
+    # Fast first-clause split: only the first spoken segment may flush on a
+    # natural clause pause before the first sentence terminator arrives. This
+    # lets TTS start on long opening sentences while normal sentence splitting
+    # resumes for every later segment.
+    CLAUSE_MIN_TOTAL=45
+    CLAUSE_MIN_PREFIX=35
+    CLAUSE_BOUNDARIES=(", ","; ",": "," — "," - ")
+    _ABBREVIATIONS={
+        "e.g.","i.e.","etc.","vs.","v.s.","mr.","mrs.","ms.","dr.","prof.",
+        "sr.","jr.","st.","inc.","ltd.","co.","corp.","no.","fig.","eq.",
+        "approx.","dept.","est.","min.","max.","vol.","pp.","cf.","al.",
+    }
+    _DOTTED_ABBREVIATION=re.compile(r"^(?:[A-Za-z]\.){1,4}$")
+    _NUMBER=re.compile(r"^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$")
+    _URL=re.compile(r"(?:https?://|ftp://|www\.)\S+",re.I)
+    def __init__(self,fast_first_clause=True):
         self.buffer=""
+        self.fast_first_clause=bool(fast_first_clause)
+        self._first_emitted=False
     def feed(self,chunk):
         self.buffer+=chunk
         # Do not mistake a token ending in a decimal point for a whole
@@ -45,12 +76,70 @@ class SentenceBuffer:
         out=[]
         for piece in pieces:
             out.extend(self._split(piece))
+        if out:
+            self._first_emitted=True
+        elif self.fast_first_clause and not self._first_emitted:
+            cut=self._first_clause_cut(self.buffer)
+            if cut is not None:
+                prefix,rest=cut
+                out.append(prefix)
+                self.buffer=rest
+                self._first_emitted=True
         while len(self.buffer)>MAX_SEGMENT:
             pos=self.buffer.rfind(" ",0,MAX_SEGMENT+1)
             if pos<MAX_SEGMENT//2:pos=MAX_SEGMENT
             out.append(self.buffer[:pos])
             self.buffer=self.buffer[pos:].lstrip()
+            if out:self._first_emitted=True
         return out
+    @classmethod
+    def _first_clause_cut(cls,text):
+        if len(text)<cls.CLAUSE_MIN_TOTAL:return None
+        urls=[(m.start(),m.end()) for m in cls._URL.finditer(text)]
+        candidates=[]
+        for delim in cls.CLAUSE_BOUNDARIES:
+            start=0
+            while True:
+                i=text.find(delim,start)
+                if i<0:break
+                start=i+1
+                if i<cls.CLAUSE_MIN_PREFIX:continue
+                if not cls._safe_clause_boundary(text,i,delim,urls):continue
+                candidates.append((i,-len(delim),delim))
+        if not candidates:return None
+        i,_,delim=min(candidates)
+        prefix=text[:i+len(delim)-1].rstrip()
+        rest=text[i+len(delim):]
+        if not prefix or not any(ch.isalnum() for ch in prefix):return None
+        return prefix,rest
+    @classmethod
+    def _safe_clause_boundary(cls,text,i,delim,urls):
+        prefix=text[:i]
+        suffix=text[i+len(delim):]
+        if not any(ch.isalnum() for ch in prefix):return False
+        # Never split inside a URL token.
+        if any(start<i<end or start<i+len(delim)-1<end for start,end in urls):
+            return False
+        before=prefix.rstrip()
+        after=suffix.lstrip()
+        before_token=before.rsplit(None,1)[-1] if before else ""
+        before_token=before_token.lstrip("([{\"'“‘").lower()
+        after_token=after.split(None,1)[0] if after else ""
+        # Abbreviations such as "e.g.," or initials must not end a clause.
+        if before_token in cls._ABBREVIATIONS or cls._DOTTED_ABBREVIATION.match(before_token):
+            return False
+        if before_token in ("http","https","ftp") and after.startswith("//"):
+            return False
+        def numeric(token):
+            token=token.strip("([{\"'“‘$€£₹%.,;:!?)]")
+            return bool(cls._NUMBER.match(token))
+        if delim in (" - "," — ") and (numeric(before_token) or numeric(after_token)):
+            return False
+        if delim==": " and (numeric(before_token) or numeric(after_token)):
+            return False
+        if delim in (", ","; ") and numeric(before_token) and numeric(after_token):
+            return False
+        return True
     @staticmethod
     def _split(text):
         parts=[]
@@ -63,15 +152,17 @@ class SentenceBuffer:
     def flush(self):
         out=self._split(self.buffer)
         self.buffer=""
+        if out:self._first_emitted=True
         return out
 
 class TurnWatch:
     """Observe a server turn without blocking the inference/tool thread."""
-    def __init__(self,probe,local_cancelled,on_cancel,interval=.2):
+    def __init__(self,probe,local_cancelled,on_cancel,interval=.2,observe=None):
         self._probe=probe
         self._local=local_cancelled
         self._on_cancel=on_cancel
         self._interval=interval
+        self._observe=observe
         self._closed=threading.Event()
         self._cancelled=threading.Event()
         self._thread=threading.Thread(target=self._run,name="speech-turn-watch",daemon=True)
@@ -88,6 +179,9 @@ class TurnWatch:
                 self._cancelled.set()
                 if not self._closed.is_set():self._on_cancel()
                 return
+            if self._observe is not None:
+                try:self._observe()
+                except Exception:pass
             self._closed.wait(self._interval)
     def close(self):
         self._closed.set()
@@ -97,6 +191,7 @@ class Segment:
     text:str
     progress:bool
     added:float
+    behavior:dict|None=None
 
 class SpeechTurn:
     """Single-producer/multi-producer safe synthesis queue with bounded work.
@@ -106,8 +201,9 @@ class SpeechTurn:
     of the bounded speech queue. On an ambiguous send failure the scheduler
     stops rather than repeat audio or submit more segments after a gap.
     """
-    def __init__(self,send,cancelled,emit=lambda *args:None,*,max_chars=MAX_CHARS,max_pending=MAX_PENDING,clock=time.monotonic,preserve_first=False,progress_idle=None):
+    def __init__(self,send,cancelled,emit=lambda *args:None,*,max_chars=MAX_CHARS,max_pending=MAX_PENDING,clock=time.monotonic,preserve_first=False,progress_idle=None,send_behavior=None):
         self._send=send
+        self._send_behavior=send_behavior
         self._cancelled=cancelled
         self._emit=emit
         self._clock=clock
@@ -133,7 +229,7 @@ class SpeechTurn:
     def _event(self,name,data):
         try:self._emit(name,data)
         except Exception:pass
-    def submit(self,text,*,progress=False):
+    def submit(self,text,*,progress=False,behavior=None):
         text=text.strip()
         if not text or not any(ch.isalnum() for ch in text):return False
         if self._cancelled():return False
@@ -161,11 +257,11 @@ class SpeechTurn:
             preserve=(self._preserve_first and self._sent==0 and len(self._queue)==1)
             if not progress and self._queue and not self._queue[-1].progress and not preserve:
                 tail=self._queue[-1]
-                if len(tail.text)+1+len(text)<=MAX_SEGMENT:
+                if tail.behavior==behavior and len(tail.text)+1+len(text)<=MAX_SEGMENT:
                     tail.text+=" "+text
                     self._cv.notify()
                     return True
-            self._queue.append(Segment(text,progress,self._clock()))
+            self._queue.append(Segment(text,progress,self._clock(),dict(behavior) if behavior else None))
             if self._worker is None:
                 self._worker=threading.Thread(target=self._run,name="speech-synthesis",daemon=True)
                 self._worker.start()
@@ -223,7 +319,8 @@ class SpeechTurn:
                 self._event("tts_say_"+str(seq),{"text":seg.text[:60],"progress":seg.progress,
                     "queue_wait_ms":round((self._clock()-seg.added)*1000,1)})
                 try:
-                    result=self._send(seg.text,seq)
+                    result=(self._send_behavior(seg.text,seq,seg.behavior)
+                            if seg.behavior and self._send_behavior else self._send(seg.text,seq))
                     if not isinstance(result,dict):raise RuntimeError("Invalid speech receipt")
                     if result.get("status")=="cancelled":
                         with self._cv:self._remote_cancelled=True

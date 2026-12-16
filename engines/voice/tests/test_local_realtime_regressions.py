@@ -70,15 +70,31 @@ def test_queued_latency_includes_live_asr_once():
     assert stage["turn_latency_ms"] == 1350
 
 
-def test_direct_listening_opens_on_first_confirmed_firered_chunk():
+def test_direct_listening_opens_on_first_confirmed_firered_chunk(monkeypatch):
     from types import SimpleNamespace
+    import numpy as np
     from engines.voice.main import VoicePipeline
+    import engines.voice.main as M
 
-    pipeline = SimpleNamespace(listen_all=True, post_wake=False,
-                               barge_in=SimpleNamespace(is_playing=False),
-                               vad_gate=SimpleNamespace(in_speech=True),
-                               last_wake_persona="zero_two",
-                               _conv_speech_streak=1, _on_wake=Mock())
-    VoicePipeline._wake_and_clap(pipeline, True, None, False, False)
+    monkeypatch.setattr(M, "_assistant_sleeping", lambda: False)
+    monkeypatch.setattr(M.CAPTIONS, "token", lambda: None)
+    pipeline = VoicePipeline.__new__(VoicePipeline)
+    pipeline.listen_all = True
+    pipeline.post_wake = False
+    pipeline.barge_in = SimpleNamespace(is_playing=False)
+    pipeline.vad_gate = SimpleNamespace(in_speech=True)
+    pipeline.last_wake_persona = "zero_two"
+    pipeline._conv_speech_streak = 1
+    pipeline._on_wake = Mock()
+    pipeline._ambient_rms_ema = 0.004
+    pipeline._listen_peak_rms = 0.0
+    chunk = np.full(1280, 3276, dtype=np.int16)  # RMS 0.1, speech-level
+    # Idle listen-all requires sustained speech above the ambient floor:
+    # a single confirmed FireRed chunk (steady room noise reaches
+    # in_speech too) must not open a turn.
+    VoicePipeline._wake_and_clap(pipeline, True, chunk, False, False)
+    pipeline._on_wake.assert_not_called()
+    pipeline._conv_speech_streak = 5  # ~400 ms sustained
+    VoicePipeline._wake_and_clap(pipeline, True, chunk, False, False)
     pipeline._on_wake.assert_called_once()
     assert pipeline._on_wake.call_args.args[0]["persona"] == "zero_two"

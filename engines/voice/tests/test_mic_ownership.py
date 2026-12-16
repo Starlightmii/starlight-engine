@@ -250,7 +250,8 @@ class TestVoiceLoopCancellation(unittest.TestCase):
         callback = src.split("def cancel_turn_audio():", 1)[1].split("\n        if ", 1)[0]
         self.assertIn("tts_cancel_playback(turn_id,timeout=1.0,endpoint=speech_endpoint)", callback)
         self.assertIn("TurnWatch(lambda:tts_turn_aborted(turn_id,timeout=.35,endpoint=speech_endpoint),"
-                      "local_cancelled,cancel_turn_audio)", src)
+                      "\n                local_cancelled,cancel_turn_audio,", src)
+        self.assertIn("observe=(lambda:observe(lease))",src)
 
 
 if __name__ == "__main__":

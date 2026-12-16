@@ -147,8 +147,9 @@ def _prepare(chat_url,messages,max_tokens,thinking,tools):
     payload={"model":p.model,"messages":messages,"max_tokens":max_tokens,
             "temperature":0.4 if thinking else 0.7,"top_p":0.9}
     if p.llama_cpp or p.bundled:
-        payload.update(min_p=0.05,repeat_penalty=1.1,cache_prompt=True,
-                       chat_template_kwargs={"enable_thinking":thinking})
+        from brain import spark_context
+        payload.update(min_p=0.05,repeat_penalty=1.1,cache_prompt=True)
+        payload.update(spark_context.template_fields(p,messages,thinking))
     if tools:
         payload["tools"]=tools
     return payload
