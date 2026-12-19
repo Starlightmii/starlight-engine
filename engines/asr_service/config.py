@@ -36,7 +36,20 @@ class Config:
     port: int = _i("ASR_SERVICE_PORT", 8780)
     log_level: str = os.environ.get("ASR_LOG_LEVEL", "info")
 
-    # model
+    # engine selection: "granite" (native C++ transcribe.cpp + GGML, 0 MiB VRAM)
+    # or "parakeet" (legacy PyTorch/NeMo GPU engine).
+    engine: str = os.environ.get("ASR_ENGINE", "granite").strip().lower()
+    granite_bin: str = os.environ.get(
+        "ASR_GRANITE_BIN",
+        str(Path.home() / ".local/share/starlight-asr/bin/transcribe-cli"),
+    )
+    granite_model: str = os.environ.get(
+        "ASR_GRANITE_MODEL",
+        str(Path.home() / ".local/share/starlight-asr/models/granite-speech-5.0-470m-turboctc-Q4_K_M.gguf"),
+    )
+    granite_partial_every_s: float = _f("ASR_GRANITE_PARTIAL_EVERY_S", 0.8)
+
+    # model (legacy Parakeet)
     model_path: str = os.environ.get(
         "ASR_MODEL_PATH",
         "/opt/starlight-venvs/models/parakeet-unified-en-0.6b/parakeet-unified-en-0.6b.nemo",

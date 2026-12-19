@@ -17,9 +17,16 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from asr_service import protocol as P
 from asr_service.audio import AudioError, decode_wav, is_effectively_silent
 from asr_service.config import CFG
-from asr_service.engine import Engine
 from asr_service.metrics import Metrics
 from asr_service.worker import BusyError, GPUWorker
+
+
+def _build_engine(cfg, metrics):
+    if cfg.engine == "parakeet":
+        from asr_service.engine import Engine
+        return Engine(cfg, metrics)
+    from asr_service.granite_engine import GraniteEngine
+    return GraniteEngine(cfg, metrics)
 
 try:  # the systemd unit runs with cwd=engines; dev runs may not
     from voice.loop_lag import LoopLagMonitor
@@ -32,7 +39,7 @@ except ImportError:  # pragma: no cover - path fixup for dev checkouts
 log = logging.getLogger("asr_service.server")
 
 METRICS = Metrics()
-ENGINE = Engine(CFG, METRICS)
+ENGINE = _build_engine(CFG, METRICS)
 WORKER = GPUWorker(METRICS, CFG.file_queue_max)
 ACTIVE_STREAMS = 0
 # Loop-lag stall detector: says WHICH process stalled and for HOW long. The
@@ -93,11 +100,15 @@ def _health_body():
         state = "error"
     mode = ENGINE.cuda_graphs_mode
     cuda_graphs = bool(mode and mode not in ("no_graphs", "CudaGraphsMode.NO_GRAPHS"))
+    model_name = getattr(ENGINE, "model_name", "parakeet-unified-en-0.6b")
+    device_name = getattr(ENGINE, "device", "cuda:0")
+    precision = getattr(ENGINE, "precision", "fp16" if CFG.compute_dtype == "float16" else CFG.compute_dtype)
     return {
         "state": state,
-        "model": "parakeet-unified-en-0.6b",
-        "device": "cuda:0",
-        "precision": "fp16" if CFG.compute_dtype == "float16" else CFG.compute_dtype,
+        "engine": CFG.engine,
+        "model": model_name,
+        "device": device_name,
+        "precision": precision,
         "default_dtype_ok": bool(ENGINE.default_dtype_ok),
         "model_eval_ok": None if ENGINE.model_eval_ok is None else bool(ENGINE.model_eval_ok),
         "streaming": {"left_s": CFG.left_context_s, "chunk_s": CFG.chunk_s,
@@ -180,7 +191,8 @@ async def transcriptions(request: Request):
             return _err("unsupported_parameter", f"{unsupported} is not supported", 400, False, rid)
 
     model = form.get("model")
-    if model not in (None, "parakeet-unified-en-0.6b"):
+    active_model = getattr(ENGINE, "model_name", "parakeet-unified-en-0.6b")
+    if model not in (None, active_model, "parakeet-unified-en-0.6b", "granite-speech-5.0-470m-turboctc-Q4_K_M"):
         return _err("unsupported_parameter", f"unknown model: {model}", 400, False, rid)
     language = form.get("language")
     if language not in (None, "en"):
@@ -243,9 +255,15 @@ async def transcriptions(request: Request):
 
 
 def _engine_error(e, rid):
-    import torch
     log.exception("engine error rid=%s", rid)
-    if isinstance(e, torch.cuda.OutOfMemoryError) or "CUDA" in str(e) or "cuda" in type(e).__name__.lower():
+    is_cuda = "CUDA" in str(e) or "cuda" in type(e).__name__.lower()
+    if not is_cuda:
+        try:
+            import torch
+            is_cuda = isinstance(e, torch.cuda.OutOfMemoryError)
+        except Exception:
+            pass
+    if is_cuda:
         ENGINE.degraded = True
         METRICS.error("cuda_error")
         if ENGINE.recover():
@@ -264,7 +282,7 @@ def _respond_text(text, duration, response_format, rid, processing, queue_wait):
             "duration": round(duration, 2),
             "text": text,
             "x_starlight": {
-                "model": "parakeet-unified-en-0.6b",
+                "model": getattr(ENGINE, "model_name", "parakeet-unified-en-0.6b"),
                 "processing_seconds": round(processing, 3),
                 "queue_wait_seconds": round(queue_wait, 3),
                 "request_id": rid,
@@ -277,7 +295,7 @@ def _respond_text(text, duration, response_format, rid, processing, queue_wait):
 
 def _effective_config(vocabulary):
     return {
-        "model": "parakeet-unified-en-0.6b",
+        "model": getattr(ENGINE, "model_name", "parakeet-unified-en-0.6b"),
         "audio": dict(P.WS_AUDIO),
         "streaming": {"left_s": CFG.left_context_s, "chunk_s": CFG.chunk_s,
                       "right_s": CFG.right_context_s},

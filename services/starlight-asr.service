@@ -1,35 +1,22 @@
 [Unit]
-Description=Starlight ASR service (Parakeet-Unified 0.6B buffered streaming, :8780)
-# Start order (step 3d 2026-10-17): starlight-asr -> moonlight-tts
-# -> starlight-llm. ASR is first because it is the VRAM anchor the
-# other two budget against (engines/voice/vram_budget.py).
+Description=Starlight ASR service (Granite Speech 5.0 470M TurboCTC C++ CPU, :8780)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-TimeoutStartSec=300
+TimeoutStartSec=60
 ExecStart=/opt/starlight-venvs/parakeet-asr/bin/python3 -u -m asr_service.run
 WorkingDirectory=/home/starlight/Projects/starlight-engine/engines
 Environment=TMPDIR=/home/starlight/tmp
-Environment=HF_HUB_OFFLINE=1
-# Step 6(d) 2026-10-17: GPU phrase boosting on. Phrases come from
-# config/asr_keyphrases.txt (CAPITALIZED only) - see
-# tools/asr_keyword_recall.py for the A/B.
-#
-# CUDA-graph decoder: benchmarked and REJECTED in step D. Time to first
-# audio over 30 requests: full_graph p50 216.9 ms vs no_graphs p50
-# 237.9 ms = 8.8% better, below the >=10% bar, and it cost 104 MiB
-# of VRAM. Line removed; the checkpoint default (false) stands.
-Environment=ASR_BOOSTING=1
-Environment=ASR_BOOSTING_ALPHA=0.5
-Environment=ASR_KEYPHRASES_FILE=/home/starlight/Projects/starlight-engine/config/asr_keyphrases.txt
-Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-# waits for free VRAM internally (ASR_MIN_FREE_MIB, ASR_VRAM_WAIT_S) instead of failing fast
+Environment=ASR_ENGINE=granite
+Environment=ASR_GRANITE_BIN=/home/starlight/.local/share/starlight-asr/bin/transcribe-cli
+Environment=ASR_GRANITE_MODEL=/home/starlight/.local/share/starlight-asr/models/granite-speech-5.0-470m-turboctc-Q4_K_M.gguf
+Environment=ASR_GRANITE_PARTIAL_EVERY_S=0.8
 Restart=on-failure
-RestartSec=10
-MemoryHigh=8G
-MemoryMax=10G
+RestartSec=5
+MemoryHigh=2G
+MemoryMax=4G
 
 [Install]
 WantedBy=default.target
