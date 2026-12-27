@@ -1,9 +1,11 @@
 :root {
   --bg: #05070a;
-  --panel: rgba(10, 14, 22, 0.72);
-  --glass-border: rgba(120, 140, 180, 0.16);
-  --text: #d7e2f2;
-  --text-dim: #91a0b8;
+  --panel: rgba(10, 14, 22, 0.74);
+  --card: rgba(196, 181, 253, 0.09);
+  --border: rgba(148, 163, 184, 0.22);
+  --glass-border: rgba(148, 163, 184, 0.20);
+  --text: #e2eaf6;
+  --text-dim: #94a3b8;
   --moonlight: #c4b5fd;
   --zero-two: #f472b6;
   --ok: #34d399;
@@ -56,11 +58,13 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   position: relative;
   background: var(--panel);
   border: 1px solid var(--glass-border);
-  border-radius: 0;
-  padding: 8px 12px;
-  backdrop-filter: blur(6px);
+  border-radius: 2px;
+  padding: 9px 13px;
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
   min-width: 150px;
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 /* P14-T9 §2: corner-bracket glass shards — 1px mint L-corners (TL + BR).
    Kill-switch: set the ::before/::after border-widths to 0 to revert to

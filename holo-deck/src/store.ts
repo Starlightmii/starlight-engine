@@ -295,7 +295,7 @@ interface HoloState {
       id: string;
       display: string;
       loaded: boolean;
-      engine: "gpt_sovits" | "pocket";
+      engine: "ggml_cuda" | "gpt_sovits" | "pocket";
       weights: string;
       style: string;
     }>;

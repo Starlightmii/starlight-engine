@@ -213,15 +213,11 @@ export function startConnections() {
   // (P12: /engine/voice removed — engine has no /voice route; it 404'd every boot)
   getJSON("/engine/capabilities").then(() => {});
 
-  // P9b: voice registry 30s → read-only mirror of moonlight :9880/voices
+  // P9b: voice registry 30s → read-only mirror of starlight-gsv2-ggml :9880/voices
   const pullVoices = async () => {
-    const d = (await getJSON("/moon/voices", 5000)) as
-      | {
-          [k: string]: { loaded?: boolean; config?: string; weights?: string[] | string } | { pocket_voice?: string; supervisor?: string; role?: string };
-        }
-      | null;
+    const d = (await getJSON("/moon/voices", 5000)) as Record<string, unknown> | null;
     if (!d || typeof d !== "object") return;
-    const personas: Array<{ id: string; display: string; loaded: boolean; engine: "gpt_sovits" | "pocket"; weights: string; style: string }> = [];
+    const personas: Array<{ id: string; display: string; loaded: boolean; engine: "ggml_cuda" | "gpt_sovits" | "pocket"; weights: string; style: string }> = [];
     const workers: Array<{ id: string; pocketVoice: string; supervisor: string; role: string }> = [];
     const pushWorker = (id: string, wk: { pocket_voice?: string; supervisor?: string; role?: string }) =>
       workers.push({
@@ -230,28 +226,50 @@ export function startConnections() {
         supervisor: wk.supervisor ?? "—",
         role: wk.role ?? "",
       });
-    for (const [id, v] of Object.entries(d)) {
-      if (!v || typeof v !== "object") continue;
-      const any = v as { loaded?: boolean; config?: string; weights?: string[] | string };
-      // personas carry config/weights; worker entries carry pocket_voice
-      if (typeof any.config === "string" || Array.isArray(any.weights) || typeof any.weights === "string") {
-        const wArr = Array.isArray(any.weights) ? any.weights : typeof any.weights === "string" ? [any.weights] : [];
-        const ckpt = wArr.find((w) => typeof w === "string" && w.endsWith(".pth")) ?? wArr[0] ?? "—";
+    // Native starlight-gsv2-ggml schema: { default, sample_rate, voices: [{ name, speed, top_k, emotions }] }
+    if (Array.isArray(d.voices)) {
+      const sr = typeof d.sample_rate === "number" ? `${Math.round(d.sample_rate / 1000)} kHz` : "32 kHz";
+      for (const entry of d.voices) {
+        const isObj = entry && typeof entry === "object";
+        const id = isObj ? String((entry as { name?: unknown }).name ?? "") : String(entry ?? "");
+        if (!id) continue;
+        const emotions = isObj && Array.isArray((entry as { emotions?: unknown[] }).emotions)
+          ? (entry as { emotions: unknown[] }).emotions.map(String).join(", ")
+          : "default";
+        const speed = isObj && typeof (entry as { speed?: unknown }).speed === "number"
+          ? ` · ${(entry as { speed: number }).speed}×`
+          : "";
         personas.push({
           id,
           display: id.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
-          loaded: any.loaded === true,
-          engine: any.config ? "gpt_sovits" : "pocket",
-          weights: String(ckpt),
-          style: "",
+          loaded: true,
+          engine: "ggml_cuda",
+          weights: `GGML CUDA · ${sr}${speed}`,
+          style: emotions,
         });
-      } else if (id === "workers") {
-        // top-level workers map — 26 pocket delegate voices
-        for (const [wid, wv] of Object.entries(v as Record<string, { pocket_voice?: string; supervisor?: string; role?: string }>)) {
-          pushWorker(wid, wv);
+      }
+    } else {
+      for (const [id, v] of Object.entries(d)) {
+        if (!v || typeof v !== "object") continue;
+        const any = v as { loaded?: boolean; config?: string; weights?: string[] | string };
+        if (typeof any.config === "string" || Array.isArray(any.weights) || typeof any.weights === "string") {
+          const wArr = Array.isArray(any.weights) ? any.weights : typeof any.weights === "string" ? [any.weights] : [];
+          const ckpt = wArr.find((w) => typeof w === "string" && w.endsWith(".pth")) ?? wArr[0] ?? "—";
+          personas.push({
+            id,
+            display: id.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+            loaded: any.loaded === true,
+            engine: any.config ? "gpt_sovits" : "pocket",
+            weights: String(ckpt),
+            style: "",
+          });
+        } else if (id === "workers") {
+          for (const [wid, wv] of Object.entries(v as Record<string, { pocket_voice?: string; supervisor?: string; role?: string }>)) {
+            pushWorker(wid, wv);
+          }
+        } else {
+          pushWorker(id, v as { pocket_voice?: string; supervisor?: string; role?: string });
         }
-      } else {
-        pushWorker(id, v as { pocket_voice?: string; supervisor?: string; role?: string });
       }
     }
     if (personas.length + workers.length > 0) {

@@ -27,32 +27,34 @@ export function VoiceRegistryPanel() {
         <span style={{ color: "var(--text-dim)", fontSize: 8 }}>R · READ-ONLY</span>
       </div>
 
-      {/* tab switch */}
-      <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
-        {(["personas", "workers"] as const).map((t) => (
-          <button key={t} onClick={() => { setTab(t); setSel(null); }}
-            style={{
-              flex: 1, fontSize: 8, letterSpacing: "0.18em", padding: "3px 0", cursor: "pointer",
-              borderRadius: 6, border: "1px solid var(--border)", textTransform: "uppercase",
-              color: tab === t ? "var(--text)" : "var(--text-dim)",
-              background: tab === t ? "var(--card)" : "transparent",
-            }}>{t}{t === "personas" ? ` ${personas.length}` : ` ${workers.length}`}</button>
-        ))}
-      </div>
+      {/* tab switch (only show workers tab when workers exist) */}
+      {workers.length > 0 && (
+        <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+          {(["personas", "workers"] as const).map((t) => (
+            <button key={t} onClick={() => { setTab(t); setSel(null); }}
+              style={{
+                flex: 1, fontSize: 8, letterSpacing: "0.18em", padding: "3px 0", cursor: "pointer",
+                borderRadius: 6, border: "1px solid var(--border)", textTransform: "uppercase",
+                color: tab === t ? "var(--text)" : "var(--text-dim)",
+                background: tab === t ? "var(--card)" : "transparent",
+              }}>{t}{t === "personas" ? ` ${personas.length}` : ` ${workers.length}`}</button>
+          ))}
+        </div>
+      )}
 
       {!registry && (
         <div className="mono" style={{ fontSize: 9, color: "var(--text-dim)", padding: "8px 0" }}>
-          fetching moonlight :9880/voices …
+          fetching starlight-ggml :9880/voices …
         </div>
       )}
 
       {/* rows */}
       <div style={{ overflowY: "auto", flex: 1 }}>
-        {tab === "personas" && personas.map((p) => (
+        {(tab === "personas" || workers.length === 0) && personas.map((p) => (
           <div key={p.id} onClick={() => setSel(sel === p.id ? null : p.id)}
             className="mono" style={{
-              fontSize: 9, margin: "4px 0", padding: "4px 6px", borderRadius: 6,
-              cursor: "pointer",
+              fontSize: 9, margin: "4px 0", padding: "5px 7px", borderRadius: 6,
+              cursor: "pointer", transition: "background 0.15s ease, border-color 0.15s ease",
               background: sel === p.id ? "var(--card)" : "transparent",
               border: sel === p.id ? "1px solid var(--border)" : "1px solid transparent",
             }}>
@@ -60,15 +62,16 @@ export function VoiceRegistryPanel() {
               <span style={{ width: 7, height: 7, borderRadius: "50%",
                 background: p.loaded ? "var(--ok)" : "var(--text-dim)",
                 boxShadow: p.loaded ? "0 0 6px var(--ok)" : "none" }} />
-              <span style={{ color: "var(--text)" }}>{p.display}</span>
-              <span style={{ color: "var(--text-dim)", marginLeft: "auto", fontSize: 8 }}>
-                {p.engine === "gpt_sovits" ? "GPT-SoVITS" : "POCKET"}
+              <span style={{ color: "var(--text)", fontWeight: 500 }}>{p.display}</span>
+              <span style={{ color: p.engine === "ggml_cuda" ? "var(--ok)" : "var(--text-dim)", marginLeft: "auto", fontSize: 8, letterSpacing: "0.08em" }}>
+                {p.engine === "ggml_cuda" ? "GGML CUDA" : p.engine === "gpt_sovits" ? "GPT-SoVITS" : "POCKET"}
               </span>
             </div>
             {sel === p.id && (
               <div style={{ marginTop: 5, color: "var(--text-dim)", fontSize: 8, lineHeight: 1.7 }}>
-                <div>ckpt · {p.weights}</div>
-                <div>state · {p.loaded ? "VRAM-LOADED" : "unloaded"}</div>
+                <div>engine · {p.weights}</div>
+                {p.style && <div>emotions · {p.style}</div>}
+                <div>state · {p.loaded ? "VRAM-RESIDENT" : "unloaded"}</div>
               </div>
             )}
           </div>

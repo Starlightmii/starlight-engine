@@ -306,7 +306,7 @@ def _tts_ep() -> dict:
         from ...tts_endpoints import get_tts_config
         return get_tts_config()
     except Exception:
-        return {"backend": "gpt_sovits", "host": "127.0.0.1",
+        return {"backend": "gsv_lite", "host": "127.0.0.1",
                 "port": "9880",
                 "base_url": "http://127.0.0.1:9880",
                 "expected_port_for_backend": "9880",
