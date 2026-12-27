@@ -286,9 +286,9 @@ export function PerfPanel() {
         <div className="panel-title">Services</div>
         {([
           ["ENGINE", "8771", services.engine],
-          ["ASR", "8765", services.asr],
-          ["TTS-Q", "9880", services.ttsQ],
-          ["TTS-F", "9881", services.ttsFast],
+          ["ASR", "8780", services.asr],
+          ["TTS", "9880", services.ttsQ],
+          ["LLM", "8081", services.ttsFast],
           ["ROUTER", "20128", services.router],
         ] as Array<[string, string, boolean]>).map(([name, port, up]) => (
           <div key={name} className="mono" style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 9, margin: "3px 0" }}>

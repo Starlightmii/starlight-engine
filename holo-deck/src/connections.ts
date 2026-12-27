@@ -203,7 +203,7 @@ export function startConnections() {
     const [asr, ttsQ, ttsFast, router] = await Promise.all([
       getReachable("/asr/health", 2500),
       getReachable("/tts/health", 2500),
-      getReachable("/fast/health", 2500),
+      getReachable("/llm/health", 2500),
       getReachable("/router/healthz", 2500),
     ]);
     useHolo.getState().setServices({ asr, ttsQ, ttsFast, router });

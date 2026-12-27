@@ -26,7 +26,7 @@ export default defineConfig({
       // counted as "up" in getReachable, so the services panel could never
       // show a real outage)
       "/asr": {
-        target: "http://127.0.0.1:8766",
+        target: "http://127.0.0.1:8780",
         changeOrigin: true,
         ws: false,
         rewrite: (p) => p.replace(/^\/asr/, ""),
@@ -37,11 +37,11 @@ export default defineConfig({
         ws: false,
         rewrite: (p) => p.replace(/^\/tts/, ""),
       },
-      "/fast": {
-        target: "http://127.0.0.1:9890",
+      "/llm": {
+        target: "http://127.0.0.1:8081",
         changeOrigin: true,
         ws: false,
-        rewrite: (p) => p.replace(/^\/fast/, ""),
+        rewrite: (p) => p.replace(/^\/llm/, ""),
       },
       "/router": {
         target: "http://127.0.0.1:20128",
