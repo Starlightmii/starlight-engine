@@ -167,12 +167,43 @@ export function startConnections() {
     useHolo.getState().setServices({ engine: d !== null });
   }, 5000);
 
+  // Phase 5: voice status 5s → power mode, wake lock, persona and Canvas.
+  window.setInterval(async () => {
+    const d = (await getJSON("/voice/stats")) as
+      | { power?: Record<string, unknown>; active_persona?: unknown; canvas?: unknown }
+      | null;
+    if (!d) return;
+    const p = (d.power ?? {}) as Record<string, unknown>;
+    const lock = (p.wake_lock ?? d.wake_lock ?? {}) as Record<string, unknown>;
+    const canvas = (p.canvas ?? d.canvas ?? {}) as Record<string, unknown>;
+    const mode = p.power_mode ?? p.requested_mode ?? d.power_mode;
+    useHolo.getState().setLiveStatus({
+      powerMode: typeof mode === "string" ? mode : null,
+      wakeLocked: typeof lock.locked === "boolean" ? lock.locked : null,
+      activePersona:
+        typeof p.persona === "string" ? p.persona
+          : typeof d.active_persona === "string" ? d.active_persona : null,
+      canvas: typeof canvas === "object" && canvas !== null
+        ? {
+            visible: canvas.visible === true,
+            mode: typeof canvas.mode === "string" ? canvas.mode : null,
+            dock: typeof canvas.dock === "string" ? canvas.dock : null,
+            hasDocument: canvas.has_document === true,
+          }
+        : null,
+      autopilotEnabled:
+        typeof (p.autopilot as Record<string, unknown> | undefined)?.enabled === "boolean"
+          ? ((p.autopilot as Record<string, unknown>).enabled as boolean)
+          : null,
+    });
+  }, 5000);
+
   // P7d: service probes 5s (all GET/reachability only)
   window.setInterval(async () => {
     const [asr, ttsQ, ttsFast, router] = await Promise.all([
       getReachable("/asr/health", 2500),
-      getJSON("/tts/admin/state", 2500) !== null ? Promise.resolve(true) : Promise.resolve(false),
-      getJSON("/fast/health", 2500) !== null ? Promise.resolve(true) : Promise.resolve(false),
+      getReachable("/tts/health", 2500),
+      getReachable("/fast/health", 2500),
       getReachable("/router/healthz", 2500),
     ]);
     useHolo.getState().setServices({ asr, ttsQ, ttsFast, router });

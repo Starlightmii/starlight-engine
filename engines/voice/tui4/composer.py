@@ -41,11 +41,32 @@ class Composer(Horizontal):
         self.submit = self.query_one(".send-action", Static)
         self._sync()
 
+    def _waiting(self):
+        words = self.field.value.split(maxsplit=1)
+        return self.pending and (not words or words[0].lower() not in ("/power", "/lock", "/unlock"))
+
     def _sync(self):
         ready = bool(self.field.value.strip())
-        self.submit.set_class(ready and not self.pending, "ready")
-        self.submit.set_class(self.pending, "sending")
-        self.submit.update("◌  Sending" if self.pending else "↵  Send" if ready else "/  Type")
+        waiting = self._waiting()
+        self.submit.set_class(ready and not waiting, "ready")
+        self.submit.set_class(waiting, "sending")
+        self.submit.update("◌  Sending" if waiting else "↵  Send" if ready else "/  Type")
+
+    def take_submission(self, event):
+        """Local controls have their own transport. Preserve pending chat drafts."""
+        from .power import launch
+        text = event.value.strip()
+        if not text:
+            event.input.focus()
+            return None
+        if launch(self.app, text):
+            event.input.value = ""
+            return None
+        if self.pending:
+            self.app.flash("Sending the previous message · draft kept")
+            return None
+        event.input.value = ""
+        return text
 
     def on_input_changed(self, event):
         if hasattr(self, "field"):
@@ -58,7 +79,7 @@ class Composer(Horizontal):
         if event.button != 1 or event.widget is self.field:
             return
         event.stop()
-        if event.widget is self.submit and self.field.value.strip() and not self.pending:
+        if event.widget is self.submit and self.field.value.strip() and not self._waiting():
             self.field.call_later(self.field.action_submit)
         else:
             self.field.focus()

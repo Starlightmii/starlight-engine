@@ -31,6 +31,7 @@ NAV = [("dash", "Dashboard"), ("chat", "Go chat"), ("workers", "Go workers"),
 # the app, not by action_page) — the kit's boot splash lives here, and the
 # entry is the door on pages that bind the same letter themselves
 SCREENS = [("boot", "Boot checklist"), ("setup", "Setup wizard"),
+           ("power", "Power modes and wake lock"),
            ("activity", "Agent activity console"), ("voice_view", "Toggle voice view"),
            ("theme", "Choose theme"), ("shader", "Change orb"),
            ("motion", "Pause or resume motion"), ("help", "Keyboard shortcuts")]

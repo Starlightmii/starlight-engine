@@ -28,7 +28,9 @@ _NAMES={"write_file":"save","edit_file":"edit","terminal":"command",
         "open_terminal":"terminal","launch_app":"launch","close_app":"close",
         "browser":"browser","open_web":"browser","play_media":"media",
         "network_speed":"network","read_file":"read","list_files":"read",
-        "find_apps":"read","process":"process","workspace_process":"process"}
+        "find_apps":"read","process":"process","workspace_process":"process",
+        "os_control":"desktop","alarms":"alarm","system_care":"diagnostics",
+        "canvas":"canvas","screen_vision":"screen","briefing":"briefing"}
 _EXT={".py":"Python script",".js":"JavaScript file",".html":"HTML page",
       ".css":"stylesheet",".json":"JSON file",".sh":"shell script",
       ".md":"document",".txt":"text file",".csv":"data file"}
@@ -54,6 +56,12 @@ def action_description(name,args):
         "read_file":("I'll inspect the file first.","I'm reading the requested information."),
         "list_files":("I'll look at the available files.","I'm inspecting the available files."),
         "find_apps":("I'll check the installed applications.","I'm checking the installed applications."),
+        "os_control":("I'll check the desktop setting.","I'm checking the desktop state."),
+        "alarms":("I'll check your alarms.","I'm checking the alarm schedule."),
+        "system_care":("I'll check the PC first.","I'm checking the system diagnostics."),
+        "canvas":("I'll update the Canvas.","I'm putting that on the Canvas."),
+        "screen_vision":("I'll take a look at the screen.","I'm reading the screen."),
+        "briefing":("I'll put the briefing together.","I'm gathering the briefing."),
     }
     if name not in choices:return None
     if name in ("process","workspace_process") and args.get("action")=="preview":
@@ -73,6 +81,8 @@ _PLAN_VERBS={
     "read_file":r"(?:read|inspect|check|look at)",
     "browser":r"(?:open|inspect|check|look at|browse|search)",
     "open_web":r"(?:open|visit|check)",
+    "screen_vision":r"(?:check|read|scan|look at|inspect|capture|describe)",
+    "briefing":r"(?:prepare|build|gather|put together|summari[sz]e|check)",
 }
 def public_plan(name,text):
     if name not in _PLAN_VERBS or not isinstance(text,str):return None
@@ -101,6 +111,12 @@ def milestone(name,args,result,receipt):
         if result.get("child_state")=="exited":return "terminal:exited","The terminal command exited successfully.",2
     if name=="launch_app" and result.get("window_verified") is True:return "window:opened","The application window is open.",2
     if name=="close_app" and result.get("closed") is True:return "window:closed","The application is closed.",2
+    if name=="canvas" and result.get("verified") is True and result.get("status")=="completed":
+        return "canvas:updated","The Canvas is updated.",2
+    if name=="screen_vision" and result.get("verified") is True and result.get("status")=="completed":
+        return "screen:observed","The screen was checked.",2
+    if name=="briefing" and result.get("verified") is True and result.get("status")=="completed":
+        return "briefing:ready","The briefing is ready.",2
     if name in ("open_web","play_media","media") and result.get("playback_verified") is True:return "media:playing","Playback is confirmed.",2
     if name=="open_web" and result.get("verified") is True and result.get("page_title_verified") is True:return "page:opened","The page is open.",2
     if name=="process" and result.get("runtime_tested") is True and result.get("verification_state")=="passed":return "preview:passed","The program passed its preview checks.",2

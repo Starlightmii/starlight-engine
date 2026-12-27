@@ -240,6 +240,12 @@ interface HoloState {
   persona: Persona;
   personaColor: string;
   wakePhrase: string;
+  // Phase 5 live voice status (read-only mirror of :8760/stats)
+  powerMode: string | null;
+  wakeLocked: boolean | null;
+  activePersona: string | null;
+  canvas: { visible: boolean; mode: string | null; dock: string | null; hasDocument: boolean } | null;
+  autopilotEnabled: boolean | null;
 
   // life state machine (P7b)
   lifeState: LifeState;
@@ -360,6 +366,13 @@ interface HoloState {
   setVitals: (v: Partial<Vitals>) => void;
   setWake: (w: Partial<WakeInfo>) => void;
   setServices: (s: Partial<Services>) => void;
+  setLiveStatus: (s: {
+    powerMode?: string | null;
+    wakeLocked?: boolean | null;
+    activePersona?: string | null;
+    canvas?: HoloState["canvas"];
+    autopilotEnabled?: boolean | null;
+  }) => void;
   setSseOpen: (o: boolean) => void;
   setOnline: (o: boolean) => void;
   setBooted: (b: boolean) => void;
@@ -449,6 +462,11 @@ export const useHolo = create<HoloState>((set, get) => ({
   persona: "moonlight",
   personaColor: PERSONA_COLORS.moonlight,
   wakePhrase: PERSONA_WAKE.moonlight,
+  powerMode: null,
+  wakeLocked: null,
+  activePersona: null,
+  canvas: null,
+  autopilotEnabled: null,
 
   lifeState: "BOOTING",
   thinking: false,
@@ -818,6 +836,15 @@ export const useHolo = create<HoloState>((set, get) => ({
     });
   },
   setServices: (sv) => set({ services: { ...get().services, ...sv } }),
+  setLiveStatus: (live) => {
+    const patch: Partial<HoloState> = {};
+    if (live.powerMode !== undefined) patch.powerMode = live.powerMode;
+    if (live.wakeLocked !== undefined) patch.wakeLocked = live.wakeLocked;
+    if (live.activePersona !== undefined) patch.activePersona = live.activePersona;
+    if (live.canvas !== undefined) patch.canvas = live.canvas;
+    if (live.autopilotEnabled !== undefined) patch.autopilotEnabled = live.autopilotEnabled;
+    if (Object.keys(patch).length) set(patch);
+  },
   setSseOpen: (o) => {
     set({ sseOpen: o });
     if (o) {

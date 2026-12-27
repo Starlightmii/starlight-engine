@@ -93,13 +93,23 @@ def _mood_flicker() -> str:
 class Heartbeat:
     """Drives Moonlight's spontaneous moments."""
 
-    def __init__(self, speak_fn=None, snapshot_fn=None, enabled: bool = True):
-        """speak_fn(text) voices the thought; snapshot_fn() -> sysmon dict."""
+    def __init__(self, speak_fn=None, snapshot_fn=None, enabled: bool = True,
+                 autopilot_fn=None):
+        """speak_fn(text) voices the thought; snapshot_fn() -> sysmon dict.
+
+        autopilot_fn() is the Phase 5 proactive pass.  It runs on every
+        heartbeat loop cycle (independent of the spontaneous-beat switch) so
+        the morning briefing and anomaly watchdog keep working when the
+        playful heartbeat is disabled.
+        """
         self.speak_fn = speak_fn
         self.snapshot_fn = snapshot_fn
         self.enabled = enabled
+        self.autopilot_fn = autopilot_fn
         self.last_beat_ts = 0.0
         self.last_activity_ts = time.time()
+        self.last_autopilot_ts = 0.0
+        self.autopilot_result: dict | None = None
         self.beats: list[dict] = []
 
     def note_activity(self):
@@ -117,9 +127,25 @@ class Heartbeat:
             return False
         return True
 
+    def proactive_tick(self) -> dict | None:
+        """Run one Autopilot pass every loop cycle (wake-lock guarded inside)."""
+        if self.autopilot_fn is None:
+            return None
+        try:
+            result = self.autopilot_fn()
+        except Exception as exc:
+            logger.warning("[HEARTBEAT] autopilot tick failed: %s", type(exc).__name__)
+            return None
+        self.last_autopilot_ts = time.time()
+        if isinstance(result, dict):
+            self.autopilot_result = result
+            return result
+        return None
+
     def maybe_beat(self) -> str | None:
         """Check once (called periodically). Returns the spoken text or None."""
-        if not self.enabled or not self._eligible():
+        from wake_lock import speech_blocked
+        if not self.enabled or speech_blocked() or not self._eligible():
             return None
         if _true_random() > BASE_CHANCE:
             return None

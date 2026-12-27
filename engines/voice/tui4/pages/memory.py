@@ -33,9 +33,10 @@ from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import DataTable, Input, Sparkline
+from textual.widgets import DataTable, Input, Sparkline, Static
 
 from .. import bus, history_data as HIST, theme
 from ..engine import EngineOffline
@@ -393,6 +394,26 @@ class MemTabs(Widget):
             self._on_pick("history" if event.x >= 11 else "memory")
 
 
+class RecallDetail(ModalScreen):
+    """Read the entire returned match without requesting or opening a file."""
+
+    BINDINGS = [Binding("escape,enter", "dismiss", "Back", priority=True)]
+
+    def __init__(self, hit, index, count):
+        super().__init__()
+        self._hit, self._index, self._count = hit, index, count
+
+    def compose(self):
+        with VerticalScroll(id="recall-detail", classes="card") as detail:
+            detail.border_title = f"Memory match  ·  {self._index + 1}/{self._count}"
+            detail.border_subtitle = "↑↓ scroll · Esc back"
+            yield Static(Text(str(self._hit.get("title") or "—"), style="bold"))
+            yield Static(Text("\n" + str(self._hit.get("path") or "No detail returned")))
+
+    def on_mount(self):
+        self.query_one("#recall-detail").focus()
+
+
 class MemoryPage(Container):
     """F7 — memory: tiles, the turn history, the activity spark and the
     vault constellation, plus the r3-04 history sub-view. Keys: `/`
@@ -421,6 +442,8 @@ class MemoryPage(Container):
         self._recall_active = False
         self._recall_status = ""
         self._recall_serial = 0
+        self._hit_index = 0
+        self._table_key = None
         self._pages: list[dict] = []
         self._items: list[dict] = []
         self._mem: dict = {}
@@ -438,8 +461,7 @@ class MemoryPage(Container):
         yield MemTabs(self.switch_view, id="mem-subtabs")
         with Horizontal(id="mem-main"):
             with Vertical(id="mem-left"):
-                yield Input(placeholder="⌕  recall — search what she "
-                                         "remembers", id="recall")
+                yield Input(placeholder="⌕  Search memory", id="recall")
                 with card("History", "enter recall · e raw bus",
                           id="history-card"):
                     yield DataTable(id="history", cursor_type="row")
@@ -456,6 +478,7 @@ class MemoryPage(Container):
 
     def on_mount(self) -> None:
         table = self.query_one("#history", DataTable)
+        table.can_focus = False
         table.add_columns("time", "heard", "reply")
         # load ONCE at mount too: the page is mounted when the app boots,
         # so the frame carries the vault's own numbers from the start
@@ -493,15 +516,27 @@ class MemoryPage(Container):
         if timer is not None:
             timer.stop()
 
+    def on_resize(self):
+        if self.is_mounted and self.display:
+            self.call_after_refresh(self._paint_history, pal(self.app))
+
     # ── data ────────────────────────────────────────────────────────
     # its OWN worker group: the default group is shared with the other
     # pages' exclusive workers (the settings reload), and "exclusive"
     # then cancelled this refresh mid-flight (the page stayed empty).
     @work(thread=True, exclusive=True, group="memory")
     def refresh_now(self) -> None:
-        mem = STORE.ensure("memory") or {}
         tl = STORE.get("timeline") or {}
         items = tl.get("timeline") or tl.get("events") or []
+        if _FROZEN:
+            # F7 mounts even in tests of other pages. A missing fixture
+            # must never fall through to the owner's memory or vault.
+            from ..app import FROZEN_NOW
+            call_ui(self.app, self._absorb, STORE.get("memory") or {}, items,
+                    STORE.get("bus_graph") or {}, STORE.get("bus_recent") or {},
+                    HIST.demo_sessions(FROZEN_NOW))
+            return
+        mem = STORE.ensure("memory") or {}
         graph: dict = {}
         recent: dict = {}
         try:
@@ -512,11 +547,7 @@ class MemoryPage(Container):
             recent = bus.recent(limit=50) or {}
         except EngineOffline:
             recent = {}
-        if _FROZEN:
-            from ..app import FROZEN_NOW
-            hist = HIST.demo_sessions(FROZEN_NOW)
-        else:
-            hist = HIST.load()
+        hist = HIST.load()
         call_ui(self.app, self._absorb, mem, items, graph, recent, hist)
 
     def _absorb(self, mem: dict, items: list, graph: dict,
@@ -568,23 +599,20 @@ class MemoryPage(Container):
             return
         if not field.has_focus and field.value != self._q:
             field.value = self._q
+        if self.has_class("recalling") != self._recall_active:
+            self.set_class(self._recall_active, "recalling")
+            self._sync_hints()
+            self.call_after_refresh(self._paint_history, pal(self.app))
 
     def _paint_history(self, p: dict) -> None:
         try:
             table = self.query_one("#history", DataTable)
         except Exception:
             return
-        table.clear(columns=True)
-        width = max(26, table.size.width or 60)
-        text_width = max(8, (width - 17)//2)
-        table.add_column("time", width=8)
-        table.add_column("source" if self._recall_active else "heard", width=text_width)
-        table.add_column("match" if self._recall_active else "reply", width=max(8,width-17-text_width))
+        width = max(20, table.size.width or 60)
         if self._recall_active:
             rows = [("—", h.get("title", ""), h.get("path", ""), None)
-                    for h in self._hits[:40]]
-            if not rows:
-                rows = [("—", self._recall_status or "No matching pages", "", None)]
+                    for h in self._hits]
         elif self._raw:
             rows = []
             for e, n, ts in collapse_bursts(list(self._items)):
@@ -594,19 +622,41 @@ class MemoryPage(Container):
                 rows.append((_ts(ts), f"{kind}{cnt}", txt, None))
         else:
             rows = history_rows(group_turns(self._items))
-        for at, heard, reply, lat in rows:
-            table.add_row(
-                Text(at, style=p["faint"]),
-                Text(heard or "—", style=p["text"]),
-                Text(reply or "—",
-                     style=p["muted"] if reply else p["amber"]),
-            )
-        subtitle = (self._recall_status or "recall hits" if self._recall_active else
-                    "raw bus" if self._raw else "enter recall · e raw bus")
-        try:
-            self.query_one("#history-card").border_subtitle = subtitle
-        except Exception:
-            pass
+        key = (width, rows, self._recall_active, self._recall_status, self._raw, self.app.theme)
+        if key == self._table_key:
+            return
+        self._table_key = key
+        table.clear(columns=True)
+        table.show_header = bool(rows)
+        table.show_cursor = bool(rows)
+        card = self.query_one("#history-card")
+        card.border_title = "Search results" if self._recall_active else "Raw events" if self._raw else "History"
+        if not rows:
+            table.add_column("", width=width - 3)
+            empty = (self._recall_status or "No matching pages") if self._recall_active else (
+                "No recent events" if self._raw else "No recent turns")
+            table.add_row(Text(empty, style=p["muted"]))
+        else:
+            # Reserve two cells per column and the scroll gutter. At the
+            # narrowest widths let words take priority over timestamps.
+            timed = not self._recall_active and width >= 40
+            if timed:
+                table.add_column("time", width=8)
+            space = width - (15 if timed else 5)
+            first = min(32, space // 3) if self._recall_active else space // 2
+            table.add_column("source" if self._recall_active else "event" if self._raw else "heard", width=first)
+            table.add_column("match" if self._recall_active else "detail" if self._raw else "reply", width=space-first)
+            for i, (at, heard, reply, _) in enumerate(rows):
+                cells = [Text(str(at), style=p["faint"])] if timed else []
+                for value, limit, role in ((heard, first, "text"), (reply, space-first, "muted")):
+                    cell = Text(" ".join(str(value or "—").split()), style=p[role])
+                    cell.truncate(limit, overflow="ellipsis")
+                    cells.append(cell)
+                table.add_row(*cells, key=str(i))
+            if self._recall_active:
+                table.move_cursor(row=self._hit_index, animate=False)
+        card.border_subtitle = (self._recall_status + " · Enter details" if self._recall_active and rows
+                                else "Esc clear" if self._recall_active else "H history · E events")
 
     def _paint_activity(self) -> None:
         counts = activity_counts(self._items)
@@ -617,8 +667,8 @@ class MemoryPage(Container):
             from ..activity_view import view
             av=view() or {}
             state=av.get("assistant") or {}
-            label=f"last 60 min · {total} events"
-            if state and not av.get("stale"):
+            label=f"60 min · {total} events"
+            if state and not av.get("stale") and self.size.width >= 137:
                 label+=f" · {state.get('notes','—')} notes · {state.get('temporary','—')} working"
             self.query_one("#activity-card").border_subtitle=label
         except Exception:
@@ -693,10 +743,29 @@ class MemoryPage(Container):
         if self._view == "history":
             self.switch_view("memory")
             return
+        field = self.query_one("#recall", Input)
+        if field.has_focus:
+            field.value = self._q
+            self.focus()
+            return
+        if self._recall_active:
+            self._clear_recall()
+            self._paint()
+            return
         self.app.action_page("dash")
+
+    def _clear_recall(self):
+        self._recall_serial += 1
+        self._q = self._recall_status = ""
+        self._recall_active = False
+        self._hits = []
+        self._hit_index = 0
 
     def action_mem_recall(self) -> None:
         """`/` focuses the recall field (the kit's field is always there)."""
+        if self._view == "history":
+            self._history().search()
+            return
         try:
             self.query_one("#recall", Input).focus()
         except Exception:
@@ -720,6 +789,7 @@ class MemoryPage(Container):
             return
         event.stop()
         self._q = event.value.strip()
+        self._hit_index = 0
         self._recall_serial += 1
         serial = self._recall_serial
         self._hits = []
@@ -732,12 +802,19 @@ class MemoryPage(Container):
 
     @work(thread=True, exclusive=True, group="memory-recall")
     def _recall_bg(self, query: str, serial: int) -> None:
-        hits = [] if _FROZEN else local_hits(query)
+        try:
+            hits = [] if _FROZEN else local_hits(query)
+            local_error = False
+        except Exception:
+            hits, local_error = [], True
         try:
             hits.extend(self.parse_recall(bus.search(query)))
             status = f"{len(hits)} recall hits" if hits else "No matching memories"
+            if local_error:
+                status = f"{len(hits)} vault hits · local search unavailable"
         except Exception:
-            status = f"{len(hits)} local hits · vault offline" if hits else "No local matches · vault offline"
+            status = ("Memory search unavailable" if local_error else
+                      f"{len(hits)} local hits · vault offline" if hits else "No local matches · vault offline")
         call_ui(self.app, self._recall_done, serial, hits, status)
 
     def _recall_done(self, serial: int, hits: list, status: str) -> None:
@@ -746,11 +823,27 @@ class MemoryPage(Container):
         self._hits, self._recall_status = hits, status
         self._paint()
 
+    def on_data_table_row_selected(self, event: DataTable.RowSelected):
+        if event.data_table.id != "history" or not self._recall_active:
+            return
+        event.stop()
+        if self._hits and event.row_key.value is not None:
+            self._hit_index = int(event.row_key.value)
+            self.focus()
+            self.action_mem_key("enter")
+
     def action_mem_key(self, ch: str) -> None:
         if ch == "r":
             self.refresh_now()
             self.query_one("#history-panel", HistoryPanel).refresh()
-            self.app.flash("memory — refreshed")
+            if self._recall_active and self._view == "memory":
+                self._recall_serial += 1
+                self._hit_index = 0
+                self._hits = []
+                self._recall_status = "Searching memory…"
+                self._paint_history(pal(self.app))
+                self._recall_bg(self._q, self._recall_serial)
+            self.app.flash("Refreshing memory…")
         elif ch == "h":
             self.switch_view("history" if self._view == "memory"
                              else "memory")
@@ -772,11 +865,17 @@ class MemoryPage(Container):
             elif ch == "e":
                 self.app.flash("raw bus is in the memory view")
             return
-        if ch == "e":
+        if self._recall_active and ch in ("up", "down", "enter"):
+            if not self._hits:
+                return
+            if ch == "enter":
+                self.app.push_screen(RecallDetail(self._hits[self._hit_index], self._hit_index, len(self._hits)))
+                return
+            self._hit_index = min(len(self._hits) - 1, max(0, self._hit_index + (1 if ch == "down" else -1)))
+            self.query_one("#history", DataTable).move_cursor(row=self._hit_index, animate=False)
+        elif ch == "e":
             self._raw = not self._raw
-            self._recall_active = False
-            self._recall_serial += 1
-            self._hits = []
+            self._clear_recall()
             self._paint()
         elif ch == "up":
             self._hub = max(0, self._hub - 1)

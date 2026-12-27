@@ -15,14 +15,28 @@ import threading
 import time
 import uuid
 
+import voice_controls
+import wake_lock
+
 _LOCK=threading.RLock()
 _MODE_CACHE=None
-_NAME=r"(?:moonlight|moon light|zero two|zero 2|02)"
-_WAKE=r"(?:wake up|wake yourself up|unmute yourself|unmute|resume listening|resume speaking|start listening|come back|you can speak now|you can talk now|exit sleep mode)"
-_SLEEP=r"(?:mute yourself|mute your voice|turn your voice off|mute|go to sleep|sleep mode|go silent|stay quiet|be quiet|stop talking|stop speaking|stop responding|stop listening to me|stop responding until i wake you up|enter sleep mode)"
+_ML_NAME=r"(?:moonlight|moon light|moon lite|moonlite|moonly|moonli|moonley|moon lay)"
+_ZT_NAME=r"(?:zero two|zero 2|zero2|zero to|zero too|jiro to|zero tu|02|002)"
+_NAME=r"(?:"+_ML_NAME+r"|"+_ZT_NAME+r")"
+_WAKE=r"(?:wake up|wake yourself up|unmute yourself|unmute|resume listening|resume speaking|start listening|start speaking|come back|you can speak now|you can talk now|you can speak|you can talk|exit sleep mode|stop sleeping)"
+_WAKE_GREETING=r"(?:good morning|good afternoon|good evening|good day|morning|wakey wakey|wakey|rise and shine)"
+_SLEEP=r"(?:mute yourself|mute your voice|turn your voice off|turn off your voice|mute|go to sleep|go to bed|sleep mode|enter sleep mode|sleep|good night|goodnight|night night|bedtime|time to sleep|time for bed|go silent|stay quiet|stay silent|keep quiet|be quiet|quiet down|hush|shush|stop talking|stop speaking|stop responding|stop listening to me|stop responding until i wake you up|silence)"
 # Full-match an instruction, including conversational repairs; never scan for
 # a wake substring inside unrelated speech, a quote, or a negated request.
-_PREFIX=r"(?:(?:no|hey|okay|ok|now|please|just|i said|i just said|i told you to|i asked you to|i want you to|i need you to|can you|could you|would you|will you|you should|you need to|you have to|do me a favor and) )*"
+_PREFIX_ATOM=r"(?:no|hey|okay|ok|now|please|just|uh|um|well|i just said|i said|i told you to|i told you|i asked you to|i want you to|i need you to|can you|could you|would you|will you|you should|you need to|you have to|you can|you may|you must|i should|i m going to|i am going to|going to|try to|try and|go ahead and|do me a favor and)"
+_PREFIX=r"(?:"+_PREFIX_ATOM+r" )*"
+_SUFFIX=r"(?:right now|for now|thank you|please|now|again|darling|dear|honey|sweetheart|sweetie|love|babe|hon|thanks|ok|okay|alright|already)"
+
+def _quoted(text):
+    s=str(text or "")
+    if any(ch in s for ch in '"“”„«»`'):return True
+    if "'" in s and (s.count("'")>=2 or s.strip().startswith("'") or s.strip().endswith("'")):return True
+    return bool(re.search(r"(?:^|\s)[‘’]|[‘’](?:\s|$)|‘[^‘’]+’",s))
 
 def _control_words(text):
     q=_norm(text)
@@ -88,7 +102,7 @@ def snapshot():
     with _LOCK:
         try:
             d=_load()
-            return {"sleeping":d["sleeping"],"changed_at":d.get("changed_at",0),
+            return {"sleeping":d["sleeping"] or wake_lock.locked(),"locked":wake_lock.locked(),"changed_at":d.get("changed_at",0),
                     "notes":len(d["notes"]),"temporary":len(_live(d)),
                     "wake_listener":True,"storage_ok":True}
         except (OSError,ValueError,TypeError):
@@ -97,6 +111,7 @@ def snapshot():
                     "notes":None,"temporary":None}
 
 def sleeping():
+    if wake_lock.locked():return True
     # The capture thread needs only one stat call, not a JSON read per frame.
     global _MODE_CACHE
     with _LOCK:
@@ -109,21 +124,30 @@ def sleeping():
         except OSError:
             return True
         if _MODE_CACHE is None or _MODE_CACHE[0]!=sig:
-            _MODE_CACHE=(sig,snapshot()["sleeping"])
+            _MODE_CACHE=(sig,_persisted_sleep())
         return _MODE_CACHE[1]
 
 def _norm(text):
     return " ".join(re.findall(r"[^\W_]+",str(text).casefold()))
 
-def mode_request(text):
+def _target(q):
+    if re.search(r"(?:^| )(?:"+_ZT_NAME+r")(?: |$)",q):return "zero_two"
+    if re.search(r"(?:^| )(?:"+_ML_NAME+r")(?: |$)",q):return "moonlight"
+    return None
+
+def _mode_parse(text):
+    if _quoted(text):return None
     q=_control_words(text)
-    for kind,phrase in (("wake",_WAKE),("sleep",_SLEEP)):
+    for kind,greeting,phrase in (("wake",False,_WAKE),("wake",True,_WAKE_GREETING),
+                                 ("sleep",False,_SLEEP)):
         m=re.fullmatch(_PREFIX+r"(?:"+_NAME+r" )?"+_PREFIX+phrase+
-                       r"(?: (?:please|now|for now|again))*(?: "+_NAME+r")?(?: (?:please|now|again))*",q)
-        if m:
-            who="zero_two" if re.search(r"\b(?:zero two|zero 2|02)\b",q) else "moonlight" if re.search(r"\bmoon ?light\b",q) else None
-            return kind,who
-    return None,None
+                       r"(?: (?:"+_SUFFIX+r"|"+_NAME+r"))*",q)
+        if m:return kind,_target(q),greeting
+    return None
+
+def mode_request(text):
+    parsed=_mode_parse(text)
+    return (parsed[0],parsed[1]) if parsed else (None,None)
 
 def _without_name(text):
     return re.sub(r"^(?:hey\s+)?"+_NAME+r"\s*[,!:]?\s+", "",text.strip(),flags=re.I)
@@ -154,8 +178,17 @@ def record_request(text):
         return ("list_temporary","",None)
     return None
 
+def _persisted_sleep():
+    try:return _load()["sleeping"]
+    except (OSError,ValueError,TypeError):return True
+
 def is_control(text):
-    return bool(mode_request(text)[0] or record_request(text))
+    if voice_controls.parse(text):return True
+    parsed=_mode_parse(text)
+    if parsed:
+        kind,_,greeting=parsed
+        if not (kind=="wake" and greeting and not sleeping()):return True
+    return bool(record_request(text))
 
 def _save(kind,text,ttl,persona):
     if not text.strip() or len(text)>MAX_TEXT:raise ValueError("Note must contain 1 to 2000 characters")
@@ -177,7 +210,10 @@ def _save(kind,text,ttl,persona):
 
 def route(text,persona="moonlight",speaker="starlight",*,text_input=False):
     """Called on FINAL user text only, before memory, reasoning or tools."""
-    mode,target=mode_request(text)
+    if wake_lock.locked():
+        return _locked_reply(text,persona,speaker,text_input)
+    parsed=_mode_parse(text)
+    mode,target,greeting=(parsed if parsed else (None,None,False))
     record=record_request(text)
     owner=speaker=="starlight"
     with _LOCK:
@@ -187,6 +223,9 @@ def route(text,persona="moonlight",speaker="starlight",*,text_input=False):
         if d["sleeping"]:
             if not (mode=="wake" and owner):
                 return Reply("sleep_ignored","I'm asleep. Say Moonlight wake up or Zero Two wake up." if text_input and owner else "",False,persona,True)
+        if mode=="wake" and greeting and not d["sleeping"] and not record:
+            # A wake-style greeting is an ordinary conversation while awake.
+            return None
         if mode or record:
             if not owner:
                 return Reply("denied","Only the local owner can change assistant state or read private notes.",False,persona)
@@ -248,20 +287,53 @@ def temporary_relevant(query):
 
 def epoch():
     with _LOCK:
-        try:return _load().get("changed_at",0)
+        try:return (_load().get("changed_at",0),wake_lock.controller().generation)
         except (OSError,ValueError,TypeError):return None
 
 def interrupted(epoch_before):
     return sleeping() or epoch()!=epoch_before
 
-def dispatch(text,persona,speaker,text_input=False):
+def _locked_reply(text,persona,speaker,text_input):
+    gate=wake_lock.controller()
+    if not text_input and speaker=="starlight":
+        result=gate.transcript(text)
+        if result and result.get("changed"):
+            return Reply("unlock",result["message"],False,persona)
+    message="Locked. Use the unlock control." if text_input and speaker=="starlight" else ""
+    return Reply("locked",message,False,persona,True)
+
+def dispatch(text,persona,speaker,text_input=False,*,audible=True):
     """Record the actual state operation, not an invented progress event."""
     from . import activity
-    mode,target=mode_request(text)
+    if wake_lock.locked():
+        return _locked_reply(text,persona,speaker,text_input)
+    request=voice_controls.parse(text)
+    if request and not sleeping():
+        if speaker!="starlight":
+            return Reply("denied","Only the local owner can change assistant controls.",False,persona)
+        from . import universal
+        action=request["action"]
+        token=voice_controls.AUDIBLE.set(audible)
+        try:
+            with activity.task(persona,"Self-control"), activity.tool("assistant "+action) as step:
+                try:
+                    response=universal.execute("assistant",request,None,persona)
+                except (ValueError,OSError,RuntimeError):
+                    step["status"]="error"
+                    return Reply("error","Could not apply this control. Check the current state.",False,persona)
+                if not response.get("ok"):
+                    step["status"]="error"
+                    return Reply("error",response.get("message","Control unavailable."),True,persona)
+                return Reply(action,response["message"],action!="wake_lock",persona)
+        finally:
+            voice_controls.AUDIBLE.reset(token)
+    parsed=_mode_parse(text)
+    mode,target,greeting=(parsed if parsed else (None,None,False))
     record=record_request(text)
     if sleeping() and (mode!="wake" or speaker!="starlight"):
         return route(text,persona,speaker,text_input=text_input)
     if not (mode or record):return None
+    if mode=="wake" and greeting and not sleeping() and not record:return None
     label={"sleep":"Enter sleep mode","wake":"Wake assistant","note":"Save note",
            "temporary":"Save working memory","list_notes":"Read notes",
            "list_temporary":"Read working memory","status":"Read assistant state",

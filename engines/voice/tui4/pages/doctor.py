@@ -9,9 +9,7 @@ F6 rebuild (2026-10-06, Part B P0..P5):
   Probe up + fresh down-event = ⚠ FLAP, shown, never silently green.
   Every row stamps its source + how long ago it was measured.
   Remediation: enter restarts the row's unit (confirm modal first).
-  w = watch (re-sweep while shown); every row carries a compact verdict
-  sawtooth (last 12 sweeps — an intermittent flapper shows teeth without
-  entering detail); healthy rows render dim (alarm fatigue).
+  w pauses or resumes automatic checks. Manual refresh remains available.
   d = detail (what the check means, its sparkline, its restart target).
   x = save report. Rows are severity-ordered; root-cause notes verified
   against actual unit deps. Header-triad agreement asserted in-render.
@@ -22,14 +20,14 @@ Probes (each → verdict + source + detail + restart unit per §R3.4):
   tui loop lag               turn trace (turns.jsonl)
   vad gate (FireRed)         asr backend :8780         asr stream :8780
   llm local :8081            llm router :20128         sovits TTS :9880
-  pocket TTS :9890           orchestrator :8771        HF token / wake thr
+  local storage & memory     orchestrator :8771        HF token / wake thr
   The asr stream row reads /health/ready of the service backend: engine
   state, event-loop lag percentiles and stream counters (rx/processed/
   dropped, active). The turn trace row is the last turn's stage summary
   from ~/.local/state/starlight/turns.jsonl (the JSONL sink added with
   the turn_trace stage contract).
-  The llm rows are mode-aware (persisted voice_mode file): only the
-  active mode's leg can fail — an idle on-demand leg stays ok.
+  LLM rows use the latest configured route or a fresh /stats reading.
+  A service outside that route may be idle.
 """
 from __future__ import annotations
 
@@ -38,6 +36,7 @@ import json
 import os
 import re
 import socket
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -53,8 +52,10 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, Sparkline, Static
 
-from .. import theme
-from ..store import STORE
+from .. import theme, widgets
+from ..exports import write_report
+from ..power import live_power, service_busy
+from ..store import STORE, alternate_route, route_info as _roster_route, service_ports, speech_route
 from ..kitwidgets import (KV, STATUS, DoctorHero, IncidentTimeline,
                           IssueCard, LatencyHistogram, ModelRoster, PortGrid,
                           call_ui, card, pal)
@@ -67,7 +68,7 @@ OK, WARN, FAIL = (STATUS_GLYPH["ok"], STATUS_GLYPH["warn"],
                   STATUS_GLYPH["err"])   # memory.py imports these glyph pairs
 COLOR = {"ok": theme.HEALTHY, "warn": theme.WAITING, "fail": theme.FAILED}
 # a check's level -> the status glyph/colours it paints with. "standby"
-# is a service we know but do not run (pocket TTS): visible, never nag.
+# means the service has been intentionally paused.
 _STATUS_OF = {"ok": "ok", "warn": "warn", "standby": "standby"}
 # severity order: what's broken reads first, not what's comfortable
 SEV = {"fail": 0, "warn": 1, "standby": 2, "ok": 2}
@@ -77,7 +78,6 @@ GLYPH = {"ok": OK, "warn": WARN, "fail": FAIL, "flap": WARN}
 # an older event is history. ONE constant, used by both the log filter
 # and the flap verdict — so the log can never disagree with a row by drift.
 ALERT_COOLDOWN_S = 300.0
-WATCH_S = 20.0
 HIDDEN_REFRESH_S = 30.0
 PARTIAL_PAINT_INTERVAL_S = .25
 
@@ -136,6 +136,51 @@ def _c_engine() -> Probe:
             "listens: no wake, no ASR, no replies.",
             "starlight-voice-loop")
 
+def _c_memory_watcher() -> Probe:
+    data = _url("/health", 8760)
+    report = data.get("memory") if isinstance(data, dict) else None
+    src = "GET :8760/health"
+    if not isinstance(report, dict):
+        return ("standby", "status unavailable", src,
+                "This voice service has no memory watcher telemetry.", "")
+    if report.get("running") is not True:
+        return ("standby", "inactive", src,
+                "Automatic consolidation is disabled or still starting.", "")
+    state = str(report.get("state", "waiting"))
+    retry = _num(report.get("retry_s"))
+    if state in ("backoff", "error") or retry > 0:
+        return ("warn", f"retry in {max(0, int(retry))}s", src,
+                "The last memory pass failed. Check the voice loop journal. "
+                "Pending sessions will be retried automatically.", "")
+    vault_retry = _num(report.get("vault_retry_s"))
+    if vault_retry > 0:
+        return ("warn", f"vault retry in {int(vault_retry)}s", src,
+                "The vault index is incomplete. Conversation history can still be processed.", "")
+    count = max(0, int(_num(report.get("completed"))))
+    label = {"waiting": "starting", "busy": "waiting for idle", "foreground": "paused for speech",
+             "no-turns": "up to date", "no-archive": "waiting for history",
+             "recent": "waiting for idle", "consolidated": "processing history"}.get(state, "running")
+    return ("ok", f"{label} · {count} processed", src,
+            "Sessions consolidated by the idle watcher since the last voice loop restart.", "")
+
+
+def _c_storage() -> Probe:
+    base = os.getenv("XDG_DATA_HOME", "")
+    path = base if os.path.isabs(base) else os.path.expanduser("~")
+    src = "disk usage"
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return ("warn", "space unavailable", src, "The data volume could not be measured.", "")
+    available = usage.free / 1024**3
+    pct = 100 * usage.used / max(1, usage.used + usage.free)
+    # Match the voice monitor's early warning before storage gets critical.
+    level = "fail" if available < 1 else "warn" if available < 5 or pct >= 88 else "ok"
+    return (level, f"{pct:.0f}% full · {available:.1f} GiB free", src,
+            "This check covers the filesystem used for local data. "
+            "Models on other mounted drives use their own free space.", "")
+
+
 def _c_voice_loop() -> Probe:
     st = _svc_state("starlight-voice-loop")
     on = st == "active"
@@ -157,9 +202,58 @@ def _c_mic() -> Probe:
             "the hardware capture switch. Muted at ALSA level and no "
             "threshold in the world will wake her.", "")
 
-def _c_parakeet() -> Probe:
-    # service first (:8780/health/ready), legacy admin second (:8766/health).
-    # Never raw-probe the WS ports — the servers log handshake spam.
+_MANAGED_CHECKS = {"asr backend": "stt", "asr stream :8780": "stt",
+                   "llm local :8081": "llm", "sovits TTS :9880": "tts"}
+
+
+def _standby_probe(name, status):
+    """Only a confirmed inactive unit with no managed PIDs is a clean standby."""
+    key = _MANAGED_CHECKS.get(name)
+    if not key or not isinstance(status, dict):
+        return None
+    row = (status.get("components") or {}).get(key) or {}
+    if row.get("enabled") is not False:
+        return None
+    mode = str(status.get("requested_mode") or "custom").replace("_", " ")
+    if status.get("transitioning"):
+        return ("standby", "switching", "/power/status", "Waiting for the engines to settle.", "")
+    if (row.get("state") != "inactive" or row.get("pids") != [] or
+            row.get("result") != "success" or row.get("gpu_mib") != 0):
+        return ("warn", "stop unconfirmed", "/power/status",
+                "Check /power. The service or its GPU memory may still be active.", "")
+    return ("standby", f"off · {mode}", "/power/status",
+            f"Intentionally stopped. Use /power {key} on to resume.", "")
+
+
+def _alternate_probe(name, stats):
+    """Only a selected local endpoint can be checked using its bundled unit."""
+    if name not in ("asr backend", "asr stream :8780", "sovits TTS :9880", "llm router :20128"):
+        return None
+    asr, _ = service_ports(stats)
+    port = {"asr backend": asr, "asr stream :8780": 8780,
+            "sovits TTS :9880": 9880, "llm router :20128": 20128}.get(name)
+    if name == "asr stream :8780" and port != asr:
+        return ("standby", "legacy ASR selected", "/stats", "The service stream is idle.", "")
+    host = alternate_route(stats, port)
+    if not host:
+        return None
+    stream = stats.get("live_asr")
+    if (name == "asr backend" and isinstance(stream, dict) and
+            stream.get("active") is True and stream.get("connected") is True):
+        return ("ok", f"connected · {host}", "/stats", "The current ASR stream is connected.", "")
+    return ("standby", f"custom route · {host}", "/stats",
+            "The selected endpoint uses a different address. Its health was not probed here.", "")
+
+
+def _c_parakeet(stats=None) -> Probe:
+    # Probe only the selected decoder. An idle worker cannot establish
+    # another backend's readiness. Never probe the raw WebSocket port.
+    if stats is None:
+        stats = (STORE.get("stats") or {}) if STORE.get("core_up") and STORE.sample_age("stats") <= 6 else {}
+    if service_ports(stats)[0] == 8765:
+        legacy = _url("/health", 8766) is not None
+        return ("ok" if legacy else "fail", "up (legacy :8765)" if legacy else "legacy ASR down",
+                "GET :8766/health", "The legacy recognizer is selected in F5.", "parakeet-asr")
     readiness = _url("/health/ready", 8780, accept_503=True)
     svc = isinstance(readiness, dict) and readiness.get("state") == "ready"
     if isinstance(readiness, dict) and not svc:
@@ -167,58 +261,56 @@ def _c_parakeet() -> Probe:
         return (level, label, "GET :8780/health/ready",
                 "The ASR service answered but is not ready to decode speech.",
                 "starlight-asr")
-    legacy = _url("/health", 8766) is not None
-    ok = svc or legacy
-    which = "starlight-asr :8780" if svc else ("legacy parakeet :8765" if legacy else "")
-    return ("ok" if ok else "fail",
-            f"up ({which})" if ok else "down — voice loop degraded",
+    if not svc and _port_open(8780):
+        return ("warn", "listening · readiness unavailable", "GET :8780/health/ready",
+                "The local port answered without a usable readiness check.", "starlight-asr")
+    engine = str(readiness.get("engine") or "").strip().lower() if isinstance(readiness, dict) else ""
+    up_label = f"up · {engine} :8780" if engine in ("granite", "parakeet") else "up (starlight-asr :8780)"
+    return ("ok" if svc else "fail",
+            up_label if svc else "ASR readiness unavailable",
             "GET :8780/health/ready",
-            "The ASR backend (F5 ▸ PIPELINE ▸ ASR backend) picks the live "
-            "one: starlight-asr service :8780 or legacy parakeet :8765.",
-            "starlight-asr" if svc else "parakeet-asr")
+            "F5 ▸ ASR selects the speech recognizer. This check follows "
+            "the selected service, including legacy Parakeet when enabled.",
+            "starlight-asr")
 
-def _llm_mode() -> str:
-    """Persisted LLM mode — realtime_voice.get_mode() reads the same file
-    (state dir; /tmp is wiped on boot). Read as a file, not an import:
-    doctor never imports engine modules. 'omni' is the engine default."""
-    try:
-        with open(os.path.expanduser(
-                "~/.local/state/starlight/voice_mode")) as f:
-            return f.read().strip() or "local"
-    except OSError:
-        return "local"
+def _llm_mode() -> str | None:
+    return STORE.live_llm_mode()
 
 def _c_llm_local() -> Probe:
-    from ..store import STORE
-    m=_llm_mode()
-    need=m in ("local","both")
-    local=(((STORE.get("stats") or {}).get("activity") or {}).get("provider") or {}).get("local")
-    if isinstance(local,dict):
-        state=local.get("state")
-        ready=state=="ready" and STORE.age("stats")<=6
-        label=str(local.get("display_model") or local.get("model") or "") if ready else str(local.get("error") or state or "unavailable")
-        return ("ok" if ready or not need else "warn" if state=="detecting" else "fail",
-                label[:100],str(local.get("base_url") or "configured API")+"/models",
+    m = _llm_mode()
+    need = m in ("local", "both")
+    activity = (STORE.get("stats") or {}).get("activity") or {}
+    local = (activity.get("provider") or {}).get("local")
+    if isinstance(local, dict):
+        fresh = STORE.get("core_up") and STORE.sample_age("stats") <= 6 and not activity.get("stale")
+        state = local.get("state") if fresh else "stale"
+        ready = state == "ready"
+        label = (local.get("display_model") or local.get("model") or "online") if ready else (
+            "status stale" if not fresh else "detecting" if state == "detecting" else
+            "unavailable" if state == "unavailable" else "unverified")
+        host, _, _ = _roster_route(local.get("base_url"))
+        return ("ok" if ready or m == "omni" else "fail" if need and state == "unavailable" else "warn",
+                str(label)[:100], host + " /models",
                 "Model detection from the configured local API. Change the URL in F5.","")
     up = _port_open(8081)
-    return ("ok" if up or not need else "fail",
-            "up" if up else (f"down — mode {m}: no LLM" if need
-                             else f"idle (mode {m})"),
+    return ("ok" if up or m == "omni" else "fail" if need else "warn",
+            "up" if up else "local service down" if need else
+            "idle (mode omni)" if m == "omni" else "not running · route unknown",
             "tcp :8081",
             "Bundled llama.cpp port probe (model metadata unavailable), the local "
-            "fallback used in local/both mode (F5 ▸ LLM). Idle in omni "
+            "fallback used in local/both mode (F5 ▸ Brain). Idle in omni "
             "is normal: it loads on demand.",
             "starlight-llm")
 
 def _c_llm_router() -> Probe:
     up, m = _port_open(20128), _llm_mode()
     need = m in ("omni", "both")
-    return ("ok" if up or not need else "fail",
-            "up" if up else (f"down — mode {m}: cloud leg gone" if need
-                             else f"idle (mode {m})"),
+    return ("ok" if up or m == "local" else "fail" if need else "warn",
+            "up" if up else "router down" if need else
+            "idle (mode local)" if m == "local" else "not running · route unknown",
             "tcp :20128",
             "omniroute — the cloud LLM router, the primary leg in omni/both "
-            "mode (F5 ▸ LLM). In local mode the loop never calls it.",
+            "mode (F5 ▸ Brain). In local mode the loop never calls it.",
             "omniroute")
 
 def _c_sovits() -> Probe:
@@ -229,18 +321,7 @@ def _c_sovits() -> Probe:
         state, detail = "ok", ", ".join(health.get("voices_loaded") or []) or "ready"
     else:
         state, detail = "warn", health.get("error") or health.get("status") or "loading"
-    return state, detail, "GET :9880/health", "Readiness of the selected local voice.", "gsv-lite-tts"
-
-def _c_pocket() -> Probe:
-    """Pocket TTS — NOT part of this project any more (only gsv-lite
-    TTS is). The engine still knows the port, so the row stays visible
-    for reference — but a service we do not run is standby, never a
-    warning that nags the doctor."""
-    up = _port_open(9890)
-    return ("ok" if up else "standby", "up" if up else "not in use",
-            "tcp :9890",
-            "Pocket TTS (kyutai) — the CPU fallback the engine can still "
-            "select. This project runs gsv-lite TTS only.", "pocket-tts")
+    return state, detail, "GET :9880/health", "Readiness of the selected local voice.", "starlight-ggml-tts"
 
 def _c_orchestrator() -> Probe:
     up = _url("/status", 8771) is not None
@@ -289,23 +370,6 @@ def _num(v: object, dflt: float = 0.0) -> float:
         return dflt
     return f if f == f else dflt  # NaN-guard: f != f only for NaN
 
-def _roster_route(value: object) -> tuple[str, bool, int | None]:
-    """Display host/port only; credentials and URL queries are never labels."""
-    from urllib.parse import urlsplit
-    try:
-        url = urlsplit(str(value or ""))
-        if url.scheme not in ("http", "https", "ws", "wss") or not url.hostname:
-            return "route unknown", False, None
-        host = url.hostname.lower()
-        port = url.port
-        label = f"[{host}]" if ":" in host else host
-        if port is not None:
-            label += f":{port}"
-        return label, host in ("localhost", "127.0.0.1", "::1"), port
-    except (TypeError, ValueError):
-        return "route unknown", False, None
-
-
 def _model_roster_rows(stats: dict, processes: dict, *,
                        live: bool = True, resources: bool = True) -> list:
     """Use reported routes; backend selection is not proof of a loaded model."""
@@ -327,9 +391,8 @@ def _model_roster_rows(stats: dict, processes: dict, *,
     ports = mapping(stats.get("ports"))
     stream = mapping(stats.get("live_asr"))
     active = live and stream.get("active") is True
-    asr_backend = (stream.get("active_stream_backend") or stream.get("backend")) if active else stats.get("asr_backend")
+    asr_backend, asr_url = speech_route(stats) if live else (stats.get("asr_backend"), stats.get("asr_endpoint"))
     asr_backend = str(asr_backend or "unknown")
-    asr_url = stream.get("endpoint") if active else stats.get("asr_endpoint")
     asr_route, asr_local, asr_port = _roster_route(asr_url)
     asr_state = "active" if active else "configured"
     if not live:
@@ -387,7 +450,7 @@ def _model_roster_rows(stats: dict, processes: dict, *,
 
 def _c_wake() -> Probe:
     stats = _url("/stats", 8760) or {}
-    if stats.get("wake_scoring") == "off":
+    if stats.get("wake_scoring") == "off" or stats.get("listen_all"):
         return ("ok", "off · FireRed starts turns", "GET :8760/stats",
                 "Speaking starts a turn in the selected persona.", "")
     wake = stats.get("wake") or {}
@@ -479,7 +542,9 @@ def _c_asr_server() -> Probe:
     drop = _asr_metric(h, "streams", "dropped_frames")
     act = _asr_metric(h, "streams", "active")
     fmt = _fmt_counter
-    msg = (f"{label} · lag p99 {fmt(p99)}/max {fmt(mx)}ms · {fmt(stalls)} stalls"
+    engine = str(h.get("engine") or "").strip().lower()
+    engine_bit = f"{engine} · " if engine in ("granite", "parakeet") else ""
+    msg = (f"{label} · {engine_bit}lag p99 {fmt(p99)}/max {fmt(mx)}ms · {fmt(stalls)} stalls"
            f" · streams rx {fmt(rx)} drop {fmt(drop)} active {fmt(act)}")
     if level == "ok" and p99 is not None and p99 > 200.0:
         level = "warn"
@@ -545,7 +610,8 @@ CHECKS: list[tuple[str, Callable[[], Probe]]] = [
     # mic · the token), then ours. The table sorts by severity first
     # (the card's own subtitle promises "severity first") and the
     # registry breaks the tie — so a row keeps its place between sweeps.
-    ("pocket TTS :9890", _c_pocket),
+    ("local storage", _c_storage),
+    ("memory watcher", _c_memory_watcher),
     ("asr backend", _c_parakeet),
     ("asr stream :8780", _c_asr_server),
     ("llm local :8081", _c_llm_local),
@@ -791,7 +857,7 @@ class DoctorPage(VerticalScroll):
         ("up", "move(-1)", "up"),
         ("down", "move(1)", "down"),
         ("enter", "fix", "restart"),
-        ("w", "watch", "watch"),
+        ("w", "watch", "Pause or resume checks"),
         ("d", "detail", "detail"),
         ("x", "report", "report"),
         ("escape", "back", "back"),
@@ -806,7 +872,7 @@ class DoctorPage(VerticalScroll):
                       id="checks-card"):
                 yield DataTable(id="checks", cursor_type="row")
             with Vertical(id="doc-side"):
-                with card("Memory pressure", "crash prediction",
+                with card("Memory pressure", "Recent samples",
                           id="trend-card"):
                     yield KV([], key_width=5, id="ram-kv")
                     yield Sparkline([], id="ram-spark", summary_function=max)
@@ -827,7 +893,7 @@ class DoctorPage(VerticalScroll):
                 yield LatencyHistogram(id="latency-hist")
             with card("Incidents", "newest first", id="incident-card"):
                 yield IncidentTimeline(id="incident-timeline")
-            with card("Models", "what holds the 6 GB",
+            with card("Models", "GPU allocation",
                       id="models-card"):
                 yield ModelRoster(id="model-roster")
 
@@ -843,8 +909,10 @@ class DoctorPage(VerticalScroll):
         super().__init__(**kw)
         self._rows: list[dict] = []        # severity-ordered painted view
         self._cursor = 0                   # selection into _rows
+        self._navigated = False
         self._detail = False
-        self._watch = False
+        self._watch = True
+        self._paused_at = 0.
         self._hist: dict[str, list[tuple[float, str]]] = {}  # verdict history
         self._alerts: list[dict] = []
         self._units: dict[str, bool] = {}  # unit → installed on this box
@@ -852,15 +920,17 @@ class DoctorPage(VerticalScroll):
         self._text = ""
         self._ram_hist: deque = deque(maxlen=60)   # ram % over time
         self._swap_hist: deque = deque(maxlen=60)
-        self._watch_timer = None
         self._sweeping = False
         self._refresh_pending = False
         self._last_sweep_at = time.monotonic()
+        self._complete_since: float | None = None
+        self._changed_at = 0.
 
     # ── lifecycle ─────────────────────────────────────────────────
     def on_mount(self) -> None:
-        self.query_one("#checks", DataTable).add_columns(
-            "", "check", "result", "probe", "age")
+        # The page owns navigation and the confirmed restart action. A
+        # DataTable cursor must never point at a different service.
+        self.query_one("#checks", DataTable).can_focus = False
         if os.environ.get("TUI4_FROZEN") == "1":
             # the canned verdict set (the live sweep is skipped in the
             # frozen golden). Painted again on show, when the app's theme
@@ -869,9 +939,10 @@ class DoctorPage(VerticalScroll):
             self._commit(self._canned_rows())
 
     def _canned_rows(self) -> list[dict]:
-        """The sweep's verdict set, frozen (12 checks, one needs attention)."""
+        """The sweep's verdict set, frozen (13 checks, one needs attention)."""
         raw = [
-            ("pocket TTS :9890", "warn", "down", "tcp :9890 refused"),
+            ("local storage", "warn", "92% used · 16 GiB free", "home filesystem"),
+            ("memory watcher", "ok", "waiting for idle", "GET /health"),
             ("asr backend", "ok", "up · starlight-asr :8780",
              "GET /health/ready"),
             ("llm local :8081", "ok", "up", "tcp :8081"),
@@ -881,17 +952,15 @@ class DoctorPage(VerticalScroll):
             ("voice engine :8760", "ok", "running", "GET /health"),
             ("voice-loop service", "ok", "active", "systemctl is-active"),
             ("vad gate", "ok", "FireRed · omnivad/NCNN", "GET /debug/wake"),
-            ("wake thresholds", "ok", "moon 0.22 · zt 0.08", "GET /stats"),
+            ("wake thresholds", "standby", "direct listening", "GET /stats"),
             ("mic capture switch", "ok", "capture on", "amixer Capture"),
             ("HF token", "ok", "present", "stat ~/.hf_token"),
         ]
         now = time.time()
-        units = {"pocket TTS :9890": "pocket-tts"}
-        impact = ("Replies fall back to sovits :9880 — you won't notice "
-                  "unless you picked the pocket voice.")
+        impact = "Check disk use before downloading new models or recording more audio."
         return [{"name": n, "level": lvl, "msg": msg, "src": src,
-                 "detail": impact if n == "pocket TTS :9890" else "",
-                 "unit": units.get(n, ""), "restarts": 2 if n in units else 0,
+                 "detail": impact if n == "local storage" else "",
+                 "unit": "", "restarts": 0,
                  "flags": set(), "t": now}
                 for n, lvl, msg, src in raw]
 
@@ -912,7 +981,29 @@ class DoctorPage(VerticalScroll):
         self.recheck()
 
     def on_hide(self) -> None:
-        self._watch_off()  # never poll for a page nobody is looking at
+        self._watch = True  # Pausing applies only to the current visit.
+
+    def on_resize(self) -> None:
+        if self.is_mounted and self.display and self._rows:
+            self.call_after_refresh(self._fit_columns)
+
+    def _fit_columns(self):
+        if self.display and self._rows and self.is_mounted:
+            table = self.query_one("#checks", DataTable)
+            if table.size.width != getattr(self, "_table_width", None):
+                self._paint_table(table, pal(self.app), time.time())
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id != "checks":
+            return
+        event.stop()
+        for index, row in enumerate(self._rows):
+            if row["name"] == event.row_key.value:
+                self._cursor = index
+                self._navigated = True
+                self._paint()
+                self.focus()
+                break
 
     def _visible(self) -> bool:
         return (self.is_attached and self.display and self.app.screen is self.screen
@@ -925,6 +1016,10 @@ class DoctorPage(VerticalScroll):
         A hidden sweep updates cached verdicts, never hidden widgets.
         """
         if os.environ.get("TUI4_FROZEN") == "1":
+            return
+        if not self._watch:
+            if self._visible():
+                self._paint()  # Age existing observations even while paused.
             return
         if not self._visible() and time.monotonic()-self._last_sweep_at < HIDDEN_REFRESH_S:
             return
@@ -945,6 +1040,13 @@ class DoctorPage(VerticalScroll):
             self._sweeping = False
             raise
 
+    def services_changed(self) -> None:
+        # A sweep started before the operation finished cannot certify
+        # the new state, even if a slow probe is delivered afterwards.
+        self._changed_at = time.monotonic()
+        if os.environ.get("TUI4_FROZEN") != "1" and (self.display or self._sweeping):
+            self.recheck(after_current=True)
+
     @work(thread=True, exclusive=False, group="doctor")
     def _recheck_worker(self) -> None:
         try:
@@ -964,10 +1066,18 @@ class DoctorPage(VerticalScroll):
         # sum of every timeout (30-60 s when a service is half up), the
         # page sat empty for all of it. Parallel: the sweep costs the
         # slowest probe, not the sum.
+        intent = live_power()
+        stats = (STORE.get("stats") or {}) if STORE.get("core_up") and STORE.sample_age("stats") <= 6 else {}
+        status = (_url("/power/status", 8760, 5.0)
+                  if False in (intent.get("components") or {}).values() else None)
+
         def _probe(item):
             name, fn = item
             try:
-                level, msg, src, detail, unit = fn()
+                result = _alternate_probe(name, stats) or _standby_probe(name, status)
+                if not result:
+                    result = fn(stats) if fn is _c_parakeet else fn()
+                level, msg, src, detail, unit = result
             except Exception as e:   # one crashing probe must not kill the sweep
                 return {"name": name, "level": "warn",
                         "msg": f"probe failed: {type(e).__name__}",
@@ -995,6 +1105,8 @@ class DoctorPage(VerticalScroll):
         call_ui(self.app, self._commit_final, rows, alerts, units)
 
     def _commit_final(self, rows, alerts, units) -> None:
+        if self._last_sweep_at < max(self._changed_at, self._paused_at):
+            return
         # Verdict/history/cache mutation belongs to the UI thread.
         self._alerts = alerts
         self._units.update(units)
@@ -1008,12 +1120,18 @@ class DoctorPage(VerticalScroll):
 
     def _commit(self, rows: list[dict], *, partial=False) -> None:
         visible = self._visible() or os.environ.get("TUI4_FROZEN") == "1"
-        # Keep the previous full verdict set if hidden during a sweep.
-        # It is replaced atomically on final commit, not by partial subsets.
-        if partial and not visible:
+        # Progressively fill an empty screen. Once we have a full sweep,
+        # replacing it with the fastest probe would briefly hide warnings
+        # and move a selected row to a different service every five seconds.
+        if partial and (not visible or self._complete_since is not None
+                        or self._last_sweep_at < max(self._changed_at, self._paused_at)):
             return
+        if not partial:
+            self._complete_since = self._last_sweep_at
         # severity order (P5); the selected row keeps its name across re-runs
-        sel = self._rows[self._cursor]["name"] if self._rows else ""
+        # Keep a user's selection. The first probe to finish is not a
+        # selection and must not displace a later, higher severity issue.
+        sel = self._rows[self._cursor]["name"] if self._rows and self._navigated else ""
         order = {name: i for i, (name, _fn) in enumerate(CHECKS)}
         rows.sort(key=lambda r: (SEV[r["level"]],
                                  order.get(r["name"], 99), r["name"]))
@@ -1068,6 +1186,38 @@ class DoctorPage(VerticalScroll):
             with contextlib.suppress(Exception):
                 self._paint()
 
+    def _paint_table(self, table: DataTable, p: dict, now: float) -> None:
+        # Textual's auto-width columns remember the widest previous value.
+        # Rebuild columns only when the shape or displayed data changes.
+        self._table_width = table.size.width
+        avail = max(1, self._table_width - 1)
+        cols = ["", "check", "result"]
+        if avail >= 78:
+            cols.append("probe")
+        if avail >= 57:
+            cols.append("age")
+        widths = _checks_widths(self._rows, avail)
+        if "probe" not in cols:
+            widths["name"] = min(widths["name"], max(8, (avail - 8) // 2))
+            widths["result"] = max(6, avail - widths["name"] - (18 if "age" in cols else 7))
+        data = []
+        for row in self._rows:
+            lvl = "warn" if "flap" in row["flags"] else row["level"]
+            glyph, key = STATUS[_STATUS_OF.get(lvl, "down")]
+            values = {"": (glyph, key), "check": (_clip(row["name"], widths["name"]), "text"),
+                      "result": (_clip(row["msg"], widths["result"]), "text" if lvl == "ok" else key),
+                      "probe": (_clip(row["src"], widths["probe"]), "faint"),
+                      "age": (_ago(now - row["t"]), "faint")}
+            data.append((row["name"], tuple(values[col] for col in cols)))
+        signature = (self.app.theme, cols, data)
+        if signature != getattr(self, "_table_signature", None):
+            table.clear(columns=True)
+            table.add_columns(*cols)
+            for name, cells in data:
+                table.add_row(*(Text(value, style=p[role]) for value, role in cells), key=name)
+            self._table_signature = signature
+        table.move_cursor(row=self._cursor, animate=False)
+
     def _paint(self) -> None:
         """Kit frame: hero · issue card · checks table · side column."""
         p = pal(self.app)
@@ -1085,34 +1235,7 @@ class DoctorPage(VerticalScroll):
             hero_rows.append((st, STATUS[st][1], STATUS[st][0]))
         with contextlib.suppress(Exception):
             self.query_one("#doc-hero", DoctorHero).set_rows(hero_rows)
-        # ── checks table ──
-        with contextlib.suppress(Exception):
-            table = self.query_one("#checks", DataTable)
-            table.clear()
-            # The kit lets the table SIZE ITSELF: a column is as wide as
-            # its widest cell (plus the cell padding), so nothing is
-            # clipped and the columns land where the reference has them.
-            # Ours guessed a budget from the table's width — and on the
-            # first paint that width is NOT known (the fallback clipped
-            # the probe to "GET /heal…"). So: size from the CONTENT and
-            # clip only the columns that cannot fit (the result first,
-            # then the probe; the name never clips).
-            widths = _checks_widths(self._rows, table.size.width or 0)
-            for i, r in enumerate(self._rows):
-                lvl = "warn" if "flap" in r["flags"] else r["level"]
-                st = _STATUS_OF.get(lvl, "down")
-                glyph, key = STATUS[st]
-                table.add_row(
-                    Text(glyph, style=p[key]),
-                    Text(_clip(r["name"], widths["name"]), style=p["text"]),
-                    Text(_clip(r["msg"], widths["result"]),
-                         style=p["text"] if lvl == "ok" else p[key]),
-                    Text(_clip(r["src"], widths["probe"]), style=p["faint"]),
-                    Text(_ago(now - r["t"]), style=p["faint"]),
-                )
-            with contextlib.suppress(Exception):
-                table.move_cursor(row=min(self._cursor,
-                                           max(0, table.row_count - 1)))
+        self._paint_table(self.query_one("#checks", DataTable), p, now)
         # ── issue card: the SELECTED row (the top issue by default) ──
         r = self._rows[min(self._cursor, len(self._rows) - 1)]
         lvl = "warn" if "flap" in r["flags"] else r["level"]
@@ -1121,28 +1244,31 @@ class DoctorPage(VerticalScroll):
         # rows that actually need a human
         issues = [x for x in self._rows
                   if x["level"] in ("warn", "fail") or "flap" in x["flags"]]
-        if st in ("ok", "standby") and not issues:
+        if self._complete_since is None and not issues and not self._navigated:
+            gc = self.query_one("#issue")
+            gc.remove_class("issue-ok")
+            gc.border_title = "Checking services"
+            self.query_one("#issue-card", IssueCard).set_issue(
+                "Waiting for remaining checks", f"{len(self._rows)} of {len(CHECKS)} returned",
+                "", [("d", "detail")])
+            return self._finish_paint(p, now, r)
+        if st in ("ok", "standby") and not issues and not self._navigated and not self._detail:
             # nothing is wrong — say so plainly instead of naming a
             # healthy service under "Needs attention"
             with contextlib.suppress(Exception):
                 gc = self.query_one("#issue")
-                gc.remove_class("issue")
                 gc.add_class("issue-ok")
-                gc.border_title = "All clear"
+                gc.border_title = "Current checks passed"
                 self.query_one("#issue-card", IssueCard).set_issue(
-                    "", f"{len(self._rows)} checks · swept "
-                       f"{_ago(now - r['t'])}", "",
-                    [("r", "re-run"), ("d", "journal")])
+                    "No current failures", f"{len(self._rows)} checks · swept "
+                       f"{_ago(now - r['t'])}", "Earlier warnings remain listed in Incidents.",
+                    [("r", "re-run"), ("d", "detail")])
             return self._finish_paint(p, now, r)
         with contextlib.suppress(Exception):
             gc = self.query_one("#issue")
-            gc.remove_class("issue-ok")
-            gc.add_class("issue")
+            gc.set_class(lvl not in ("warn", "fail"), "issue-ok")
             gc.border_title = "Needs attention" if lvl in ("warn", "fail") else "Selected check"
-            if lvl not in ("warn", "fail"):
-                gc.remove_class("issue")
-                gc.add_class("issue-ok")
-        title = f"{glyph} {r['name']} is {r['msg']}"
+        title = f"{glyph} {r['name']}  ·  {r['msg']}"
         detail = f"{r['src']} · {_ago(now - r['t'])}"
         if r.get("unit"):
             restarts = int(r.get("restarts") or 0)
@@ -1154,15 +1280,15 @@ class DoctorPage(VerticalScroll):
             impact = (impact + "\n" if impact else "") + (
                 f"history {_spark(hist)} · flips {self._flips(r['name'])} ≤5m")
         actions = []
-        if r.get("unit") and lvl in ("warn", "fail"):
+        if r.get("unit") and lvl != "standby":
             unit = r["unit"]
-            if self._units.get(unit, True):
+            if self._units.get(unit) and self._restart_current(r):
                 actions.append(("enter", f"restart {unit}"))
-            else:
-                actions.append(("enter", f"{unit} not installed here"))
-        actions.append(("d", "journal"))
-        if lvl != "ok":
-            actions.append(("i", "ignore for 1 h"))
+        actions.append(("d", "less" if self._detail else "detail"))
+        if self._detail or len(actions) == 1:
+            actions.append(("r", "re-run"))
+        if self.app.has_class("short") and not self._detail:
+            impact = ""
         with contextlib.suppress(Exception):
             self.query_one("#issue-card", IssueCard).set_issue(
                 title, detail, impact, actions)
@@ -1178,114 +1304,66 @@ class DoctorPage(VerticalScroll):
         self._paint_incidents()
         self._paint_models()
         self._paint_ports(p)
-        if self._watch:
-            self._flash = (f"watch ON · re-sweep every {WATCH_S:.0f}s")
+        subtitle = "↑↓ select · D detail · PgDn more"
+        if not self._watch:
+            subtitle = "Checks paused · R once · W resume"
+        self.query_one("#checks-card").border_subtitle = subtitle
         if self._flash:
-            self._flash = self._flash
+            self.app.flash(self._flash)
+            self._flash = ""
         # the text export keeps the whole diagnosis in one string
         self._text = "\n".join(
             [f"{r['name']}: {r['msg']} ({r['src']})" for r in self._rows]
             + [telemetry()])
 
     def _paint_pressure(self, p: dict) -> None:
-        """Memory pressure: ram/swap now + the trend we measured."""
-        from ..store import STORE
-        sm = STORE.get("sysmon") or {}
+        """One point per fresh system sample. A repaint is not a measurement."""
         payload = STORE.get("doctor") or {}
-        ram = sm.get("ram")
-        swap = sm.get("swap")
-        if payload.get("swap") is not None:
-            swap = payload["swap"]
-        if payload.get("ram") is not None:
-            # the store's sysmon is the HOST's reading — the frozen frame
-            # must not carry the machine's RAM into the golden
-            ram = payload["ram"]
-        if not isinstance(ram, (int, float)):
-            # the store's /sysmon may lag or be absent; the app's own host
-            # sampler already measured it this cycle
-            ram = getattr(self.app, "_last_ram_pct", None)
-        hist = self._ram_hist
-        try:
-            if isinstance(ram, (int, float)):
-                hist.append(float(ram))
-        except Exception:
-            pass
-        trend = list(hist)[-40:]
-        if payload.get("ram_trend"):
-            trend = [float(v) for v in payload["ram_trend"]]
-        rate = 0.0
-        if len(trend) >= 2:
-            rate = (trend[-1] - trend[0]) / max(1, len(trend) - 1)
-        ram_txt = ("—" if not isinstance(ram, (int, float))
-                   else f"{ram:.0f}%")
-        if rate:
-            # the rate and the runway must AGREE: a rate that rounds to
-            # 0.0 %/h has no runway ("full in ~899 h" was the readout of
-            # a 0.03 %/h drift — a number nobody can act on).
-            shown = round(rate, 1)
-            ram_txt += f" ↑ {shown:.1f} %/h"
-            if isinstance(ram, (int, float)) and shown > 0:
-                hours = max(0, (100 - ram) / shown)
-                ram_txt += f" · full in ~{hours:.0f} h"
-        with contextlib.suppress(Exception):
-            self.query_one("#ram-kv", KV).set_rows(
-                [("ram", Text(ram_txt, style=p["amber"]
-                              if isinstance(ram, (int, float))
-                              and ram >= 80 else p["text"]))])
-            # a Sparkline with ONE point normalises a constant series to
-            # the top — a false "100%" bar. A trend needs two points.
-            self.query_one("#ram-spark", Sparkline).data = (
-                trend if len(trend) >= 2 else [])
-        # the swap's HISTORY was never sampled (the deque stayed empty,
-        # so its sparkline was always a flat line) — sample it here
-        if isinstance(swap, (int, float)):
-            self._swap_hist.append(float(swap))
-        swap_hist = list(self._swap_hist)[-40:]
-        if payload.get("swap_trend"):
-            swap_hist = [float(v) for v in payload["swap_trend"]]
-        swap_txt = ("—" if not isinstance(swap, (int, float))
-                    else f"{swap:.0f}%")
-        # the kit's swap line carries the rate and the runway too
-        swap_rate = 0.0
-        if len(swap_hist) >= 2:
-            swap_rate = ((swap_hist[-1] - swap_hist[0])
-                         / max(1, len(swap_hist) - 1))
-        if swap_rate:
-            shown = round(swap_rate, 1)
-            swap_txt += f" ↑ {shown:.1f} %/h"
-            if isinstance(swap, (int, float)) and shown > 0:
-                hours = max(0, (100 - swap) / shown)
-                swap_txt += f" · full in ~{hours:.0f} h"
-        with contextlib.suppress(Exception):
-            self.query_one("#swap-kv", KV).set_rows(
-                [("swap", Text(swap_txt, style=p["amber"]
-                               if isinstance(swap, (int, float))
-                               and swap >= 70 else p["text"]))])
-            self.query_one("#swap-spark", Sparkline).data = (
-                swap_hist if len(swap_hist) >= 2 else [])
+        snapshot = (STORE.get("sysmon") or {}).get("snapshot") or {}
+        captured = snapshot.get("ts")
+        age = STORE.age("sysmon")
+        if isinstance(captured, (int, float)):
+            age = max(age, time.time() - captured)
+        # The system monitor samples every 20 s, independently of the
+        # UI's 4 s poll. Leave room for one late poll and sweep.
+        fresh = age <= 32 and STORE.get("core_up") is not False
+        stamp = captured or STORE.metric("sysmon").t
+        new = fresh and stamp != getattr(self, "_pressure_stamp", None)
+        self._pressure_stamp = stamp if fresh else None
+        for key, history, limit in (("ram", self._ram_hist, 80), ("swap", self._swap_hist, 70)):
+            value = payload.get(key, snapshot.get(key + "_pct") if fresh else None)
+            if not fresh and not payload:
+                history.clear()
+            measured = type(value) in (int, float) and 0 <= value <= 100
+            if new and measured:
+                history.append(value)
+            trend = payload.get(key + "_trend") or list(history)[-40:]
+            label = f"{value:.0f}%" if measured else "—"
+            color = "amber" if measured and value >= limit else "text"
+            self.query_one(f"#{key}-kv", KV).set_rows([(key, Text(label, style=p[color]))])
+            self.query_one(f"#{key}-spark", Sparkline).data = trend if measured and len(trend) > 1 else []
+        self.query_one("#trend-card").border_subtitle = (
+            "Recent samples" if payload else _ago(age) if fresh else "Awaiting fresh data")
 
     def _paint_latency(self) -> None:
         """Keep audio-only diagnostics separate from the generic turn history."""
-        from ..voice_diagnostics import cached_payload
         with contextlib.suppress(Exception):
             timing = self.query_one("#doctor-voice-diagnostics")
-            timing.display = os.environ.get("TUI4_FROZEN") != "1" or cached_payload() is not None
-            timing.refresh()
+            timing.refresh_reading()
         try:
             hist = self.query_one("#latency-hist", LatencyHistogram)
         except Exception:
             return
-        values: list[float] = []
-        try:
+        values = widgets.turn_totals(STORE.get("turns"))
+        if not values:
             evs = (STORE.get("events") or {}).get("events") or []
             for e in evs:
-                if e.get("event") != "VoiceLoopComplete":
+                if not isinstance(e, dict) or e.get("event") != "VoiceLoopComplete":
                     continue
-                lat = (e.get("data") or {}).get("latency")
-                if isinstance(lat, (int, float)) and lat > 0:
+                data = e.get("data")
+                lat = data.get("latency") if isinstance(data, dict) else None
+                if widgets.valid_ms(lat):
                     values.append(float(lat) * 1000)
-        except Exception:
-            values = []
         hist.set_values(values)
 
     def _paint_incidents(self) -> None:
@@ -1295,45 +1373,43 @@ class DoctorPage(VerticalScroll):
         except Exception:
             return
         from ..voice_diagnostics import alerts as voice_alerts, cached_payload
-        items: list[tuple[str, str, str, str]] = []
-        for row in voice_alerts(cached_payload())[:4]:
-            if row.level not in ("warn", "error"):
+        incidents = []
+
+        def add(ts, kind, name, message):
+            stamp = _num(ts, 0)
+            if not 0 < stamp < 253402214400:
+                stamp = 0
+            incidents.append((stamp, kind, str(name), str(message)))
+
+        for row in voice_alerts(cached_payload()):
+            if row.level in ("warn", "error"):
+                add(row.ts, "down" if row.level == "error" else "warn", "voice", row.message)
+        for alert in list(STORE.get("sysmon_alerts") or [])[-40:]:
+            if isinstance(alert, dict):
+                level = str(alert.get("level") or "warn").lower()
+                kind = "down" if level in ("crit", "critical", "error", "fail") else "warn"
+                add(alert.get("ts"), kind, alert.get("key") or "system", alert.get("message") or "")
+        for event in ((STORE.get("events") or {}).get("events") or [])[-40:]:
+            if not isinstance(event, dict):
                 continue
-            items.append((time.strftime("%H:%M", time.localtime(row.ts)),
-                          "down" if row.level == "error" else "warn",
-                          "voice", row.message))
-        try:
-            alerts = STORE.get("sysmon_alerts") or []
-        except Exception:
-            alerts = []
-        for a in list(alerts)[-6:]:
-            if not isinstance(a, dict):
+            name = str(event.get("event") or "")
+            data = event.get("data")
+            if name.endswith("Error"):
+                add(event.get("timestamp"), "down", name.removesuffix("Error"),
+                    (data.get("error") if isinstance(data, dict) else None) or "failed")
+        # Sort by wall time before formatting, including across midnight. A
+        # repeated disk warning should not crowd out a new voice failure.
+        items = []
+        seen = set()
+        for stamp, kind, name, message in sorted(incidents, key=lambda e: -e[0]):
+            if (kind, name, message) in seen:
                 continue
-            try:
-                ts = float(a.get("ts") or 0)
-            except (TypeError, ValueError):
-                ts = 0
-            at = (time.strftime("%H:%M", time.localtime(ts)) if ts
-                  else "--:--")
-            level = str(a.get("level") or "warn").lower()
-            kind = "down" if level in ("crit", "critical", "error") else "warn"
-            items.append((at, kind, str(a.get("key") or "system"),
-                          str(a.get("message") or "")))
-        try:
-            evs = (STORE.get("events") or {}).get("events") or []
-            for e in reversed(list(evs)[-8:]):
-                nm = str(e.get("event") or "")
-                if not nm.endswith("Error"):
-                    continue
-                ts = float(e.get("timestamp") or 0)
-                at = (time.strftime("%H:%M", time.localtime(ts)) if ts
-                      else "--:--")
-                items.append((at, "down", nm.replace("Error", ""),
-                              str((e.get("data") or {}).get("error")
-                                  or "failed")))
-        except Exception:
-            pass
-        tl.set_items(items[:8])
+            seen.add((kind, name, message))
+            at = time.strftime("%H:%M", time.localtime(stamp)) if stamp else "--:--"
+            items.append((at, kind, name, message))
+            if len(items) == 8:
+                break
+        tl.set_items(items)
 
     def _paint_models(self) -> None:
         from ..store import STORE
@@ -1350,8 +1426,9 @@ class DoctorPage(VerticalScroll):
             gpu = {}
 
         live = STORE.get("core_up") is True and STORE.sample_age("stats") <= 6
-        resource_age = _num(stats.get("resource_age_s"), float("inf"))
-        resources = live and math.isfinite(resource_age) and 0 <= resource_age <= 6
+        resource_age = _num(gpu.get("sample_age_s", stats.get("resource_age_s")), float("inf"))
+        resources = (live and math.isfinite(resource_age) and resource_age >= 0
+                     and STORE.sample_age("stats") + resource_age <= 6)
         split = STORE.get("gpu_processes") or {}
         if not isinstance(split, dict):
             split = {}
@@ -1360,7 +1437,13 @@ class DoctorPage(VerticalScroll):
             sampled = _num(split.get("sampled_at"), float("nan"))
             split_fresh = split_fresh and math.isfinite(sampled) and 0 <= time.time() - sampled <= 6
         try:
-            processes = dict(split.get("parts") or []) if split_fresh else {}
+            # The voice engine supplies NVML buckets inside the GPU sample.
+            # Trust them on the same freshness boundary as the total, never
+            # mix a stale split from an older poll with a live total.
+            if resources and "parts" in gpu:
+                processes = dict(gpu.get("parts") or [])
+            else:
+                processes = dict(split.get("parts") or []) if split_fresh else {}
         except (TypeError, ValueError):
             processes = {}
 
@@ -1376,19 +1459,15 @@ class DoctorPage(VerticalScroll):
 
     def _paint_ports(self, p: dict) -> None:
         """The engine's own port map, as the kit grid."""
-        from ..store import STORE
+        from ..store import STORE, service_port_state
         stats = STORE.get("stats") or {}
         ports = stats.get("ports") or {}
         grid = []
-        for port in sorted(ports, key=lambda p_: (len(str(p_)), str(p_))):
-            up = bool(ports.get(port, ports.get(str(port), False)))
-            # a port this stack does not run at all is standby (the kit's
-            # ○ 9881 kokoro), not a failure. pocket-tts :9890 IS part of
-            # the stack — if it is not listening it is DOWN, and the issue
-            # card above says exactly that.
-            parked = str(port) in ("9881", "8765", "8766", "9890") or (str(port) == "20128" and stats.get("llm_mode") == "local")
-            grid.append((port, "ok" if up else
-                         ("standby" if parked else "down")))
+        fresh = STORE.get("core_up") is True and STORE.sample_age("stats") <= 6
+        if fresh and isinstance(ports, dict):
+            observed = {int(k) for k in ports if str(k).isascii() and str(k).isdigit()
+                        and len(str(k)) <= 5 and 0 < int(k) < 65536}
+            grid = [(port, service_port_state(stats, port)) for port in sorted(observed)]
         with contextlib.suppress(Exception):
             self.query_one("#port-grid", PortGrid).set_ports(grid)
 
@@ -1417,9 +1496,8 @@ class DoctorPage(VerticalScroll):
         by = {r["name"]: r.get("level") for r in self._rows}
         mine = {"core": by.get("voice engine :8760") == "ok",
                 "asr": by.get("asr backend") == "ok",
-                "tts": (by.get("sovits TTS :9880") == "ok"
-                        or by.get("pocket TTS :9890") == "ok")}
-        bad = sorted(k for k in st if k in mine and st[k] != mine[k])
+                "tts": by.get("sovits TTS :9880") == "ok"}
+        bad = sorted(k for k in st if k in mine and st[k] is not None and st[k] != mine[k])
         if not bad:
             return ""
         return (f"[{theme.WAITING}]⚠ header triad disagrees on "
@@ -1428,17 +1506,20 @@ class DoctorPage(VerticalScroll):
 
     # ── actions ───────────────────────────────────────────────────
     def action_recheck(self) -> None:
-        self.recheck()
+        self.recheck(after_current=not self._watch)
 
     def action_move(self, step: int) -> None:
         if self._rows:
+            self._navigated = True
             self._cursor = max(0, min(len(self._rows) - 1,
                                       self._cursor + step))
             self._paint()
+            self.scroll_home(animate=False)
 
     def action_detail(self) -> None:
         self._detail = not self._detail
         self._paint()
+        self.scroll_home(animate=False)
 
     def action_back(self) -> None:
         # esc SWITCHES pages (the old on_key contract), it doesn't focus a
@@ -1446,66 +1527,96 @@ class DoctorPage(VerticalScroll):
         cast("StarlightApp", self.app).action_page("dash")
 
     def action_watch(self) -> None:
-        if self._watch:
-            self._watch_off()
-            self._flash = "watch off"
-        else:
-            self._watch = True
-            self._watch_timer = self.set_interval(WATCH_S, self.recheck)
-            self._flash = f"watch on · re-sweep every {WATCH_S:.0f}s"
+        # The app's five-second tick owns the cadence. A second timer here
+        # used to duplicate sweeps, and stopping it left the first running.
+        self._watch = not self._watch
+        if not self._watch:
+            self._paused_at = time.monotonic()
+        self._flash = "Automatic checks resumed" if self._watch else "Automatic checks paused"
+        self.app._refresh_context()
         self._paint()
-
-    def _watch_off(self) -> None:
-        self._watch = False
-        if self._watch_timer:
-            self._watch_timer.stop()
-            self._watch_timer = None
+        if self._watch and os.environ.get("TUI4_FROZEN") != "1":
+            self.recheck(after_current=self._last_sweep_at < self._paused_at)
 
     def action_report(self) -> None:
-        path = os.path.expanduser("~/.local/state/starlight/tui/doctor-report.md")
+        if not self._rows:
+            self.app.flash("Waiting for diagnostics · R to refresh")
+            return
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
             plain = re.sub(r"\[/?[a-z#0-9 ._\-]*\]", "", self._text)
-            with open(path, "w") as f:
-                f.write(f"# doctor report — {time.strftime('%F %T')}\n\n"
-                        f"```\n{plain}\n```\n")
+            path = write_report("doctor-report.md",
+                                f"# Starlight diagnostics · {time.strftime('%F %T')}\n\n"
+                                f"```\n{plain}\n```\n")
             self._flash = f"report → {path}"
         except OSError as e:
             self._flash = f"report failed: {e}"
         self._paint()
 
+    def _restart_current(self, row: dict) -> bool:
+        if (service_busy(self.app) or self._complete_since is None
+                or self._complete_since < self._changed_at
+                or not 0 <= time.time() - row["t"] <= 12):
+            return False
+        intent = live_power()
+        key = _MANAGED_CHECKS.get(row["name"])
+        if key:
+            if (intent.get("components") or {}).get(key) is not True:
+                return False
+            stats = STORE.get("stats") or {}
+            if _alternate_probe(row["name"], stats):
+                return False
+            if key == "stt":
+                target = {"service": "starlight-asr", "legacy": "parakeet-asr"}
+                if target.get(stats.get("asr_backend")) != row["unit"]:
+                    return False
+        return not intent.get("transitioning")
+
     def action_fix(self) -> None:
         if not self._rows:
             return
+        from .workers import ConfirmScreen
+        if isinstance(self.app.screen, ConfirmScreen):
+            return
+        if service_busy(self.app):
+            self.app.flash("A service change is in progress")
+            return
         r = self._rows[self._cursor]
         unit = r["unit"]
-        if not unit or not self._units.get(unit, True):
+        if r["level"] == "standby":
+            self.app.flash("Standby · use F11 for power or F3 for services")
+            return
+        if not unit or self._units.get(unit) is False:
             self._flash = f"{r['name']} — nothing to restart here"
             self._paint()
             return
-        from .workers import ConfirmScreen  # the proven critical-confirm modal
+        if not self._units.get(unit) or not self._restart_current(r):
+            self.app.flash("Service state unconfirmed · R to refresh")
+            return
+        expected = (r["name"], unit, r["level"])
+        self._navigated = True
 
         def cb(result: bool | None) -> None:
-            if result:
-                self._restart(unit)
+            if not result:
+                return
+            current = self._rows[self._cursor] if self._rows else None
+            if (not current or (current["name"], current["unit"], current["level"]) != expected
+                    or not self._units.get(unit) or not self._restart_current(current)):
+                self.app.flash("Service changed or check expired · R to refresh")
+                return
+            self.app._unit_pending = True
+            self._restart(unit)
 
         self.app.push_screen(ConfirmScreen(unit, "restart"), cb)
 
-    @work(thread=True, exclusive=True)
+    @work(thread=True, group="unit-control", exit_on_error=False)
     def _restart(self, unit: str) -> None:
         try:
             p = subprocess.run(["systemctl", "--user", "restart",
                                 unit + ".service"],
                                capture_output=True, text=True, timeout=20)
-            ok, out = p.returncode == 0, (p.stdout + p.stderr).strip()[:90]
+            message = f"Restart {unit} accepted · checking state"
+            if p.returncode:
+                message = f"Restart {unit} failed · exit {p.returncode}"
         except Exception as e:
-            ok, out = False, str(e)[:90]
-        time.sleep(1.5)  # settle, same as the F3 toggle path
-
-        def done() -> None:
-            self._flash = f"restart {unit} " + ("✓" if ok else f"✗ {out}")
-            if self._visible():
-                self._paint()
-            self.recheck(after_current=True)
-
-        self.app.call_from_thread(done)
+            message = f"Restart {unit} unconfirmed · {type(e).__name__}"
+        call_ui(self.app, self.app.service_finished, message)

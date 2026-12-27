@@ -360,7 +360,7 @@ def test_parse_response_validates_ops_and_keeps_one_line():
     fallback = mc.parse_response(
         '{"ops": []}',
         [{"user": "The cat is Nova.", "stamp": 1.0, "persona": "moonlight"}])
-    assert "The cat is Nova" in fallback["episode"]
+    assert fallback["episode"] and "The cat is Nova" not in fallback["episode"]
     with pytest.raises(mc.ConsolidationError):
         mc.parse_response("not json", [])
 

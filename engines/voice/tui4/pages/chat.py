@@ -65,8 +65,9 @@ from .dash import _f, _fmt_e2e   # shared lenient float reader + number format
 SCROLLBACK = 400
 
 # Placeholder rotation — one hint at a time in the input line (kit copy).
-HINTS = ("Speak or press Enter to type a message",
-         "/persona moonlight | zero_two",
+HINTS = ("Press / or Enter to type a message",
+         "F11 — power and wake lock",
+         "/persona jarvis · cat · default",
          "/memory — what she remembers",
          "/mute — quiet her voice",
          "/help — all commands")
@@ -399,6 +400,8 @@ def _event_row(ev: dict) -> tuple[str, str, str] | None:
         lat = _f(d.get("latency_ms")) or _f(d.get("latency")) * 1000
         return "final", _C_MINT, (f"{lat:.0f} ms · flush" if lat > 0
                                      else "flush")
+    if name == "STTFinal":
+        return "final", _C_MINT, "transcript received"
     if name == "ASRTimeout":
         return "asr", _C_AMBER, "timeout"
     if name == "ASRRetry":
@@ -420,16 +423,20 @@ def _event_row(ev: dict) -> tuple[str, str, str] | None:
     if name == "voice_load_alert":
         return "sysmon", _C_AMBER, str(d.get("text") or "load")[:30]
     if name == "ConfigChanged":
+        if "changed" in d:
+            changed = d["changed"]
+            if isinstance(changed, dict):
+                d = changed
+            else:
+                return "config", _C_MUTED, "settings updated"
         k = next(iter(d.items()), None)
         if k is None:
             return "config", _C_MUTED, "changed"
-        v = str(k[1]).lower() if isinstance(k[1], bool) else str(k[1])
-        return "config", _C_MUTED, f"{k[0]}={v}"
+        # Settings can contain private text. Show the setting, never the value.
+        return "config", _C_MUTED, f"{k[0]} changed"
     if name == "VRAMEvict":
         return "gpu", _C_AMBER, "vram evict"
-    first = next(iter(d.items()), None)
-    det = "" if first is None else f"{first[0]}={str(first[1])[:24]}"
-    return name[:8].lower(), _C_FAINT, det
+    return "event", _C_FAINT, str(name)
 
 
 def _idle_turn_line() -> Text:
@@ -468,10 +475,12 @@ def _line(ev: dict, persona_key: str = "moonlight", width: int = 0,
     degrades to the flush two-line form (boot / unlaid-out page)."""
     name = ev.get("event", "?")
     data = ev.get("data") or {}
+    indent = min(_YOU_X, max(0, width // 4)) if width else _YOU_X
+    margin = min(_HER_MARGIN, max(0, width // 4)) if width else _HER_MARGIN
     if name == "ChatText":
         return _block_text(
             "you", f"bold {_C_CYAN}", "▎", _BAR_YOU, _ts(ev),
-            data.get("text") or "", width=width, left=_YOU_X, right=0,
+            data.get("text") or "", width=width, left=indent, right=0,
             bg="")
     if name == "ReplyText":
         # F2 ORDERING FIX: reply text event, fired by voice_loop the moment
@@ -483,7 +492,7 @@ def _line(ev: dict, persona_key: str = "moonlight", width: int = 0,
         return _block_text(
             p.key, f"bold {_C_PINK if _P.get('signature') else p.accent}", "▎", _C_PINK, _ts(ev),
             _clean_reply(data.get("text") or ""), width=width, left=0,
-            right=_HER_MARGIN, bg=_C_SURFACE, chips=chips)
+            right=margin, bg=_C_SURFACE, chips=chips)
     if name == "VoiceLoopComplete":
         p = PERSONAS.get(persona_key, PERSONAS["moonlight"])
         response = data.get("response") or ""
@@ -495,7 +504,7 @@ def _line(ev: dict, persona_key: str = "moonlight", width: int = 0,
             # the user's voice, so it sits in the you lane.
             heard = _clean_reply(data.get("transcript") or "")
             if heard:
-                head = Text(" " * _YOU_X)
+                head = Text(" " * indent)
                 head.append("▎ ", style=_BAR_YOU)
                 head.append("◉ heard", style=_C_FAINT)
                 head.append(f"  {heard}", style=_C_MUTED)
@@ -504,11 +513,11 @@ def _line(ev: dict, persona_key: str = "moonlight", width: int = 0,
                     # of a turn she did not answer
                     head.append_text(chips)
                 return head
-            return Text(f"· {name}", style=_C_FAINT)
+            return Text("○  No transcript or reply", style=_C_FAINT)
         return _block_text(
             p.key, f"bold {_C_PINK if _P.get('signature') else p.accent}", "▎", _C_PINK, _ts(ev),
             _clean_reply(response), width=width, left=0,
-            right=_HER_MARGIN, bg=_C_SURFACE, chips=chips)
+            right=margin, bg=_C_SURFACE, chips=chips)
     if name == "VoiceLoopError":
         return Text.assemble(("✗ ", _C_ROSE),
                              (data.get("error") or "", _C_MUTED))
@@ -531,6 +540,23 @@ class _Message(Static):
     def formatted(self):
         chips = _metrics_line(self.metrics) if self.metrics else None
         return _line(self.event, self.speaker, self.lane_width, chips=chips)
+
+
+class _Transcript(VerticalScroll):
+    """Keep the original messages and timing chips when the lane width changes."""
+
+    def on_resize(self):
+        width = self.scrollable_content_region.width
+        if width < 1 or width == getattr(self, "_last_width", None):
+            return
+        self._last_width = width
+        at_tail = self.scroll_y >= self.max_scroll_y - 1
+        for block in self.query(_Message):
+            if block.lane_width != width:
+                block.lane_width = width
+                block.update(block.formatted())
+        if at_tail:
+            self.call_after_refresh(self.scroll_end, animate=False)
 
 
 class ChatPage(Widget):
@@ -566,7 +592,7 @@ class ChatPage(Widget):
                 # is what lets the late VoiceLoopComplete AMEND her last
                 # message — the latency chips belong in its header, the
                 # way the kit draws them.
-                log = VerticalScroll(id="chat-log")
+                log = _Transcript(id="chat-log")
                 log.can_focus = False  # view-only scrollback; Tab → input
                 yield log
                 # Item-1: live turn-state line — listening→hearing→
@@ -588,9 +614,7 @@ class ChatPage(Widget):
         from .. import cadence
         self._last_id = 0
         self._seen = deque(maxlen=64)   # fingerprint ring ≥ engine's 50
-        self._muted = False
-        self._offline_shown = False
-        self._primed = True              # boot hint still alone in the log
+        self._welcome = None
         self._pending_reply = False      # F2 ordering: ReplyText → VLC dedupe
         # her last message (widget, persona, ts, body) — the late
         # VoiceLoopComplete amends it with the latency chips
@@ -613,12 +637,10 @@ class ChatPage(Widget):
         self._turn_start = 0.0         # wall time the turn opened
         self._llm_done = False         # LLM finished (text is out)
         self._turn_cached = ""         # last rendered state-line text
-        # Item-1: seed the state line with the resting state so the
-        # compose-only frame is never blank (the first poll re-derives it
-        # from engine truth; see _idle_turn_line).
-        self.query_one("#chat-turn", Static).update(_idle_turn_line())
-        self._turn_cached = _idle_turn_line().plain
-        self._sys("No messages yet — type below or /help")
+        self._welcome = Static(self._welcome_text(), id="chat-welcome")
+        self.query_one("#chat-log").mount(self._welcome)
+        self._turn_refresh(time.time())
+        self._render_card()
         # P15: frozen mode (snapshot gate) skips every repeating timer so
         # goldens stay deterministic — the poll is NOT idempotent across
         # fire counts (first fire swaps the boot hint for event lines),
@@ -645,6 +667,18 @@ class ChatPage(Widget):
              color: str | None = None) -> None:
         self._append(Text.assemble((f"{glyph} ", color or _C_FAINT), (msg, _C_MUTED)))
 
+    def _welcome_text(self):
+        text = Text(justify="center")
+        text.append("✦  Start a conversation", style="bold " + _C_CYAN)
+        text.append("\n\nPress / to type a message or describe a task.", style=_C_MUTED)
+        text.append("\n\nF9", style="bold " + _C_LAV)
+        text.append("  Activity     ", style=_C_MUTED)
+        text.append("F11", style="bold " + _C_LAV)
+        text.append("  Power     ", style=_C_MUTED)
+        text.append("?", style="bold " + _C_LAV)
+        text.append("  Help", style=_C_MUTED)
+        return text
+
     def _log_width(self) -> int:
         """Transcript content width in cells (inside border + padding).
 
@@ -654,7 +688,7 @@ class ChatPage(Widget):
         every block would render in the unlanned form).
         chat-main = page − rail 46 − 1 gutter; the log loses 6 horizontal
         padding inside it (theme.tcss: borderless convo, 0 3)."""
-        w = self.query_one("#chat-log").content_region.size.width
+        w = self.query_one("#chat-log").scrollable_content_region.width
         if w > 0:
             return w
         return max(0, self.app.size.width - 53)
@@ -716,6 +750,9 @@ class ChatPage(Widget):
         late VoiceLoopComplete amend her last message with the latency
         chips in its header."""
         at_bottom = log.scroll_offset.y >= log.max_scroll_y - 1
+        if self._welcome is not None:
+            self._welcome.remove()
+            self._welcome = None
         st = line if isinstance(line, _Message) else Static(line)
         if self._caption is not None:
             # the live caption stays the LAST item (kit: the PartialLine
@@ -746,6 +783,8 @@ class ChatPage(Widget):
         item — mounted while she is hearing you, removed when she is
         not, and updated in place while it lives."""
         log = self.query_one("#chat-log")
+        if self._welcome is not None:
+            self._welcome.display = line is None
         if line is None:
             if self._caption is not None:
                 self._caption.remove()
@@ -768,6 +807,7 @@ class ChatPage(Widget):
         log = self.query_one("#chat-log")
         for k in list(log.children):
             k.remove()
+        self._welcome = None
         self._last_her = None
         # the live caption (kit PartialLine) — a widget in the transcript
         # scroll, always the LAST item, updated in place
@@ -784,8 +824,11 @@ class ChatPage(Widget):
         # Only recolor mounted conversation blocks. Never re-consume events,
         # reset the transcript, or move a reader to the latest message.
         _sync_palette(self.app)
+        if self._welcome is not None:
+            self._welcome.update(self._welcome_text())
         for message in self.query(_Message):
             message.update(message.formatted())
+        self._card_key = None
         self._card_cached = self._turn_cached = ""
         self._render_card()
         if self.display:
@@ -807,34 +850,35 @@ class ChatPage(Widget):
             rows.append((ts, kind, color, detail, 1))
 
     def _render_card(self) -> None:
-        """Paint the Events card; cached on plain text so a 2 Hz poll
-        over an unchanged ring costs one comparison, not a repaint.
+        """Skip formatting when the visible rows and viewport are unchanged.
         `no_wrap` + ellipsis (kit EventList): a long sysmon/probe detail
         is cropped at the card edge instead of wrapping a second line."""
-        # the card is 46 wide: ts(6) + kind(8) + the detail + the fold
-        # counter. Textual re-wraps a long Rich Text even with no_wrap, so
-        # the detail is cropped HERE (kit EventList: one row per event).
-        # the card's own padding eats 2 more cells than the widget width
-        width = max(20, (self.query_one("#chat-events").size.width or 44) - 2)
+        events = self.query_one("#chat-events", Static)
+        width = max(1, events.size.width or 42)
+        count = max(1, events.size.height or EVENT_ROWS)
+        rows = tuple(self._card_rows)[-count:]
+        key = (width, count, rows)
+        if getattr(self, "_card_key", None) == key:
+            return
+        self._card_key = key
         t = Text(no_wrap=True, overflow="ellipsis")
-        for ts, kind, color, detail, n in self._card_rows:
+        if not self._card_rows:
+            t.append("No recent events", style=_C_FAINT)
+        for ts, kind, color, detail, n in rows:
+            if t:
+                t.append("\n")
             counter = f" · ×{n}" if n > 1 else ""
             head = f"{ts[3:] if ts else '--:--'} "
-            room = max(8, width - len(head) - 8 - len(counter) - 1)
+            label = f"{kind:<8} "
+            room = max(0, width - cell_len(head + label + counter))
+            message = Text(" ".join(str(detail).split()), style=_C_MUTED)
+            message.truncate(room, overflow="ellipsis")
             t.append(head, style=_C_FAINT)
-            t.append(f"{kind:<8}", style=f"bold {_P.get(color, color)}")
-            cropped = detail[:room]
-            if len(detail) > room:
-                cropped = cropped[:-1] + "…"
-            t.append(cropped, style=_C_MUTED)
+            t.append(label, style=f"bold {_P.get(color, color)}")
+            t.append_text(message)
             t.append(counter, style=_C_FAINT)
-            t.append("\n")
-        if t.plain.endswith("\n"):
-            t.rstrip()      # NB: Text.rstrip() mutates in place, returns None
-        plain = t.plain
-        if plain != self._card_cached:
-            self._card_cached = plain
-            self.query_one("#chat-events", Static).update(t)
+        self._card_cached = t.plain
+        events.update(t)
 
     def _poll(self) -> None:
         if not self.display:
@@ -844,26 +888,17 @@ class ChatPage(Widget):
         w = self._log_width()
         payload = STORE.get("events") or {}
         if not payload:
-            if not self._offline_shown:
-                self._offline_shown = True
-                self._append(Text.assemble(
-                    ("✗ ", _C_ROSE),
-                    ("Engine offline — messages cannot be sent", _C_MUTED)))
+            self._turn_refresh(time.time())
+            self._render_card()
             return
-        self._offline_shown = False
-        # Item-1: the live turn-state line runs on every poll — even with
-        # no new events — so state transitions and the T+ tick stay live
-        # while the transcript below only grows when the engine emits.
-        self._turn_refresh(time.time())
         events = payload.get("events", [])
         # P8.7: restart-safe dedupe; `seen` covers the live engine's
         # id-less ring (see new_events) so polls never double-render.
         fresh, self._last_id = new_events(events, self._last_id, self._seen)
         if not fresh:
+            self._turn_refresh(time.time())
+            self._render_card()
             return
-        if self._primed:
-            self._clear_transcript()   # drop the boot hint on first events
-            self._primed = False
         for ev in fresh:
             name = ev.get("event", "")
             # Item-1: turn state machine — ChatText/VoiceLoopStart open a
@@ -929,7 +964,10 @@ class ChatPage(Widget):
                     # USER's, and they must never sit under her name).
                     if resp:
                         self._last_reply = resp
-                    widget = self._block(log, _Message(ev, w, metrics))
+                    if resp or data.get("transcript"):
+                        widget = self._block(log, _Message(ev, w, metrics))
+                    else:
+                        self._push_card(ev, "turn", _C_FAINT, "no transcript or reply")
                     # only a block that carries HER reply can be amended
                     # with the chips later
                     self._last_her = widget if resp else None
@@ -958,6 +996,7 @@ class ChatPage(Widget):
                 continue
             # VoiceLoopError
             self._block(log, _Message(ev, w))
+        self._turn_refresh(time.time())
         self._render_card()
         # no scroll_end call: RichLog auto_scroll pins the tail while
         # we're at the bottom, and leaves you alone when scrolled up.
@@ -978,14 +1017,21 @@ class ChatPage(Widget):
         stats.vad confidence heuristic when no gate data arrives.
         """
         from ..activity_view import active,view,phase_label,elapsed
-        stats = STORE.get("stats") or {}
+        sample, gate = STORE.voice_sample()
+        stats = sample.value or {}
+        if STORE.get("core_up") is False or not stats or STORE.sample_age("stats") > 6:
+            self._last_partial = ""
+            self._set_caption(None)
+            text, color = (("× Voice loop offline · F6 diagnostics", _C_ROSE)
+                           if STORE.get("core_up") is False else
+                           ("○ Voice signal lost · F6 diagnostics", _C_AMBER)
+                           if stats else ("○ Waiting for voice status", _C_MUTED))
+            self._set_turn_line(Text(" " * _LOG_X + text, style=color))
+            return
         av=view(stats)
         task=active(av)
         asleep=bool(av and not av.get("stale") and av.get("assistant",{}).get("sleeping"))
-        tts = bool(STORE.get("tts_playing") or (stats.get("barge_in") or {}).get("is_playing"))
-        gate = STORE.get("vad_debug") or {}
-        if not isinstance(gate, dict):
-            gate = {}
+        tts = STORE.playing(stats)
         if not gate.get("vad_gate") and stats.get("vad_gate"):
             gate = stats
         in_speech = bool((gate.get("vad_gate") or {}).get("is_speech"))
@@ -994,7 +1040,13 @@ class ChatPage(Widget):
                    else _f((stats.get("vad") or {}).get("confidence")) > 0.5)
         if tts:
             self._set_caption(None)
-        if self._turn_active and not self._llm_done and tts:
+        from ..power import input_block, voice_state
+        power_state = voice_state(stats)
+        blocked = input_block(stats)
+        if power_state and (not tts or power_state[0] in ("Locked", "Switching")):
+            self._set_caption(None)
+            line = Text(" " * _LOG_X + "☾ " + " · ".join(power_state), style=_C_LAV)
+        elif self._turn_active and not self._llm_done and tts:
             # Interleaved truth: TTS is speaking the first sentences while
             # the LLM is still generating the rest.
             line = Text.assemble(
@@ -1009,18 +1061,16 @@ class ChatPage(Widget):
         elif task:
             self._set_caption(None)
             line=Text(" " * _LOG_X + f"◉ {phase_label(task)} · {task.get('label','')} · T+{elapsed(task,now):.1f}s",style=_C_LAV)
-        elif stats.get("mic_muted"):
-            line = Text(" " * _LOG_X + "○ microphone paused", style=_C_MUTED)
-            self._set_caption(None)
-        elif stats.get("voice_loop_enabled") is False:
-            line = Text(" " * _LOG_X + "○ voice replies disabled", style=_C_MUTED)
-            self._set_caption(None)
         elif self._turn_active and not self._llm_done:
             self._set_caption(None)
             turn_elapsed = max(0.0, now - self._turn_start)
             line = Text.assemble(
                 (" " * _LOG_X + "✧ thinking… ", _C_LAV),
                 (f"T+{turn_elapsed:.1f}s", _C_FAINT))
+        elif blocked:
+            self._set_caption(None)
+            label = "microphone paused" if blocked[0] == "Mic paused" else blocked[0]
+            line = Text(" " * _LOG_X + "○ " + label + " · " + blocked[1], style=_C_MUTED)
         elif hearing:
             partial = str((stats.get("live_asr") or {})
                           .get("last_partial") or "").strip()
@@ -1039,9 +1089,14 @@ class ChatPage(Widget):
         else:
             line = _idle_turn_line()
             self._set_caption(None)
-        if not hearing:
+        if self._caption is None:
             # The caption's history is per-utterance: stale across states.
             self._last_partial = ""
+        self._set_turn_line(line)
+
+    def _set_turn_line(self, line):
+        if self.size.width:
+            line.truncate(max(1, self._main_width()), overflow="ellipsis")
         rendered = line.plain
         if rendered != self._turn_cached:
             self._turn_cached = rendered
@@ -1055,7 +1110,10 @@ class ChatPage(Widget):
         if desired is None:
             desired = not self.app.has_class("compact")
         self._events_on = desired
-        self.query_one("#chat-rail").display = desired
+        rail = self.query_one("#chat-rail")
+        if rail.display != desired:
+            rail.display = desired
+            self.call_after_refresh(self._render_card)
 
     def action_compose_message(self):
         self.query_one("#chat-input", Input).focus()
@@ -1107,22 +1165,17 @@ class ChatPage(Widget):
         if event.input.id != "chat-input":
             return
         composer = self.query_one(Composer)
-        if composer.pending:
-            self.app.flash("Sending the previous message · draft kept")
+        text = composer.take_submission(event)
+        if text is None:
             return
-        text = event.value.strip()
-        if not text:
-            event.input.focus()
-            return
-        event.input.value = ""
-        if self._primed:
-            self._clear_transcript()
-            self._primed = False
         # ── B5: slash commands (local logic; engine commands POST /chat) ──
         if text == "/help":
             self._append(Text.from_markup(
                 "[b]commands[/b]\n"
                 f"  [{_C_FAINT}]/help[/]    this list\n"
+                f"  [{_C_FAINT}]/power[/]   status · save · balanced · boost · stt/tts/llm on/off\n"
+                f"  [{_C_FAINT}]/lock[/]    followed by your unlock phrase · /unlock to resume\n"
+                f"  [{_C_FAINT}]/persona[/] jarvis · cat · default (session only)\n"
                 f"  [{_C_FAINT}]/persona[/] show · /persona <moonlight|"
                 "zero_two> set\n"
                 f"  [{_C_FAINT}]/mute[/]     toggle outbound audio\n"
@@ -1132,16 +1185,20 @@ class ChatPage(Widget):
         if text == "/persona" or text.startswith("/persona "):
             # one persona code path: PERSONA engine (persist + crossfade +
             # engine /config notify) — the page keeps no drifting copy.
+            from ..power import persona_command, live_power
             want = text[9:].strip().lower()
+            request = persona_command(text)
             if not want:
+                preset = live_power().get("persona", "default")
                 self._append(Text(
-                    f"{STATUS_GLYPH['idle']} persona is "
-                    f"{PERSONA.current.key}"))
+                    f"{STATUS_GLYPH['idle']} persona is {PERSONA.current.key} · session style {preset}"))
+            elif request:
+                composer.send(ENGINE, request, speak=not getattr(self.app, "_muted", False))
             elif want not in PERSONAS:
                 # user text → Text object, never a markup string
                 self._append(Text.assemble(
                     ("▲ ", _C_AMBER),
-                    (f"unknown persona {want!r} — moonlight | zero_two",
+                    (f"unknown persona {want!r} — jarvis | cat | cat off | default | mi | moonlight | zero_two",
                      _C_MUTED)))
             else:
                 # PERSONA.set does file persist + engine /config POST
@@ -1149,11 +1206,15 @@ class ChatPage(Widget):
                 self._persona_worker(want)
             return
         if text == "/mute":
-            # Per-session override; the F5 board row "Chat audio replies"
-            # sets the engine default this starts from.
-            self._muted = not self._muted
-            state = "muted" if self._muted else "voice on"
-            glyph = STATUS_GLYPH["warn"] if self._muted else STATUS_GLYPH["ok"]
+            # Shared with the dashboard: one outbound-audio flag on the app.
+            muted = not getattr(self.app, "_muted", False)
+            setter = getattr(self.app, "set_outbound_muted", None)
+            if callable(setter):
+                setter(muted, announce=False)
+            else:
+                self.app._muted = muted
+            state = "muted" if muted else "voice on"
+            glyph = STATUS_GLYPH["warn"] if muted else STATUS_GLYPH["ok"]
             self._append(Text(f"{glyph} {state}"))
             return
         if text == "/memory":
@@ -1166,7 +1227,7 @@ class ChatPage(Widget):
                 f"{STATUS_GLYPH['idle']} transcript cleared"))
             return
         # ChatText in the engine event stream remains the source of the echo.
-        composer.send(ENGINE, text, speak=not self._muted)
+        composer.send(ENGINE, text, speak=not getattr(self.app, "_muted", False))
 
     @work(thread=True, exclusive=True)
     def _persona_worker(self, want: str) -> None:

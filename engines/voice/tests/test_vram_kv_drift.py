@@ -42,7 +42,11 @@ def _unit_flags():
     if flags == (None, None):
         m = re.search(r"^ExecStart=\s*(\S+)", text, re.M)
         assert m, "unit has no ExecStart to follow"
-        with open(m.group(1), encoding="utf-8") as fh:
+        launcher = m.group(1)
+        if launcher.endswith("/engines/llm/run.sh"):
+            launcher = os.path.join(os.path.dirname(os.path.dirname(UNIT)),
+                                    "engines", "llm", "run.sh")
+        with open(launcher, encoding="utf-8") as fh:
             flags = _flags(fh.read())
     return flags
 

@@ -18,7 +18,9 @@ filtered out of cloud recall.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import stat
 import json
 import logging
 import os
@@ -60,7 +62,7 @@ VAULT_SYNC_DIRS = (
     Path("Wiki") / "Beings",
 )
 
-_CATEGORIES = {"fact", "preference", "event", "project", "relationship", "memory", "user", "failure", "concept", "topic", "entity", "log", "being", "vault", "fact"}
+_CATEGORIES = {"fact", "preference", "event", "project", "relationship", "memory", "user", "failure", "concept", "topic", "entity", "log", "being", "vault"}
 _STOP = frozenset("""
 a an and are as at be but by for from has have if in into is it its of on or
 that the this to was were will with you your i me my we our they them he she
@@ -273,6 +275,67 @@ def _init_schema(conn: sqlite3.Connection, vec_ok: bool) -> None:
     conn.commit()
 
 
+def _check_owned(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1):
+        raise OSError("Expected an owner-only regular memory file")
+
+
+@contextmanager
+def maintenance_lock():
+    """One writer across CLI, nightly job and voice watcher during slow work.
+
+    Do not lock SQLite or the speech-side reader while embedding or generating.
+    The kernel releases this lock on process death, including a timer timeout.
+    """
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(path) + ".maintenance.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        _check_owned(os.fstat(fd))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _prepare_db(path):
+    # SQLite copies the database mode to its sidecars. Avoid a world-readable
+    # creation window even in an existing shared data directory.
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    # Check the container format before tightening permissions on an
+    # existing path supplied through STARLIGHT_MEMORY_DB.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        _check_owned(info)
+        if info.st_size and os.read(fd, 16) != b"SQLite format 3\x00":
+            raise OSError("Unrecognized hybrid memory database")
+    finally:
+        os.close(fd)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        filename = Path(str(path) + suffix)
+        try:
+            info = filename.lstat()
+            _check_owned(info)
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.chmod(filename, 0o600, follow_symlinks=False)
+        except FileNotFoundError:
+            if not suffix:
+                raise
+
+
 def _connect_locked() -> sqlite3.Connection:
     global _CONN, _CONN_PATH, _VEC_OK, _SCHEMA_READY
     path = db_path()
@@ -288,7 +351,7 @@ def _connect_locked() -> sqlite3.Connection:
         _SCHEMA_READY = False
     if path.is_symlink():
         raise OSError("Unsafe hybrid memory database symlink")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _prepare_db(path)
     conn = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -500,11 +563,14 @@ def _embed(title: str, body: str) -> list[float] | None:
 
 
 def _vec_upsert(conn: sqlite3.Connection, memory_id: int, vector: list[float] | None) -> None:
-    if not _VEC_OK or vector is None or _SQLITE_VEC is None:
+    if not _VEC_OK or _SQLITE_VEC is None:
         return
     try:
-        blob = _SQLITE_VEC.serialize_float32(vector)
+        # A stale vector can match a completely different, later text.
         conn.execute("DELETE FROM memories_vec WHERE rowid=?", (int(memory_id),))
+        if vector is None:
+            return
+        blob = _SQLITE_VEC.serialize_float32(vector)
         conn.execute("INSERT INTO memories_vec(rowid, embedding) VALUES (?, ?)",
                      (int(memory_id), blob))
     except sqlite3.Error as exc:
@@ -540,14 +606,14 @@ def _insert_memory(conn: sqlite3.Connection, *, title: str, body: str,
     updated = float(updated_at) if updated_at is not None else created
     digest = _content_hash(title, body)
 
-    # Deduplicate against active memories with identical content.
+    # Never merge a distilled entry into the vault or another persona.
     existing = conn.execute(
-        "SELECT id FROM memories WHERE content_hash=? AND superseded_at IS NULL LIMIT 1",
-        (digest,),
+        "SELECT id FROM memories WHERE content_hash=? AND source=? AND persona=? "
+        "AND superseded_at IS NULL LIMIT 1", (digest, source, persona),
     ).fetchone()
     if existing is not None:
         merged = _merge_memory_row(conn, int(existing["id"]), importance=importance,
-                                   now=updated, markdown=markdown)
+                                   now=updated, markdown=markdown, private=private)
         if merged is not None:
             merged["duplicate"] = True
             return merged
@@ -578,7 +644,8 @@ def _insert_memory(conn: sqlite3.Connection, *, title: str, body: str,
 
 def _merge_memory_row(conn: sqlite3.Connection, memory_id: int, *,
                       detail: str | None = None, importance: float | None = None,
-                      now: float | None = None, markdown: bool = True) -> dict | None:
+                      now: float | None = None, markdown: bool = True,
+                      private: bool = False) -> dict | None:
     row = conn.execute("SELECT * FROM memories WHERE id=? AND superseded_at IS NULL",
                        (int(memory_id),)).fetchone()
     if row is None:
@@ -607,8 +674,9 @@ def _merge_memory_row(conn: sqlite3.Connection, memory_id: int, *,
     digest = _content_hash(new_title, new_body)
     conn.execute(
         """UPDATE memories SET title=?, body=?, importance=?, content_hash=?,
-                  updated_at=? WHERE id=?""",
-        (new_title, new_body, new_importance, digest, new_updated, int(memory_id)),
+                  updated_at=?, private=? WHERE id=?""",
+        (new_title, new_body, new_importance, digest, new_updated,
+         int(private or record["private"]), int(memory_id)),
     )
     if new_body != record["body"] or new_title != record["title"]:
         _vec_upsert(conn, int(memory_id), _embed(new_title, new_body))
@@ -701,7 +769,7 @@ def apply_op(op: dict, *, conn: sqlite3.Connection | None = None,
 
 
 _OP_ALIASES = {"ADD": "ADD", "SUPERSEDE": "SUPERSEDE", "UPDATE": "SUPERSEDE",
-               "MERGE": "MERGE", "DROP": "DROP", "DELETE": "DROP", "NOOP": "DROP"}
+               "MERGE": "MERGE", "DROP": "DROP", "DELETE": "DROP"}
 
 
 def _apply_op_locked(conn: sqlite3.Connection, op: dict, *, persona: str,
@@ -727,10 +795,10 @@ def _apply_op_locked(conn: sqlite3.Connection, op: dict, *, persona: str,
     target = None
     for key in ("target_id", "supersedes_id", "merge_id", "drops_id", "memory_id", "id"):
         value = op.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and int(value) > 0:
-            target = int(value)
+        if type(value) is int and 0 < value < 2**63:
+            target = value
             break
-        if isinstance(value, str) and value.strip().isdigit():
+        if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value.strip()) and int(value) < 2**63:
             target = int(value.strip())
             break
 
@@ -761,11 +829,11 @@ def _apply_op_locked(conn: sqlite3.Connection, op: dict, *, persona: str,
             return {"op": "SUPERSEDE", "superseded": dropped, "fallback": "DROP"}
         if _content_hash(title or target_record["title"], body) == target_record["content_hash"] \
                 or body.casefold() == str(target_record["body"]).casefold():
-            merged = _merge_memory_row(conn, target, importance=importance, now=stamp)
+            merged = _merge_memory_row(conn, target, importance=importance, now=stamp, private=op_private)
             return {"op": "SUPERSEDE", "memory": merged, "fallback": "MERGE"}
         record = _insert_memory(conn, title=title or target_record["title"], body=body,
                                 category=category, persona=op_persona,
-                                importance=importance, private=op_private,
+                                importance=importance, private=op_private or target_record["private"],
                                 source="consolidator", created_at=stamp,
                                 updated_at=stamp, markdown=True)
         old = _supersede_row(conn, target, superseded_by=record["id"], now=stamp)
@@ -783,7 +851,7 @@ def _apply_op_locked(conn: sqlite3.Connection, op: dict, *, persona: str,
                                     created_at=stamp, updated_at=stamp, markdown=True)
             return {"op": "MERGE", "memory": record, "fallback": "ADD"}
         merged = _merge_memory_row(conn, target, detail=body or None,
-                                   importance=importance, now=stamp)
+                                   importance=importance, now=stamp, private=op_private)
         return {"op": "MERGE", "memory": merged, "detail_added": bool(merged and merged.get("detail_added"))}
 
     # DROP: with a valid target it is a soft-delete; without target it ignores noise.
@@ -901,6 +969,19 @@ def _fts_query(terms: list[str]) -> str:
     return " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
 
 
+# Early archive batches inherited the public flag even though the source
+# conversation was local. Recognize their session signature and transaction
+# timestamps on reads, without rewriting any existing notes or rows.
+_ARCHIVE_SESSION = "session_id GLOB persona || '-[0-9]*-????????'"
+_PUBLIC_EPISODE = f"private = 0 AND NOT ({_ARCHIVE_SESSION})"
+_PUBLIC_MEMORY = f"""m.private = 0 AND NOT (
+    m.source = 'consolidator' AND EXISTS (
+        SELECT 1 FROM episodes WHERE {_ARCHIVE_SESSION}
+        AND (created_at = m.created_at OR created_at = m.updated_at)
+    )
+)"""
+
+
 def recall(query: str, *, persona: str | None = None, limit: int = 4,
            include_superseded: bool | None = None, cloud: bool = False,
            category: str | None = None, now: float | None = None) -> list[dict]:
@@ -931,7 +1012,7 @@ def recall(query: str, *, persona: str | None = None, limit: int = 4,
             if not include_superseded:
                 sql.append("AND m.superseded_at IS NULL")
             if cloud:
-                sql.append("AND m.private = 0")
+                sql.append("AND " + _PUBLIC_MEMORY)
             if category:
                 sql.append("AND m.category = ?")
                 params.append(category)
@@ -985,7 +1066,8 @@ def recall(query: str, *, persona: str | None = None, limit: int = 4,
             return []
         placeholders = ",".join("?" for _ in candidate_ids)
         rows = {int(r["id"]): r for r in conn.execute(
-            f"SELECT * FROM memories WHERE id IN ({placeholders})", candidate_ids)}
+            f"SELECT * FROM memories m WHERE m.id IN ({placeholders})"
+            + (" AND " + _PUBLIC_MEMORY if cloud else ""), candidate_ids)}
 
     results: list[dict] = []
     for mid in candidate_ids:
@@ -1100,7 +1182,7 @@ def episodes_context(persona: str | None = None, *, cloud: bool = False,
             sql = "SELECT * FROM episodes"
             params: list = []
             if cloud:
-                sql += " WHERE private = 0"
+                sql += " WHERE " + _PUBLIC_EPISODE
             sql += " ORDER BY ended_at DESC, id DESC LIMIT ?"
             params.append(max(1, min(int(limit) * 3, 12)))
             rows = [_episode_row(r) for r in conn.execute(sql, params)]
@@ -1134,7 +1216,7 @@ def recent_episodes(limit: int = 5, *, cloud: bool = False) -> list[dict]:
     with _read() as conn:
         sql = "SELECT * FROM episodes"
         if cloud:
-            sql += " WHERE private = 0"
+            sql += " WHERE " + _PUBLIC_EPISODE
         sql += " ORDER BY ended_at DESC, id DESC LIMIT ?"
         return [r for r in (_episode_row(row) for row in conn.execute(sql, (int(limit),))) if r]
 
@@ -1142,8 +1224,8 @@ def recent_episodes(limit: int = 5, *, cloud: bool = False) -> list[dict]:
 def top_memories(limit: int = 5, *, cloud: bool = False) -> list[dict]:
     """Highest-importance active memories (candidate context for consolidation)."""
     with _read() as conn:
-        sql = ("SELECT * FROM memories WHERE superseded_at IS NULL"
-               + (" AND private = 0" if cloud else "")
+        sql = ("SELECT * FROM memories m WHERE superseded_at IS NULL"
+               + (" AND " + _PUBLIC_MEMORY if cloud else "")
                + " ORDER BY importance DESC, updated_at DESC LIMIT ?")
         return [r for r in (_row_dict(row) for row in conn.execute(sql, (int(limit),))) if r]
 
@@ -1173,15 +1255,13 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
 
 def _parse_vault_file(path: Path, root: Path) -> dict | None:
     try:
-        if path.is_symlink():
-            resolved = path.resolve()
-            if not resolved.is_relative_to(root.resolve()):
-                return None
+        if not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
+            return None
         stat = path.stat()
         if stat.st_size > 2_000_000 or stat.st_size == 0:
             return None
         text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     meta, body = _parse_frontmatter(text)
     title = _clean(meta.get("title"), MAX_TITLE_CHARS)
@@ -1223,7 +1303,7 @@ def _vault_files(root: Path):
     seen: set[Path] = set()
     for sub in VAULT_SYNC_DIRS:
         base = root / sub
-        if not base.exists():
+        if not base.is_dir() or not base.resolve().is_relative_to(root.resolve()):
             continue
         for path in sorted(base.rglob("*.md")):
             if path.name.lower() == "index.md":
@@ -1247,9 +1327,18 @@ def sync_vault(*, max_files: int | None = None, embed: bool = True) -> dict:
     Never writes to the vault: new consolidated notes are mirrored separately.
     Vault notes are marked private by default (excluded from cloud prompts).
     """
+    if max_files is not None and (type(max_files) is not int or max_files < 1):
+        raise ValueError("max_files must be a positive integer")
+    with maintenance_lock() as acquired:
+        if not acquired:
+            return {"ok": False, "reason": "busy", "files": 0, "seconds": 0.0}
+        return _sync_locked(max_files=max_files, embed=embed)
+
+
+def _sync_locked(*, max_files, embed):
     started = time.time()
     root = vault_root()
-    if not root.exists():
+    if not root.is_dir():
         return {"ok": False, "error": "vault missing", "files": 0, "seconds": 0.0}
     files: list[dict] = []
     for path in _vault_files(root):
@@ -1261,34 +1350,59 @@ def sync_vault(*, max_files: int | None = None, embed: bool = True) -> dict:
     with _read() as conn:
         existing_rows = {
             row["markdown_path"]: row for row in conn.execute(
-                "SELECT id, markdown_path, content_hash, superseded_at FROM memories "
-                "WHERE source='vault'"
+                "SELECT id, markdown_path, content_hash, superseded_at, private, category, "
+                "title, body FROM memories WHERE source='vault'"
             )
         }
+        vector_ids = None
+        if embed and _VEC_OK and embeddings.available():
+            vector_ids = {row[0] for row in conn.execute("SELECT rowid FROM memories_vec")}
     present = {item["rel"] for item in files}
-    pending: list[tuple[dict, str, list[float] | None]] = []
+    pending = []
     indexed = updated = 0
     embedded = 0
     for item in files:
         rel = item["rel"]
         old = existing_rows.get(rel)
-        changed = old is None or old["content_hash"] != item["hash"]
-        if not changed:
+        changed = old is None or old["title"] != item["title"] or old["body"] != item["body"]
+        needs_vector = changed or (vector_ids is not None and old["id"] not in vector_ids)
+        if (not needs_vector and old["superseded_at"] is None
+                and bool(old["private"]) == item["private"] and old["category"] == item["category"]):
             continue
         if old is None:
             indexed += 1
         else:
             updated += 1
         vector = None
-        if embed:
+        if embed and needs_vector:
             vector = _embed(item["title"], item["body"])
             if vector is not None:
                 embedded += 1
-        pending.append((item, rel, vector))
-    missing = [rel for rel in existing_rows if rel not in present]
+        pending.append((item, rel, vector, needs_vector))
+    # Absence from a bounded scan is not evidence of deletion.
+    missing = []
+    unreadable = []
+    for rel, row in existing_rows.items():
+        if max_files is not None or rel in present or row["superseded_at"] is not None:
+            continue
+        # A failed read, a file being replaced or a partial mount is not a
+        # deletion. Keep its last local copy, revoke sharing, retry next sync.
+        try:
+            path = root / rel
+            if not path.resolve().is_relative_to(root.resolve()):
+                unreadable.append(rel)
+                continue
+            path.lstat()
+        except FileNotFoundError:
+            if path.parent.is_dir():
+                missing.append(rel)
+                continue
+        except (OSError, RuntimeError):
+            pass
+        unreadable.append(rel)
     now = time.time()
     with transaction() as conn:
-        for item, rel, vector in pending:
+        for item, rel, vector, needs_vector in pending:
             old = existing_rows.get(rel)
             if old is None:
                 cur = conn.execute(
@@ -1311,18 +1425,24 @@ def sync_vault(*, max_files: int | None = None, embed: bool = True) -> dict:
                      int(bool(item["private"])), item["hash"], item["mtime"],
                      memory_id),
                 )
-            _vec_upsert(conn, memory_id, vector)
+            if needs_vector:
+                _vec_upsert(conn, memory_id, vector)
         for rel in missing:
             old = existing_rows.get(rel)
             if old is not None and old["superseded_at"] is None:
                 conn.execute(
-                    "UPDATE memories SET superseded_at=?, superseded_by=NULL WHERE id=?",
+                    "UPDATE memories SET superseded_at=?, superseded_by=NULL, private=1 WHERE id=?",
                     (now, int(old["id"])),
                 )
-        set_state("vault_synced_ts", now, conn=conn)
+        for rel in unreadable:
+            conn.execute("UPDATE memories SET private=1 WHERE id=?",
+                         (existing_rows[rel]["id"],))
+        if max_files is None and not unreadable:
+            set_state("vault_synced_ts", now, conn=conn)
     elapsed = round(time.time() - started, 3)
     return {
-        "ok": True, "files": len(files), "indexed": indexed, "updated": updated,
+        "ok": not unreadable, "unreadable": len(unreadable),
+        "files": len(files), "indexed": indexed, "updated": updated,
         "superseded": len(missing), "embedded": embedded, "seconds": elapsed,
     }
 

@@ -19,7 +19,7 @@ HOME=Path.home()
 LOCAL=ROOT/"local"
 SERVICES=ROOT/"services"
 UNITS=HOME/".config/systemd/user"
-SYSTEMD_RUNTIME=("gsv-lite-tts.service","starlight-diagnostics.service","starlight-diagnostics.timer")
+SYSTEMD_RUNTIME=("starlight-ggml-tts.service","starlight-diagnostics.service","starlight-diagnostics.timer")
 CORE_UNITS=("starlight-engine.service","starlight-asr.service","starlight-llm.service","starlight-voice-loop.service")
 
 def xdg(var,default):
@@ -54,7 +54,7 @@ def relocate_voice_assets():
     """Physically consolidate dedicated TTS assets on the same filesystem.
     Both owning services must be stopped; old locations remain symlinks.
     """
-    for unit in ("starlight-voice-loop","gsv-lite-tts"):
+    for unit in ("starlight-voice-loop","starlight-ggml-tts"):
         state=subprocess.check_output(["systemctl","--user","show",unit,"-p","ActiveState","--value"],text=True).strip()
         if state not in ("inactive","failed"):
             raise RuntimeError(f"{unit} must be stopped first")
@@ -157,7 +157,7 @@ def main():
             print("Runtime unit:",unit,"(canonical runtime/)")
     # Capture machine-specific drop-ins under ignored local/ so there is no
     # second editable copy and no accidental publication of host settings.
-    for unit in ("starlight-asr.service","starlight-llm.service","gsv-lite-tts.service"):
+    for unit in ("starlight-asr.service","starlight-llm.service","starlight-ggml-tts.service"):
         folder=UNITS/(unit+".d")
         for installed in sorted(folder.glob("*.conf")):
             if installed.is_symlink():

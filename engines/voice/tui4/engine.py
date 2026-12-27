@@ -198,6 +198,13 @@ class EngineClient:
     def stats(self) -> dict:
         return _get("/stats", self.base)
 
+    def power_status(self) -> dict:
+        return runtime_control.get_json("/power/status", base_url=self.base, timeout=15.)
+
+    def change_power(self, path: str, body: dict) -> dict:
+        """Fetch a control token for one local write. Never repeat a lost request."""
+        return runtime_control.post_power(path, body, base_url=self.base)
+
     def capture_status(self) -> dict:
         """Read after a command without joining an older in-flight stats poll."""
         return runtime_control.get_json("/stats", base_url=self.base, timeout=2.)

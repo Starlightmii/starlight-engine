@@ -52,7 +52,7 @@ Run the core pipeline locally with your own models. Connect an optional cloud in
 | 🧠 Local intelligence | Configurable llama.cpp inference, with an optional cloud provider and fallback routing. |
 | ⚡ Real computer actions | Model-selected shell, file, process, browser, and desktop tools with execution receipts. |
 | 💬 Conversational feedback | Short acknowledgments and observed progress while substantial tasks continue. |
-| 🔊 Expressive speech | GSV-TTS-Lite, ordered speech segments, and turn-scoped cancellation. |
+| 🔊 Expressive speech | Starlight GGML TTS (native C++20/CUDA), ordered speech segments, and turn-scoped cancellation. |
 | 🛡️ Recovery and control | Encrypted typed-chat response recovery, duplicate request fencing, and explicit uncertain outcomes. |
 | 🖥️ Mission Control | Terminal dashboard, chat, live activity, microphone diagnostics, settings, memory, and Doctor. |
 | ◉ Orbit setup | Interactive installation preview, accessibility options, and opt-in original sound cues. |
@@ -118,7 +118,7 @@ flowchart TD
     RECEIPTS --> FEEDBACK
     BRAIN --> QUEUE["Ordered speech scheduler"]
     FEEDBACK --> QUEUE
-    QUEUE --> TTS["GSV-TTS-Lite"]
+    QUEUE --> TTS["Starlight GGML TTS"]
     TTS --> OUT["Audio output"]
     BRAIN --> STATE["Local conversation and task state"]
     STATE --> UI["Mission Control"]
@@ -144,6 +144,7 @@ Read the [architecture guide](docs/ARCHITECTURE.md) for service responsibilities
 |:---|:---|
 | `F1` | Dashboard and live engine status |
 | `F2` | Chat |
+| `/power`, `/lock`, `/unlock`, `/persona` | [Power modes, wake lock and session styles](docs/POWER_MODES.md) on F1 and F2 |
 | `F4` | Microphone diagnostics |
 | `F5` | Settings and providers |
 | `F6` | Doctor and readiness checks |
@@ -166,7 +167,7 @@ Use the UI’s displayed bindings for the installed version. See the [documentat
 | Speech recognition | Parakeet Unified English 0.6B |
 | Language model | Configurable GGUF; LFM3 1.7B and MiniCPM5 2B exercised during development |
 | Inference backend | llama.cpp / optional configured cloud API |
-| Speech generation | GSV-TTS-Lite with separately provisioned persona assets |
+| Speech generation | Starlight GGML TTS (`starlight-gsv2-ggml` CUDA) with native GGUF voice packs |
 
 The engine does not require one hardcoded LLM. Large model weights and private voice bundles are managed separately from the source repository. Check model availability and access on Hugging Face using your own authenticated client, then follow [the pinned model retrieval guide](docs/MODELS.md).
 

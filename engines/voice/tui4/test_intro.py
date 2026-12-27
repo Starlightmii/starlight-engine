@@ -13,7 +13,7 @@ from .test_snapshots import _patch_canned_engine
 
 def _rows():
     return [(name, "", "done", "", None) for name in
-            ("llama.cpp", "parakeet asr", "conversation", "gsv_lite tts", "vad", "microphone")]
+            ("llama.cpp", "starlight asr", "conversation", "gsv_lite tts", "vad", "microphone")]
 
 
 def test_intro_status_requires_measured_services_and_live_loop():

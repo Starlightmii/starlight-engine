@@ -319,6 +319,21 @@ HistorySearchScreen, SessionScreen {
 #activity-card { height: 5; }
 #act-spark { height: 2; margin-top: 0; }
 #constellation-card { width: 1fr; margin-left: 1; }
+StarlightApp.short #mem-tiles { margin-top: 0; height: 3; }
+StarlightApp.short #mem-tiles > StatTile {
+    height: 3; border: none; border-left: heavy $secondary 40%; padding: 0 1;
+}
+StarlightApp.short #activity-card { height: 3; }
+StarlightApp.short #act-spark { height: 1; }
+StarlightApp.tiny #activity-card { display: none; }
+StarlightApp.tiny #mem-kv, StarlightApp.tiny #mem-legend { display: none; }
+MemoryPage.recalling #constellation-card, MemoryPage.recalling #activity-card { display: none; }
+MemoryPage.recalling #mem-left { width: 1fr; }
+RecallDetail { align: center middle; background: $background 75%; }
+#recall-detail {
+    width: 90%; max-width: 92; height: 75%; padding: 1 2;
+    border: round $secondary; background: $surface;
+}
 
 /* ── live stt (F8 kit rebuild) — chips · listening · finals ──── */
 #stt-chips { margin: 1 0; padding: 0 1; }
@@ -327,6 +342,11 @@ HistorySearchScreen, SessionScreen {
 #stt-caption { height: auto; }
 #stt-finals { height: 2fr; min-height: 7; }
 #stt-live { height: 3fr; }
+StarlightApp.short #stt-chips { margin: 0; }
+StarlightApp.short #stt-live { padding: 0 1; }
+StarlightApp.short #stt-scope { height: 2; margin: 0; }
+StarlightApp.tiny #stt-scope { display: none; }
+StarlightApp.tiny #stt-finals { min-height: 4; }
 
 /* ── fx — intro screen + shader panels ─────────────────────── */
 #intro-stack { width: 100%; max-width: 204; height: 100%; }
@@ -358,6 +378,7 @@ IntroScreen { align: center middle; background: $background; }
     border-subtitle-color: $text-muted;
 }
 #chat-events { height: 1fr; color: $text-muted; }
+#chat-welcome { height: 1fr; content-align: center middle; text-align: center; }
 StarlightApp.narrow #chat-rail { display: none; }
  #chat-log {
      height: 1fr;
@@ -412,14 +433,22 @@ StarlightApp.narrow #chat-rail { display: none; }
 .issue { height: auto; margin: 1 0; border: round $warning 70%; background: $warning 6%; border-title-color: $warning; }
 /* nothing needs attention — the same card, but calm */
 .issue-ok { border: round $success 70%; background: $success 6%; border-title-color: $success; }
-#doc-main { height: 1fr; }
+#page-doctor { scrollbar-size: 1 1; }
+#doc-main { height: 1fr; min-height: 16; }
 #checks-card { width: 1fr; }
-#doc-side { width: 48; margin-left: 1; }
+#doc-side { width: 34; margin-left: 1; }
 #doc-extra { height: 9; margin-top: 1; }
 #doc-extra > .card { width: 1fr; height: 1fr; }
 #doc-extra > .card:first-of-type { margin-right: 1; }
 #trend-card, #ports-card { height: auto; }
-#ram-spark, #swap-spark { height: 2; margin: 0 0 1 0; }
+#ram-spark, #swap-spark { height: 2; }
+StarlightApp.short #doc-hero, StarlightApp.short .issue { margin: 0; }
+StarlightApp.slim #doc-main { layout: vertical; min-height: 20; }
+StarlightApp.slim #checks-card { width: 100%; height: 1fr; min-height: 10; }
+StarlightApp.slim #doc-side { layout: horizontal; width: 100%; height: 8; margin: 0; }
+StarlightApp.slim #trend-card, StarlightApp.slim #ports-card { width: 1fr; height: 8; }
+StarlightApp.slim #doc-extra { layout: vertical; height: 27; }
+StarlightApp.slim #doc-extra > .card { width: 100%; height: 9; margin: 0; }
 
 /* ── workers (F3 kit rebuild) ─────────────────────────────────── */
 #wk-main { height: 1fr; margin-top: 1; }
@@ -427,6 +456,10 @@ StarlightApp.narrow #chat-rail { display: none; }
 #svc-detail { width: 1fr; margin-left: 1; }
 #svc-mem { height: 2; margin-top: 0; }
 #svc-log { height: 1fr; }
+StarlightApp.slim #svc-col { width: 48%; }
+StarlightApp.short #wk-main { margin-top: 0; }
+StarlightApp.short #svc-mem, StarlightApp.short #svc-detail .mini-title { display: none; }
+StarlightApp.short #svc-detail #svc-log-title { display: block; margin-top: 0; }
 .mini-title { color: $text-muted; margin-top: 1; }
 /* the kit's input rules, verbatim: a focused field wears the primary
    colour. Ours had NO Input rule at all, so every field carried
@@ -438,8 +471,10 @@ DataTable > .datatable--header { background: $surface; color: $text-muted; text-
 DataTable > .datatable--cursor { background: $primary 20%; color: $foreground; }
 DataTable:focus > .datatable--cursor { background: $primary 30%; }
 /* confirm modal (P3) */
+ConfirmScreen { align: center middle; background: $background 75%; }
 #confirm-box {
-    width: 70;
+    width: 94%;
+    max-width: 64;
     height: auto;
     max-height: 9;
     padding: 1 2;
@@ -464,7 +499,13 @@ StarlightApp.narrow #svc-col { width: 1fr; }
 #lab-meter { height: 2; }
 #lab-right { width: 1fr; margin-left: 1; }
 #takes-card { height: 1fr; }
-#models-card { height: auto; }
+#page-miclab #models-card { height: auto; }
+StarlightApp.short #lab-left { padding: 0 1; }
+StarlightApp.short #lab-scope { min-height: 1; margin: 0; }
+StarlightApp.short #lab-stepper { margin: 0; }
+StarlightApp.short #mic-voice-diagnostics { height: 3; }
+StarlightApp.tiny #mic-voice-diagnostics { height: 2; }
+StarlightApp.tiny #lab-right { display: none; }
 
 
 /* ── toasts (kit screens.tcss) ──────────────────────────────── */
@@ -523,7 +564,7 @@ StarlightApp.compact #bootlog-box { width: 1fr; height: 1fr; margin: 0 1; }
 /* ── notification drawer (drawer.py) ───────────────────────── */
 DrawerScreen { align: right top; background: $background 55%; }
 #drawer-card {
-    width: 62; height: 100%; padding: 1 2;
+    width: 100%; max-width: 62; height: 100%; padding: 1 2;
     background: $surface;
     border-left: tall $primary;
     border-title-color: $primary;
@@ -612,16 +653,28 @@ ThemeScreen { align: center middle; background: $background 50%; }
 }
 .setting-value.editable:hover { background: $secondary 15%; }
 .settings-empty { margin: 2 1; color: $text-muted; }
+.setting-desc.empty { display: none; }
+#set-help { width: 40; margin-top: 1; height: auto; padding: 1 2; }
+StarlightApp.narrow-form #set-help { width: 32; padding: 1; }
+StarlightApp.narrow-form #set-nav-col { width: 22; }
+StarlightApp.narrow-form #set-form { padding: 0 1; scrollbar-size: 1 1; }
+StarlightApp.narrow-form .setting-value { width: 20; }
 StarlightApp.small-hints #set-help { display: none; }
-StarlightApp.small-hints #set-nav-col { width: 22; }
-StarlightApp.small-hints #set-form { padding: 0 1; }
-StarlightApp.small-hints .setting-value { width: 20; }
+StarlightApp.compact #set-nav-col { width: 18; margin-top: 0; }
+StarlightApp.compact .setting-value { width: 16; height: 1; }
+StarlightApp.compact .setting { min-height: 2; }
+StarlightApp.compact .setting-desc { display: none; }
+StarlightApp.compact .setting.selected .setting-desc { display: block; }
+StarlightApp.compact .setting.selected .setting-desc.empty { display: none; }
+StarlightApp.compact #set-help { display: none; }
 StarlightApp.tiny #set-main { layout: vertical; }
 StarlightApp.tiny #set-nav-col { width: 100%; height: 3; margin: 0; }
 StarlightApp.tiny #set-nav { display: none; }
-StarlightApp.tiny .setting-desc { display: none; }
-StarlightApp.tiny .setting-value { width: 16; }
-#set-help { width: 40; margin-top: 1; height: auto; padding: 1 2; }
+SettingDetail { align: center middle; background: $background 75%; }
+#setting-detail {
+    width: 92%; max-width: 66; height: 78%; max-height: 24; padding: 1 2;
+    border: round $secondary; background: $surface;
+}
 
 /* Starlight mission shell: one shared context line, no added per-page poll. */
 #mission-strip {

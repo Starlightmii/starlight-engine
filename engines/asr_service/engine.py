@@ -114,7 +114,8 @@ class Engine:
         log.info("loading model %s", cfg.model_path)
         from nemo.collections.asr.models import ASRModel
         dtype = getattr(torch, cfg.compute_dtype)
-        model = ASRModel.restore_from(cfg.model_path, map_location="cpu")
+        from asr_service.nemo_restore import restore_model
+        model = restore_model(ASRModel, cfg.model_path)
         model = model.to(device=self.device, dtype=dtype)
         self.model = model
         self._configure()

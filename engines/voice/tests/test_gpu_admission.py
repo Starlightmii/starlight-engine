@@ -107,3 +107,23 @@ def test_slow_poll_and_pause_restart_hysteresis():
     g.observe({"free_mib": COLD_MIB}, {"cuda_free_mb": COLD_MIB}, sampled_at=now[0]-.8)
     info=g.snapshot()
     assert info["sample_age_s"]==.8 and info["sample_sequence"]==4
+
+
+def test_native_ggml_health_telemetry_admits_resident_voices():
+    g = Governor()
+    native_health = {
+        "ok": True,
+        "ready": True,
+        "status": "ok",
+        "engine": "starlight-gsv2-ggml",
+        "voices_loaded": ["qiqi", "zero_two"],
+    }
+    gpu = {"free_mib": 4800, "total_mib": 6144, "used_mib": 1344, "util_pct": 5}
+    g.observe(gpu, native_health)
+    g.observe(gpu, native_health)
+    snap = g.snapshot()
+    assert snap["fresh"] and not snap["pressure"] and snap["free_mib"] == 4800
+    assert snap["resident"] == ["qiqi", "zero_two"]
+    assert g.consider("moonlight") == "resident"
+    assert g.consider("zero_two") == "resident"
+    assert g.allow_prepare("moonlight", 1) is True

@@ -39,6 +39,7 @@
 | [Turn taking](JARVIS_TURN_TAKING.md) | Conversation ownership and interruption |
 | [Native AEC](JARVIS_NATIVE_AEC.md) | Experimental echo-cancellation architecture |
 | [Progress feedback](JARVIS_PROGRESS.md) | Task progress and speech behavior |
+| [Power and wake lock](POWER_MODES.md) | CPU wake phrases, GPU controls, J.A.R.V.I.S. and cat styles |
 
 ## 04 / Agent and execution
 

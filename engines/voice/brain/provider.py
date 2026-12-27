@@ -104,7 +104,7 @@ async def _post_cancellable(url,headers,body,timeout,check):
             # Retrieve a completed exception even if cancellation won the race.
             pending.exception()
 
-async def _post_stream(req, timeout, check, verify, *, tools,candidate=None, first_timeout=None,output_timeout=None):
+async def _post_stream(req, timeout, check, verify, *, tools,candidate=None, first_timeout=None,output_timeout=None,on_content=None):
     """Cancellable SSE transport; never release a partially received call."""
     import aiohttp
     if check():raise ProviderCancelled("Generation cancelled before request")
@@ -132,7 +132,13 @@ async def _post_stream(req, timeout, check, verify, *, tools,candidate=None, fir
                 async for line in response.content:
                     if _CANCEL_POLL.get()<.15 and check():
                         raise ProviderCancelled("Generation cancelled")
+                    before=len(collector.content)
                     collector.feed(line)
+                    # No raw text escapes a tool-capable call. Speak only a
+                    # validated visible delta, never reasoning or a bad finish.
+                    if (on_content is not None and len(collector.content)>before
+                            and collector.finish in (None,"stop")):
+                        on_content(collector.content[-1])
                     if collector.done:
                         return collector.result()
                 return collector.result()  # raises if the stream was truncated
@@ -413,6 +419,8 @@ class Provider:
                 note(False, exc)
                 raise
             if isinstance(result,dict):
+                if kwargs.get("on_content") is not None and "prompt_tokens" in observation:
+                    result["prompt_tokens"]=observation["prompt_tokens"]
                 stream=result.get("stream_metrics") or {}
                 timings=[stream[k] for k in ("first_content_delta_ms","first_tool_delta_ms","first_reasoning_delta_ms")
                          if isinstance(stream.get(k),(int,float))]
@@ -445,11 +453,13 @@ class Provider:
         finally:
             _CALL_OBSERVATION.reset(token)
 
-    def request_stream(self,messages,schemas,reasoning=True,max_tokens=768,timeout=35,*,require_tool=False,preferred_tool=None,candidate=None,response_schema=None,first_timeout=None,output_timeout=None):
+    def request_stream(self,messages,schemas,reasoning=True,max_tokens=768,timeout=35,*,require_tool=False,preferred_tool=None,candidate=None,response_schema=None,first_timeout=None,output_timeout=None,on_content=None):
+        if on_content is not None and (schemas or candidate or response_schema is not None):
+            raise ProviderError("Visible streaming requires a conversation without tools or a schema")
         return self._run_observed(self._request_stream,messages,schemas,reasoning,max_tokens,timeout,
-            require_tool=require_tool,preferred_tool=preferred_tool,candidate=candidate,response_schema=response_schema,first_timeout=first_timeout,output_timeout=output_timeout)
+            require_tool=require_tool,preferred_tool=preferred_tool,candidate=candidate,response_schema=response_schema,first_timeout=first_timeout,output_timeout=output_timeout,on_content=on_content)
 
-    def _request_stream(self,messages,schemas,reasoning,max_tokens,timeout,*,require_tool,preferred_tool,candidate,response_schema=None,first_timeout=None,output_timeout=None):
+    def _request_stream(self,messages,schemas,reasoning,max_tokens,timeout,*,require_tool,preferred_tool,candidate,response_schema=None,first_timeout=None,output_timeout=None,on_content=None):
         if response_schema is not None and (schemas or candidate is not None or not (self.bundled or self.llama_cpp)):
             raise ProviderError("Structured streaming requires local schema support without tools or speech preparation")
         req=self._chat_request(messages,schemas,reasoning,max_tokens,require_tool=require_tool,
@@ -457,7 +467,7 @@ class Provider:
         check=_CANCEL_CHECK.get() or (lambda:False)
         try:asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(_post_stream(req,timeout,check,self.verify_response_model,tools=bool(schemas),candidate=candidate,first_timeout=first_timeout,output_timeout=output_timeout))
+            return asyncio.run(_post_stream(req,timeout,check,self.verify_response_model,tools=bool(schemas),candidate=candidate,first_timeout=first_timeout,output_timeout=output_timeout,on_content=on_content))
         raise ProviderError("Streaming inference requires a synchronous worker")
 
     def request(self,messages,schemas,reasoning=True,max_tokens=768,timeout=35,*,require_tool=False,preferred_tool=None,response_schema=None):

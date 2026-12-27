@@ -73,7 +73,7 @@ def main() -> int:
             # sysrow (offline names the dead loop + where to fix it).
             _rail = str(app.query_one("#rail", Static).renderable)
             check("services rail band renders",
-                  ("services" in _rail) or "offline" in _rail,
+                  any(word in _rail for word in ("services", "local", "offline")),
                   f"got {_rail[:60]!r}")
             check("pipeline strip mounted",
                   app.query_one("#pipeline", PipelineStrip) is not None)
@@ -404,7 +404,7 @@ def main() -> int:
             from engines.voice.tui4.pages.workers import WorkersPage
             src = _insp.getsource(WorkersPage._toggle_worker)
             check("service toggle is thread worker",
-                  "@work(thread=True, exclusive=True)" in src)
+                  "@work(thread=True" in src and 'group="unit-control"' in src)
             check("critical units confirm first",
                   "ConfirmScreen" in _insp.getsource(
                       WorkersPage.action_toggle_selected))

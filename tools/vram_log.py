@@ -24,6 +24,7 @@ HEADER = ["ts", "kind", "pid", "process", "used_mib", "gpu_used_mib",
 # months later without cross-referencing pids.
 LABELS = (
     ("llama-server", "llm"),
+    ("starlight_tts_ggml", "tts"),
     ("engines/tts/lite_server.py", "tts"),
     ("asr_service.run", "asr"),
     ("parakeet", "asr"),

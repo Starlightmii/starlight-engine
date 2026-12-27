@@ -70,7 +70,14 @@ def test_dashboard_drawer_miclab_and_doctor_across_layouts(monkeypatch):
             await pilot.pause(.20)
             miclab = app.query_one("#mic-voice-diagnostics")
             assert miclab.display and "ASR finalize 430 ms" in miclab.render().plain
+            assert len(miclab.render().plain.splitlines()) == miclab.size.height == 3
+            assert miclab.render().plain.startswith("Mic idle")
             await pilot.resize_terminal(140, 40)
+            for payload, height in (({}, 4), (sample(), 6)):
+                STORE._set("voice_diagnostics", payload, "fixture")
+                miclab.refresh_reading()
+                await pilot.pause(.1)
+                assert miclab.region.height == height
             await pilot.press("f6")
             await pilot.pause(.20)
             doctor = app.query_one("#doctor-voice-diagnostics")

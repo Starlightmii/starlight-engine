@@ -539,14 +539,32 @@ def _ribbons(p, t, state, signal, energy, width, height, weights=()):
     """A line drawing of the lens and orbit for character-cell terminals."""
     color = p[COLORS.get(state, "muted")]
     if state in ("idle", "offline", "error"):
+        # Match the native Prism's still crescent and status symbol. Correct
+        # for the 2:1 terminal cell so the lens stays round after a resize.
+        rx = min(.68, 1.46 * height / width)
+        ry = rx * width / (2 * height)
+        if height >= 5 and width >= 12:
+            shadow = blend(color, p["surface"], .44)
+            for j in range(12):
+                yield [(rx*x, ry*y) for x, y in _arc(1., j*tau/12, .47)], shadow, .01
+            edge = blend(p["lav"] if state == "idle" else color, p["surface"], .83)
+            yield [(rx*x, ry*y) for x, y in _arc(1., pi*.83, pi*.62)], edge, .015
+            if height >= 9:
+                yield [(rx*x, ry*y) for x, y in _arc(.87, pi*.91, pi*.39)], shadow, .01
+                yield [(rx*x, ry*y) for x, y in _arc(1., .16, .67)], color, .01
+                for a in (0, pi):
+                    yield [(rx*x, ry*y) for x, y in _arc(1.18, a-.16, .32)], shadow, .01
+        else:
+            rx, ry = min(.7, max(rx, 3/width)), 1.35
         if state == "idle":
-            for x in (-.10, .10):
-                yield [(x, y/40) for y in range(-11, 12)], color, .02
+            for sign in (-1, 1):
+                x = sign * max(1.25 / width, rx * .16)
+                yield [(x, ry * y/40) for y in range(-11, 12)], color, .02
         elif state == "offline":
-            yield [(i/80, 0) for i in range(-16, 17)], color, .02
+            yield [(rx * i/60, 0) for i in range(-16, 17)], color, .02
         else:
             for k in (1, -1):
-                yield [(i/80, k*i/80) for i in range(-18, 19)], color, .02
+                yield [(rx * i/60, ry * k*i/60) for i in range(-18, 19)], color, .02
         return
     weights = weights or ((posture(state, signal), 1.),)
     tones = {"work": "lav", "tool": "mint", "read": "lav", "wait": "amber",

@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
+import ipaddress
+from urllib.parse import urlsplit
 import json
 import logging
 import os
@@ -53,15 +56,18 @@ VAULT_SYNC_INTERVAL_S = 24 * 3600.0
 _ALLOWED_CATEGORIES = {"fact", "preference", "event", "project", "relationship"}
 _OP_ALIASES = {
     "ADD": "ADD", "SUPERSEDE": "SUPERSEDE", "UPDATE": "SUPERSEDE",
-    "MERGE": "MERGE", "DROP": "DROP", "DELETE": "DROP", "NOOP": "DROP",
+    "MERGE": "MERGE", "DROP": "DROP", "DELETE": "DROP",
 }
 _PERSONAS = ("moonlight", "zero_two", "mi")
 
 RUN_LOCK = threading.Lock()
+_WATCHER_LOCK = threading.Lock()
+_WATCHER_STATUS = {}
 _WATCHER_THREAD: threading.Thread | None = None
 _BUSY_FN = None
 _LAST_ACTIVITY = time.time()
 _BACKOFF_UNTIL = 0.0
+_VAULT_RETRY_AT = 0.0
 
 SYSTEM_PROMPT = (
     "You maintain long-term memory for Starlight's voice companion. "
@@ -83,6 +89,10 @@ SYSTEM_PROMPT = (
 
 class ConsolidationError(RuntimeError):
     pass
+
+
+class ConsolidationDeferred(ConsolidationError):
+    """Foreground work took precedence. No progress was committed."""
 
 
 # ── archive reading ──────────────────────────────────────────────
@@ -118,8 +128,9 @@ def _turn_from_entry(entry: dict) -> dict | None:
             return None
         if self_control.is_control(user) or memory.is_recent_query(user):
             return None
-    except Exception:
-        pass
+    except Exception as exc:
+        # Do not advance the cursor if the privacy filter could not run.
+        raise ConsolidationError("Turn filter unavailable") from exc
     stamp = meta.get("request_ts", entry.get("ts"))
     if type(stamp) not in (int, float) or not (0 < stamp < 10 ** 12):
         stamp = entry.get("ts")
@@ -173,14 +184,32 @@ def _read_batch(path: Path, offset: int, *, max_turns: int = MAX_BATCH_TURNS) ->
         last_stamp = None
         read_any = False
         stopped = False
+        transcript_chars = 0
+        if offset:
+            handle.seek(offset - 1)
+            skipping_line = handle.read(1) != b"\n"
+        else:
+            skipping_line = False
         while len(current) < max_turns and (cursor - offset) < MAX_READ_BYTES:
             raw = handle.readline(MAX_LINE_BYTES)
             if not raw:
                 break
             if not raw.endswith(b"\n"):
-                # Incomplete trailing write; leave it for the next run.
-                break
+                if len(raw) < MAX_LINE_BYTES:
+                    # An ordinary append in progress is retried next time.
+                    break
+                # An oversized record must not stall the entire archive.
+                # A non-line-boundary cursor resumes skipping on the next run.
+                cursor = handle.tell()
+                skipping_line = True
+                read_any = True
+                continue
             line_end = handle.tell()
+            if skipping_line:
+                cursor = line_end
+                skipping_line = False
+                read_any = True
+                continue
             read_any = True
             try:
                 entry = json.loads(raw.decode("utf-8", "replace"))
@@ -200,6 +229,12 @@ def _read_batch(path: Path, offset: int, *, max_turns: int = MAX_BATCH_TURNS) ->
                 # Leave this line (start of next session) for the next run.
                 stopped = True
                 break
+            # Do not advance past turns that would be dropped from the prompt.
+            width = len(_render_turn(turn)) + 1
+            if current and transcript_chars + width > MAX_TRANSCRIPT_CHARS:
+                stopped = True
+                break
+            transcript_chars += width
             current.append(turn)
             last_stamp = stamp
             cursor = line_end
@@ -216,11 +251,14 @@ def _read_batch(path: Path, offset: int, *, max_turns: int = MAX_BATCH_TURNS) ->
 
 # ── prompt / parsing ─────────────────────────────────────────────
 def _fallback_episode(turns: list[dict]) -> str:
-    if not turns:
-        return "Session with Starlight."
-    first = turns[0]["user"].strip().split(".")[0].strip()
-    text = f"Session with Starlight about {first[:120]}".strip()
-    return hybrid_memory._clean(text, 220)
+    # An absent summary must never copy a raw user utterance to a mirror.
+    return "Session with Starlight."
+
+
+def _render_turn(turn: dict) -> str:
+    user = hybrid_memory._clean(turn["user"], 360)
+    assistant = hybrid_memory._clean(turn["assistant"], 520)
+    return f"[user] {user}\n[assistant] {assistant}"
 
 
 def _build_messages(turns: list[dict], candidates: list[dict]) -> list[dict]:
@@ -235,9 +273,7 @@ def _build_messages(turns: list[dict], candidates: list[dict]) -> list[dict]:
     rendered: list[str] = []
     used = 0
     for turn in reversed(turns):
-        user = hybrid_memory._clean(turn["user"], 360)
-        assistant = hybrid_memory._clean(turn["assistant"], 520)
-        block = f"[user] {user}\n[assistant] {assistant}"
+        block = _render_turn(turn)
         if rendered and used + len(block) > MAX_TRANSCRIPT_CHARS:
             break
         rendered.append(block)
@@ -279,6 +315,8 @@ def _parse_json_payload(raw: str) -> dict:
         raise ConsolidationError("Consolidation JSON was malformed") from None
     if not isinstance(data, dict):
         raise ConsolidationError("Consolidation JSON was not an object")
+    if not any(key in data for key in ("summary", "episode", "operations", "memories", "ops")):
+        raise ConsolidationError("Consolidation JSON did not contain a summary or operations")
     return data
 
 
@@ -289,6 +327,8 @@ def _validate_ops(raw_ops) -> list[dict]:
         return []
     ops: list[dict] = []
     for item in raw_ops[:8]:
+        if len(ops) == 4:
+            break
         if not isinstance(item, dict):
             continue
         raw_op = str(item.get("op") or item.get("operation") or "").strip().upper()
@@ -304,10 +344,10 @@ def _validate_ops(raw_ops) -> list[dict]:
         target = None
         for key in ("target_id", "supersedes_id", "merge_id", "drops_id", "memory_id", "id"):
             value = item.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and int(value) > 0:
-                target = int(value)
+            if type(value) is int and 0 < value < 2**63:
+                target = value
                 break
-            if isinstance(value, str) and value.strip().isdigit():
+            if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value.strip()) and int(value) < 2**63:
                 target = int(value.strip())
                 break
         if kind in ("ADD", "SUPERSEDE", "MERGE") and not body:
@@ -354,9 +394,20 @@ def default_llm(messages: list[dict], *, max_tokens: int = LLM_MAX_TOKENS,
     try:
         from brain import provider
         p = provider.configured("local")
-        if getattr(p, "name", None) != "local":
-            raise ConsolidationError("Local provider unavailable")
-        result = p.request(messages, [], False, max_tokens, timeout)
+        host = urlsplit(p.base).hostname
+        try:
+            local = host == "localhost" or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            local = False
+        if getattr(p, "name", None) != "local" or not local:
+            raise ConsolidationError("Memory consolidation requires a loopback provider")
+        try:
+            with provider.interruptible(_foreground_busy, poll_interval=.08):
+                result = p.request(messages, [], False, max_tokens, timeout)
+        except provider.ProviderCancelled:
+            raise ConsolidationDeferred("Foreground activity") from None
+        if result.get("finish_reason") != "stop" or (result.get("message") or {}).get("tool_calls"):
+            raise ConsolidationError("Incomplete memory response")
     except ConsolidationError:
         raise
     except Exception as exc:
@@ -365,7 +416,15 @@ def default_llm(messages: list[dict], *, max_tokens: int = LLM_MAX_TOKENS,
     content = message.get("content")
     if not isinstance(content, str) or not content.strip():
         raise ConsolidationError("Local model returned empty consolidation")
-    return content
+    return _ModelText(content, p.model)
+
+
+class _ModelText(str):
+    """Keep the exact local route attached to this completed call."""
+    def __new__(cls, value, source_model):
+        item = super().__new__(cls, value)
+        item.source_model = source_model
+        return item
 
 
 def _candidate_memories(turns: list[dict], persona: str) -> list[dict]:
@@ -375,12 +434,13 @@ def _candidate_memories(turns: list[dict], persona: str) -> list[dict]:
     try:
         for item in hybrid_memory.recall(query, persona=persona, limit=6,
                                          include_superseded=False, cloud=False):
-            if item.get("source") == "vault":
+            if item.get("source") != "consolidator" or item.get("persona") != persona:
                 continue
             candidates.append(item)
             seen.add(item["id"])
         for item in hybrid_memory.top_memories(limit=6):
-            if item.get("source") == "vault" or item["id"] in seen:
+            if (item.get("source") != "consolidator" or item.get("persona") != persona
+                    or item["id"] in seen):
                 continue
             candidates.append(item)
             seen.add(item["id"])
@@ -398,7 +458,8 @@ def _session_id(turns: list[dict]) -> str:
 
 
 def _apply_session(turns: list[dict], parsed: dict, *, next_offset: int,
-                   model_name: str = "", now: float | None = None) -> dict:
+                   model_name: str = "", now: float | None = None,
+                   candidates=()) -> dict:
     persona = turns[0]["persona"]
     started = min(t["stamp"] for t in turns)
     ended = max(t["stamp"] for t in turns)
@@ -408,12 +469,24 @@ def _apply_session(turns: list[dict], parsed: dict, *, next_offset: int,
         episode = hybrid_memory.add_episode(
             summary=parsed["episode"], persona=persona, started_at=started,
             ended_at=ended, turn_count=len(turns), session_id=session_id,
-            private=False, conn=conn, now=stamp,
+            private=True, conn=conn, now=stamp,
         )
         results = []
+        offered = {item["id"]: item for item in candidates}
         for op in parsed["ops"]:
+            if op["op"] != "ADD" and "target_id" in op:
+                # An LLM-generated ID is not permission to change any row.
+                prior = offered.pop(op["target_id"], None)
+                current = hybrid_memory._fetch_memory(conn, op["target_id"]) if prior else None
+                if (not current or current["source"] != "consolidator"
+                        or current["persona"] != persona or current["superseded_at"] is not None
+                        or current["content_hash"] != prior.get("content_hash")
+                        or current["updated_at"] != prior.get("updated_at")):
+                    results.append({"op": op["op"], "skipped": True})
+                    continue
+            # Model output cannot grant permission to share an archive entry.
             result = hybrid_memory.apply_op(
-                op, conn=conn, persona=persona, private=False, now=stamp)
+                op, conn=conn, persona=persona, private=True, now=stamp)
             results.append(result)
         hybrid_memory.set_state("consolidator_offset", str(int(next_offset)), conn=conn)
         hybrid_memory.set_state("consolidator_last_run", str(stamp), conn=conn)
@@ -445,7 +518,9 @@ def consolidate_once(*, force: bool = False, llm=None, now: float | None = None,
                      idle_seconds: float | None = None,
                      archive: str | Path | None = None) -> dict:
     """Consolidate at most one completed session from the archive."""
-    with RUN_LOCK:
+    with RUN_LOCK, hybrid_memory.maintenance_lock() as acquired:
+        if not acquired:
+            return {"ok": True, "consolidated": False, "pending": True, "reason": "busy"}
         now_ts = float(now) if now is not None else time.time()
         if idle_seconds is None:
             try:
@@ -459,7 +534,7 @@ def consolidate_once(*, force: bool = False, llm=None, now: float | None = None,
                     "reason": "no-archive", "offset": 0}
         try:
             offset = int(float(hybrid_memory.get_state("consolidator_offset", "0") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             offset = 0
         batch = _read_batch(path, offset)
         turns = batch["turns"]
@@ -475,12 +550,18 @@ def consolidate_once(*, force: bool = False, llm=None, now: float | None = None,
                     "reason": "recent", "offset": offset,
                     "idle_for": round(now_ts - last_stamp, 1)}
         persona = turns[0]["persona"]
+        if _foreground_busy():
+            return {"ok": True, "consolidated": False, "pending": True,
+                    "reason": "foreground", "offset": offset}
         candidates = _candidate_memories(turns, persona)
         messages = _build_messages(turns, candidates)
         caller = llm or default_llm
         try:
             raw = caller(messages, max_tokens=LLM_MAX_TOKENS, timeout=LLM_TIMEOUT)
             parsed = parse_response(raw, turns)
+        except ConsolidationDeferred:
+            return {"ok": True, "consolidated": False, "pending": True,
+                    "reason": "foreground", "offset": offset}
         except ConsolidationError as exc:
             log.warning("[CONSOLIDATOR] %s; watermark kept for retry", exc)
             return {"ok": False, "consolidated": False, "pending": True,
@@ -491,11 +572,14 @@ def consolidate_once(*, force: bool = False, llm=None, now: float | None = None,
             return {"ok": False, "consolidated": False, "pending": True,
                     "error": f"Local model failed ({type(exc).__name__})",
                     "offset": offset}
+        if _foreground_busy():
+            return {"ok": True, "consolidated": False, "pending": True,
+                    "reason": "foreground", "offset": offset}
         try:
             result = _apply_session(
                 turns, parsed, next_offset=next_offset,
-                model_name=os.getenv("STARLIGHT_MEMORY_MODEL", "spark-x2.6-4b"),
-                now=now_ts)
+                model_name=getattr(raw, "source_model", ""),
+                now=now_ts, candidates=candidates)
         except Exception as exc:
             log.warning("[CONSOLIDATOR] apply failed (%s); watermark kept",
                         type(exc).__name__)
@@ -558,75 +642,165 @@ def _preload_worker() -> None:
         pass
 
 
+class _NightlyActivity:
+    """Check the local foreground while the separate systemd job is running.
+
+    --force bypasses archive age. It must not compete with an active turn.
+    Use only a bounded health response, never chat, events, or credentials.
+    """
+    def __init__(self):
+        self.next_check = 0.
+        self.busy = False
+
+    def __call__(self):
+        now = time.monotonic()
+        if now < self.next_check:
+            return self.busy
+        self.next_check = now + .4
+        conn = http.client.HTTPConnection("127.0.0.1", 8760, timeout=.3)
+        try:
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            data = json.loads(response.read(16384))
+            self.busy = response.status != 200 or data.get("foreground_busy") is not False
+        except ConnectionRefusedError:
+            self.busy = False  # voice service is stopped
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
+            self.busy = True
+        finally:
+            conn.close()
+        return self.busy
+
+
+def watcher_status() -> dict:
+    """Cheap health metadata, safe even during a long write transaction."""
+    with _WATCHER_LOCK:
+        thread = _WATCHER_THREAD
+        return {**_WATCHER_STATUS,
+                "running": bool(thread and thread.is_alive()),
+                "retry_s": max(0, int(_BACKOFF_UNTIL - time.time())),
+                "vault_retry_s": max(0, int(_VAULT_RETRY_AT - time.time()))}
+
+
+def _foreground_busy() -> bool:
+    if _BUSY_FN is None:
+        return False
+    try:
+        return bool(_BUSY_FN())
+    except Exception:
+        # If the live state is unknown, defer optional inference.
+        return True
+
+
+def _idle_cycle(*, idle_seconds: float, auto_sync: bool, now=None) -> dict:
+    """Run one bounded tick. Read the same last-sync time as the nightly job."""
+    global _BACKOFF_UNTIL, _VAULT_RETRY_AT
+    stamp = time.time() if now is None else now
+    if stamp < _BACKOFF_UNTIL:
+        return {"reason": "backoff"}
+    if _foreground_busy() or not idle_ready(stamp, idle_seconds):
+        return {"reason": "busy"}
+    if auto_sync:
+        try:
+            previous = float(hybrid_memory.get_state("vault_synced_ts", 0))
+        except (ValueError, TypeError):
+            previous = 0
+        if 0 < previous <= stamp and stamp - previous < VAULT_SYNC_INTERVAL_S:
+            _VAULT_RETRY_AT = 0.0
+        elif stamp >= _VAULT_RETRY_AT:
+            # A missing vault or one unreadable note must not starve the
+            # independent conversation archive. Retry only the affected job.
+            try:
+                result = hybrid_memory.sync_vault()
+            except OSError:
+                result = {"ok": False}
+            if result.get("reason") == "busy":
+                return result
+            if result.get("ok"):
+                _VAULT_RETRY_AT = 0.0
+            else:
+                _VAULT_RETRY_AT = (time.time() if now is None else stamp) + RETRY_BACKOFF_S
+                log.warning("[CONSOLIDATOR] vault sync incomplete, retry scheduled")
+    # A large first index can take minutes. Re-check foreground ownership.
+    if _foreground_busy() or not idle_ready(time.time() if now is None else stamp, idle_seconds):
+        return {"reason": "busy"}
+    result = consolidate_once(force=False, idle_seconds=idle_seconds)
+    if result.get("ok") is False:
+        _BACKOFF_UNTIL = (time.time() if now is None else stamp) + RETRY_BACKOFF_S
+    return result
+
+
+def _watch(stop, idle_seconds, interval, auto_sync):
+    global _BACKOFF_UNTIL
+    while not stop.wait(max(1.0, interval)):
+        try:
+            result = _idle_cycle(idle_seconds=idle_seconds, auto_sync=auto_sync)
+            with _WATCHER_LOCK:
+                state = "consolidated" if result.get("consolidated") else result.get("reason", "idle")
+                if result.get("ok") is False:
+                    state = "error"
+                _WATCHER_STATUS.update(state=state, last_tick=time.time())
+                if state == "consolidated":
+                    _WATCHER_STATUS["completed"] = _WATCHER_STATUS.get("completed", 0) + 1
+        except Exception as exc:
+            _BACKOFF_UNTIL = time.time() + RETRY_BACKOFF_S
+            with _WATCHER_LOCK:
+                _WATCHER_STATUS.update(state="error", last_tick=time.time())
+            log.warning("[CONSOLIDATOR] watcher error (%s)", type(exc).__name__)
+
+
+def _seconds(name, default):
+    try:
+        value = float(os.getenv(name, str(default)))
+        return value if 0 <= value <= 86400 else default
+    except ValueError:
+        return default
+
+
+_WATCHER_STOP = threading.Event()
+
+
 def start_background(*, busy_fn=None, idle_seconds: float | None = None,
                      interval: float | None = None, auto_sync: bool = True,
                      preload: bool = True) -> threading.Thread | None:
     """Start the single idle consolidation watcher thread (idempotent)."""
-    global _WATCHER_THREAD, _BUSY_FN
+    global _WATCHER_THREAD, _BUSY_FN, _WATCHER_STOP
     if os.getenv("STARLIGHT_CONSOLIDATOR_AUTO", "1").strip().lower() in (
             "0", "false", "no", "off"):
         return None
-    if _WATCHER_THREAD is not None and _WATCHER_THREAD.is_alive():
+    with _WATCHER_LOCK:
+        if _WATCHER_THREAD is not None and _WATCHER_THREAD.is_alive():
+            return _WATCHER_THREAD
+        _BUSY_FN = busy_fn
+        _WATCHER_STATUS.clear()
+        _WATCHER_STATUS.update(state="waiting", completed=0)
+        if idle_seconds is None:
+            idle_seconds = _seconds("STARLIGHT_CONSOLIDATION_IDLE_S", DEFAULT_IDLE_SECONDS)
+        if interval is None:
+            interval = _seconds("STARLIGHT_CONSOLIDATION_POLL_S", DEFAULT_POLL_SECONDS)
+        note_activity()
+        if preload:
+            threading.Thread(target=_preload_worker, name="memory-preload",
+                             daemon=True).start()
+        _WATCHER_STOP = threading.Event()
+        _WATCHER_THREAD = threading.Thread(
+            target=_watch, args=(_WATCHER_STOP, idle_seconds, interval, auto_sync),
+            name="memory-consolidator", daemon=True)
+        _WATCHER_THREAD.start()
         return _WATCHER_THREAD
-    _BUSY_FN = busy_fn
-    if idle_seconds is None:
-        try:
-            idle_seconds = float(os.getenv(
-                "STARLIGHT_CONSOLIDATION_IDLE_S", str(DEFAULT_IDLE_SECONDS)))
-        except ValueError:
-            idle_seconds = DEFAULT_IDLE_SECONDS
-    if interval is None:
-        try:
-            interval = float(os.getenv(
-                "STARLIGHT_CONSOLIDATION_POLL_S", str(DEFAULT_POLL_SECONDS)))
-        except ValueError:
-            interval = DEFAULT_POLL_SECONDS
-    note_activity()
-    if preload:
-        threading.Thread(target=_preload_worker, name="memory-preload",
-                         daemon=True).start()
-
-    def _loop() -> None:
-        last_sync = 0.0
-        while True:
-            time.sleep(max(1.0, float(interval)))
-            try:
-                if _BUSY_FN is not None:
-                    try:
-                        if _BUSY_FN():
-                            continue
-                    except Exception:
-                        pass
-                now_ts = time.time()
-                if now_ts < _BACKOFF_UNTIL:
-                    continue
-                if not idle_ready(now_ts, idle_seconds):
-                    continue
-                if auto_sync and now_ts - last_sync >= VAULT_SYNC_INTERVAL_S:
-                    try:
-                        hybrid_memory.sync_vault()
-                    except Exception as exc:
-                        log.warning("[CONSOLIDATOR] vault sync failed (%s)",
-                                    type(exc).__name__)
-                    last_sync = now_ts
-                result = consolidate_once(force=False)
-                if result.get("ok") is False:
-                    _BACKOFF_UNTIL = now_ts + RETRY_BACKOFF_S
-            except Exception as exc:
-                log.warning("[CONSOLIDATOR] watcher error (%s)", type(exc).__name__)
-
-    _WATCHER_THREAD = threading.Thread(target=_loop, name="memory-consolidator",
-                                       daemon=True)
-    _WATCHER_THREAD.start()
-    return _WATCHER_THREAD
 
 
 def reset_for_tests() -> None:
-    global _WATCHER_THREAD, _BUSY_FN, _LAST_ACTIVITY, _BACKOFF_UNTIL
+    global _WATCHER_THREAD, _BUSY_FN, _LAST_ACTIVITY, _BACKOFF_UNTIL, _VAULT_RETRY_AT
+    _WATCHER_STOP.set()
+    _WATCHER_STATUS.clear()
+    if _WATCHER_THREAD is not None:
+        _WATCHER_THREAD.join(timeout=2)
     _WATCHER_THREAD = None
     _BUSY_FN = None
     _LAST_ACTIVITY = time.time()
     _BACKOFF_UNTIL = 0.0
+    _VAULT_RETRY_AT = 0.0
 
 
 # ── CLI ──────────────────────────────────────────────────────────
@@ -641,7 +815,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="run the idle consolidation watcher in this process")
     parser.add_argument("--stats", action="store_true", help="print hybrid memory stats")
     parser.add_argument("--json", action="store_true", help="JSON output")
+    global _BUSY_FN
     args = parser.parse_args(argv)
+    if os.getenv("INVOCATION_ID") and (args.once or args.all):
+        _BUSY_FN = _NightlyActivity()
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
     output: dict = {}
@@ -658,6 +835,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     if args.sync_vault:
         output["vault_sync"] = hybrid_memory.sync_vault()
+        if not output["vault_sync"].get("ok") and output["vault_sync"].get("reason") != "busy":
+            exit_code = 1
     if args.once or args.all or (not (args.stats or args.sync_vault or args.watch)):
         if args.all:
             output["consolidation"] = consolidate_all(force=args.force)
@@ -667,6 +846,11 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
     if args.stats:
         output["stats"] = hybrid_memory.stats()
+    if not args.json or os.getenv("INVOCATION_ID"):
+        # Journald must never receive episode text, even from the nightly job.
+        info = output.get("consolidation", {})
+        for row in info.get("results", [info]):
+            row.pop("episode", None)
     if args.json:
         print(json.dumps(output, indent=2, ensure_ascii=False))
     else:

@@ -52,6 +52,9 @@ def main(argv=None):
                 return 2
             from engines.core.engine import main as engine_main
             return engine_main() or 0
+        if command in ("power", "lock", "unlock", "canvas", "scan", "briefing", "look"):
+            from cli.jarvis_commands import main as jarvis_main
+            return jarvis_main(args)
         if command in CLI_COMMANDS or command.startswith("test-"):
             from cli.switchboard import main as cli_main
             return cli_main(args) or 0

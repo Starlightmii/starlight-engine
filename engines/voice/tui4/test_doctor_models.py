@@ -193,3 +193,36 @@ def test_disconnected_last_route_is_labelled_historical():
     assert "last reported" in result["asr"][2]
     assert "telemetry stale" in result["llm"][2]
     assert result["llm"][3] == "—"
+
+
+def test_roster_uses_voice_nvml_sample_and_accounts_for_driver(monkeypatch):
+    stats = base_stats()
+    stats["gpu"].update(parts=[["llm", 700], ["asr", 300], ["tts", 500]],
+                        vram_reserved_gb=.25, sample_age_s=.2)
+    roster = paint(monkeypatch, FakeStore(stats, {}))
+    table = {r[0]: r[4] for r in roster.rows}
+    assert table == {"llm": "700 M", "asr": "300 M", "tts": "500 M",
+                     "other": "548 M", "driver": "256 M"}
+    stats["gpu"]["sample_age_s"] = 5.8
+    stale = paint(monkeypatch, FakeStore(stats, {}, stats_age=.3))
+    assert stale.total == 0
+
+
+def test_watcher_failure_and_full_disk_are_visible(monkeypatch):
+    monkeypatch.setattr(doctor, "_url",
+                        lambda *a: {"memory": {"running": True, "state": "backoff", "retry_s": 30}})
+    assert doctor._c_memory_watcher()[:2] == ("warn", "retry in 30s")
+    monkeypatch.setattr(doctor.shutil, "disk_usage",
+                        lambda path: SimpleNamespace(used=180 * 1024**3, free=8 * 1024**3))
+    assert doctor._c_storage()[0] == "warn"
+    assert not doctor._c_storage()[-1]
+    assert "other mounted drives" in doctor._c_storage()[3]
+
+
+def test_workers_extract_runtime_warning_from_stdout():
+    import json
+    from .pages.workers import parse_journal
+    record = {"PRIORITY": "6", "SYSLOG_IDENTIFIER": "run",
+              "MESSAGE": "22:15:57 [moonlight.consolidator] WARNING: [CONSOLIDATOR] watcher error (UnboundLocalError)"}
+    row, = parse_journal("null\n" + json.dumps(record))
+    assert row[1:] == ("WARN", "consolidator", "[CONSOLIDATOR] watcher error (UnboundLocalError)")

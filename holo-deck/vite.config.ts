@@ -15,6 +15,13 @@ export default defineConfig({
         ws: false, // SSE only — plain HTTP long-stream
         rewrite: (p) => p.replace(/^\/engine/, ""),
       },
+      // Phase 5: read-only voice status (:8760) for power/lock/persona/Canvas
+      "/voice": {
+        target: "http://127.0.0.1:8760",
+        changeOrigin: true,
+        ws: false,
+        rewrite: (p) => p.replace(/^\/voice/, ""),
+      },
       // P12: service probes — real endpoints, proxied (Vite 404 previously
       // counted as "up" in getReachable, so the services panel could never
       // show a real outage)

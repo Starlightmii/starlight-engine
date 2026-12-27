@@ -4,7 +4,7 @@ import argparse, json, os, signal, subprocess, sys, threading, time, urllib.requ
 from pathlib import Path
 
 SERVICE="starlight-llm.service"
-KEEP=("starlight-asr.service","gsv-lite-tts.service","starlight-voice-loop.service")
+KEEP=("starlight-asr.service","starlight-ggml-tts.service","starlight-voice-loop.service")
 MODEL_DIR=Path("models/starlight-benchmark")
 P=Path("reports")
 BASE="http://127.0.0.1:18081"

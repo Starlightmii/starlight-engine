@@ -242,7 +242,7 @@ async function fetchRealSources(): Promise<{
     jget("/engine/resources"),
     reachable("/engine/health"),
     reachable("/asr/health"),
-    reachable("/tts/admin/state"),
+    reachable("/tts/health"),
     reachable("/router/healthz"),
     jget("/engine/memory/graph", 5000), // P13-B2: the vault mind-graph
   ]);

@@ -84,10 +84,10 @@ def test_timer_status_uses_scheduler_unit(manager):
                                             ("enable", "enable"), ("disable", "disable")])
 def test_control_rejection_is_not_success(manager, capsys, method, action):
     board, fake = manager
-    unit = "gsv-lite-tts.service"
+    unit = "starlight-ggml-tts.service"
     fake.units[unit]["ActiveState"] = "active" if method == "stop" else "inactive"
     fake.failures[action, unit] = ("", "Operation not permitted", 7)
-    assert getattr(board, method)("gsv-lite-tts") == 1
+    assert getattr(board, method)("starlight-ggml-tts") == 1
     assert "✓" not in capsys.readouterr().out
     assert fake.actions.count((action, unit)) == 1
 
@@ -95,26 +95,26 @@ def test_control_rejection_is_not_success(manager, capsys, method, action):
 @pytest.mark.parametrize("method", ["start", "stop", "enable", "disable"])
 def test_control_timeout_is_uncertain_and_not_replayed(manager, method):
     board, fake = manager
-    unit = "gsv-lite-tts.service"
+    unit = "starlight-ggml-tts.service"
     fake.units[unit]["ActiveState"] = "active" if method == "stop" else "inactive"
     fake.failures[method, unit] = ("", "TIMEOUT", -1)
-    assert getattr(board, method)("gsv-lite-tts") == 4
+    assert getattr(board, method)("starlight-ggml-tts") == 4
     assert fake.actions == [(method, unit)]
 
 
 def test_failed_stop_prevents_restart(manager):
     board, fake = manager
-    fake.units["gsv-lite-tts.service"]["ActiveState"] = "active"
-    fake.failures["stop", "gsv-lite-tts.service"] = ("", "rejected", 1)
-    assert board.restart("gsv-lite-tts") == 1
-    assert fake.actions == [("stop", "gsv-lite-tts.service")]
+    fake.units["starlight-ggml-tts.service"]["ActiveState"] = "active"
+    fake.failures["stop", "starlight-ggml-tts.service"] = ("", "rejected", 1)
+    assert board.restart("starlight-ggml-tts") == 1
+    assert fake.actions == [("stop", "starlight-ggml-tts.service")]
 
 
 def test_dependency_failure_blocks_parent_and_is_not_repeated_in_all(manager):
     board, fake = manager
-    fake.failures["start", "gsv-lite-tts.service"] = ("", "failed", 1)
+    fake.failures["start", "starlight-ggml-tts.service"] = ("", "failed", 1)
     assert board.start("all") == 1
-    assert fake.actions.count(("start", "gsv-lite-tts.service")) == 1
+    assert fake.actions.count(("start", "starlight-ggml-tts.service")) == 1
     assert ("start", "starlight-voice-loop.service") not in fake.actions
     assert ("start", "starlight-asr.service") not in fake.actions
 
@@ -129,12 +129,12 @@ def test_timer_stop_disarms_scheduler_before_running_job(manager):
 
 def test_stop_all_stops_timers_before_models(manager):
     board, fake = manager
-    board.services = {n: board.services[n] for n in ("gsv-lite-tts", "moonlight-guardian")}
+    board.services = {n: board.services[n] for n in ("starlight-ggml-tts", "moonlight-guardian")}
     for unit in fake.units.values():
         unit["ActiveState"] = "active"
     assert board.stop("all") == 0
     assert fake.actions == [("stop", "moonlight-guardian.timer"),
-                            ("stop", "moonlight-guardian.service"), ("stop", "gsv-lite-tts.service")]
+                            ("stop", "moonlight-guardian.service"), ("stop", "starlight-ggml-tts.service")]
 
 
 def test_missing_optional_unit_is_skipped_but_manager_outage_is_not(manager):
@@ -152,8 +152,8 @@ def test_missing_optional_unit_is_skipped_but_manager_outage_is_not(manager):
 ])
 def test_start_checks_observed_outcome(manager, after, code):
     board, fake = manager
-    fake.after["start", "gsv-lite-tts.service"] = after
-    assert board.start("gsv-lite-tts") == code
+    fake.after["start", "starlight-ggml-tts.service"] = after
+    assert board.start("starlight-ggml-tts") == code
 
 
 @pytest.mark.parametrize("method", ["enable", "disable"])
@@ -165,8 +165,8 @@ def test_timer_enable_disable_targets_timer(manager, method):
 
 def test_enable_static_unit_does_not_promise_boot_start(manager):
     board, fake = manager
-    fake.after["enable", "gsv-lite-tts.service"] = {"UnitFileState": "static"}
-    assert board.enable("gsv-lite-tts") == 3
+    fake.after["enable", "starlight-ggml-tts.service"] = {"UnitFileState": "static"}
+    assert board.enable("starlight-ggml-tts") == 3
 
 
 def test_restart_failed_does_not_touch_loading_services(manager):
@@ -192,14 +192,34 @@ def test_partial_local_off_reports_armed_restarter(manager):
     assert ("stop", "moonlight-guardian.timer") not in fake.actions
 
 
+@pytest.mark.parametrize("flags,expected", [
+    ([], dict(full=True, stop_pi_telegram=False)),
+    (["--all"], dict(full=True, stop_pi_telegram=True)),
+    (["--partial"], dict(full=False, stop_pi_telegram=False)),
+])
+def test_cli_off_disarms_restarters_by_default(monkeypatch, flags, expected):
+    import cli.switchboard as module
+    calls = []
+
+    class FakeBoard:
+        def power_off(self, **kwargs):
+            calls.append(kwargs)
+            return 0
+
+    monkeypatch.setattr(module, "Switchboard", FakeBoard)
+    monkeypatch.setattr(sys, "argv", ["starlight", "off", *flags])
+    assert module.main() == 0
+    assert calls == [expected]
+
+
 def test_tts_off_only_cleans_tts_and_preserves_stop_failure(manager, monkeypatch, capsys):
     board, fake = manager
     modes, cleanups = [], []
     monkeypatch.setattr(board, "_write_tts_mode", modes.append)
     monkeypatch.setattr(board, "_kill_stray_gpu_procs",
         lambda **kw: cleanups.append(kw) or {"inventory_ok": True, "terminated": [], "unconfirmed": [], "skipped": 0})
-    fake.units["gsv-lite-tts.service"]["ActiveState"] = "active"
-    fake.failures["stop", "gsv-lite-tts.service"] = ("", "failed", 1)
+    fake.units["starlight-ggml-tts.service"]["ActiveState"] = "active"
+    fake.failures["stop", "starlight-ggml-tts.service"] = ("", "failed", 1)
     assert board.tts_power("off") == 1
     assert modes == ["off"] and cleanups == [{"tts_only": True}]
     assert "Pocket" not in capsys.readouterr().out
@@ -208,7 +228,7 @@ def test_tts_off_only_cleans_tts_and_preserves_stop_failure(manager, monkeypatch
 def test_tts_on_rejects_false_health_without_arming_guardians(manager, monkeypatch):
     import cli.switchboard as module
     board, fake = manager
-    fake.units["gsv-lite-tts.service"]["ActiveState"] = "active"
+    fake.units["starlight-ggml-tts.service"]["ActiveState"] = "active"
     real_run = board._run
     monkeypatch.setattr(board, "_run",
                         lambda cmd, timeout=10: ('{"ok":false}', "", 0) if cmd.startswith("curl ") else real_run(cmd, timeout))
@@ -242,7 +262,7 @@ raise SystemExit(7)
     env = {"PATH": str(bindir) + os.pathsep + os.environ["PATH"], "HOME": str(tmp_path),
            "XDG_CONFIG_HOME": str(tmp_path / "config"), "STARLIGHT_PYTHON": sys.executable,
            "STARLIGHT_UNIT_LOG": str(log), "STARLIGHT_UNIT_COMMAND": command}
-    result = subprocess.run([str(launcher), command, "gsv-lite-tts"], cwd=tmp_path,
+    result = subprocess.run([str(launcher), command, "starlight-ggml-tts"], cwd=tmp_path,
                             env=env, capture_output=True, text=True, timeout=5)
     assert result.returncode == 1, result.stdout + result.stderr
     actions = [json.loads(line) for line in log.read_text().splitlines()]

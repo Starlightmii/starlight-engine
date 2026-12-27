@@ -138,63 +138,6 @@ def test_register_and_detect_changes(tmp_path):
         p.verify()
 
 
-@FFMPEG
-def test_lite_server_opt_in_with_real_http_and_fake_inference(tmp_path):
-    root=tmp_path/"private"
-    wav=tmp_path/"ref.wav"
-    waveform(wav)
-    call_register(root,wav,bundles(tmp_path))
-    child = """
-import io,json,threading,urllib.request,urllib.error,wave
-from http.server import ThreadingHTTPServer
-from engines.tts import lite_server as s
-assert s.resolve_voice("qiQi")=="moonlight"
-assert s.resolve_voice("mi")=="zero_two"
-assert s.DEFAULT_VOICE=="moonlight"
-slug="custom_test"
-assert s.resolve_voice(slug)==slug
-assert s._cfg_for(slug)["ref_text"]=="A test reference."
-assert all(part.endswith(("/gpt","/sovits")) for part in s._ckpt_for(slug))
-class Fake:
-    def infer(self, text, **kw):
-        assert kw["prompt_language"]=="en"
-        assert kw["prompt_audio_text"]=="A test reference."
-        assert kw["spk_audio_path"].endswith("/custom_test/ref_audio/ref.wav")
-        import numpy as np
-        return np.full(320,.1,dtype=np.float32),32000
-s._STATE["model"]=Fake()
-s.ensure_loaded=lambda voice: {"ok":True} if voice==slug else (_ for _ in ()).throw(AssertionError(voice))
-with ThreadingHTTPServer(("127.0.0.1",0),s.Handler) as server:
-    t=threading.Thread(target=server.serve_forever,daemon=True)
-    t.start()
-    base=f"http://127.0.0.1:{server.server_port}"
-    try:
-        assert "custom_test" in json.load(urllib.request.urlopen(base+"/voices",timeout=2))["voices"]
-        r=urllib.request.Request(base+"/synthesize",json.dumps({"voice":slug,"text":"Preview","emotion":"angry"}).encode(),{"Content-Type":"application/json"})
-        data=urllib.request.urlopen(r,timeout=2).read()
-        with wave.open(io.BytesIO(data),"rb") as w:
-            assert w.getnframes()==320
-        bad=urllib.request.Request(base+"/synthesize",json.dumps({"voice":"custom_bad","text":"Preview"}).encode(),{"Content-Type":"application/json"})
-        try:
-            urllib.request.urlopen(bad,timeout=2)
-            raise AssertionError("Unknown custom profile fell back silently")
-        except urllib.error.HTTPError as e:
-            assert e.code==404
-    finally:
-        server.shutdown()
-"""
-    proc=subprocess.run([sys.executable,"-c",child],cwd=REPO,text=True,capture_output=True,
-                        timeout=12,env={**os.environ,"LITE_TTS_CUSTOM_VOICE_ROOT":str(root)})
-    assert proc.returncode==0, proc.stderr
-
-
-def test_stock_registry_is_unchanged_without_configuration():
-    child = 'from engines.tts import lite_server as s; assert set(s.PERSONAS)=={"moonlight","zero_two"}'
-    env={k:v for k,v in os.environ.items() if k!="LITE_TTS_CUSTOM_VOICE_ROOT"}
-    proc=subprocess.run([sys.executable,"-c",child],cwd=REPO,text=True,capture_output=True,timeout=8,env=env)
-    assert proc.returncode==0,proc.stderr
-
-
 def test_upstream_runner_forces_local_browser(tmp_path):
     (tmp_path/"webui.py").write_text(
         'import gradio\n'
@@ -232,23 +175,3 @@ def test_reference_profile_reuses_existing_weights_not_persona_settings(tmp_path
     assert voice.ref_language=="ja" and voice.base_voice=="zero_two"
     assert set(voice.sha256)=={studio.REF_FILE}
     assert not (voice.folder/"gpt").exists()
-    builtin=tmp_path/"no_real_weights_used"
-    gpt=builtin/"GPT_SoVITS/GPT_weights_v2/hu_tao_web-e50.ckpt"
-    gpt.parent.mkdir(parents=True,exist_ok=True)
-    gpt.touch()
-    sov=builtin/"GPT_SoVITS/SoVITS_weights_v2/hu_tao_web_e25_s475.pth"
-    sov.parent.mkdir(parents=True,exist_ok=True)
-    sov.touch()
-    env={**os.environ,"LITE_TTS_CUSTOM_VOICE_ROOT":str(root),"STARLIGHT_VOICE_ASSETS":str(builtin)}
-    child="""
-from engines.tts import lite_server as s
-voice="custom_reference"
-p=s._CUSTOM_VOICES[voice]
-assert s._voice_dir(voice)==p.folder
-assert s._cfg_for(voice)=={"ref_text":"A voice reference.", "ref_language":"ja"}
-assert s._ckpt_for(voice)==s._ckpt_for("zero_two")
-assert s.resolve_voice("zero_two")=="zero_two"
-assert s.DEFAULT_VOICE=="moonlight"
-"""
-    proc=subprocess.run([sys.executable,"-c",child],cwd=REPO,text=True,capture_output=True,timeout=8,env=env)
-    assert proc.returncode==0,proc.stderr

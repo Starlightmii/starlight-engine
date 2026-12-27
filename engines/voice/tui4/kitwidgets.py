@@ -30,7 +30,7 @@ from textual.reactive import reactive
 from textual.widgets import Input, Select as TextualSelect
 from textual.widget import Widget
 
-from . import lightfield, theme
+from . import lightfield, theme, widgets
 from .spectrum import SpectrumPanel as SpectrumPanel  # compatibility for existing kit imports
 
 EIGHTHS = " ▏▎▍▌▋▊▉█"
@@ -948,21 +948,25 @@ class Constellation(Widget):
     def render(self) -> Text:
         p = pal(self.app)
         w, h = max(1, self.size.width or 20), max(1, self.size.height or 10)
-        rnd = random.Random(self.seed)
         cells: dict = {}
         hubs: dict = {}
         k = len(self.regions)
+        # The number of dots should fit the available character cells.
+        # Large vaults otherwise turn a small map into a solid rectangle
+        # and visiting F7 repaints thousands of invisible overlapping dots.
+        density = max(12, w * h // 4)
         for i, (_, key, count) in enumerate(self.regions):
+            rnd = random.Random(self.seed + i)
             ang = i / k * math.tau
             cx, cy = 0.5 + 0.30 * math.cos(ang), 0.5 + 0.30 * math.sin(ang)
-            for j in range(count):
+            for j in range(min(count, density)):
                 x = min(0.999, max(0.0, rnd.gauss(cx, 0.09)))
                 y = min(0.999, max(0.0, rnd.gauss(cy, 0.11)))
                 dx, dy = int(x * w * 2), int(y * h * 4)
                 cell = (dy // 4, dx // 2)
                 bits, _ = cells.get(cell, (0, key))
                 cells[cell] = (bits | BRAILLE[dy % 4][dx % 2], key)
-                if j < 3:
+                if j < (1 if w * h < 520 else 3):
                     hubs[(int(rnd.gauss(cy, 0.06) * h),
                           int(rnd.gauss(cx, 0.05) * w))] = key
         out = Text(no_wrap=True, overflow="crop")
@@ -1042,10 +1046,16 @@ class LabPrompt(Widget):
         super().__init__(**kw)
         self.word = word
         self.direct_listen = False
+        self.blocked = None
 
     def render(self) -> Text:
         p = pal(self.app)
         t = Text(justify="center")
+        if self.blocked:
+            title, hint = self.blocked
+            t.append(title, style=f"bold {p['amber']}")
+            t.append("\n" + hint, style=p["muted"])
+            return t
         if self.direct_listen:
             t.append("Speak naturally", style=f"bold {p['cyan']}")
             t.append("\nNo wake word needed · check the input meter", style=p["muted"])
@@ -1073,7 +1083,8 @@ class ThresholdBars(Widget):
 
     def render(self) -> Text:
         p = pal(self.app)
-        w = max(20, (self.size.width or 40) - 30)
+        width = self.size.width or 40
+        w = max(1, width - 25)
         t = Text(no_wrap=True)
         for name, score, thr in self.rows:
             t.append(f"{name:<11}", style=p["text"])
@@ -1089,7 +1100,9 @@ class ThresholdBars(Widget):
                     t.append("─", style=p["line"])
             t.append(f"  {score:.2f}", style=f"bold {p['text']}")
             t.append(f" / {thr:.2f}\n", style=p["muted"])
-        t.append("│ threshold · bar = measured probability", style=p["faint"])
+        if self.rows:
+            t.append("│ threshold · bar = measured probability" if width >= 40
+                     else "│ threshold", style=p["faint"])
         return t
 
 
@@ -1168,9 +1181,13 @@ class KeyMap(Widget):
     GLOBAL = [("F1–F8", "pages"), ("ctrl+p", "commands"),
               ("ctrl+t", "theme"), ("b", "boot checklist"),
               ("F9", "agent activity"), ("F10", "voice view"),
+              ("F11", "power & wake lock"),
               ("F12", "zen mode"), ("ctrl+s", "change orb"),
               ("ctrl+g", "pause / resume motion"),
-              ("?", "this help"), ("esc", "back / close"), ("ctrl+q", "quit")]
+              ("m", "mute / unmute mic"), ("n", "notifications"),
+              ("z", "quiet hours"), ("tab tab / ctrl+alt+p", "switch persona"),
+              ("shift+e", "raw syslog"), ("?", "this help"),
+              ("esc", "back / close"), ("ctrl+q", "quit")]
 
     def __init__(self, sections: list | None = None, **kw) -> None:
         super().__init__(**kw)
@@ -1184,15 +1201,21 @@ class KeyMap(Widget):
             hints = getattr(ContextBar, "HINTS", {})
             sections = [("global", self.GLOBAL)]
             current = self.app.screen_stack[0].query_one(ContextBar)._page
-            for page in dict.fromkeys((current, *self.app.PAGES)):
+            for page in dict.fromkeys((current, *self.app.PAGES, *hints)):
                 if page in hints:
                     keys = list(hints[page])
                     if page == "dash":
                         keys.append(("shift+v", "spectrum history / bars"))
-                    sections.append((page, keys))
+                    elif page == "workers":
+                        keys.append(("PgUp / PgDn", "pause and scroll log"))
+                    elif page == "doctor":
+                        keys.append(("PgUp / PgDn", "scroll diagnostics"))
+                    sections.append((page.replace("-", " "), keys))
             sections.insert(2, ("voice & chat", [
                 ("/", "type a message"), ("enter", "send"),
                 ("esc", "keep draft"), ("ctrl+r", "recover failed send"),
+                ("/power", "check engines"), ("/unlock", "clear wake lock"),
+                ("/persona", "jarvis, cat, mi or default"),
             ]))
         width = self.app.size.width
         columns = 3 if width >= 110 else 2 if width >= 72 else 1
@@ -1349,13 +1372,16 @@ class DoctorHero(Widget):
         warn = sum(1 for r in self.rows if r[0] == "warn")
         fail = sum(1 for r in self.rows if r[0] == "down")
         t = Text(no_wrap=True)
-        t.append(f"{ok}/{len(self.rows)} healthy", style=f"bold {p['mint']}")
+        standby = len(self.rows) - ok - warn - fail
+        t.append(f"{ok} healthy", style=f"bold {p['mint']}")
+        if standby:
+            t.append(f"   {standby} standby", style=p["muted"])
         t.append("   ")
-        t.append(f"▲ {warn} needs attention", style=f"bold {p['amber']}")
+        t.append(f"▲ {warn} {'warning' if warn == 1 else 'warnings'}",
+                 style=f"bold {p['amber']}" if warn else p["faint"])
         t.append("   ")
-        t.append(f"✕ {fail} failing", style=p["faint"])
-        t.append("      swept just now · fresh probe beats event\n",
-                 style=p["faint"])
+        t.append(f"✕ {fail} failing", style=f"bold {p['rose']}" if fail else p["faint"])
+        t.append("\n")
         for row in self.rows:
             # (status, palette key, glyph) — the glyph carries its STATUS
             # colour (the kit: ● mint · ▲ amber · ✕ rose · ○ faint).
@@ -1380,9 +1406,13 @@ class IssueCard(Widget):
 
     def set_issue(self, title: str, detail: str, impact: str,
                   actions: list) -> None:
+        if (title, detail, impact, actions) == (self.title, self.detail, self.impact, self.actions):
+            return
         self.title, self.detail = title, detail
         self.impact, self.actions = impact, actions or []
-        self.refresh()
+        # A different check or the D key can add several wrapped lines.
+        # Recompute both the widget and the surrounding card's auto height.
+        self.refresh(layout=True)
 
     def render(self) -> Text:
         p = pal(self.app)
@@ -1421,19 +1451,23 @@ class PortGrid(Widget):
 
     def set_ports(self, ports: list) -> None:
         self.ports = ports or []
-        self.refresh()
+        self.refresh(layout=True)
 
     def render(self) -> Text:
         p = pal(self.app)
         glyphs = {"ok": ("●", "mint"), "warn": ("▲", "amber"),
-                  "down": ("✕", "rose"), "standby": ("○", "faint")}
+                  "down": ("✕", "rose"), "standby": ("○", "faint"),
+                  "unknown": ("?", "muted")}
+        if not self.ports:
+            return Text("No fresh port data", style=p["muted"])
         t = Text()
+        columns = min(3, max(1, (self.size.width or 27) // 9))
         for i, (port, st) in enumerate(self.ports):
             g, key = glyphs.get(st, ("○", "muted"))
             t.append(g + " ", style=p[key])
             t.append(f"{port:<7}",
                      style=p["faint"] if st == "standby" else p["text"])
-            if i % 3 == 2:
+            if (i + 1) % columns == 0:
                 t.append("\n")
         t.rstrip()
         return t
@@ -1467,13 +1501,16 @@ class ModelRoster(Widget):
         for role, model, sub, dev, mem in self.rows:
             k = colour.get(role, "muted")
             t.append("● ", style=p[k])
-            t.append(f"{role:<5}", style=f"bold {p['muted']}")
+            t.append(f"{role:<6} ", style=f"bold {p['muted']}")
+            # Put measured memory first so it survives a narrow pane.
+            if dev == "gpu":
+                t.append(f"{mem:>7}  ", style=p["cyan"])
             t.append(f"{model}", style=p["text"])
-            t.append(f"  {sub}", style=p["faint"])
-            t.append(f"  {dev:<4}", style=p["cyan"] if dev == "gpu"
-                     else p["muted"])
-            t.append(f"{mem:>8}\n",
-                     style=p["text"] if dev == "gpu" else p["faint"])
+            if dev not in ("gpu", "—"):
+                t.append(f"  {dev}", style=p["muted"])
+            if sub:
+                t.append(f"  {sub}", style=p["faint"])
+            t.append("\n")
         used = 0.0
         for role, _m, _s, dev, mem in self.rows:
             if dev == "gpu":
@@ -1518,13 +1555,14 @@ class LatencyHistogram(Widget):
 
     DEFAULT_CSS = "LatencyHistogram { height: 1fr; }"
     EDGES = [0, 500, 1000, 1500, 2000, 3000, 5000, 8000, float("inf")]
+    COMPACT_EDGES = [0, 500, 1000, 1500, 3000, 5000, float("inf")]
 
     def __init__(self, values: list | None = None, **kw) -> None:
         super().__init__(**kw)
-        self.values = sorted(values or [])
+        self.values = sorted(v for v in values or [] if widgets.valid_ms(v))
 
     def set_values(self, values: list) -> None:
-        self.values = sorted(v for v in (values or []) if v is not None)
+        self.values = sorted(v for v in (values or []) if widgets.valid_ms(v))
         self.refresh()
 
     def render(self) -> Text:
@@ -1535,23 +1573,26 @@ class LatencyHistogram(Widget):
         if not v:
             t.append("no turns measured yet", style=p["faint"])
             return t
-        p50 = v[len(v) // 2]
-        p95 = v[min(len(v) - 1, int(len(v) * 0.95))]
+        p50 = widgets.pct(v, .5)
+        p95 = widgets.pct(v, .95)
         t.append("p50 ", style=p["faint"])
         t.append(fmt_ms(p50), style=f"bold {p[latency_key(p50)]}")
         t.append("   p95 ", style=p["faint"])
         t.append(fmt_ms(p95), style=f"bold {p[latency_key(p95)]}")
         t.append(f"   n={len(v)}\n", style=p["faint"])
         bar_w = max(8, w - 18)
-        counts = [0] * (len(self.EDGES) - 1)
+        # The standard card has seven content rows including the heading.
+        # Combine adjacent bins to keep the slowest turns on screen.
+        edges = self.COMPACT_EDGES if 0 < self.size.height < len(self.EDGES) else self.EDGES
+        counts = [0] * (len(edges) - 1)
         for x in v:
             for i in range(len(counts)):
-                if self.EDGES[i] <= x < self.EDGES[i + 1]:
+                if edges[i] <= x < edges[i + 1]:
                     counts[i] += 1
                     break
         mx = max(counts) or 1
         for i, c in enumerate(counts):
-            lo, hi = self.EDGES[i], self.EDGES[i + 1]
+            lo, hi = edges[i], edges[i + 1]
             label = (f"≥{lo / 1000:g} s" if hi == float("inf")
                      else f"{lo / 1000:g}–{hi / 1000:g} s")
             key = latency_key(lo + 1)
@@ -1624,8 +1665,16 @@ class SttChips(Widget):
         t = Text(no_wrap=True, overflow="ellipsis")
         state, key = self.status or (("◉ LIVE", "cyan") if self.live else ("○ IDLE", "muted"))
         t.append(f" {state} ", style=f"bold {p['bg']} on {p[key]}")
+        available = self.content_size.width or 120
+        compact = available < 108
+        short = {"first partial": "first", "last final": "final", "utterance": "turn"}
         for k, v, key in self.rows:
-            t.append(f"   {k} ", style=p["muted"])
+            if compact and k in ("source", "preset", "finalizer"):
+                continue
+            label = ("  " + short.get(k, k) if compact else "   " + k) + " "
+            if t.cell_len + Text(label + str(v)).cell_len > available:
+                continue
+            t.append(label, style=p["muted"])
             t.append(str(v), style=f"bold {p.get(key, p['text'])}")
         return t
 
@@ -1639,6 +1688,7 @@ class SttCaption(Widget):
     def __init__(self, committed: str = "", provisional: str = "", **kw) -> None:
         super().__init__(**kw)
         self.committed, self.provisional = committed, provisional
+        self.hint = ""
 
     def set_caption(self, committed: str, provisional: str) -> None:
         self.committed, self.provisional = committed or "", provisional or ""
@@ -1647,6 +1697,8 @@ class SttCaption(Widget):
     def render(self) -> Text:
         p = pal(self.app)
         t = Text()
+        if self.hint:
+            return Text(self.hint, style=p["muted"])
         if not self.committed and not self.provisional:
             t.append("Waiting for speech…", style=p["muted"])
         else:
@@ -1656,13 +1708,13 @@ class SttCaption(Widget):
                     t.append(" ")
                 t.append(self.provisional, style=f"italic {p['muted']}")
         t.append(" ▍", style=f"bold {p['cyan']}")
-        t.append("\n\nbold = committed (never changes) · "
-                 "grey = still being heard", style=p["faint"])
+        if self.app.size.height >= 30:
+            t.append("\n\nBold words are final · dim words may change", style=p["faint"])
         return t
 
 
 class SttFinals(Widget):
-    """Kit F8 finals list: what the LLM actually received."""
+    """Caption and bench transcripts, newest first."""
 
     DEFAULT_CSS = "SttFinals { height: auto; }"
 
@@ -1679,7 +1731,7 @@ class SttFinals(Widget):
         t = Text(no_wrap=True, overflow="ellipsis")
         width = max(12, (self.size.width or 80) - 32)
         if not self.rows:
-            return Text("No speech transcripts yet · speak naturally", style=p["muted"])
+            return Text("No transcripts in this session", style=p["muted"])
         for at, text, ms, fin in self.rows:
             t.append(str(at) + "  ", style=p["faint"])
             t.append(f"{_clip(str(text),width):<{width}}", style=p["text"])

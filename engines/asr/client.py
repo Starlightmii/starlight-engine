@@ -1,7 +1,14 @@
 # engines/asr/client.py
-"""Streaming ASR client (WS :8765 — Parakeet-Unified)."""
-import asyncio
+"""Legacy streaming ASR client (WS :8765 — Parakeet-Unified).
+
+Unused by the current voice stack, which streams to the managed
+``starlight-asr`` service (:8780, Granite CPU engine) via
+``live_asr``/``asr_watchdog``. Kept only for the legacy Parakeet backend.
+"""
+import json
 import logging
+
+import websockets
 
 log = logging.getLogger("starlight.asr")
 

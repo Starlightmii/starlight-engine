@@ -91,9 +91,10 @@ def _fake(monkeypatch, tts_loading: bool):
     def run(cmd, timeout=8):
         if cmd[0] == "systemctl":
             return "\n\n".join(
+                f"Id={unit}\n"
                 "ActiveState=active\nSubState=running\nLoadState=loaded\n"
                 "ActiveEnterTimestamp=Wed 2026-10-21 10:14:20 IST\n"
-                "ActiveEnterTimestampMonotonic=123456" for _ in range(4))
+                "ActiveEnterTimestampMonotonic=123456" for unit in boot.UNITS)
         if "--since" in cmd:
             return ""
         if not tts_loading:
@@ -116,11 +117,15 @@ def _fake(monkeypatch, tts_loading: bool):
         def get(self, key, default=None):
             return _STATS if key == "stats" else default
 
+        def sample_age(self, key):
+            return 0.
+
     monkeypatch.setattr(boot, "STORE", _Store())
 
 
 def test_the_boot_frame_matches_the_kit(monkeypatch):
     """The frame: columns, glyphs, colours, bars, chips."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
     _fake(monkeypatch, tts_loading=True)
     kit = _cells(KIT.read_text(encoding="utf-8"))
 
@@ -138,7 +143,8 @@ def test_the_boot_frame_matches_the_kit(monkeypatch):
     for row, name in ((25, "llama.cpp"), (26, "parakeet asr"),
                       (27, "wake words"), (28, "gsv_lite tts"),
                       (30, "vad"), (31, "microphone")):
-        assert _line(ours, row, 37, 53).strip() == name, (
+        expected = "granite asr" if name == "parakeet asr" else name
+        assert _line(ours, row, 37, 53) == expected.ljust(16), (
             f"row {row} name: {_line(ours, row, 37, 53)!r}")
         assert _line(kit, row, 37, 53).strip() == name, "kit moved?"
 
@@ -159,11 +165,10 @@ def test_the_boot_frame_matches_the_kit(monkeypatch):
     assert ours[(28, 37)][1] == colors["text"].lower() + ";font-weight: bold", (
         "the run row's name is bold")
 
-    # the name column (37) and the detail column (53) start where the
-    # kit's start
+    # The service label changed since the original kit. The detail must
+    # still start in the next column with no overlap or extra padding.
     for row in (25, 26, 27, 28, 30, 31):
-        assert _line(ours, row, 37, 53) == _line(kit, row, 37, 53)[:16], (
-            f"row {row} name column")
+        assert _line(ours, row, 53, 54).strip(), f"row {row} detail column"
 
     # the run row's bar starts under the DETAIL column (53) and its
     # percentage lands in the seconds column (109)

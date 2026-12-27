@@ -1,0 +1,20 @@
+[Unit]
+Description=Starlight native ggml TTS engine (:9880) — v9.4 CUDA, zero-PyTorch
+Conflicts=gsv-lite-tts.service
+After=network.target
+
+[Service]
+Type=simple
+ExecCondition="/opt/starlight-venvs/moonlight-v2/bin/python3" -B "/home/starlight/Projects/starlight-engine/engines/voice/power_modes.py" --check-start tts
+ExecStart="/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/starlight_tts_ggml" \
+  --g2p "/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/en_g2p.bin" \
+  --g2p-gru "/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/en_g2p_gru.bin" \
+  --voice "zero_two:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/hutao_t2s_q8_0.gguf:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/hutao_sovits_mixed.gguf:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/hutao_ref.bin:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/hutao_ge.bin:One client, two clients, three clients." \
+  --voice "qiqi:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/qiqi_t2s_q8_0.gguf:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/qiqi_sovits_mixed.gguf:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/qiqi_ref.bin:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/qiqi_ge.bin:i forgot my umbrella again" \
+  --ref-profile "qiqi:warm:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/qiqi_ref.bin:/run/media/starlight/Data Storage/starlight-native-build/gsv2-ggml-build/qiqi_ge.bin:i forgot my umbrella again" \
+  --device cuda --cache-size 64 --warmup --host 127.0.0.1 --port 9880
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

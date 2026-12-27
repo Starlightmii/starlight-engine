@@ -11,8 +11,8 @@ def isolated(monkeypatch,tmp_path):
         monkeypatch.setenv(k,str(tmp_path))
     monkeypatch.setenv("STARLIGHT_AGENT_MODE","universal")
     monkeypatch.setattr(C,"_MODE_CACHE",None)
-    monkeypatch.setattr(V,"tts_stop",lambda:None)
-    monkeypatch.setattr(V,"tts_cancel_playback",lambda *a:None)
+    monkeypatch.setattr(V,"tts_stop",lambda *a,**k:None)
+    monkeypatch.setattr(V,"tts_cancel_playback",lambda *a,**k:None)
 
 def call(name,args,id="one"):
     return {"message":{"content":"","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":json.dumps(args)}}]},"finish_reason":"tool_calls"}
@@ -56,13 +56,22 @@ def test_native_workspace_rounds(monkeypatch,tmp_path):
     assert W.read("demo.txt")["content"]=="verified"
     assert U.last_meta()["tool_calls"]==3
 
-def test_native_sleep_no_second_inference(monkeypatch,tmp_path):
+def test_awake_mode_commands_bypass_model(monkeypatch,tmp_path):
+    p=Fake(final("model must not be called"))
+    answer=generate(monkeypatch,tmp_path,p,"I said mute yourself")
+    assert answer=="Sleeping. VAD and ASR remain on for wake requests."
+    assert C.sleeping() and U.last_meta()["sleep"]
+    assert U.last_meta()["provider"]=="local_control"
+    assert len(p.requests)==0
+    answer=generate(monkeypatch,tmp_path,p,"Moonlight wake up")
+    assert "I'm here" in answer
+    assert not C.sleeping() and len(p.requests)==0
+
+def test_native_sleep_tool_still_handles_indirect_request(monkeypatch,tmp_path):
     p=Fake(call("assistant",{"action":"sleep"}))
-    assert generate(monkeypatch,tmp_path,p,"I said mute yourself")==""
+    assert generate(monkeypatch,tmp_path,p,"I could use a little quiet time.")==""
     assert C.sleeping() and U.last_meta()["sleep"]
     assert len(p.requests)==1
-    assert generate(monkeypatch,tmp_path,p,"Moonlight wake up")
-    assert not C.sleeping() and len(p.requests)==1
 
 def test_untrusted_speaker_no_tools(monkeypatch,tmp_path):
     p=Fake(final("Hello"))
@@ -130,17 +139,51 @@ def test_provider_credentials_and_native_wire():
     with pytest.raises(ValueError):P.base_url("https://user:secret@example.com/v1")
     assert P.base_url("https://example.com/v1/chat/completions")=="https://example.com/v1"
 
-def test_full_voice_loop_routes_awake_turn_to_native_model(monkeypatch,tmp_path):
+def test_awake_greeting_still_converses_normally(monkeypatch,tmp_path):
+    p=Fake(final("Good morning!"))
+    assert generate(monkeypatch,tmp_path,p,"good morning Moonlight")=="Good morning!"
+    assert not C.sleeping() and len(p.requests)==1
+
+@pytest.mark.parametrize("text,typed",[
+    ("sleep",True),("Go to sleep",False),("Keep quiet",False),
+    ("I said mute yourself",False),("I said I should sleep",False),
+])
+def test_full_voice_loop_self_control_bypasses_model(monkeypatch,tmp_path,text,typed):
     import numpy as np
-    p=Fake(call("assistant",{"action":"sleep"}))
+    p=Fake(final("model must not be called"))
     monkeypatch.setattr(P,"configured",lambda mode:p)
     monkeypatch.setattr(V,"CONVO_LOG_PATH",str(tmp_path/"conversation.jsonl"))
     monkeypatch.setattr(V,"is_self_echo",lambda *a:False)
     result=V.VoiceLoop().process_command(np.zeros(1600,dtype=np.int16),"moonlight",
-               pre_transcript="I said mute yourself",text_input=False,speak=False,speaker="starlight")
+               pre_transcript=text,text_input=typed,speak=False,speaker="starlight")
     assert result.get("intent")=="self_sleep" and C.sleeping()
-    assert result["agent"]["tool_calls"]==1
-    assert len(p.requests)==1
+    assert result["agent"]["tool_calls"]==0 and result["agent"]["sleep"] is True
+    assert len(p.requests)==0
+    assert result["response"]=="Sleeping. VAD and ASR remain on for wake requests."
+
+def test_full_voice_loop_greeting_wakes_from_sleep_locally(monkeypatch,tmp_path):
+    import numpy as np
+    p=Fake(final("model must not be called"))
+    monkeypatch.setattr(P,"configured",lambda mode:p)
+    monkeypatch.setattr(V,"CONVO_LOG_PATH",str(tmp_path/"conversation.jsonl"))
+    assert C.dispatch("sleep","moonlight","starlight").kind=="sleep"
+    result=V.VoiceLoop().process_command(np.zeros(1600,dtype=np.int16),"moonlight",
+               pre_transcript="good morning Moonlight",text_input=False,speak=False,speaker="starlight")
+    assert result.get("intent")=="self_wake" and not C.sleeping()
+    assert result["agent"]["tool_calls"]==0 and len(p.requests)==0
+
+def test_full_voice_loop_awake_wake_command_is_local(monkeypatch,tmp_path):
+    import numpy as np
+    p=Fake(final("model must not be called"))
+    monkeypatch.setattr(P,"configured",lambda mode:p)
+    monkeypatch.setattr(V,"CONVO_LOG_PATH",str(tmp_path/"conversation.jsonl"))
+    monkeypatch.setattr(V,"is_self_echo",lambda *a:False)
+    result=V.VoiceLoop().process_command(np.zeros(1600,dtype=np.int16),"zero_two",
+               pre_transcript="wake up Moonlight",text_input=False,speak=False,speaker="starlight")
+    assert result.get("intent")=="self_wake" and not C.sleeping()
+    assert result["persona"]=="moonlight"
+    assert result["agent"]["tool_calls"]==0 and result["agent"]["provider"]=="local_control"
+    assert len(p.requests)==0
 
 def test_completed_operation_survives_truncated_final(monkeypatch,tmp_path):
     truncated={"message":{"content":"I did..."}, "finish_reason":"length"}

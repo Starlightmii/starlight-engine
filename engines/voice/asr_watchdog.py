@@ -19,12 +19,15 @@ import logging
 import subprocess
 import threading
 import time
+import power_modes
 
 import requests
 
 logger = logging.getLogger("moonlight.asr_watchdog")
 
-# a healthy CPU-ASR on the same port is a deliberate switch, not an outage
+# Legacy pre-Granite CPU unit on the same port (a deliberate switch, not an
+# outage). Granite CPU ASR now runs as the managed starlight-asr.service
+# itself, selected via asr_target() for the "service" backend.
 CPU_ALT = "parakeet-cpu.service"
 
 
@@ -246,7 +249,7 @@ def restart_asr_service(*, target=None) -> bool:
     """Restart only the same managed endpoint that the caller actually checked."""
     chosen = asr_target() if target is None else target
     unit = chosen[1]
-    if unit is None or chosen != asr_target():
+    if not power_modes.enabled("stt") or unit is None or chosen != asr_target():
         return False
     if asr_service_recovering(target=chosen):
         logger.info("[ASR-WATCHDOG] systemd already recovering ASR — not re-restarting")
@@ -387,6 +390,11 @@ class ASRServiceWatchdog:
 
     def _loop(self):
         while not self._stop.is_set():
+            if not power_modes.enabled("stt"):
+                self.misses = 0
+                self.last_healthy = None
+                self._stop.wait(self.interval)
+                continue
             target = asr_target()
             if target != getattr(self, "_last_target", None):
                 self._last_target = target

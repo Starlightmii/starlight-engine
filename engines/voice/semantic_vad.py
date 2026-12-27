@@ -76,7 +76,7 @@ class SemanticVAD:
         self.current_transcript = partial.strip()
         self._is_complete = self._check_completeness()
         logger.debug(
-            f"[SEMANTIC_VAD] transcript='{self.current_transcript[:60]}' "
+            f"[SEMANTIC_VAD] chars={len(self.current_transcript)} "
             f"complete={self._is_complete}"
         )
 

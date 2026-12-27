@@ -87,7 +87,7 @@ async function fetchAgents(): Promise<Array<{ id: string; label: string; up: boo
   const [eng, asr, tts, rtr] = await Promise.all([
     reachable("/engine/health"),
     reachable("/asr/health"),
-    reachable("/tts/admin/state"),
+    reachable("/tts/health"),
     reachable("/router/healthz"),
   ]);
   return [

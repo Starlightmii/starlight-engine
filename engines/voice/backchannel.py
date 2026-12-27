@@ -17,6 +17,7 @@ import glob
 import os
 import random
 import time
+import wake_lock
 import logging
 
 logger = logging.getLogger("moonlight.backchannel")
@@ -98,7 +99,7 @@ class BackchannelPlayer:
         Returns:
             True if an ack started playing (caller should mute the buffer).
         """
-        if not self.enabled:
+        if not self.enabled or wake_lock.speech_blocked():
             return False
         now = time.time()
         if self.is_muted():
@@ -121,6 +122,8 @@ class BackchannelPlayer:
             import soundfile as sf
             import sounddevice as sd
             audio, sr = sf.read(path)
+            if wake_lock.speech_blocked():
+                return False
             sd.play(audio, sr, blocking=False)
         except Exception as e:
             logger.warning(f"[BACKCHANNEL] play failed: {e}")
@@ -148,7 +151,7 @@ class BackchannelPlayer:
         Mutes the mic→buffer for the ack's duration so her own ack isn't
         transcribed as part of the command.
         """
-        if not self.enabled:
+        if not self.enabled or wake_lock.speech_blocked():
             return False
         if self.is_muted():
             return False
@@ -160,6 +163,8 @@ class BackchannelPlayer:
             import soundfile as sf
             import sounddevice as sd
             audio, sr = sf.read(path)
+            if wake_lock.speech_blocked():
+                return False
             sd.play(audio, sr, blocking=False)
         except Exception as e:
             logger.warning(f"[BACKCHANNEL] presence ack failed: {e}")
@@ -169,6 +174,12 @@ class BackchannelPlayer:
         self._mute_until = now + duration + 0.45
         logger.info(f"[BACKCHANNEL] presence ack '{os.path.basename(path)}' (wake)")
         return True
+
+    def silence(self):
+        if self.is_muted():
+            import sounddevice as sd
+            sd.stop()
+        self.reset()
 
     def stats(self) -> dict:
         return {

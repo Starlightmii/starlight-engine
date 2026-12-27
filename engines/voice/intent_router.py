@@ -21,7 +21,8 @@ PRIME_BIN = os.path.expanduser("~/.npm-global/bin/prime-agent")
 
 
 class IntentResult:
-    def __init__(self, action: str, reply: str = "", detail: str = "", intent: str = ""):
+    def __init__(self, action: str, reply: str = "", detail: str = "", intent: str = "", *, ok: bool = True):
+        self.ok = ok
         self.action = action      # "local" | "agent" | "none"
         self.reply = reply        # what the persona should say
         self.detail = detail      # extra info (e.g. agent output path)
@@ -37,51 +38,34 @@ def _run(cmd: list, timeout: int = 8) -> "tuple[int, str]":
 
 
 def _ack(persona: str, text_local: str, text_agent: str) -> str:
-    return text_local if persona == "moonlight" else text_agent
+    import persona as delivery
+    return text_agent if delivery.effective(persona) == "zero_two" else text_local
 
 
 # ── Local intents ────────────────────────────────────────
 
 def _intent_playback(text: str, persona: str) -> "IntentResult | None":
     """play / pause / next / previous / resume via playerctl."""
-    if re.search(r"\b(pause|stop)( the)? (music|song|playback)?\b", text):
-        rc, _ = _run([PLAYERCTL, "pause"])
-        ok = rc == 0
-        return IntentResult("local",
-            _ack(persona, "Paused.", "Paused it, darling~.") if ok
-            else _ack(persona, "Nothing was playing.", "Nothing's playing, darling."),
-            intent="pause")
-    if re.search(r"\b(resume|unpause|continue)( the)? (music|song|playback)?\b", text) or \
-       re.search(r"^(play|resume)$", text):
-        rc, _ = _run([PLAYERCTL, "play"])
-        ok = rc == 0
-        return IntentResult("local",
-            _ack(persona, "Resuming.", "Back on, darling~!") if ok
-            else _ack(persona, "Nothing to resume.", "Nothing to resume~."),
-            intent="resume")
-    if re.search(r"\bnext( song| track)?\b|\bskip( this| the)? (song|track)?\b", text):
-        rc, _ = _run([PLAYERCTL, "next"])
-        return IntentResult("local",
-            _ack(persona, "Next track.", "Skipping~!") if rc == 0
-            else _ack(persona, "Couldn't skip.", "Couldn't skip, sorry~."),
-            intent="next")
-    if re.search(r"\b(previous|last) (song|track)\b|\bgo back( a)? (song|track)?\b", text):
-        rc, _ = _run([PLAYERCTL, "previous"])
-        return IntentResult("local",
-            _ack(persona, "Previous track.", "Going back~!") if rc == 0
-            else _ack(persona, "Couldn't go back.", "Couldn't go back~."),
-            intent="previous")
-    # "play <song>" → try playerctl play first; real search needs Spotify skill
-    m = re.search(r"\bplay (?:some |the )?(.+)$", text)
-    if m:
-        query = m.group(1).strip(" .!?")
-        # Try MPRIS play first (resume current)
-        rc, _ = _run([PLAYERCTL, "play"])
-        return IntentResult("local",
-            _ack(persona, f"Playing.", f"On it, darling~!") if rc == 0
-            else _ack(persona, "I couldn't start playback.", "Playback didn't start, sorry~."),
-            detail=f"query={query}", intent="play")
-    return None
+    # Only control the current player when that is the whole request.
+    # Searching a title, honoring a source, or combining actions needs the agent.
+    command = re.sub(r"^please\s+", "", text.strip().lower()).rstrip(".!? ")
+    if re.fullmatch(r"(?:pause|stop)(?: (?:the )?(?:music|song|playback))?", command):
+        action, intent = "pause", "pause"
+        success = _ack(persona, "Paused.", "Paused it, darling~.")
+    elif re.fullmatch(r"(?:resume|unpause|continue)(?: (?:the )?(?:music|song|playback))?|play", command):
+        action, intent = "play", "resume"
+        success = _ack(persona, "Resuming.", "Back on, darling~!")
+    elif re.fullmatch(r"(?:next|skip)(?: (?:this |the )?(?:song|track))?", command):
+        action, intent = "next", "next"
+        success = _ack(persona, "Next track.", "Skipping~!")
+    elif re.fullmatch(r"(?:previous|last|go back)(?: (?:a )?(?:song|track))?", command):
+        action, intent = "previous", "previous"
+        success = _ack(persona, "Previous track.", "Going back~!")
+    else:
+        return None
+    rc, _ = _run([PLAYERCTL, action])
+    return IntentResult("local", success if rc == 0 else "I couldn't control the current player.",
+                        intent=intent, ok=rc == 0)
 
 
 def _intent_open(text: str, persona: str) -> "IntentResult | None":
@@ -118,9 +102,7 @@ def _intent_open(text: str, persona: str) -> "IntentResult | None":
         "settings": ["gnome-control-center"],
     }
     for name, cmd in APPS.items():
-        # Fuzzy match (2026-08-18): exact, "the <app>", or "<app> ..." prefix —
-        # so "open spotify mode" still opens Spotify.
-        if low == name or low.startswith(f"the {name}") or low.startswith(name):
+        if low in (name, f"the {name}"):
             try:
                 subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return IntentResult("local",
@@ -129,7 +111,7 @@ def _intent_open(text: str, persona: str) -> "IntentResult | None":
             except Exception as e:
                 return IntentResult("local",
                     _ack(persona, f"Couldn't open {name}.", f"Couldn't open {name}, sorry~."),
-                    intent="open_app")
+                    intent="open_app", ok=False)
 
     # URL
     if re.match(r"^(https?://|www\.)", low) or "." in low and " " not in low:
@@ -140,7 +122,7 @@ def _intent_open(text: str, persona: str) -> "IntentResult | None":
                 _ack(persona, "Opening it.", "Opening it, darling~!"), intent="open_url")
         except Exception:
             return IntentResult("local",
-                _ack(persona, "Couldn't open that.", "Couldn't open that~."), intent="open_url")
+                _ack(persona, "Couldn't open that.", "Couldn't open that~."), intent="open_url", ok=False)
 
     # File path (exists?)
     path = os.path.expanduser(target)
@@ -153,23 +135,25 @@ def _intent_open(text: str, persona: str) -> "IntentResult | None":
             pass
     return IntentResult("local",
         _ack(persona, f"I'm not sure how to open {target}.", f"Not sure how to open {target}, darling."),
-        intent="open_unknown")
+        intent="open_unknown", ok=False)
 
 
 def _intent_volume(text: str, persona: str) -> "IntentResult | None":
     if re.search(r"\bvolume up\b|\blouder\b|\bturn (it|the volume) up\b", text):
-        rc, _ = _run([PLAYERCTL, "volume", "0.1+"])
-        return IntentResult("local",
-            _ack(persona, "Louder.", "Turning it up~!"), intent="volume_up")
-    if re.search(r"\bvolume down\b|\bquieter\b|\bsofter\b|\bturn (it|the volume) down\b", text):
-        rc, _ = _run([PLAYERCTL, "volume", "0.1-"])
-        return IntentResult("local",
-            _ack(persona, "Quieter.", "Turning it down~."), intent="volume_down")
-    if re.search(r"\bmute\b", text):
-        rc, _ = _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-        return IntentResult("local",
-            _ack(persona, "Toggled mute.", "Mute toggled~."), intent="mute")
-    return None
+        cmd, intent = [PLAYERCTL, "volume", "0.1+"], "volume_up"
+        reply = _ack(persona, "Louder.", "Turning it up~!")
+    elif re.search(r"\bvolume down\b|\bquieter\b|\bsofter\b|\bturn (it|the volume) down\b", text):
+        cmd, intent = [PLAYERCTL, "volume", "0.1-"], "volume_down"
+        reply = _ack(persona, "Quieter.", "Turning it down~.")
+    elif re.fullmatch(r"(?:please )?(unmute|mute)(?: (?:the )?(?:audio|sound|volume))?[.!?]*", text):
+        muted = "unmute" not in text
+        cmd = ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if muted else "0"]
+        intent, reply = ("mute", "Muted.") if muted else ("unmute", "Unmuted.")
+    else:
+        return None
+    rc, _ = _run(cmd)
+    return IntentResult("local", reply if rc == 0 else "I couldn't change the volume.",
+                        intent=intent, ok=rc == 0)
 
 
 def _intent_time(text: str, persona: str) -> "IntentResult | None":
@@ -348,7 +332,8 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
     Order matters: mood commands first (never delegate 'be funny' to an agent),
     then playback/open/volume/time precise patterns, then broader agent delegation.
     """
-    if not transcript:
+    import wake_lock
+    if not transcript or wake_lock.locked():
         return None
     text = transcript.strip().lower()
     # Strip leading wake word
@@ -361,10 +346,13 @@ def route_intent(transcript: str, persona: str) -> "IntentResult | None":
 
     from realtime_voice import get_mode
     local_only = get_mode() == "local"
+    from desktop import access
+    if access.mode() == "ask":
+        return _intent_time(text, persona)
     handlers = (_intent_mood, _intent_playback, _intent_open, _intent_volume, _intent_time)
     if local_only:
-        handlers=(_intent_mood,)
-        if re.match(r"^(?:please\s+)?(?:open|play|pause|resume|skip|stop|volume|turn|set)\b",text):
+        handlers=(_intent_mood, _intent_time)
+        if re.match(r"^(?:please\s+)?(?:open|play|pause|resume|next|previous|skip|stop|volume|turn|set)\b",text):
             handlers=(*handlers,_intent_playback,_intent_open,_intent_volume)
     else:
         handlers = (_intent_worker_say, *handlers, _intent_agents_status, _intent_tools)

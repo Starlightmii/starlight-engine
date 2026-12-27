@@ -12,7 +12,7 @@ import subprocess
 import time
 from urllib.request import urlopen
 
-UNITS=("starlight-engine","starlight-voice-loop","starlight-asr","starlight-llm","gsv-lite-tts")
+UNITS=("starlight-engine","starlight-voice-loop","starlight-asr","starlight-llm","starlight-ggml-tts")
 ROOT=Path.home()/".local/state/starlight/diagnostics"
 MAX_BYTES=512*1024
 

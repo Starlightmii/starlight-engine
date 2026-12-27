@@ -8,12 +8,13 @@ The history lives in the app (the toasts are a UI fact, not engine data).
 """
 from __future__ import annotations
 
+import contextlib
 import time
 from typing import NamedTuple
 
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Vertical
+from textual.containers import VerticalScroll
 from textual.screen import ModalScreen
 from textual.widget import Widget
 
@@ -55,7 +56,7 @@ def _day_label(at: float) -> str:
 class NotifList(Widget):
     """The grouped history: day → notices, newest first."""
 
-    DEFAULT_CSS = "NotifList { height: 1fr; }"
+    DEFAULT_CSS = "NotifList { height: auto; }"
     G = {"ok": ("●", "mint"), "info": ("◆", "lav"),
          "warn": ("▲", "amber"), "error": ("✕", "rose")}
 
@@ -120,17 +121,22 @@ class NotifList(Widget):
         return t
 
 
+class DrawerBody(VerticalScroll):
+    can_focus = True
+
+
 class DrawerKeys(Widget):
     DEFAULT_CSS = "DrawerKeys { height: 1; }"
 
     def render(self) -> Text:
         p = pal(self.app)
         t = Text()
-        # only the keys that DO something: the list is a rendered Text
-        # (no cursor, nothing to open) — promising "↑↓ move" and
-        # "enter open" was two dead keys in the drawer.
-        for i, (k, d) in enumerate([("c", "clear"), ("n", "close"),
-                                    ("esc", "close")]):
+        # Only the keys that DO something: the list is a rendered Text
+        # (no cursor, nothing to open) — promising "enter open" was a dead
+        # key in the drawer. Up/down scroll the list now that it lives in
+        # a scrollable body.
+        for i, (k, d) in enumerate([("↑↓", "scroll"), ("c", "clear"),
+                                    ("n", "close"), ("esc", "close")]):
             if i:
                 t.append("   ")
             t.append_text(key_hint(k, d, p))
@@ -144,18 +150,29 @@ class DrawerScreen(ModalScreen):
                 ("n", "app.pop_screen", "close"),
                 ("c", "clear", "Clear")]
 
-    def __init__(self, notices: list | None = None, **kw) -> None:
+    def __init__(self, notices: list | None = None, on_clear=None, **kw) -> None:
         super().__init__(**kw)
         self._notices = list(notices or [])
+        self._on_clear = on_clear
 
     def compose(self) -> ComposeResult:
-        with card("Notifications", "n · esc close", id="drawer-card"):
-            with Vertical(id="drawer-body"):
+        with card("Notifications", "↑↓ scroll · n · esc close",
+                  id="drawer-card"):
+            with DrawerBody(id="drawer-body"):
                 yield NotifList(self._notices, id="drawer-list")
             yield DrawerKeys(id="drawer-keys")
 
+    def on_mount(self) -> None:
+        # Focus the scrolling pane so arrow/page keys reach it immediately.
+        with contextlib.suppress(Exception):
+            self.query_one("#drawer-body", DrawerBody).focus()
+
     def action_clear(self) -> None:
-        import contextlib
         self._notices = []
         with contextlib.suppress(Exception):
             self.query_one("#drawer-list", NotifList).set_notices([])
+        with contextlib.suppress(Exception):
+            self.query_one("#drawer-body", DrawerBody).scroll_home(animate=False)
+        if callable(self._on_clear):
+            with contextlib.suppress(Exception):
+                self._on_clear()

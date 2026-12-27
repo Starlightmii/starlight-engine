@@ -148,10 +148,8 @@ class AudioCapture:
         self.running = False
         self.rms_meter = 0.0
         self.peak_meter = 0.0
-        # DEAD-MIC GUARD (2026-10-18): sample the first ~5s after every
-        # stream (re)open; mean RMS under the floor = the device is
-        # delivering digital silence (muted mixer, broken PipeWire
-        # aggregate). Log LOUD once so it can never hide as "quiet room".
+        # Sample the first five seconds once per stream. A quiet room or
+        # effective echo cancellation can produce a very small nonzero RMS.
         self._rms_guard_stream = None
         self._rms_guard_n = 0
         self._rms_guard_sum = 0.0
@@ -679,16 +677,17 @@ class AudioCapture:
                 self._rms_guard_done = True
                 mean = self._rms_guard_sum / self._rms_guard_n
                 src = self._device_name or self._device_label
-                if mean < 0.0005:
+                if self._rms_guard_peak < 1 / 32767:
                     logger.warning(
-                        "[CAPTURE] MIC APPEARS DEAD: mean rms=%.5f peak=%.5f "
-                        "over first %d chunks (~5s) — device=%r rate=%s "
-                        "ch=%d backend=%s. Digital silence is reaching the "
-                        "pipeline: check mixer mute/gain (amixer), routing "
-                        "(wpctl status), or a broken PipeWire aggregate "
-                        "(all-zero input).",
-                        mean, self._rms_guard_peak, self._rms_guard_n,
-                        src, self.native_rate, self.channels, self._backend)
+                        "[CAPTURE] No usable input in the first %d chunks (~5s). "
+                        "All samples round to zero at 16 bits. Check mute or input routing "
+                        "if speech was expected. Device=%r rate=%s ch=%d backend=%s",
+                        self._rms_guard_n, src, self.native_rate, self.channels, self._backend)
+                elif mean < 0.0005:
+                    logger.info(
+                        "[CAPTURE] Quiet input in the first %d chunks (~5s), "
+                        "mean rms=%.5f peak=%.5f device=%r",
+                        self._rms_guard_n, mean, self._rms_guard_peak, src)
                 else:
                     logger.info(
                         "[CAPTURE] mic health OK: mean rms=%.4f peak=%.4f "

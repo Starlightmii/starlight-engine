@@ -262,14 +262,13 @@ async def handle_ws(request):
                             voice_id = PERSONAS[p]["voice_id"]
                             try:
                                 async with aiohttp.ClientSession(
-                                    timeout=aiohttp.ClientTimeout(total=60)) as s:
-                                    async with s.post(
-                                        f"{TTS_QUALITY_URL}/admin/switch_voice",
-                                        json={"voice": voice_id}) as r:
+                                    timeout=aiohttp.ClientTimeout(total=5)) as s:
+                                    async with s.get(f"{TTS_QUALITY_URL}/health") as r:
                                         d = await r.json()
-                                    log.info(f"[PERSONA] switch_voice -> {voice_id}: {d.get('status')}")
+                                    loaded = d.get("voices_loaded", d.get("voices", []))
+                                    log.info(f"[PERSONA] resident voices={loaded}, selected={voice_id}")
                             except Exception as e:
-                                log.warning(f"[PERSONA] switch_voice failed: {e}")
+                                log.warning(f"[PERSONA] TTS health check failed: {e}")
                             bus.publish("WakeDetected", {"persona": p,
                                           "confidence": 1.0, "src": "ui_force"})
                 except Exception:
@@ -586,9 +585,9 @@ async def handle_post_toggles(request):
 
 async def handle_resources(request):
     """ /resources — GPU util/VRAM/temp + per-engine VRAM (1Hz poll target).
-    HOLO-DECK H1: per-engine breakdown now comes from nvidia-smi per-PID
-    (ASR/TTS/LLM are separate processes), plus TTS /admin/vram for the
-    per-voice detail (voices_loaded, is_half, LRU order)."""
+    HOLO-DECK H1: per-engine breakdown comes from nvidia-smi per-PID
+    (ASR/TTS/LLM are separate processes), plus TTS /health for
+    per-voice detail (voices_loaded, backend, version)."""
     out = {"gpu": {"util": None, "temp": None, "vram_used_mb": None,
                    "vram_total_mb": None, "vram_budget_mb": 5500},
            "engines": {}, "ts": time.time()}
@@ -598,9 +597,15 @@ async def handle_resources(request):
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=2)
         if p.returncode == 0:
-            util, temp, mu, mt = [x.strip() for x in p.stdout.strip().split(",")]
-            out["gpu"] = {"util": int(util), "temp": int(temp),
-                          "vram_used_mb": int(mu), "vram_total_mb": int(mt),
+            def _num(v):
+                try:
+                    return int(round(float(v.strip())))
+                except (ValueError, TypeError):
+                    return None
+            first_line = p.stdout.strip().splitlines()[0]
+            util, temp, mu, mt = [_num(x) for x in first_line.split(",")[:4]]
+            out["gpu"] = {"util": util, "temp": temp,
+                          "vram_used_mb": mu, "vram_total_mb": mt,
                           "vram_budget_mb": 5500}
     except Exception:
         pass
@@ -624,22 +629,24 @@ async def handle_resources(request):
                 if ("asr_service.run" in cmd or "parakeet_asr_server" in cmd
                         or "starlight_asr_gpu" in cmd):
                     out["engines"]["asr"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
-                elif "moonlight_server" in cmd:
+                elif ("starlight_tts_ggml" in cmd or "moonlight_server" in cmd
+                        or "lite_server.py" in cmd):
                     out["engines"]["tts"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
                 elif "llama-server" in cmd:
                     out["engines"]["llm"] = {"vram_mb": mb, "status": "ok", "pid": int(pid)}
     except Exception:
         pass
-    # TTS per-voice detail (voices_loaded, is_half, LRU) from /admin/vram
+    # TTS per-voice detail (voices_loaded, backend, version) from /health
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5)) as s:
         try:
-            async with s.get(f"{TTS_QUALITY_URL}/admin/vram") as r:
+            async with s.get(f"{TTS_QUALITY_URL}/health") as r:
                 d = await r.json()
                 tts = out["engines"].setdefault("tts", {"vram_mb": None, "status": "ok"})
-                tts["voices_loaded"] = d.get("voices_loaded", [])
-                tts["is_half"] = d.get("is_half")
-                tts["voice_lru"] = d.get("voice_lru", [])
-                tts["torch_allocated_mb"] = d.get("torch_allocated_mb")
+                tts["status"] = "ok" if (d.get("ok") or d.get("ready") or d.get("status") == "ok") else "warn"
+                tts["voices_loaded"] = d.get("voices_loaded", d.get("voices", []))
+                tts["engine"] = d.get("engine")
+                tts["version"] = d.get("version")
+                tts["backend"] = d.get("backend")
         except Exception:
             out["engines"].setdefault("tts", {"vram_mb": None, "status": "down"})
         try:
@@ -692,7 +699,7 @@ async def vram_watchdog():
         active_voice = PERSONAS.get(_avatar["persona"], {}).get("voice_id", "qiqi")
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
-                async with s.get(f"{TTS_QUALITY_URL}/admin/evict_lru?keep={active_voice}") as r:
+                async with s.post(f"{TTS_QUALITY_URL}/evict", json={"keep": active_voice}) as r:
                     d = await r.json()
             evicted = d.get("evicted")
             if evicted:

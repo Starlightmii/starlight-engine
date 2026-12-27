@@ -20,6 +20,10 @@ import threading
 import urllib.request
 import urllib.error
 import numpy as np
+import persona as delivery
+import voice_controls
+import wake_lock
+import power_modes
 
 from turn_trace import mark as _trace_mark, current_key as _trace_key
 from speech_scheduler import SentenceBuffer, SpeechTurn, TurnWatch
@@ -120,12 +124,14 @@ SOFT_FALLBACK_LINES = {
     "moonlight": "Hmm? I think I lost that one — say it again?",
     "zero_two": "Huh? You lost me for a sec, darling — run that by me again.",
     "mi": "Ah — sorry, I didn't catch that. Once more?",
+    "jarvis": "I missed that. Please repeat it.",
+    "cat": "I missed that. Can you say it again?",
 }
 
 
 def _soft_fallback(persona: str) -> str:
     """Short in-character retry prompt for a degenerate/empty LLM reply."""
-    return SOFT_FALLBACK_LINES.get(persona, SOFT_FALLBACK_LINES["moonlight"])
+    return SOFT_FALLBACK_LINES.get(delivery.effective(persona), SOFT_FALLBACK_LINES["moonlight"])
 
 # FEW-SHOT (2026-10-17, measured): a 2B model imitates far better than
 # it follows rules. With these two exchanges the same local model went from
@@ -305,6 +311,7 @@ SHARED_AWARENESS = (
 )
 
 PERSONA_PROMPTS = {
+    **delivery.DELIVERY,
     "moonlight": (
         "You are Moonlight: a gentle, warm AI companion who lives with "
         "Starlight. Starlight is the person you are talking to right now. "
@@ -724,10 +731,13 @@ def _transcribe_service_http(base: str, audio_int16: np.ndarray,
         f"\r\n--{boundary}\r\nContent-Disposition: form-data; "
         f'name="model"\r\n\r\nparakeet-unified-en-0.6b\r\n'.encode(),
     ]
+    # The service accepts a JSON array, not an unquoted CSV string. Invalid
+    # optional hints must not reject the entire batch fallback with HTTP 400.
+    vocab = [word for word in vocab if len(word) <= 40][:100]
     if vocab:
         parts.append(
             f"--{boundary}\r\nContent-Disposition: form-data; "
-            f'name="x_vocabulary"\r\n\r\n{", ".join(vocab)}\r\n'.encode())
+            f'name="x_vocabulary"\r\n\r\n{json.dumps(vocab)}\r\n'.encode())
     parts.append(f"--{boundary}--\r\n".encode())
     req = urllib.request.Request(
         f"{base.rstrip('/')}/v1/audio/transcriptions",
@@ -777,7 +787,7 @@ def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000, *, fail_
                             msg = await asyncio.wait_for(ws.recv(), timeout=0.01)
                             d = json.loads(msg)
                             if d.get("partial"):
-                                logger.info(f"[ASR] partial: {d['partial'][:80]}")
+                                logger.debug("[ASR] partial (%d chars)", len(d["partial"]))
                     except asyncio.TimeoutError:
                         pass
                     await asyncio.sleep(0.01)
@@ -798,12 +808,12 @@ def transcribe_audio(audio_int16: np.ndarray, sample_rate: int = 16000, *, fail_
                             break
                         elif "partial" in d:
                             final_text = d["partial"]
-                            logger.info(f"[ASR] last partial: {final_text[:80]}")
+                            logger.debug("[ASR] last partial (%d chars)", len(final_text))
                             continue
                     except asyncio.TimeoutError:
                         break  # Don't raise — just return what we have
                 
-                logger.info(f"[ASR] transcript: '{final_text[:80]}'")
+                logger.info("[ASR] transcript (%d chars)", len(final_text))
                 return final_text
         except Exception as e:
             logger.error(f"[ASR] connection failed: {e}")
@@ -1126,9 +1136,16 @@ def llm_stream(user_text: str, persona: str,
         # a non-blocking worker. The heavy 23-tool agent is never exposed to
         # an ordinary chat turn.
         from brain import frontend
-        yield from frontend.stream_reply(
-            user_text, persona, conversation_history, CONVO_LOG_PATH,
-            speaker=speaker, cancelled=cancelled)
+        # Conversational chunks are trimmed clauses. The outer loop joins
+        # exact deltas for code, so restore boundaries only for spoken prose.
+        previous = False
+        for chunk in frontend.stream_reply(
+                user_text, persona, conversation_history, CONVO_LOG_PATH,
+                speaker=speaker, cancelled=cancelled):
+            if previous and universal.last_meta().get("route") == "converse":
+                chunk = " " + chunk
+            yield chunk
+            previous = True
         return
     from realtime_voice import get_mode, _ensure_local_llm_running
     if get_mode()=="local":
@@ -1560,6 +1577,8 @@ def tts_begin_turn(*, endpoint=None) -> "int | None":
 
     Callers must not submit ungated speech after an unsuccessful acquisition.
     """
+    if wake_lock.speech_blocked():
+        return None
     target = (endpoint or tts_base()).rstrip("/")
     try:
         req = urllib.request.Request(
@@ -1796,7 +1815,7 @@ def tts_prepare_candidate(text,voice,turn_id,*,cancelled,endpoint=None):
     _endpoint = (endpoint or tts_base()).rstrip("/")
     from brain.self_control import sleeping
     if (os.getenv("STARLIGHT_EXPERIMENTAL_SPEECH_PREPARE")!="1"
-            or TTS_ENGINE!="gsv_lite" or tts_mode_off() or sleeping() or cancelled()):
+            or TTS_ENGINE!="gsv_lite" or tts_mode_off() or wake_lock.speech_blocked() or sleeping() or cancelled()):
         return {"status":"skipped"}
     if not _gpu_admission.GOVERNOR.allow_prepare(voice,turn_id):
         return {"status":"resource_deferred"}
@@ -1836,8 +1855,8 @@ def tts_speak(text: str, voice: str, turn_id: "int | None" = None,
     if managed and (turn_id is None or seq is None):
         return {"status":"error","error":"Managed speech requires a valid turn and sequence"}
     if managed and cancelled():return {"status":"cancelled","played":False}
-    if sleeping():
-        return {"status":"skipped","reason":"assistant asleep"}
+    if wake_lock.speech_blocked() or sleeping():
+        return {"status":"skipped","reason":"speech paused","played":False}
     if TTS_ENGINE == "pocket" and voice != "mi":
         return _pocket_emergency(text, voice, emergency=False)
 
@@ -1908,6 +1927,8 @@ def tts_speak_direct(text: str, voice: str, *, pipeline=None, listen=True,
                      wait_for_playback=True, timeout=30.0, endpoint=None,
                      can_start=None) -> dict:
     """Submit one direct reply with a valid turn and identity-fenced cleanup."""
+    if wake_lock.speech_blocked():
+        return {"status":"skipped","played":False,"reason":"Speech paused."}
     target = (endpoint or tts_base()).rstrip("/")
     lease = None
     turn_id = None
@@ -2038,6 +2059,8 @@ def _tts_resume(*, endpoint=None) -> None:
 
 def tts_preload(voice: str, *, endpoint=None) -> dict:
     """Preload a TTS voice into VRAM."""
+    if wake_lock.speech_blocked():
+        return {"status":"skipped","reason":"Speech paused."}
     _endpoint = (endpoint or tts_base()).rstrip("/")
     payload = json.dumps({"voice": voice}).encode()
     req = urllib.request.Request(
@@ -2057,7 +2080,7 @@ def request_voice_preload(voice,turn_id=None,*,cancelled=lambda:False,endpoint=N
     """Speculative requests never block the caller or start before a turn."""
     _endpoint = (endpoint or tts_base()).rstrip("/")
     from brain.self_control import sleeping
-    if TTS_ENGINE!="gsv_lite" or tts_mode_off() or sleeping() or cancelled():
+    if TTS_ENGINE!="gsv_lite" or tts_mode_off() or wake_lock.speech_blocked() or sleeping() or cancelled():
         return "disabled"
     gov=_gpu_admission.GOVERNOR
     if turn_id is None:return gov.consider(voice)
@@ -2169,7 +2192,7 @@ class VoiceLoop:
             "mi": ["Mm? Yes, Starlight?", "I'm here.", "Listening.", "Mm-hm?"],
         }
         import random as _rnd
-        ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
+        ack = delivery.wake_reply(persona) or _rnd.choice(acks.get(persona, acks["moonlight"]))
         self._timeline("wake_only_ack", {"ack": ack})
         result["response"] = ack
         result["wake_only_ack"] = True
@@ -2213,8 +2236,12 @@ class VoiceLoop:
         
         self._loop_t0 = time.time()
         self._trace_key = "" if text_input else (_trace_key() if trace_key is None else trace_key)
+        persona = delivery.voice_base(persona)
         voice = PERSONA_VOICES.get(persona, "qiqi")
         result: dict = {"persona": persona, "voice": voice}
+        if not text_input and (not power_modes.enabled("stt") or
+                               (wake_lock.locked() and wake_lock.controller().bypass_asr)):
+            return dict(result, transcript="", response="", sleep_ignored=True)
         speech_endpoint = tts_base() if speak else None
 
         # SPEAKER IDENTITY (2026-08-18): resolve who is talking. /chat threads
@@ -2234,17 +2261,14 @@ class VoiceLoop:
         self._timeline("asr_start")
         self._pre_asr_ms = pre_asr_ms  # real latency from the live stream (2026-08-18)
         
-        # ASR is always resident on GPU — no juggling needed
-        # (both ASR ~1.5GB + TTS ~2.9GB + LLM ~0.8GB = 5.2GB < 6GB budget)
-        
         # Live ASR streaming (2026-08-16): if the pipeline already transcribed
         # the audio WHILE the user spoke, use that transcript directly — skips
         # the ~0.4s post-silence re-transcription entirely.
         if pre_transcript and pre_transcript.strip():
             transcript = pre_transcript
             from brain.self_control import sleeping as _sleeping
-            if not _sleeping():
-                logger.info(f"[ASR] Using live pre-transcript: '{transcript[:80]}'")
+            if not _sleeping() and not voice_controls.parse(transcript):
+                logger.info("[ASR] Using live pre-transcript (%d chars)",len(transcript))
         else:
             # Fall back to batch transcription (legacy path)
             try:
@@ -2263,18 +2287,31 @@ class VoiceLoop:
         from brain import self_control, activity, universal
         _universal=universal.enabled()
         if _universal:universal.reset_meta()
-        # Only the asleep wake listener bypasses model inference.
-        if self_control.sleeping() or (not _universal and self_control.is_control(transcript)):
+        # Awake and asleep self-control commands are deterministic controls.
+        if self_control.sleeping() or self_control.is_control(transcript):
             if not text_input and transcript.strip() and is_self_echo(transcript):
                 result.update(transcript="",response="",self_echo=True,sleep_ignored=True)
                 return result
-            control=self_control.dispatch(transcript,persona,speaker,text_input=text_input)
+            control=self_control.dispatch(transcript,persona,speaker,text_input=text_input,audible=speak)
             if control is not None:
                 result.update(persona=control.persona or persona,
                               voice=PERSONA_VOICES.get(control.persona or persona,"qiqi"),
-                              transcript="" if control.ignored else transcript,
+                              transcript="" if control.ignored or control.kind in ("wake_lock","unlock")
+                              or (voice_controls.parse(transcript) or {}).get("action")=="wake_lock" else transcript,
                               response=control.text,intent="self_"+control.kind,
                               sleep_ignored=control.ignored)
+                if _universal:
+                    meta=universal.last_meta()
+                    provider_name=("local_memory" if control.kind in
+                        ("note","temporary","list_notes","list_temporary","status","empty")
+                        else "local_control")
+                    meta.update(provider=provider_name,private=True,memory_control=True,
+                                outcome="error" if control.kind in ("error","denied") else
+                                        "cancelled" if control.ignored else "completed",
+                                sleep=control.kind in ("sleep","wake_lock"))
+                    if control.kind in voice_controls.ACTIONS:
+                        meta["tool_calls"]=1
+                    result["agent"]=meta
                 self._timeline("asr_done",{})
                 if not control.ignored:
                     if control.kind=="sleep":
@@ -2284,7 +2321,7 @@ class VoiceLoop:
                         if pipeline:pipeline.set_tts_playing(False)
                     elif control.kind=="wake" and pipeline:
                         pipeline.last_wake_persona=control.persona or persona
-                    if control.speak and speak and control.text:
+                    if control.speak and speak and control.text and not wake_lock.speech_blocked():
                         result["speech"] = tts_speak_direct(
                             control.text, result["voice"], pipeline=pipeline,
                             listen=not text_input, wait_for_playback=wait_for_playback,
@@ -2294,6 +2331,17 @@ class VoiceLoop:
                               stage_ms=self._compute_stage_ms())
                 return result
         _assistant_epoch=self_control.epoch()
+        speak = speak and not wake_lock.speech_blocked()
+        if not power_modes.enabled("llm"):
+            answer,model=voice_controls.text_reply(transcript,persona,owner=speaker=="starlight")
+            result.update(transcript=transcript,response=answer,intent="power_text",
+                          agent=dict(provider="cloud" if model else "local_control",model=model,
+                                     outcome="completed" if model else "partial",private=True,tool_calls=0),
+                          total_latency=round(time.time()-self._loop_t0,3))
+            if speak and answer and not self_control.interrupted(_assistant_epoch):
+                result["speech"]=tts_speak_direct(answer,voice,pipeline=pipeline,listen=not text_input,
+                                                  wait_for_playback=wait_for_playback,endpoint=speech_endpoint)
+            return result
         _temporary_context=self_control.temporary_relevant(transcript) if speaker=="starlight" else False
         _ephemeral_request=_temporary_context or self_control.is_control(transcript)
         self._timeline("asr_done", {"transcript": transcript})
@@ -2350,7 +2398,8 @@ class VoiceLoop:
         # ("And I care for you, Starlight. Deeply.") — Starlight ONLY.
         # Strangers skip fast-reply and go to the LLM with the cold overlay.
         fast = None
-        if not _universal and speaker == "starlight" and FAST_REPLY_ENABLED:
+        if (not _universal and speaker == "starlight" and FAST_REPLY_ENABLED
+                and delivery.effective(persona) not in delivery.DELIVERY):
             try:
                 from fast_reply import match_fast_reply
                 fast = match_fast_reply(transcript, persona)
@@ -2615,7 +2664,7 @@ class VoiceLoop:
                 feedback=ConversationFeedback(agent_progress,agent_cancelled,persona,
                     enabled=_universal and speaker=="starlight" and not strict_output(transcript),
                     speak=speak)
-                with feedback, universal.progress_context(agent_progress,agent_cancelled,preparation.offer if preparation else None,feedback):
+                with feedback, voice_controls.audio(speak), universal.progress_context(agent_progress,agent_cancelled,preparation.offer if preparation else None,feedback):
                     for chunk in llm_stream_guarded(transcript,persona,conversation_history=history,speaker=speaker,cancelled=agent_cancelled):
                         # As soon as final content arrives, no new progress
                         # may compete with the user's answer.

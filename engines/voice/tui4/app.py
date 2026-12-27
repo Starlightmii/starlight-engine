@@ -48,7 +48,7 @@ from .mission_strip import MissionStrip
 from . import cadence, theme
 from . import fx, lightfield
 from .persona import PERSONA
-from .store import STORE, notify as store_notify
+from .store import STORE, alternate_route, service_ports, notify as store_notify
 from .kitwidgets import BannerStack, KeyMap, StateOrb, card
 from . import cockpit_themes
 from .engine import ENGINE, _post
@@ -62,7 +62,9 @@ def fmt_uptime(s: float) -> str:
     """3h12m / 45m / 12s — topbar uptime, engine-session wall time."""
     try:
         s = int(s)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    if s < 0:
         return "—"
     if s >= 3600:
         return f"{s // 3600}h{(s % 3600) // 60:02d}m"
@@ -100,6 +102,11 @@ class TopBar(Horizontal):
         star = p["mark"] + ("" if compact else " ")
         return f"[b {p['cyan']}]{star}[/] [b {p['text']}]STARLIGHT[/]"
 
+    @staticmethod
+    def _clock():
+        now = FROZEN_NOW if os.environ.get("TUI4_FROZEN") == "1" else time.time()
+        return time.strftime("%H:%M:%S", time.localtime(now))
+
     def _render_compact(self, app, left: Label) -> None:
         """The kit's CompactHeader: brand · persona · the state pill."""
         p = theme.shell_pal(app)
@@ -108,30 +115,36 @@ class TopBar(Horizontal):
         if persona:
             segs.append(f"[b {p['pink']}]{escape(persona.replace('_', ' ').title())}[/]")
         segs.append(" " + self._pill(app))
-        left.update(" ".join(segs))
-        try:
-            right = self.query_one("#hb-right", Label)
-            if app._speak_msg:
-                right.update(self._ack(app, p))
-                return
-            st = getattr(app, "_last_stats", None) or {}
-            g = (st.get("gpu") or {}) if os.environ.get("TUI4_FROZEN") == "1" or STORE.gpu_age(st) <= 6 else {}
-            try:
-                vram = (f"{float(g.get('vram_used_gb') or 0):.1f}/"
-                        f"{float(g.get('vram_total_gb') or 0):.0f}G"
-                        if g.get("vram_total_gb") else "—")
-            except (TypeError, ValueError):
-                vram = "—"
-            right.update(f"[{p['muted']}]vram {vram}[/]  "
-                         f"[{p['text']}]{time.strftime('%H:%M:%S')}[/]")
-        except Exception:
-            pass
+        line = Text.from_markup(" ".join(segs))
+        left.update(line)
+        right = self.query_one("#hb-right", Label)
+        room = max(0, app.size.width - line.cell_len - 4)
+        if app._speak_msg:
+            ack = self._ack(app, p)
+            ack.truncate(room, overflow="ellipsis")
+            right.update(ack)
+            return
+        g = ((STORE.get("stats") or {}).get("gpu") or {}) if STORE.gpu_age() <= 6 else {}
+        used, total = g.get("vram_used_gb"), g.get("vram_total_gb")
+        vram = "—"
+        if type(used) in (int, float) and type(total) in (int, float) and 0 <= used <= total and total > 0:
+            vram = f"{used:.1f}/{total:.0f}G"
+        clock = self._clock()
+        tail = Text("", no_wrap=True)
+        if room >= len(clock) + len(vram) + 7:
+            tail.append(f"vram {vram}  ", style=p["muted"])
+        if room >= len(clock):
+            tail.append(clock, style=p["text"])
+        right.update(tail)
 
     @staticmethod
     def _ack(app, p):
         message = " ".join(app._speak_msg.strip(" ·").split())
         role = "rose" if message.startswith(("×", "✗")) else "mint" if message.startswith("✓") else "cyan"
-        return Text(message, style="bold "+p[role], no_wrap=True, overflow="ellipsis")
+        ack = Text(message, style="bold "+p[role], no_wrap=True, overflow="ellipsis")
+        if app.has_class("compact") or app.has_class("voice-view"):
+            ack.truncate(max(8, app.size.width // 2 - 2), overflow="ellipsis")
+        return ack
 
     def _pill(self, app) -> str:
         """Pair the state with a glyph and a tint from the current theme."""
@@ -149,6 +162,10 @@ class TopBar(Horizontal):
             return chip(p["amber"], "○", "voice unavailable") if STORE.has("core_up") else f"[{p['faint']}]○ probing[/{p['faint']}]"
         if STORE.sample_age("stats") > 6:
             return chip(p["amber"], "○", "signal lost")
+        from .power import voice_state
+        state = voice_state(stats)
+        if state and state[0] in ("Locked", "Switching"):
+            return chip(p["amber"], "☾", state[0].lower())
         if STORE.playing(stats):
             return chip(p["pink"], "◉", "speaking")
         from .activity_view import active,view,phase_label
@@ -160,6 +177,8 @@ class TopBar(Horizontal):
         task=active(av)
         if task:
             return chip(p["lav"],"◉",phase_label(task))
+        if state:
+            return chip(p["cyan"], "○", state[0])
         if stats.get("mic_muted"):
             return (chip(p["cyan"], "◉", "ASR lab") if stats.get("mic_muted_owner") == "tui4:stt"
                     else chip(p["amber"], "○", "mic paused"))
@@ -191,20 +210,29 @@ class TopBar(Horizontal):
         # Publish the triad for F6/F8 to reconcile against. Only claim what
         # rests on data: before the first poll lands, an empty dict beats a
         # phantom "all down" that the doctor would flag as a conflict.
-        tri: dict[str, bool] = {}
+        tri: dict[str, bool | None] = {}
+        stats = STORE.get("stats") or {}
+        asr_port, tts_port = service_ports(stats)
         if STORE.has("core_up"):
-            tri["core"] = bool(live)
-        if STORE.has("asr_up"):
-            tri["asr"] = bool(asr_up)
-        if STORE.has("tts_up"):
+            tri["core"] = live
+        if STORE.has("asr_up") and not alternate_route(stats, asr_port):
+            tri["asr"] = asr_up
+        if STORE.has("tts_up") and not alternate_route(stats, tts_port):
             tri["tts"] = tts_up
-        mode = (STORE.get("stats") or {}).get("llm_mode", "local")
+        mode = STORE.live_llm_mode()
+        power = stats.get("power") or {}
+        local_off = (power.get("components") or {}).get("llm") is False and not alternate_route(stats, 8081)
         local, cloud = STORE.get("llm_up"), STORE.get("omni_up")
-        tri["llm"] = (cloud if mode == "omni" else
-                      (True if local is True or cloud is True else
-                       False if local is False and cloud is False else None)
-                      if mode == "both" else local)
+        if mode == "local" and not local_off:
+            tri["llm"] = local
+        elif mode in ("omni", "both") and not alternate_route(stats, 20128):
+            # A local socket check cannot report on an external gateway.
+            tri["llm"] = (cloud if mode == "omni" or local_off else
+                          True if local is True or cloud is True else
+                          False if local is False and cloud is False else None)
         app._last_triad = tri
+        if live is False or STORE.sample_age("stats") > 6:
+            app._last_triad = {k: v for k, v in tri.items() if k == "core"}
         if app.has_class("voice-view"):
             p = theme.shell_pal(app)
             name = str(STORE.get("persona") or PERSONA.current.key).replace("_", " ").title()
@@ -225,6 +253,11 @@ class TopBar(Horizontal):
             text += f"[{sp['faint']}]  ╱  [/]"
             text += f"[b {sp['pink']}]{escape(p.replace('_', ' ').title())}[/]"
             text += "  "
+        from .power import live_power
+        preset = live_power().get("persona")
+        if preset and preset != "default":
+            style = "J.A.R.V.I.S." if preset == "jarvis" else str(preset).replace("_", " ").title()
+            text += f"[{sp['muted']}]·  {escape(style)}[/]  "
         text += self._pill(app)
         if app._speak_msg:
             left_part = Text.from_markup(text)
@@ -244,14 +277,14 @@ class TopBar(Horizontal):
             why = STORE.why
             if why:
                 segs_r.append(f"[{sp['rose']}]"
-                              f"{why.replace('offline ', '')}[/{sp['rose']}]")
+                              f"{escape(why.replace('offline ', ''))}[/{sp['rose']}]")
 
         # LIVE SWITCH ALERT (2026-09-11): "GPU asr · loading… 47s" while a
         # device swap loads — amber while running.
         from .engine import alert_line
         alert = alert_line()
         if alert:
-            segs_r.append(f"[{sp['amber']}]⧗ {alert}[/{sp['amber']}]")
+            segs_r.append(f"[{sp['amber']}]⧗ {escape(alert)}[/{sp['amber']}]")
         # host resources (kit field order: vram cpu ram; quiet when
         # healthy, amber near, rose hot); hidden below 100 cols so the
         # brand and pill always win.
@@ -289,24 +322,19 @@ class TopBar(Horizontal):
                               f"[/{sp['muted']}][{r_col}]"
                               f"{ram}%[/{r_col}]")
         # kit: `up` is faint, the clock bold text — right-aligned tail.
-        if app._t0:
-            segs_r.append(f"[{sp['faint']}]"
-                          f"up {fmt_uptime(time.time() - app._t0)}"
-                          f"[/{sp['faint']}]")
-        else:
-            segs_r.append(f"[{sp['faint']}]up —[/{sp['faint']}]")
-        # P15: frozen mode paints a FIXED clock — strftime in render() would
-        # otherwise differ between every golden run by definition. It is the
-        # frozen epoch's own wall time, so the clock agrees with the
-        # timestamps the canned events carry (the frame reads as one moment
-        # in time instead of a clock stuck at midnight).
-        if os.environ.get("TUI4_FROZEN") == "1":
-            segs_r.append(f"[b {sp['text']}]"
-                          f"{time.strftime('%H:%M:%S', time.localtime(FROZEN_NOW))}"
-                          f"[/]")
-        else:
-            segs_r.append(f"[b {sp['text']}]{time.strftime('%H:%M:%S')}[/]")
+        uptime = (STORE.get("stats") or {}).get("uptime_s")
+        if not live or STORE.sample_age("stats") > 6:
+            uptime = None
+        segs_r.append(f"[{sp['faint']}]up {fmt_uptime(uptime)}[/{sp['faint']}]")
+        segs_r.append(f"[b {sp['text']}]{self._clock()}[/]")
         divider = f"[{sp['panel']}] │ [/]" if app.size.width >= 120 else "  "
+        # Fit complete readings even when the acknowledgement grows.
+        left_len = text.cell_len if isinstance(text, Text) else Text.from_markup(text).cell_len
+        available = app.size.width - 4 - left_len
+        while segs_r and Text.from_markup(divider.join(segs_r)).cell_len > available:
+            index = next((i for term in ("ram ", "cpu ", "vram ", "up ")
+                          for i, part in enumerate(segs_r) if term in part), len(segs_r)-1)
+            segs_r.pop(index)
         right.update(divider.join(segs_r))
 
 
@@ -460,22 +488,22 @@ class ContextBar(Horizontal):
         # the kit's footer promises "←→ nudge" — it is a REAL key now:
         # settings.nudge() steps a number row in either direction (the
         # router's own cycle still walks forward for the palette).
-        "settings": (("↑↓", "move"), ("←→", "nudge"), ("/", "filter"),
+        "settings": (("↑↓", "move"), ("←→", "nudge"), ("/", "filter"), ("d", "detail"),
                      ("p", "presets")),
         "doctor": (("↑↓", "check"), ("enter", "fix"), ("r", "re-run"),
-                   ("x", "report")),
-        "memory": (("/", "recall"), ("e", "raw bus"), ("r", "refresh"),
-                   ("h", "history")),
+                   ("w", "pause checks"), ("d", "detail"), ("x", "report")),
+        "memory": (("/", "recall"), ("↑↓", "hub"), ("e", "raw bus"),
+                   ("r", "refresh"), ("h", "history")),
         # the history sub-view has a session cursor, so the kit's
         # "enter open" is real here — the variant is swapped by the page.
         "memory-history": (("↑↓", "session"), ("enter", "open"),
-                           ("ctrl+f", "search"), ("x", "export"),
-                           ("h", "memory")),
+                           ("ctrl+f", "search"), ("y", "copy"),
+                           ("x", "export"), ("h", "memory")),
         "stt": (("p", "pause view"), ("c", "clear"), ("y", "copy"),
-                ("f", "finals only")),
+                ("b", "bench"), ("f", "finals only"), ("x", "export")),
     }
     # the kit's three global chips (F1–F8 · ctrl+p · ?)
-    GLOBAL = (("F9", "activity"), ("ctrl+p", "commands"),
+    GLOBAL = (("F9", "activity"), ("F11", "power"), ("ctrl+p", "commands"),
               ("?", "help"))
 
     def __init__(self, **kw) -> None:
@@ -505,13 +533,38 @@ class ContextBar(Horizontal):
             return (("enter", "send"), ("esc", "keep draft"), ("ctrl+p", "commands"))
         if focus == "set-filter" and self._page == "settings":
             return (("enter", "view matches"), ("esc", "close filter"))
+        if self._page == "doctor":
+            page = app.screen_stack[0].query_one(DoctorPage)
+            label = "pause" if page._watch else "resume"
+            return tuple((key, label if key == "w" else desc) for key, desc in hints)
+        if self._page == "workers":
+            page = app.screen_stack[0].query_one(WorkersPage)
+            if page._filter_open:
+                return (("enter", "keep filter"), ("esc", "clear"), ("↑↓", "select"))
+            label = "pause log" if page._follow else "resume log"
+            return tuple((key, label if key == "l" else desc) for key, desc in hints)
+        if self._page == "stt":
+            page = app.screen_stack[0].query_one(SttPage)
+            labels = {}
+            if page._st.paused:
+                labels["p"] = "resume"
+            if page._bench:
+                labels["b"] = "shared"
+            if page._finals_only:
+                labels["f"] = "live view"
+            return tuple((key, labels.get(key, label)) for key, label in hints)
+        if self._page == "memory":
+            if focus == "recall":
+                return (("enter", "search memory"), ("esc", "cancel"))
+            if app.screen_stack[0].query_one("#page-memory").has_class("recalling"):
+                return (("↑↓", "match"), ("enter", "details"), ("/", "search"), ("esc", "clear"), ("r", "refresh"))
         if self._page == "dash":
             if app.has_class("voice-view"):
                 hints = (("F10", "dashboard"), ("v", "spectrum"), ("ctrl+s", "orb"),
                          ("ctrl+g", "motion"), ("m", "mic"))
             elif app.has_class("compact"):
-                hints = (("m", "mic"), ("v", "spectrum"), ("F10", "voice"), ("ctrl+s", "orb"),
-                         ("F9", "activity"))
+                hints = (("m", "mic"), ("v", "spectrum"), ("F10", "voice"),
+                         ("F9", "activity"), ("F11", "power"), ("?", "help"))
             elif app.has_class("small-hints"):
                 hints = hints[:4]
             labels = {}
@@ -590,18 +643,21 @@ class ContextBar(Horizontal):
         if not page.display:
             return
         focus = self.app.focused
-        if isinstance(focus, Input) and focus.id in ("speak-input", "chat-input", "set-filter"):
+        if isinstance(focus, Input) and focus.id in ("speak-input", "chat-input", "set-filter", "recall"):
             if key == "enter":
                 await focus.action_submit()
                 return
             if key == "esc":
+                if focus.id == "recall":
+                    page.action_mem_esc()
+                    return
                 if focus.id == "set-filter":
                     focus.value = ""
                 page.focus()
                 return
         if key in self._directions:
             key = self._directions[key][int(offset > 1)]
-        key = {"/": "slash", "?": "question_mark"}.get(key, key.lower())
+        key = {"/": "slash", "?": "question_mark", "esc": "escape"}.get(key, key.lower())
         # Use the actual command registered for this page, even if a
         # printable shortcut would otherwise be typed into a text field.
         for target in (page, self.app):
@@ -687,6 +743,7 @@ class StarlightApp(App):
         Binding("ctrl+s", "shader", "Change orb", show=False),
         Binding("ctrl+g", "motion", "Pause animation", show=False),
         Binding("f10", "voice_view", "Voice view", show=False),
+        Binding("f11", "power", "Power & wake lock", show=False),
         Binding("ctrl+t", "theme", "Theme", show=False),
         Binding("n", "notifications", "Notifications", show=False),
         # the kit's boot checklist (round 3) — page bindings win on a page
@@ -759,16 +816,22 @@ class StarlightApp(App):
             triad = getattr(self, "_last_triad", {}) or {}
         except Exception:
             triad = {}
+        from .power import live_power
+        power = live_power()
+        components = power.get("components") or {}
         for key, label in (("core", "voice loop"), ("asr", "ASR"),
                            ("tts", "TTS"), ("llm", "LLM")):
+            if key != "core" and power.get("transitioning"):
+                continue
+            if key in ("asr", "tts") and components.get("stt" if key == "asr" else key) is False:
+                continue
             state = triad.get(key)
             if state is False:
                 items.append(("down", f"{label} is down",
-                              "the voice loop cannot use it — F6 doctor",
-                              "d"))
+                              "F6 for diagnostics", "F6"))
             elif state is None and key in triad and STORE.has("stats") and time.time() - self._t0 > 8:
                 items.append(("warn", f"{label} is unknown",
-                              "no verdict from the last poll", "r"))
+                              "no verdict from the last poll", "F6"))
         try:
             why = STORE.why
         except Exception:
@@ -834,7 +897,10 @@ class StarlightApp(App):
         self._last_offline_why: str = ""  # "offline (2.0s /health)" diag
         self._speak_msg: str = ""  # transient acks surfacing in the topbar
         self._muted: bool = False   # outbound TTS silenced (F5 /mute)
+        self._unit_pending = False  # one F3/F6 service operation across all pages
         self._notices: list = []    # toast history (the notification drawer)
+        self._read_notices: set = set()      # notice signatures already viewed
+        self._dismissed_diagnostics: set = set()  # cleared engine incidents
         self._mic_muted: bool = False   # explicit user mute, legacy lease fallback
         self._mic_user_mode = False
         self._mic_push_active = self._mic_lease_error = False
@@ -1020,16 +1086,26 @@ class StarlightApp(App):
         width, height = measured_size
         # Keep the conversation and controls visible in tiled windows.
         compact = width < 100 or height < 30
-        changed = compact != self.has_class("compact") or (width < 120) != self.has_class("small-hints")
+        before = self.classes
         self.set_class(width < 120, "small-hints")
+        self.set_class(width < 146, "narrow-form")
         self.set_class(compact, "compact")
+        self.set_class(width < 100, "slim")
         self.set_class(width < 67 or height < 22, "tiny")
         self.set_class(92 <= width < 120, "md")
         self.set_class(width >= 120, "wide")
         self.set_class(height < 37, "short")
         self.set_class(height >= 45 and width >= 100, "roomy")
+        changed = before != self.classes
+        # Textual restyles only the active screen. A resize behind a modal
+        # otherwise leaves the dashboard in the previous layout indefinitely.
+        if changed and len(self.screen_stack) > 1:
+            self.update_styles(self.screen_stack[0])
+            self.screen_stack[0].refresh(layout=True)
         with contextlib.suppress(Exception):
-            if changed:
+            if changed or measured_size != getattr(self, "_header_size", None):
+                self._header_size = measured_size
+                self.screen_stack[0].query_one(TopBar).render_from(self)
                 self.screen_stack[0].query_one(ContextBar)._paint_bar()
                 self.screen_stack[0].query_one(TabStrip).render_from(self)
                 self.screen_stack[0].query_one(MissionStrip).render_from(self)
@@ -1139,11 +1215,11 @@ class StarlightApp(App):
             self.screen_stack[0].query_one(ContextBar)._paint_bar()
 
     def on_descendant_focus(self, event):
-        if getattr(event.widget, "id", "") in ("speak-input", "chat-input", "set-filter"):
+        if getattr(event.widget, "id", "") in ("speak-input", "chat-input", "set-filter", "recall"):
             self._refresh_context()
 
     def on_descendant_blur(self, event):
-        if getattr(event.widget, "id", "") in ("speak-input", "chat-input", "set-filter"):
+        if getattr(event.widget, "id", "") in ("speak-input", "chat-input", "set-filter", "recall"):
             self._refresh_context()
 
     def flash(self, msg: str) -> None:
@@ -1165,6 +1241,19 @@ class StarlightApp(App):
         from .drawer import Notice
         self._notices.insert(0, Notice(kind, time.time(), title, body))
         del self._notices[40:]
+
+    def set_outbound_muted(self, muted: bool, *, announce: bool = True) -> None:
+        """One shared outbound TTS mute flag for every page (`/mute`)."""
+        self._muted = bool(muted)
+        with contextlib.suppress(Exception):
+            home = self.screen_stack[0]
+            dash = home.query_one("#page-dash", DashPage)
+            inp = dash.query_one("#speak-input", Input)
+            inp.placeholder = dash._speak_placeholder()
+            dash._update_rail(STORE.get("stats"))
+        if announce:
+            self.flash("muted — outbound TTS silenced" if self._muted
+                       else "voice on")
 
     def action_mute_mic(self) -> None:
         """`m` — mute the microphone (the kit's F1 dash key).
@@ -1325,9 +1414,34 @@ class StarlightApp(App):
         """`n` — the notification drawer."""
         from .drawer import DrawerScreen
         from .voice_diagnostics import cached_payload, notice_items
-        notices = list(self._notices) + notice_items(cached_payload())
+        notices = []
+        for item in (list(self._notices)
+                     + [n for n in notice_items(cached_payload())
+                        if self._notice_sig(n)
+                        not in self._dismissed_diagnostics]):
+            if self._notice_sig(item) in self._read_notices:
+                item = item._replace(read=True)
+            notices.append(item)
         notices.sort(key=lambda item: item.at, reverse=True)
-        self.push_screen(DrawerScreen(notices[:40]))
+        notices = notices[:40]
+        # Opening the drawer marks the shown items read for the NEXT open;
+        # this frame still renders the unread dots the user came to see.
+        self._read_notices = {self._notice_sig(n) for n in notices}
+        self.push_screen(DrawerScreen(
+            notices, on_clear=self._clear_notifications))
+
+    @staticmethod
+    def _notice_sig(item) -> tuple:
+        """Stable identity for a Notice across regenerated diagnostics."""
+        return (item.kind, item.at, item.title, item.body)
+
+    def _clear_notifications(self) -> None:
+        """Drawer `c`: make the clear durable across drawer openings."""
+        self._notices.clear()
+        self._read_notices.clear()
+        from .voice_diagnostics import cached_payload, notice_items
+        self._dismissed_diagnostics = {
+            self._notice_sig(n) for n in notice_items(cached_payload())}
 
     def toast(self, kind: str = "info", title: str = "", body: str = "",
               timeout: float = 4.0) -> None:
@@ -1468,7 +1582,7 @@ class StarlightApp(App):
                     with contextlib.suppress(OSError, RuntimeError, ValueError):
                         live = STORE.refresh_capture()
                     expected = payload["owner"] if payload["mic_muted"] else None
-                    if live and live.get("mic_lease_owner",live["mic_muted_owner"]) == expected:
+                    if live and live.get("mic_lease_owner", live.get("mic_muted_owner")) == expected:
                         return
                     ev.set()
                 else:
@@ -1557,7 +1671,7 @@ class StarlightApp(App):
         if self.has_class("voice-view"):
             self._set_voice_view(False)
         # Ordinary navigation has no mic lease to release.
-        if self._mic_panel == "stt":
+        if self._mic_panel == "stt" and name != "stt":
             self._panel_mic(name)
         try:
             self.title = f"Starlight · {name}"
@@ -1681,10 +1795,13 @@ class StarlightApp(App):
     _TAB2_WINDOW_MS = 350
 
     def action_focus_next(self) -> None:
-        now_ms = round(time.time() * 1000)
+        if len(self.screen_stack) > 1:
+            self._last_tab_ms = 0
+            return super().action_focus_next()
+        now_ms = round(time.monotonic() * 1000)
         last = getattr(self, "_last_tab_ms", 0)
         self._last_tab_ms = now_ms
-        if now_ms - last <= self._TAB2_WINDOW_MS:
+        if last and 0 <= now_ms - last <= self._TAB2_WINDOW_MS:
             self._last_tab_ms = 0  # one swap per double-tap
             self.action_persona()
             return
@@ -1706,6 +1823,25 @@ class StarlightApp(App):
 
     def action_palette(self) -> None:
         self.push_screen(Palette(self))
+
+    def refresh_services(self) -> None:
+        home = self.screen_stack[0]
+        home.query_one(WorkersPage).services_changed()
+        home.query_one(DoctorPage).services_changed()
+
+    def service_finished(self, message: str) -> None:
+        self._unit_pending = False
+        self.refresh_services()
+        self.flash(message)
+        # The user may have opened F11 while the worker was running.
+        panel = getattr(self.screen, "power_finished", None)
+        if panel:
+            panel(message)
+
+    def action_power(self) -> None:
+        from .power_panel import PowerPanel
+        if len(self.screen_stack) == 1:
+            self.push_screen(PowerPanel())
 
     def action_command_palette(self) -> None:
         # Textual ships a built-in palette on ctrl+p — ours wins.

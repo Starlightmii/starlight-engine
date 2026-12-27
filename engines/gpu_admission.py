@@ -42,11 +42,23 @@ def gpu_sample():
     except (OSError,ValueError,subprocess.SubprocessError):return None
 
 
+_KNOWN_TTS_ENGINES = {"gsv_lite", "starlight-gsv2-ggml", "starlight_ggml"}
+_NATIVE_TTS_ENGINES = {"starlight-gsv2-ggml", "starlight_ggml"}
+_NATIVE_DEFAULT_ALIASES = {
+    "qiqi": "qiqi",
+    "moonlight": "qiqi",
+    "zero_two": "zero_two",
+    "hutao": "zero_two",
+    "hu_tao": "zero_two",
+    "mi": "zero_two",
+}
+
+
 def tts_sample(base):
     try:
         with urllib.request.urlopen(base+"/health",timeout=.8) as response:
             value=json.load(response)
-        if not isinstance(value,dict) or value.get("engine")!="gsv_lite":return None
+        if not isinstance(value,dict) or value.get("engine") not in _KNOWN_TTS_ENGINES:return None
         return value
     except (OSError,ValueError):return None
 
@@ -80,16 +92,32 @@ class Governor:
         """Called only by resource monitor, never the microphone thread."""
         health=health if isinstance(health,dict) else {}
         gpu=gpu if isinstance(gpu,dict) else {}
-        values=(gpu.get("free_mib"),health.get("cuda_free_mb"))
-        free=min(values) if all(valid_mib(x) for x in values) else None
-        aliases=health.get("voice_aliases")
-        aliases={k:v for k,v in aliases.items() if isinstance(k,str) and isinstance(v,str)} if isinstance(aliases,dict) else {}
+        native=health.get("engine") in _NATIVE_TTS_ENGINES
+        gpu_free,cuda_free=gpu.get("free_mib"),health.get("cuda_free_mb")
+        if valid_mib(gpu_free) and valid_mib(cuda_free):
+            free=min(gpu_free,cuda_free)
+        elif native and valid_mib(gpu_free) and "cuda_free_mb" not in health:
+            free=gpu_free
+        else:
+            free=None
         loaded=health.get("voices_loaded")
         loaded=tuple(v for v in loaded if isinstance(v,str)) if isinstance(loaded,list) else ()
+        aliases=health.get("voice_aliases")
+        if isinstance(aliases,dict):
+            aliases={k:v for k,v in aliases.items() if isinstance(k,str) and isinstance(v,str)}
+        elif native:
+            aliases={k:v for k,v in _NATIVE_DEFAULT_ALIASES.items() if v in loaded}
+            for v in loaded:
+                aliases.setdefault(v,v)
+        else:
+            aliases={}
+        ready=health.get("ready") is True
+        guard=health.get("speculative_preload_guard") is True if "speculative_preload_guard" in health else (native and ready)
+        idle=playback_idle(health.get("playback")) if "playback" in health else (native and ready and health.get("status")=="ok")
         sample={"gpu":dict(gpu),"free_mib":free,"resident":loaded,"aliases":aliases,
-                "ready":health.get("ready") is True,"status":health.get("status"),
-                "guard":health.get("speculative_preload_guard") is True,
-                "idle":playback_idle(health.get("playback")),
+                "ready":ready,"status":health.get("status"),
+                "guard":guard,
+                "idle":idle,
                 "health_known":bool(health)}
         with self._lock:
             now=self._clock()

@@ -1,12 +1,14 @@
 # Universal Starlight agent
 
 Both personas share one native OpenAI-compatible chat-completions loop.
-Awake spoken and typed requests go to the selected model with tools. The
-model chooses tool calls, receives their real results and continues until
-it can answer, requests host approval, or reaches a bounded limit. Normal
-conversation does not use hardcoded sentence classifiers, direct arithmetic
-answers or the old intent router. The asleep wake listener stays local and
-deterministic, and hardware microphone mute remains a separate control.
+Awake spoken and typed requests go to the selected model with tools, except
+explicit final-transcript self-control and owner memory commands, which the
+deterministic control gate handles before inference. The model chooses tool
+calls, receives their real results and continues until it can answer,
+requests host approval, or reaches a bounded limit. Normal conversation does
+not use hardcoded sentence classifiers, direct arithmetic answers or the old
+intent router. The asleep wake listener stays local and deterministic, and
+hardware microphone mute remains a separate control.
 
 ## Configure a model
 

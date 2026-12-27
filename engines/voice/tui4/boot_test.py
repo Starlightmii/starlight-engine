@@ -57,7 +57,7 @@ class _Store:
     def get(self, key, default=None):
         return self._stats if key == "stats" else default
 
-    def age(self, key):
+    def sample_age(self, key):
         return 0
 
 
@@ -97,7 +97,7 @@ def _fake(monkeypatch, blocks, tts_rows=(), log_rows=None):
     def run(cmd, timeout=8):
         calls.append(cmd)
         if cmd[0] == "systemctl":
-            return "\n\n".join(blocks)
+            return "\n\n".join(f"Id={unit}\n{block}" for unit, block in zip(boot.UNITS, blocks))
         if "--since" in cmd:
             return _journal(log_rows or ())
         return _journal(tts_rows)
@@ -133,12 +133,13 @@ def test_b_opens_the_kit_checklist(monkeypatch):
             assert isinstance(app.screen, BootScreen)
             assert app.title == "Starlight · boot"
             text = _text(app)
-            for bit in ("llama.cpp", "parakeet asr", "wake words",
+            for bit in ("llama.cpp", "granite asr", "wake words",
                         "gsv_lite tts", "vad", "microphone"):
                 assert bit in text, f"row missing: {bit}"
             assert "Local service · model not confirmed" in text
             assert "MiniCPM5-2B" not in text
-            assert "unified-0.6b fp16 · :8780 · 1.4 G" in text
+            assert "Granite CPU · :8780" in text
+            assert "unified-0.6b" not in text and "fp16" not in text
             # the kit's shape, and OUR truth: the two personas the
             # engine publishes words for (the gate is a TRANSCRIPT
             # match against these lists, not a wake-word model)
@@ -178,7 +179,7 @@ def test_intro_uses_configured_server_even_if_local_unit_is_down(monkeypatch):
         row = boot.boot_snapshot()[0][0]
         assert row[2] == expected and "New weights" not in row[1]
     provider["state"] = "ready"
-    monkeypatch.setattr(store, "age", lambda _: 9)
+    monkeypatch.setattr(store, "sample_age", lambda _: 9)
     assert boot.boot_snapshot()[0][0][2] == "wait"
 
 
@@ -212,7 +213,7 @@ def test_a_dead_unit_and_a_loading_voice(monkeypatch):
             assert "✕" in text, "a failed unit must read fail"
             assert "◌" in text, "an activating unit must read run"
             # the ASR row must not invent a bar: no countable sequence
-            asr = next(line for line in lines if "parakeet asr" in line)
+            asr = next(line for line in lines if "granite asr" in line)
             assert "%" not in asr, f"the ASR row has no measured bar: {asr!r}"
             # the ASR is DOWN here, so the transcript the wake words are
             # matched against does not exist: the wake row is NOT ready

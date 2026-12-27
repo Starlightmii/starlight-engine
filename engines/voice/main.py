@@ -46,6 +46,11 @@ from turn_trace import begin_turn as _trace_begin, mark as _trace_mark, end_turn
 from mic_lease import Grant, MicLease
 from speech_scheduler import SpeechLease
 from caption_session import CAPTIONS
+import power_modes
+import power_runtime
+import wake_lock
+import voice_controls
+import persona as delivery
 try:
     from vad_metrics import VADTelemetry
 except ImportError:
@@ -629,7 +634,8 @@ class VoicePipeline:
         """Start the pipeline."""
         logger.info("=== Moonlight Voice Pipeline Starting ===")
 
-        # Init modules
+        # The shared microphone and echo cancellation stay up in every mode.
+        self._power_gate = power_runtime.bind(self)
         self.aec.init()
         if not self.listen_all:
             self.wake.load_models()
@@ -651,14 +657,21 @@ class VoicePipeline:
         # Heartbeat (GOAL.md M): spontaneous inner life — true-random moments
         # when idle. Checked every 60s by its own thread.
         from heartbeat import Heartbeat
+        from brain import autopilot as autopilot_mod
+        self.autopilot = autopilot_mod.get_autopilot()
         self.heartbeat = Heartbeat(
             speak_fn=self._sysmon_speak,           # reuse idle-only safe speaker
             snapshot_fn=lambda: self.sysmon.snapshot(),
             enabled=bool(CONFIG.get("heartbeat", {}).get("enabled", False)),
+            autopilot_fn=lambda: self.autopilot.tick(self._sysmon_speak),
         )
         import threading as _th
         def _hb_loop():
             while self.running:
+                try:
+                    self.heartbeat.proactive_tick()
+                except Exception as e:
+                    logger.warning(f"[AUTOPILOT] error: {e}")
                 try:
                     self.heartbeat.maybe_beat()
                 except Exception as e:
@@ -670,6 +683,16 @@ class VoicePipeline:
 
         from desktop.observer import start as start_desktop_observer
         start_desktop_observer()
+        try:
+            from desktop.notifications import start_monitor
+            start_monitor()
+        except Exception as exc:
+            logger.warning("[PIPELINE] notification monitor unavailable: %s", type(exc).__name__)
+        try:
+            from desktop.alarms import start_scheduler
+            start_scheduler(callback=lambda text: self._sysmon_speak(text, "alarm"))
+        except Exception as exc:
+            logger.warning("[PIPELINE] alarm scheduler unavailable: %s", type(exc).__name__)
         # Start mic capture
         self.capture.start()
 
@@ -709,6 +732,9 @@ class VoicePipeline:
         2026-09-23): when a 2nd TTS voice loads, tell the user out loud that
         the LLM's context budget is degraded until one is unloaded. Runs in
         a daemon thread — tts_speak blocks on synthesis+playback."""
+        if wake_lock.speech_blocked():
+            logger.info("[VOICEGUARD] speech suppressed by wake lock or disabled TTS; not queued")
+            return
         try:
             from voice_loop import tts_speak
             voice = "qiqi"
@@ -735,6 +761,14 @@ class VoicePipeline:
                 # 2. AEC: cancel TTS echo
                 clean_chunk = chunk if self.capture.native_aec_active() else self.aec.process(chunk)
                 clean_rms = float(np.sqrt(np.mean((clean_chunk.astype(np.float32) / 32768.0) ** 2)))
+
+                # The keyword listener consumes the same AEC-cleaned PCM. Never
+                # feed an opted-out mic, a locked turn or a suspended ASR stream.
+                gate = self._power_gate
+                if gate.bypass_asr:
+                    if not (CONFIG.get("mic_muted") or CONFIG.get("mic_user_muted")):
+                        gate.feed(clean_chunk)
+                    continue
 
                 # A managed turn initially reserves speech without producing
                 # audio. Do not train the acoustic echo detector on that quiet
@@ -809,7 +843,7 @@ class VoicePipeline:
                 # While a take is live, ALL wake triggers are muted (recording
                 # the wake word must not fire the assistant); the conv streak
                 # still updates so pipeline state stays sane.
-                chunks = self._tap_chunks
+                chunks = None if gate.locked else self._tap_chunks
                 if chunks is not None:
                     # watchdog: a take that outlived its cap (or whose
                     # request thread died) must not keep the wake path muted
@@ -883,7 +917,7 @@ class VoicePipeline:
                             self._direct_silence_s = 0.0
                         else:
                             self._direct_silence_s = getattr(self,"_direct_silence_s",0.0) + len(clean_chunk)/16000.0
-                        threshold = max(1.2,min(2.0,float(getattr(self.vad,"silence_threshold",0.9))))
+                        threshold = self._direct_endpoint_after()
                         if self._direct_silence_s >= threshold and not self.barge_in.is_playing:
                             logger.info("[PIPELINE] Direct silence endpoint %.2fs",self._direct_silence_s)
                             if self._heard_speech:
@@ -1129,7 +1163,7 @@ class VoicePipeline:
             self._capture_generation += 1
             self.post_wake = True
         self.last_wake_persona = persona
-        self._caption_turn_token=CAPTIONS.token()
+        self._caption_turn_token=None if wake_lock.locked() else CAPTIONS.token()
         caption_turn=bool(self._caption_turn_token)
         # Drop the wake detector's rolling window: it still holds the audio
         # that triggered this turn (and the presence ack about to play),
@@ -1225,6 +1259,21 @@ class VoicePipeline:
         t = threading.Thread(target=_no_speech_timeout, daemon=True)
         t.start()
 
+    def _direct_endpoint_after(self) -> float:
+        """Bound a missed endpoint using the same transcript as semantic VAD.
+
+        A missing partial is common on short turns. In that case honor the
+        configured silence time instead of forcing the incomplete-sentence hold.
+        """
+        vad = self.vad
+        threshold = float(getattr(vad, "silence_threshold", .9))
+        semantic = getattr(vad, "semantic_vad", None)
+        if (getattr(vad, "semantic_enabled", False) and semantic is not None
+                and getattr(semantic, "current_transcript", "").strip()):
+            threshold = (vad.semantic_min_silence if semantic.is_complete()
+                         else vad.semantic_max_hold)
+        return max(.2, min(2., threshold))
+
     def _smart_endpoint(self, fire_after: float) -> float:
         """P1 smart endpoint (ASR_SMART_ENDPOINT, default on).
 
@@ -1268,12 +1317,16 @@ class VoicePipeline:
                 if self._tts_lease is None and not self.barge_in.is_playing:
                     self.post_wake = False
     def publish_stt_final(self, text: str, ms=None, source="live"):
-        if text and text.strip():
+        if (text and text.strip() and not wake_lock.locked()
+                and (voice_controls.parse(text) or {}).get("action") != "wake_lock"):
             log_event("STTFinal", {"transcript":text.strip()[:4096],
                                    "asr_ms":ms,"source":source})
 
     def _on_command_ready(self, data: dict):
         """Handle command buffer complete → verify → ASR → LLM → TTS."""
+        lock_generation=wake_lock.controller().generation
+        if wake_lock.controller().bypass_asr:
+            return
         audio = data["audio"]
         duration = data["duration"]
         log_event("CommandReady", {"duration": duration, "samples": len(audio)})
@@ -1318,7 +1371,7 @@ class VoicePipeline:
                         if _asr_live_on() else "")
         if live_partial or ((self.listen_all or caption_token or _assistant_sleeping()) and self._heard_speech):
             if not _assistant_sleeping():
-                logger.info(f"[PIPELINE] Live ASR/VAD heard speech ('{live_partial[:40]}'), transcribing")
+                logger.info("[PIPELINE] Live ASR/VAD heard speech, transcribing")
         else:
             # Robust detector: count 100ms windows whose RMS exceeds the speech
             # threshold. Real speech produces MANY consecutive above-threshold
@@ -1394,7 +1447,7 @@ class VoicePipeline:
                             logger.info("[PIPELINE] caption ASR completed in %.3fs, text=%s",
                                         time.time()-t_fin,bool(live_transcript.strip()))
                         elif not _assistant_sleeping():
-                            logger.info(f"[PIPELINE] live ASR final in {time.time()-t_fin:.3f}s: '{live_transcript[:60]}'")
+                            logger.info("[PIPELINE] live ASR final in %.3fs (%d chars)",time.time()-t_fin,len(live_transcript))
                     except Exception as e:
                         logger.warning(f"[PIPELINE] live ASR finish failed: {e}")
                 else:
@@ -1403,6 +1456,8 @@ class VoicePipeline:
                     logger.info("[PIPELINE] asr_streaming off — batch transcribe")
 
                 from voice_loop import VoiceLoop
+                if lock_generation != wake_lock.controller().generation or wake_lock.controller().bypass_asr:
+                    return
                 if caption_token or (not CONFIG.get("voice_loop", True) and not _assistant_sleeping()):
                     # F5 switch: assistant off — wake/ASR still work,
                     # but she does not think or speak.
@@ -1850,6 +1905,7 @@ class VoicePipeline:
                     candidate.cancel()
                     return False
                 self.live_asr = candidate
+                self._private_asr = wake_lock.locked()
                 self._live_asr_capture = (capture_generation, candidate)
                 confirm=getattr(candidate,"accept_confirmed_capture",None)
                 if callable(confirm) and (self.listen_all or getattr(self,"_caption_turn_token",None) or _assistant_sleeping()):
@@ -1863,13 +1919,13 @@ class VoicePipeline:
         try:
             self.semantic_vad.update_transcript(partial)
             if not _assistant_sleeping():
-                logger.info(f"[PIPELINE] live ASR partial: '{partial[:60]}'")
+                logger.debug("[PIPELINE] live ASR partial (%d chars)",len(partial))
         except Exception:
             pass
 
     def _speak_fallback_ack(self) -> str:
         """Speak a short ack and report it only after confirmed playback."""
-        if _assistant_sleeping():
+        if _assistant_sleeping() or wake_lock.speech_blocked():
             return ""
         import random as _rnd
         try:
@@ -1880,7 +1936,8 @@ class VoicePipeline:
                 "moonlight": ["Yes, Starlight?", "I'm here.", "Haan? I'm listening."],
                 "zero_two": ["Darling~?", "Yes, my darling?", "I'm here, darling~"],
             }
-            ack = _rnd.choice(acks.get(persona, acks["moonlight"]))
+            ack = delivery.wake_reply(persona) or _rnd.choice(acks.get(persona, acks["moonlight"]))
+            persona = delivery.voice_base(persona)
             receipt = tts_speak_direct(
                 ack, PERSONA_VOICES.get(persona, "qiqi"), pipeline=self,
                 timeout=15, endpoint=speech_endpoint)
@@ -1893,18 +1950,19 @@ class VoicePipeline:
             logger.warning(f"[PIPELINE] fallback ack failed: {ack_err}")
             return ""
 
-    def _sysmon_speak(self, text: str, key: str = "") -> None:
+    def _sysmon_speak(self, text: str, key: str = "") -> bool:
         """Voice a monitor alert only after explicit unqueued idle is observed."""
-        if _assistant_sleeping():
-            return
+        if wake_lock.locked() or wake_lock.speech_blocked() or _assistant_sleeping():
+            logger.info("[SYSMON] speech suppressed by wake lock or disabled TTS; not queued")
+            return False
         try:
             speech_endpoint = _selected_tts_base()
             if self.post_wake or self.barge_in.is_playing or self.cmd_buf.is_recording:
                 logger.info(f"[SYSMON] busy — alert held: {text[:60]}")
-                return
+                return False
             now = time.time()
             if key and now - self._sysmon_spoke.get(key, 0.0) < SYSMON_SPEAK_COOLDOWN_S:
-                return
+                return False
             try:
                 with urllib.request.urlopen(f"{speech_endpoint}/playing", timeout=2) as response:
                     playback = json.loads(response.read())
@@ -1912,10 +1970,10 @@ class VoicePipeline:
                         or playback.get("busy") or playback.get("pending_segments")
                         or playback.get("waiting_gap")):
                     logger.info("[SYSMON] playback not explicitly idle — alert held")
-                    return
+                    return False
             except Exception:
                 logger.info("[SYSMON] playback state unavailable — alert held")
-                return
+                return False
 
             def still_idle():
                 with self._tts_state_lock:
@@ -1931,12 +1989,14 @@ class VoicePipeline:
                 timeout=15, endpoint=speech_endpoint, can_start=still_idle)
             if not receipt.get("playback_complete"):
                 logger.info("[SYSMON] alert playback was not confirmed")
-                return
+                return False
             if key:
                 self._sysmon_spoke[key] = time.time()
             log_event("SysmonAlert", {"text": text[:120], "key": key})
+            return True
         except Exception as exc:
             logger.warning(f"[SYSMON] speak failed: {exc}")
+            return False
 
     def stop(self):
         """Stop the pipeline."""
@@ -1945,6 +2005,16 @@ class VoicePipeline:
             self._resource_stop.set()
         from desktop.observer import stop as stop_desktop_observer
         stop_desktop_observer()
+        try:
+            from desktop.notifications import stop_monitor
+            stop_monitor()
+        except Exception:
+            pass
+        try:
+            from desktop.alarms import stop_scheduler
+            stop_scheduler()
+        except Exception:
+            pass
         reference=getattr(self,"_reference_capture",None)
         if reference is not None:reference.stop()
         self.capture.stop()
@@ -1963,6 +2033,13 @@ class VoicePipeline:
         resources = self._tui4_stats()
         admission = self._gpu_admission_status()
         from runtime_telemetry import stamp
+        semantic, live = voice_controls.public_audio_stats(
+            self.semantic_vad.stats(), self.live_asr.stats(),
+            private=getattr(self, "_private_asr", False))
+        power = power_modes.manager().telemetry()
+        wake_state = wake_lock.controller().status()
+        canvas_state = voice_controls.canvas_state()
+        autopilot_state = voice_controls.autopilot_state()
         return {
             "capture": self.capture.stats(),
             "aec": ({**self.aec.stats(),"mode":"pipewire-webrtc","native_route":True,
@@ -1973,8 +2050,14 @@ class VoicePipeline:
             "vad": self.vad.stats(),
             "wake": self.wake.stats(),
             "command_buffer": self.cmd_buf.stats(),
-            "semantic_vad": self.semantic_vad.stats(),
-            "live_asr": self.live_asr.stats(),
+            "semantic_vad": semantic,
+            "live_asr": live,
+            "power": {**power,
+                      "power_mode": power.get("requested_mode"),
+                      "persona":delivery.session_preset() or "default",
+                      "wake_lock":wake_state,
+                      "canvas":canvas_state,
+                      "autopilot":autopilot_state},
             "stt_session": {**CAPTIONS.status(),
                             "caption_turn": bool(self.post_wake and CAPTIONS.token() and CAPTIONS.token()==getattr(self,"_caption_turn_token",None)),
                             "waiting": bool(CAPTIONS.token() and CAPTIONS.token()!=getattr(self,"_caption_turn_token",None)
@@ -2008,6 +2091,12 @@ class VoicePipeline:
             **_gpu_stats(admission),
             # A cached resource sample must never overwrite the current provider.
             "llm_mode": activity.get("provider", {}).get("mode", "unknown"),
+            # Live cross-phase status (top-level mirrors for simple consumers).
+            "power_mode": power.get("requested_mode"),
+            "active_persona": delivery.session_preset() or "default",
+            "wake_lock": wake_state,
+            "canvas": canvas_state,
+            "autopilot": autopilot_state,
             "telemetry": stamp(),
         }
 
@@ -2110,6 +2199,7 @@ class VoicePipeline:
 PIPELINE: VoicePipeline = None  # pyright: ignore[reportAssignmentType] — built in main() before any HTTP access
 _CONTROL_TOKEN = secrets.token_urlsafe(32)
 _CONTROL_BODY_LIMIT = 64 * 1024
+_CANVAS_RENDER_BODY_LIMIT = 1024 * 1024
 from chat_receipts import valid as _valid_chat_id, default_index as _chat_index
 from durable_chat_receipts import DurableReceipts as _ChatReceipts
 _CHAT_RECEIPTS = _ChatReceipts(index=_chat_index())
@@ -2117,7 +2207,29 @@ _CONTROL_METHODS = {"/permissions": {"GET"}, "/approvals": {"GET"},
                     "/approvals/decision": {"POST"}, "/config": {"GET", "POST"},
                     "/chat": {"POST"}, "/chat/result": {"GET"}, "/tools": {"GET"},
                     "/providers": {"GET"}, "/providers/config": {"POST"},
-                    "/providers/test": {"POST"}}
+                    "/providers/test": {"POST"}, "/power/status": {"GET"},
+                    "/power/mode": {"POST"}, "/power/lock": {"POST"},
+                    "/power/unlock": {"POST"}, "/autopilot": {"GET"},
+                    "/autopilot/config": {"POST"}, "/scan": {"POST"},
+                    "/briefing": {"POST"}, "/look": {"POST"},
+                    "/canvas": {"GET"}, "/canvas/events": {"GET"},
+                    "/canvas/state": {"GET"}, "/canvas/history": {"GET"},
+                    "/canvas/history/open": {"POST"}, "/canvas/render": {"POST"},
+                    "/canvas/window": {"POST"}}
+
+
+def _control_methods_for(path):
+    """Return allowed control methods for an exact or Canvas-prefixed route."""
+    methods = _CONTROL_METHODS.get(path)
+    if methods is not None:
+        return methods
+    if path.startswith("/canvas/doc/") and len(path) > len("/canvas/doc/"):
+        return {"GET"}
+    if (path.startswith("/canvas/history/")
+            and path != "/canvas/history/open"
+            and len(path) > len("/canvas/history/")):
+        return {"GET"}
+    return None
 
 
 # pi-lens-ignore: B950
@@ -2197,7 +2309,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _read_control_json(self, *, require_type=True):
+    def _read_control_json(self, *, require_type=True, limit=_CONTROL_BODY_LIMIT):
         if require_type and self.headers.get_content_type() != "application/json":
             self._send_json(415, {"error": "Content-Type must be application/json."})
             return None
@@ -2206,13 +2318,13 @@ class DebugHandler(BaseHTTPRequestHandler):
                 or not lengths[0].isascii() or not lengths[0].isdigit()):
             self._send_json(400, {"error": "A single Content-Length is required."})
             return None
-        if len(lengths[0]) > 8:
-            self._send_json(413, {"error": "JSON body exceeds 65536 bytes."})
+        if len(lengths[0]) > max(8, len(str(limit))):
+            self._send_json(413, {"error": f"JSON body exceeds {limit} bytes."})
             return None
         length = int(lengths[0])
-        if not 0 < length <= _CONTROL_BODY_LIMIT:
-            self._send_json(413 if length > _CONTROL_BODY_LIMIT else 400,
-                            {"error": "JSON body must be between 1 and 65536 bytes."})
+        if not 0 < length <= limit:
+            self._send_json(413 if length > limit else 400,
+                            {"error": f"JSON body must be between 1 and {limit} bytes."})
             return None
 
         def unique_object(items):
@@ -2239,9 +2351,71 @@ class DebugHandler(BaseHTTPRequestHandler):
             return None
         return body
 
+    def _send_canvas_html(self, html_text, csp, *, extra_headers=None):
+        """Serve Canvas shell/document HTML with strict CSP and no caching."""
+        body = html_text.encode("utf-8")
+        self._control_response = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy", csp or "default-src 'none'")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        origin = self._local_control_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self._safe_write(body)
+
+    def _serve_canvas_events(self):
+        """Stream Canvas state/document events over SSE until disconnect."""
+        import queue as _queue
+        from canvas.server import get_canvas, sse_format
+        canvas = get_canvas()
+        self._control_response = True
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Vary", "Origin")
+        origin = self._local_control_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.end_headers()
+        self.close_connection = True
+        channel = canvas.hub.subscribe()
+        try:
+            snap = canvas.snapshot()
+            initial = sse_format("state", {
+                "type": "state", "state": snap, "current": snap.get("current")})
+            self.wfile.write(initial)
+            self.wfile.flush()
+            while True:
+                try:
+                    event = channel.get(timeout=15.0)
+                except _queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                name = str(event.get("type") or "message")
+                self.wfile.write(sse_format(name, event))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            canvas.hub.unsubscribe(channel)
+
     def do_OPTIONS(self):
         path = urlparse(self.path).path
-        if path not in _CONTROL_METHODS:
+        methods = _control_methods_for(path)
+        if methods is None:
             self._send_json(404, {"error": "No control preflight for this route."})
             return
         if not self._allow_control(require_token=False):
@@ -2249,7 +2423,7 @@ class DebugHandler(BaseHTTPRequestHandler):
         method = self.headers.get("Access-Control-Request-Method", "")
         requested = {name.strip().lower() for name in
                      self.headers.get("Access-Control-Request-Headers", "").split(",") if name.strip()}
-        if method not in _CONTROL_METHODS[path] or requested - {"content-type", "x-starlight-control"}:
+        if method not in methods or requested - {"content-type", "x-starlight-control"}:
             self._send_json(403, {"error": "Unsupported control method or headers."})
             return
         self.send_response(204)
@@ -2258,7 +2432,7 @@ class DebugHandler(BaseHTTPRequestHandler):
         origin = self._local_control_origin()
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header("Access-Control-Allow-Methods", ", ".join(sorted(_CONTROL_METHODS[path])))
+        self.send_header("Access-Control-Allow-Methods", ", ".join(sorted(methods)))
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Starlight-Control")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -2293,9 +2467,61 @@ class DebugHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — base-class signature
         pass  # Silence HTTP request logging (was spamming /stats /events polls)
 
+    def _canvas_get(self, path):
+        if not self._allow_control(require_token=False):
+            return
+        from canvas.server import get_canvas
+        canvas = get_canvas()
+        if path == "/canvas":
+            from canvas.server import SHELL_CSP, shell_html
+            self._send_canvas_html(shell_html(), SHELL_CSP)
+            return
+        if path == "/canvas/events":
+            self._serve_canvas_events()
+            return
+        if path == "/canvas/state":
+            self._send_json(200, canvas.status())
+            return
+        if path == "/canvas/history":
+            self._send_json(200, canvas.history())
+            return
+        if path.startswith("/canvas/doc/"):
+            doc = canvas.get_document(path[len("/canvas/doc/"):])
+            if doc is None:
+                self._send_json(404, {
+                    "status": "error", "verified": False,
+                    "error": "Canvas document not found."})
+                return
+            self._send_canvas_html(doc["html"], doc.get("csp"))
+            return
+        if path.startswith("/canvas/history/"):
+            name = path[len("/canvas/history/"):]
+            try:
+                from canvas import renderer
+                html_text, csp, _info = renderer.read_report(name)
+            except (ValueError, OSError):
+                self._send_json(404, {
+                    "status": "error", "verified": False,
+                    "error": "Canvas report not found."})
+                return
+            self._send_canvas_html(html_text, csp)
+            return
+        self._send_json(404, {"error": "Canvas route not found."})
+
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/canvas" or path.startswith("/canvas/"):
+            self._canvas_get(path)
+            return
 
+        if path == "/power/status":
+            if self._allow_control(require_token=False):
+                self._send_json(200,voice_controls.status())
+            return
+        if path == "/autopilot":
+            if self._allow_control(require_token=False):
+                self._send_json(200, voice_controls.autopilot_state())
+            return
         if path == "/providers":
             if not self._allow_control(require_token=False):
                 return
@@ -2335,7 +2561,10 @@ class DebugHandler(BaseHTTPRequestHandler):
 
         elif path == "/health":
             from runtime_telemetry import stamp
-            self._send_json(200, {"status": "ok", "running": PIPELINE.running, "telemetry": stamp()})
+            import memory_consolidator
+            self._send_json(200, {"status": "ok", "running": PIPELINE.running, "telemetry": stamp(),
+                                  "memory": memory_consolidator.watcher_status(),
+                                  "foreground_busy": _memory_consolidation_busy()})
 
         elif path == "/stt/session":
             self._send_json(200,CAPTIONS.status())
@@ -2357,7 +2586,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                 value=diagnostic_number(getattr(capture,attr,None))
                 if value is not None:snap["input"][key]=round(value,4)
             snap["vad"]={"enabled":bool(CONFIG.get("vad",{}).get("enabled",True))}
-            for label,value in (("threshold",getattr(vad,"speech_threshold",None)),
+            for label,value in (("threshold",getattr(gate,"speech_on",getattr(vad,"speech_threshold",None))),
                                 ("silence_ms",getattr(vad,"silence_threshold",None)),
                                 ("mean_frame_ms",getattr(gate,"mean_frame_ms",None))):
                 value=diagnostic_number(value)
@@ -2445,7 +2674,8 @@ class DebugHandler(BaseHTTPRequestHandler):
                         pass
                 # LOCAL-LLM FALLBACK: MiniCPM5-2B emits no reasoning_content —
                 # surface what she's HEARING instead so HER MIND stays alive.
-                if not snap.get("text") and PIPELINE is not None:
+                if (not snap.get("text") and PIPELINE is not None and not wake_lock.locked()
+                        and not getattr(PIPELINE, "_private_asr", False)):
                     hearing = ""
                     try:
                         hearing = getattr(PIPELINE.semantic_vad, "transcript", "") or ""
@@ -2456,7 +2686,7 @@ class DebugHandler(BaseHTTPRequestHandler):
                             hearing = getattr(PIPELINE.live_asr, "last_partial", "") or ""
                         except Exception:
                             hearing = ""
-                    if hearing:
+                    if hearing and not voice_controls.private_audio(hearing):
                         snap["text"] = f"(hearing) {hearing}"
                         snap["active"] = True
                 self._send_json(200, snap)
@@ -2793,9 +3023,183 @@ class DebugHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": f"unknown path: {path}"})
 
+    @staticmethod
+    def _canvas_error(exc):
+        message = str(exc) or "Canvas request failed."
+        return {"status": "error", "verified": False,
+                "error": message, "message": message}
+
+    def _canvas_post(self, path):
+        if not self._allow_control(require_token=False):
+            return
+        if wake_lock.locked():
+            self._send_json(423, {"ok": False, "verified": False, "error": "Locked. Use /power/unlock."})
+            return
+        from canvas.server import get_canvas
+        canvas = get_canvas()
+        if path == "/canvas/render":
+            body = self._read_control_json(limit=_CANVAS_RENDER_BODY_LIMIT)
+            if body is None:
+                return
+            try:
+                receipt = canvas.render(body)
+            except (ValueError, OSError) as exc:
+                self._send_json(400, self._canvas_error(exc))
+                return
+            except Exception:
+                self._send_json(500, {
+                    "status": "error", "verified": False,
+                    "error": "Canvas could not render this document.",
+                    "message": "Canvas could not render this document."})
+                return
+            self._send_json(200, receipt)
+            return
+        body = self._read_control_json()
+        if body is None:
+            return
+        if path == "/canvas/window":
+            action = body.get("action")
+            if not isinstance(action, str) or not action.strip():
+                self._send_json(400, self._canvas_error("Canvas action is required."))
+                return
+            fields = {key: value for key, value in body.items() if key != "action"}
+            try:
+                receipt = canvas.command(action.strip().lower(), **fields)
+            except (ValueError, OSError) as exc:
+                self._send_json(400, self._canvas_error(exc))
+                return
+            self._send_json(200, receipt)
+            return
+        if path == "/canvas/history/open":
+            try:
+                receipt = canvas.open_history(body.get("name"))
+            except (ValueError, OSError) as exc:
+                self._send_json(400, self._canvas_error(exc))
+                return
+            self._send_json(200, receipt)
+            return
+        self._send_json(404, {"error": "Canvas route not found."})
+
     def do_POST(self):
         path = urlparse(self.path).path
+        if path in ("/canvas/render", "/canvas/window", "/canvas/history/open"):
+            self._canvas_post(path)
+            return
+        if path in ("/power/mode","/power/lock","/power/unlock"):
+            if not self._allow_control():
+                return
+            body=self._read_control_json()
+            if body is None:
+                return
+            if wake_lock.locked() and path!="/power/unlock":
+                self._send_json(423,{"ok":False,"error":"Locked. Unlock first."})
+                return
+            try:
+                result=voice_controls.http(path,body)
+            except (ValueError,TypeError):
+                self._send_json(400,{"ok":False,"error":"Check the power control fields."})
+            except (OSError,RuntimeError):
+                self._send_json(503,{"ok":False,"error":"Control unavailable. Check status before retrying."})
+            else:
+                self._send_json(200 if result.get("ok") else 503,result)
+            return
+        if path == "/autopilot/config":
+            if not self._allow_control():
+                return
+            body = self._read_control_json()
+            if body is None:
+                return
+            if wake_lock.locked():
+                self._send_json(423, {"ok": False, "error": "Locked. Unlock first."})
+                return
+            try:
+                from brain import autopilot as autopilot_mod
+                result = autopilot_mod.get_autopilot().configure(body)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except (OSError, RuntimeError):
+                self._send_json(503, {"ok": False, "error": "Autopilot settings unavailable. Check status before retrying."})
+            else:
+                self._send_json(200, result)
+            return
+        if path == "/scan":
+            if not self._allow_control():
+                return
+            body = self._read_control_json()
+            if body is None:
+                return
+            if wake_lock.locked():
+                self._send_json(423, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Locked. Use /power/unlock."})
+                return
+            if set(body) - {"scope"} or not isinstance(body.get("scope", "quick"), str):
+                self._send_json(400, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Use only the optional scope field."})
+                return
+            try:
+                from desktop import system_care
+                receipt = system_care.system_deep_scan(body.get("scope", "quick"))
+            except Exception:
+                self._send_json(500, {"ok": False, "status": "error", "verified": False,
+                                      "error": "System scan failed."})
+                return
+            self._send_json(200 if receipt.get("status") == "completed" else 400, receipt)
+            return
+        if path == "/briefing":
+            if not self._allow_control():
+                return
+            body = self._read_control_json()
+            if body is None:
+                return
+            if wake_lock.locked():
+                self._send_json(423, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Locked. Use /power/unlock."})
+                return
+            if set(body) - {"scope"} or body.get("scope", "daily") not in ("daily", "weekly", "news"):
+                self._send_json(400, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Choose daily, weekly or news."})
+                return
+            try:
+                from brain import briefing
+                receipt = briefing.build_briefing(body.get("scope", "daily"))
+            except Exception:
+                self._send_json(500, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Briefing failed."})
+                return
+            self._send_json(200 if receipt.get("status") == "completed" else 400, receipt)
+            return
+        if path == "/look":
+            if not self._allow_control():
+                return
+            body = self._read_control_json()
+            if body is None:
+                return
+            if wake_lock.locked():
+                self._send_json(423, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Locked. Use /power/unlock."})
+                return
+            target = body.get("target", "window")
+            mapped = {"window": "active_window", "screen": "full"}
+            if set(body) - {"target"} or target not in mapped:
+                self._send_json(400, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Choose window or screen."})
+                return
+            try:
+                from desktop import screen_vision
+                receipt = screen_vision.dispatch(
+                    {"action": "read_text", "target": mapped[target]})
+            except Exception:
+                self._send_json(500, {"ok": False, "status": "error", "verified": False,
+                                      "error": "Screen look failed."})
+                return
+            self._send_json(200 if receipt.get("status") in ("completed", "empty") else 400,
+                            receipt)
+            return
         if path == "/chat" and not self._allow_control(require_token=False):
+            return
+        if wake_lock.locked() and path in ("/chat","/approvals/decision","/wake/test","/transcript",
+                                           "/providers/test","/tts/playing","/mic","/mic/record"):
+            self._send_json(423,{"ok":False,"error":"Locked. Use /power/unlock."})
             return
         if path in ("/providers/config", "/providers/test"):
             if not self._allow_control():
@@ -2877,6 +3281,9 @@ class DebugHandler(BaseHTTPRequestHandler):
             PIPELINE.set_tts_playing(playing, listen=bool(body.get("listen", True)))
             self._send_json(200, {"status": "ok", "playing": playing})
         elif path == "/stt/session":
+            if (wake_lock.locked() or not power_modes.enabled("stt")) and body.get("action") != "release":
+                self._send_json(423, {"status": "paused", "error": "Live captions are paused."})
+                return
             # Reserve the next caption turn even while an existing reply
             # finishes. Do not steal its recording, playback or task.
             busy=(bool(CONFIG.get("mic_muted")) or getattr(PIPELINE,"_tap_chunks",None) is not None)
@@ -2922,9 +3329,17 @@ class DebugHandler(BaseHTTPRequestHandler):
                                       "error": "need absolute 'path'"})
             else:
                 try:
+                    gate = wake_lock.controller()
+                    generation = gate.generation
+                    if gate.locked or gate.bypass_asr:
+                        self._send_json(423, {"status": "paused", "error": "Mic lab is paused."})
+                        return
                     PIPELINE._tap_chunks = []
                     PIPELINE._tap_since = time.time()
                     time.sleep(secs)
+                    if gate.locked or gate.bypass_asr or gate.generation != generation:
+                        self._send_json(423, {"status": "paused", "error": "Recording cancelled."})
+                        return
                     chunks = PIPELINE._tap_chunks
                     PIPELINE._tap_chunks = None
                     PIPELINE._tap_since = 0.0
@@ -3034,12 +3449,14 @@ class DebugHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-            log_event("ChatText", {"text": text[:80], "persona": persona, "speak": speak, "speaker": speaker})
+            control_request=voice_controls.parse(text)
+            label="[wake lock]" if (control_request or {}).get("action")=="wake_lock" else text[:80]
+            log_event("ChatText", {"text": label, "persona": persona, "speak": speak, "speaker": speaker})
 
             # A status-only question must not take over the active task's
             # model or TTS lease. This is a read-only conversational control,
             # never a shortcut for executing arbitrary user requests.
-            if speaker=="starlight" and not _assistant_sleeping():
+            if speaker=="starlight" and not control_request and not _assistant_sleeping():
                 from brain.conversation_feedback import active_status
                 status=active_status(persona,text)
                 if status is not None:
@@ -3057,7 +3474,7 @@ class DebugHandler(BaseHTTPRequestHandler):
             # PERF FIX (2026-08-17): text-chat turns also block on the VRAM
             # voice-swap if the persona's voice isn't resident. Kick off the
             # preload NOW so it overlaps LLM generation instead of the reply.
-            if speak and not _assistant_sleeping():
+            if speak and not control_request and not wake_lock.speech_blocked() and not _assistant_sleeping():
                 try:
                     PIPELINE._predictive_preload_voice(persona)
                 except Exception as e:
@@ -3215,17 +3632,15 @@ def _warm_selected_tts(pipeline):
 def _memory_consolidation_busy() -> bool:
     """Sleep-time consolidation only runs when the live voice path is idle."""
     try:
-        from brain import frontend
-    except Exception:
-        return False
-    if not frontend._pipeline_idle(
-            globals().get("_PIPELINE") or globals().get("PIPELINE")):
-        return True
-    for persona in ("moonlight", "zero_two", "mi"):
-        if any(getattr(job, "state", "") == "running"
-               for job in frontend._running_jobs(persona)):
+        from brain import activity, frontend
+        pipeline = globals().get("_PIPELINE") or globals().get("PIPELINE")
+        if (wake_lock.locked() or not power_modes.enabled("llm") or power_modes.manager().transitioning
+                or pipeline is None or not frontend._pipeline_idle(pipeline)
+                or activity.active_tasks() or frontend.foreground_busy()):
             return True
-    return False
+        return bool(CAPTIONS.status().get("active"))
+    except Exception:
+        return True
 
 
 def _start_memory_consolidator() -> None:
@@ -3424,16 +3839,20 @@ def main():
     # (CUDA context + prompt compile), first TTS synth ~2.5s. Pay it here, in
     # the background, so the user's first real turn is warm (~0.04s LLM).
     def _warmup():
+        if wake_lock.locked() or not power_modes.enabled("tts") and not power_modes.enabled("llm"):
+            return
         try:
             from brain import provider
             # Warm only the selected bundled model. External endpoints
             # receive no unsolicited inference or old model identifiers.
-            if _get_llm_mode_safe()=="local":
+            if power_modes.enabled("llm") and _get_llm_mode_safe()=="local":
                 selected=provider.configured("local")
                 if selected.bundled:
                     selected.request([{"role":"user","content":"hi"}],[],False,4,timeout=60)
         except Exception as e:
             logger.debug(f"[WARMUP] llm: {e}")
+        if wake_lock.speech_blocked():
+            return
         try:
             from tts_runtime import sync_streaming
             CONFIG["tts_stream"] = sync_streaming(_saved_settings.get("tts_stream"))

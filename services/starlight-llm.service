@@ -1,7 +1,7 @@
 [Unit]
 Description=Starlight Spark X2.6 4B LLM Server (llama.cpp CUDA :8081)
-After=network.target starlight-asr.service gsv-lite-tts.service
-Wants=starlight-asr.service gsv-lite-tts.service
+After=network.target starlight-asr.service starlight-ggml-tts.service
+Wants=starlight-asr.service starlight-ggml-tts.service
 
 [Service]
 Type=simple

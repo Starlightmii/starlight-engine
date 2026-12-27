@@ -84,7 +84,7 @@ class Poller:
         memory = _get(BASE + "/memory")
         last_result = _get(BASE + "/last_result")
         thinking = _get(BASE + "/thinking")
-        tts = _get(TTS + "/admin/state", timeout=0.8) or _get(TTS + "/health", timeout=0.8)
+        tts = _get(TTS + "/health", timeout=0.8) or _get(TTS + "/admin/state", timeout=0.8)
         asr = _get(ASR + "/health/ready", timeout=0.8)
         llm = _get(LLM + "/health", timeout=0.6)
         gpu = self._poll_gpu()

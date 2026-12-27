@@ -13,6 +13,8 @@ Design rules (inherited from the tui4 theme contract):
 """
 from __future__ import annotations
 
+import math
+
 from . import theme
 
 SPARK = "▁▂▃▄▅▆▇█"
@@ -50,15 +52,24 @@ def spark(vals, width: int = 12, color: str | None = None) -> str:
     return "".join(out)
 
 
+def valid_ms(value) -> bool:
+    return type(value) in (int, float) and value > 0 and math.isfinite(value)
+
+
+def turn_totals(turns) -> list[float]:
+    return [t["total_ms"] for t in turns or []
+            if isinstance(t, dict) and valid_ms(t.get("total_ms"))]
+
+
 def pct(vals, q: float) -> float | None:
     """Nearest-rank percentile (q in 0..1) over the positive finite
     values — the tail (p95) is what users remember, the median is what
     they feel. None for an empty sample: callers render a dim em-dash,
     never a fabricated zero."""
-    xs = sorted(v for v in vals if isinstance(v, (int, float)) and v > 0)
+    xs = sorted(v for v in vals if valid_ms(v))
     if not xs:
         return None
-    return float(xs[min(len(xs) - 1, max(0, round(q * (len(xs) - 1))))])
+    return float(xs[min(len(xs) - 1, max(0, math.ceil(q * len(xs)) - 1))])
 
 
 def tail_strip(vals, width: int = 40) -> str:

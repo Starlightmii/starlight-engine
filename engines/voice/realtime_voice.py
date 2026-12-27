@@ -383,7 +383,7 @@ GPU_SERVICES = {
     },
     "moonlight-tts": {
         "vram": "~2900 MB",
-        "desc": "GSV-TTS-Lite 0.4.7 (Qiqi, :9880)",
+        "desc": "Starlight GGML CUDA (Zero Two / QiQi, :9880)",
     },
     "starlight-llm": {
         "vram": "model-dependent",
@@ -644,10 +644,11 @@ def _voice_enable_cli(*args):
     sub = (args[1] if len(args) > 1 else "").lower()
     if sel == "status":
         try:
-            with urllib.request.urlopen("http://127.0.0.1:9880/voice-state", timeout=5) as r:
-                en = json.loads(r.read())["enabled"]
-            for name, key in (("qiqi    ", "qiqi"), ("hu_tao  ", "zero_two")):
-                print(f"  {name}: {'🟢 ON' if en.get(key) else '🔴 OFF (Pocket fallback)'}")
+            with urllib.request.urlopen("http://127.0.0.1:9880/health", timeout=5) as r:
+                data = json.loads(r.read())
+            loaded = set(data.get("voices_loaded") or data.get("voices") or [])
+            for name, key in (("qiqi    ", "qiqi"), ("zero_two", "zero_two")):
+                print(f"  {name}: {'🟢 ON (resident)' if key in loaded else '🔴 OFF'}")
         except Exception as e:
             print(f"  ✗ :9880 unreachable: {e}")
         return

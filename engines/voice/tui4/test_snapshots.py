@@ -1,10 +1,10 @@
 """P15 snapshot gate — pytest-textual-snapshot golden layer.
 
-One SVG golden per page at 120x40 (RESEARCH §4.2). Determinism comes
+One SVG golden per page at 120x40, plus compact and modal views. Determinism comes
 from four layers:
   1. TUI4_FROZEN=1 — app skips clock/health/shimmer timers, core skips
      its 30fps tick, doctor skips the live recheck sweep, topbar clock
-     renders 00:00:00.
+     renders a fixed time.
   2. Canned ENGINE payloads — every engine accessor returns fixed data
      (latency, vram, events, memory…). No live SoVITS/pocket/parakeet
      noise inside goldens; the telemetry layout is still exercised.
@@ -37,11 +37,10 @@ import pytest
 # must be set BEFORE StarlightApp construction (read at on_mount)
 os.environ.setdefault("TUI4_FROZEN", "1")
 
-from engines.voice.tui4 import engine as engine_mod  # noqa: E402
-from engines.voice.tui4.app import (  # noqa: E402
-    FROZEN_NOW, StarlightApp)
-from engines.voice.tui4.pages.history import HistorySearchScreen  # noqa: E402
-from engines.voice.tui4.store import STORE  # noqa: E402
+from . import engine as engine_mod  # noqa: E402
+from .app import FROZEN_NOW, StarlightApp  # noqa: E402
+from .pages.history import HistorySearchScreen  # noqa: E402
+from .store import STORE  # noqa: E402
 from textual.widgets import Input  # noqa: E402
 
 PAGES = [
@@ -252,7 +251,17 @@ _CANNED = {
     # The Hearing card's meters: the mic level + its peak hold (the kit's
     # 0.42 / 0.61) and the vad gate's confidence (the kit's 0.71). Both
     # mic numbers come off the engine's own scale.
-    "stats": {"capture": {"device": "PCH", "rms": 0.42, "peak": 0.61},
+    "providers": {"mode": "local", "configured": {"provider": "local",
+                  "model": "Fixture 4B", "state": "online"}},
+    "stats": {"uptime_s": 2580, "capture": {"device": "PCH", "rms": 0.42, "peak": 0.61},
+              "llm_mode": "local", "asr_backend": "service", "tts_backend": "gsv_lite",
+              "asr_endpoint": "ws://127.0.0.1:8780/v1/asr/stream",
+              "tts_endpoint": "http://127.0.0.1:9880",
+              "stt_session": {"active": True, "caption_turn": True},
+              "activity": {"provider": {"provider": "local", "model": "Fixture 4B",
+                           "local": {"model": "Fixture 4B", "context": 8192, "state": "online",
+                                     "base_url": "http://127.0.0.1:8081/v1"}},
+                           "assistant": {"notes": 3, "temporary": 0}, "active": []},
               "vad": {"enabled": True, "confidence": 0.71,
                       "is_speaking": False},
               # the F4 wake-model bars plot the live score against the
@@ -261,7 +270,8 @@ _CANNED = {
               "wake": {"active": True,
                        "last_scores": {"moonlight": 0.18, "zero_two": 0.05},
                        "threshold": {"moonlight": 0.22, "zero_two": 0.08}},
-              "live_asr": {"active": True, "partial": "hello"},
+              "live_asr": {"active": True, "partial": "hello", "backend": "service",
+                           "endpoint": "ws://127.0.0.1:8780/v1/asr/stream", "connected": True},
               "worker_speaking": False, "persona": "zero_two",
               # the engine's VAD is FireRed (its only VAD since
               # 2026-10-18) — the card names the PRODUCT, not the
@@ -281,7 +291,7 @@ _CANNED = {
               # itself (nvidia-smi + logs/vram.csv); frozen frames take
               # them from here so the golden can't depend on the host.
               "gpu": {"vram_used_gb": 4.3, "vram_total_gb": 6.0,
-                      "util_pct": 8,
+                      "util_pct": 8, "sample_age_s": 0.1,
                       "parts": [["llm", 1840], ["asr", 1302], ["tts", 1190]],
                       # the kit's demo util series (D.GPU_UTIL / 100) —
                       # 30 values into 28 cells: Textual's Sparkline
@@ -293,9 +303,9 @@ _CANNED = {
                                0.03, 0.02]},
               "kv": {"ctx_target": 8192},
               # the engine's own port map (F6 Ports card + the rail)
-              "ports": {"8081": 812, "8760": 4, "8765": 0,
-                        "8771": 6, "8780": 22, "9880": 31,
-                        "9881": 0, "9890": 0, "20128": 210}},
+              "ports": {"8081": True, "8765": False,
+                        "8771": True, "8780": True, "9880": True,
+                        "9881": False, "9890": False, "20128": True}},
     "mic": {"current": "PCH", "inputs": ["PCH"],
             "levels": {"rms": 0.21, "peak": 0.44}},
     # F5 settings — the host's readings, pinned. The rows themselves are
@@ -467,22 +477,14 @@ _CANNED = {
 }
 
 
-# The F4/F5/F6 pages read their pinned payloads from the STORE — and
-# they read them WHEN THEY MOUNT, which is before the snapshot plugin's
-# run_before() runs. So the store has to carry the pinned values BEFORE
-# the app boots: otherwise the frame showed the pre-seed readings
-# (wake 0.30, ram "—") or the post-seed ones (0.22, 95%) depending on
-# which thread won the race. Seeded at import, every frame is the same.
-STORE._set("settings", dict(_CANNED["settings"]), "test")
-STORE._set("doctor", dict(_CANNED["doctor"]), "test")
-STORE._set("miclab", dict(_CANNED["miclab"]), "test")
-# the polled endpoints: the app's poller does NOT run under TUI4_FROZEN
-# (the gate freezes every repeating timer), so the store has to carry
-# them from the start — otherwise a page that reads the store AT MOUNT
-# (F7's history + activity) rendered empty while the golden was taken.
-for _k in ("health", "stats", "perf", "sysmon", "timeline", "events",
-           "whoami", "heartbeat"):
-    STORE._set(_k, dict(_CANNED[_k]), "test")
+def _seed_canned_store():
+    # Mount-time reads need fixed values before the App is constructed.
+    # Importing a helper must never seed other tests with a demo conversation.
+    from copy import deepcopy
+    for key in ("settings", "doctor", "miclab", "health", "stats", "perf",
+                "sysmon", "timeline", "events", "whoami", "heartbeat",
+                "memory", "bus_graph", "bus_recent"):
+        STORE._set(key, deepcopy(_CANNED[key]), "test")
 
 
 class _CannedEngine(engine_mod.EngineClient):
@@ -496,6 +498,29 @@ class _CannedEngine(engine_mod.EngineClient):
 
     def stats(self) -> dict:
         return dict(_CANNED["stats"])
+
+    def providers(self) -> dict:
+        return dict(_CANNED["providers"])
+
+    def power_status(self) -> dict:
+        return {
+            "ok": True, "mode": "boost", "gpu": {"starlight_mib": 5050},
+            "components": {key: {"enabled": True, "ready": True, "gpu_mib": mib}
+                           for key, mib in (("stt", 1250), ("llm", 2800), ("tts", 1000))},
+            "wake_lock": {"locked": False, "listener": "off"},
+        }
+
+    def change_power(self, *args, **kwargs):
+        raise AssertionError("A screenshot must never apply a control")
+
+    def capture_status(self):
+        return self.stats()
+
+    def caption_session(self, *a, **kw):
+        raise engine_mod.EngineOffline("canned engine")
+
+    def chat_result(self, *a, **kw):
+        raise engine_mod.EngineOffline("canned engine")
 
     def mic(self) -> dict:
         return dict(_CANNED["mic"])
@@ -520,6 +545,12 @@ class _CannedEngine(engine_mod.EngineClient):
         # dash's gate row calls this every poll — must degrade the same
         # way as live-offline ({} → 'unknown' backend) or the frozen
         # golden would hit the REAL engine over HTTP when it's running.
+        raise engine_mod.EngineOffline("canned engine")
+
+    def voice_diagnostics(self) -> dict:
+        # Shared by F1/F4/F6. Without this override, STORE.refresh(force)
+        # in _pre_freeze reaches the live engine and folds host timing and
+        # incident alerts into golden frames.
         raise engine_mod.EngineOffline("canned engine")
 
     def whoami(self) -> dict:
@@ -557,24 +588,21 @@ def _patch_canned_engine(monkeypatch) -> None:
     same engine without pytest's "fixtures are not meant to be called
     directly" guard.
     """
+    _seed_canned_store()
     canned = _CannedEngine()
     # pages bind the name at import (`from ..engine import ENGINE`) —
     # patching engine_mod.ENGINE alone would leave every page live.
     # doctor's late inside-function import resolves via engine_mod.
-    import engines.voice.tui4.app as _app
-    import engines.voice.tui4.bus as _bus
-    import engines.voice.tui4.pages.chat as _chat
-    import engines.voice.tui4.pages.dash as _dash
-    import engines.voice.tui4.pages.memory as _memory
-    import engines.voice.tui4.pages.miclab as _miclab
-    import engines.voice.tui4.pages.settings as _settings
-    import engines.voice.tui4.pages.workers as _workers
-    import engines.voice.tui4.store as _store
+    # Match the importing test's package, which pytest may resolve as
+    # voice.tui4 even when engines.voice.tui4 is also imported.
+    from . import app as _app, bus as _bus, power as _power, power_panel as _panel, store as _store
+    from .pages import (chat as _chat, dash as _dash, memory as _memory,
+                        miclab as _miclab, settings as _settings, workers as _workers)
     # L0: store.py binds ENGINE at import too — the single poller
     # reads it on every refresh, so it must be canned or the
     # goldens would hit the live engine (nondeterministic SVGs).
     for mod in (_app, _chat, _dash, _memory, _miclab, _settings,
-                _workers, _store, engine_mod):
+                _workers, _store, _power, _panel, engine_mod):
         monkeypatch.setattr(mod, "ENGINE", canned, raising=False)
     # F7 reads the orchestrator (:8771) through bus.py — stub its three
     # transports with canned payloads so the golden exercises the real
@@ -598,11 +626,24 @@ def _patch_canned_engine(monkeypatch) -> None:
     # the ACTIVITY graph buckets slide — same drift family as the old
     # ts:0 "20716d" bug. Freeze the clock for the whole test module.
     monkeypatch.setattr(time, "time", lambda: _T0 + 1.0)
+    # Freeze only the F11 sample age. Textual still needs a running clock
+    # for layout, input and worker delivery on slower CI machines.
+    from types import SimpleNamespace
+    monkeypatch.setattr(_panel, "time", SimpleNamespace(monotonic=lambda: 1.0))
 
 
 @pytest.fixture(autouse=True)
 def _canned_engine(monkeypatch):
-    _patch_canned_engine(monkeypatch)
+    # Fixed epoch also needs a fixed local timezone to render the same clock
+    # and conversation timestamps on CI and on the developer's workstation.
+    with monkeypatch.context() as env:
+        env.setenv("TZ", "Asia/Kolkata")
+        env.delenv("NO_COLOR", raising=False)
+        env.setattr(STORE, "_m", {})
+        time.tzset()
+        _patch_canned_engine(env)
+        yield
+    time.tzset()
 
 
 def _freeze(app: StarlightApp) -> None:
@@ -659,12 +700,12 @@ def _pre_freeze(pilot) -> None:
         # The persona persists to /tmp/starlight_persona — a gate that
         # toggles it (Tab-Tab, ctrl+alt+p) would otherwise repaint every
         # golden in the other persona's colour. Pin the canned persona.
-        from engines.voice.tui4.persona import PERSONA, PERSONAS
+        from .persona import PERSONA, PERSONAS
         PERSONA.current = PERSONAS["zero_two"]
         PERSONA._fade_from = None
     with contextlib.suppress(Exception):
-        import engines.voice.tui4.theme as _theme
-        from engines.voice.tui4.app import TopBar
+        from . import theme as _theme
+        from .app import TopBar
         _theme.ASTRA_OFFSET = 0
         bar = pilot.app.query_one(TopBar)
         bar._spark_i = 0
@@ -680,15 +721,38 @@ def _pre_freeze(pilot) -> None:
         chat = pilot.app.query_one("#page-chat")
         st = dict(_CANNED["stats"])
         STORE._set("vad_debug", {"vad_gate": {"is_speech": True}}, "test")
-        st["live_asr"] = {"active": True, "last_partial": "hey, are you"}
+        st["live_asr"] = dict(st["live_asr"], last_partial="hey, are you")
         STORE._set("stats", st, "test")
         chat.display = True
         chat._poll()
-        st["live_asr"] = {"active": True,
-                          "last_partial": "hey, are you awake"}
+        st["live_asr"]["last_partial"] = "hey, are you awake"
         STORE._set("stats", st, "test")
         chat._poll()
         chat.display = False
+        # The header and dashboard read the same final speech sample.
+        bar.render_from(pilot.app)
+        pilot.app.query_one("#page-dash")._poll()
+    # A theme repaint or resize must not erase the F8 sample. Exercise the
+    # monitor's ordinary paint path without acquiring any real caption lease.
+    import math
+    import random
+    page = pilot.app.query_one("#page-stt")
+    s = page._monitor
+    page._backend = "service · voice loop"
+    page._captions._state = "active"
+    s.connected = s.utt_open = True
+    s.committed = "Show me the last build log"
+    s.provisional = " and summarize the warnings"
+    s.partial = s.committed + s.provisional
+    s.lat.append(154)
+    rng = random.Random(9)
+    for i in range(120):
+        envelope = max(0., math.sin(i / 120 * math.pi * 3.2)) ** 1.5
+        s.ring.append(envelope * (.55 + .45 * rng.random()) * (1 if i % 2 else -1))
+    s.finals.extend([("Check the microphone level.", 44, "22:23:12"),
+                     ("Is the local model running?", 41, "22:23:53")])
+    s.n_finals = len(s.finals)
+    page._paint()
     _freeze(pilot.app)
 
 
@@ -701,6 +765,51 @@ def test_page_golden(snap_compare, name: str, key: str) -> None:
         terminal_size=(120, 40),
         run_before=lambda pilot: _pre_freeze(pilot),
     )
+
+
+async def _pre_compact(pilot):
+    """A muted desktop with no turns, no legacy detection and a live coordinator."""
+    _pre_freeze(pilot)
+    stats = dict(_CANNED["stats"], mic_muted=True, mic_user_muted=True,
+                 listen_all=True, live_asr={}, stt_session={}, vad={}, wake={},
+                 verifier={"enabled": False}, capture={"running": True, "rms": 0.},
+                 power={"mode": "boost", "components": {"stt": True, "llm": True, "tts": True}},
+                 gpu=dict(_CANNED["stats"]["gpu"], vram_used_gb=5.0,
+                          parts=[["asr", 1250], ["llm", 2800], ["tts", 1000]]))
+    for key, value in (("stats", stats), ("vad_debug", {}), ("timeline", {"timeline": []}),
+                       ("events", {"events": []}), ("turn_count", 0), ("core_up", True),
+                       ("persona", "zero_two"), ("vram_used_gb", 5.0)):
+        STORE._set(key, value, "test")
+    pilot.app._mic_muted = pilot.app._mic_user_mode = True
+    pilot.app._refresh_context()
+    # The activity summary uses its measured row count. Let the compact
+    # layout settle before asking it to render the second line.
+    await pilot.pause()
+    pilot.app.query_one("#page-dash")._poll()
+    pilot.app._tick()
+
+
+async def _pre_power(pilot):
+    await _pre_compact(pilot)
+    await pilot.press("f11")
+    await pilot.pause(.15)
+    # Snapshot the selected mode after the press, never the transient
+    # 200 ms mouse-down tint, which can outlive the frozen timers.
+    pilot.app.screen.query_one("#mode-balanced").active_effect_duration = 0
+    await pilot.click("#mode-balanced")
+    await pilot.pause(.15)
+    assert not pilot.app.screen.query_one("#power-apply").disabled
+    _freeze(pilot.app)
+
+
+def test_compact_golden(snap_compare) -> None:
+    assert snap_compare(StarlightApp(no_login=True), terminal_size=(80, 24),
+                        run_before=_pre_compact)
+
+
+def test_power_golden(snap_compare) -> None:
+    assert snap_compare(StarlightApp(no_login=True), terminal_size=(104, 32),
+                        run_before=_pre_power)
 
 
 def test_history_golden(snap_compare) -> None:

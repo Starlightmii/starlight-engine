@@ -113,7 +113,16 @@ def kv_type_from_unit(path: str | None = None) -> tuple[str, str]:
     m = re.search(r"^ExecStart=\s*(\S+)", text, re.M)
     if m:
         try:
-            with open(m.group(1), encoding="utf-8") as fh:
+            launcher = m.group(1)
+            # A shipped unit can still mention the original install prefix.
+            # Price the launcher from this checkout, even with another copy
+            # installed. Explicit external unit paths remain authoritative.
+            if (os.path.abspath(path or LLM_UNIT_FILE) == LLM_UNIT_FILE
+                    and launcher.endswith("/engines/llm/run.sh")):
+                sibling = os.path.join(os.path.dirname(_HERE), "llm", "run.sh")
+                if os.path.isfile(sibling):
+                    launcher = sibling
+            with open(launcher, encoding="utf-8") as fh:
                 found = grab(strip_comments(fh))
             if found:
                 return found

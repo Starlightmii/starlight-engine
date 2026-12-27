@@ -1,0 +1,22 @@
+[Unit]
+Description=Starlight Canvas CPU-only Wayland/Hyprland document overlay
+After=graphical-session.target starlight-voice-loop.service
+Wants=starlight-voice-loop.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/starlight/Projects/starlight-engine
+Environment=WEBKIT_DMABUF_RENDERER_FORCE_SHM=1
+Environment=WEBKIT_DISABLE_DMABUF_RENDERER=0
+Environment=WEBKIT_DISABLE_COMPOSITING_MODE=1
+Environment=GSK_RENDERER=cairo
+Environment=__NV_DISABLE_EXPLICIT_SYNC=1
+Environment=STARLIGHT_CANVAS_URL=http://127.0.0.1:8760/canvas
+ExecStart=/home/starlight/Projects/starlight-engine/bin/starlight-canvas --hide
+Restart=on-failure
+RestartSec=3
+MemoryHigh=512M
+MemoryMax=1G
+
+[Install]
+WantedBy=graphical-session.target

@@ -29,8 +29,8 @@ from shlex import quote as shell_quote
 
 SERVICES = {
     # ─── Core TTS Engine ───
-    "gsv-lite-tts": {
-        "description": "Moonlight TTS engine (Qiqi + Mi voices, :9880)",
+    "starlight-ggml-tts": {
+        "description": "Starlight Native GGML CUDA TTS engine (Zero Two + QiQi, :9880)",
         "type": "service",
         "enabled": True,
         "deps": [],
@@ -44,7 +44,7 @@ SERVICES = {
         "description": "Moonlight TTS guardian — restart engine if :9880 goes down",
         "type": "timer",
         "enabled": True,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": False,
         "health_cmd": True,  # always OK if timer is active
     },
@@ -54,7 +54,7 @@ SERVICES = {
         "description": "Voice wake loop (ONNX wakeword → ASR → LLM → TTS)",
         "type": "service",
         "enabled": True,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": True,
     },
 
@@ -63,7 +63,7 @@ SERVICES = {
         "description": "GPU VRAM manager — keeps Qiqi+Mi resident",
         "type": "timer",
         "enabled": True,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": False,
     },
 
@@ -72,7 +72,7 @@ SERVICES = {
         "description": "Starlight ASR service (:8780, buffered streaming, GPU FP16)",
         "type": "service",
         "enabled": True,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": True,
         "health_url": "http://127.0.0.1:8780/health/ready",
     },
@@ -82,7 +82,7 @@ SERVICES = {
         "description": "Parakeet-Unified EN 0.6B legacy ASR WS (:8765/:8766, GPU FP16)",
         "type": "service",
         "enabled": False,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": False,
         "health_url": "http://127.0.0.1:8766/health",
         "health_cmd": "ss -tlnp 2>/dev/null | grep ':8765' && curl -sf http://127.0.0.1:8766/health",
@@ -93,7 +93,7 @@ SERVICES = {
         "description": "Starlight Engine Core Orchestrator (:8771, REST/WS/SSE)",
         "type": "service",
         "enabled": True,
-        "deps": ["gsv-lite-tts", "starlight-asr", "starlight-llm"],
+        "deps": ["starlight-ggml-tts", "starlight-asr", "starlight-llm"],
         "critical": True,
         "health_url": "http://127.0.0.1:8771/health",
     },
@@ -103,7 +103,7 @@ SERVICES = {
         "description": "Kokoro Fast TTS wrapper (:9881, CPU fast path)",
         "type": "service",
         "enabled": True,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": False,
         "health_url": "http://127.0.0.1:9881/health",
     },
@@ -152,7 +152,7 @@ SERVICES = {
         "description": "Moonlight Memory Sync (journal → tts-utterances.md)",
         "type": "timer",
         "enabled": True,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": False,
         "fix_note": "Relies on moonlight-tts journal. OK if TTS is running.",
     },
@@ -162,7 +162,7 @@ SERVICES = {
         "description": "Telegram Companion bot (Moonlight, single poller)",
         "type": "service",
         "enabled": True,
-        "deps": ["gsv-lite-tts"],
+        "deps": ["starlight-ggml-tts"],
         "critical": False,
     },
 
@@ -544,7 +544,7 @@ class Switchboard:
     def start(self, name):
         """Start requested services and preserve failure or pending outcomes."""
         if name == "all":
-            order = ["starlight-llm", "starlight-asr", "gsv-lite-tts", "starlight-voice-loop",
+            order = ["starlight-llm", "starlight-asr", "starlight-ggml-tts", "starlight-voice-loop",
                      "starlight-tg-companion", "starlight-dashboard", "starlight-ui", "pi-telegram"]
             outcomes = {}
             code = self._combine_outcomes([self._start_service(svc, _outcomes=outcomes) for svc in order])
@@ -646,7 +646,7 @@ class Switchboard:
     ]
     _AI_STACK = [
         "starlight-voice-loop.service",
-        "gsv-lite-tts.service",          # the big GPU holder
+        "starlight-ggml-tts.service",    # native CUDA GGML TTS engine
         "starlight-asr.service",
         "parakeet-asr.service",           # legacy ASR, stop if it happens to run
         "kokoro-tts.service",
@@ -709,11 +709,15 @@ class Switchboard:
             print(f"  Left {result['skipped']} unselected or systemd-managed GPU process(es) unchanged.")
         return 3 if result["unconfirmed"] or result.get("unverified") else 0
 
-    def power_off(self, full=False):
+    def power_off(self, full=False, *, stop_pi_telegram=None):
         """Stop the requested stack, reporting blockers and owned cleanup."""
         units = list(self.LOCAL_UNITS)
         if full:
-            units = self._AUTORESTARTERS + self._AI_STACK + self._EXTRAS + ["pi-telegram.service"]
+            if stop_pi_telegram is None:
+                stop_pi_telegram = full
+            units = self._AUTORESTARTERS + self._AI_STACK + self._EXTRAS
+            if stop_pi_telegram:
+                units += ["pi-telegram.service"]
         results = [self._stop_unit(self._service_unit(unit)) for unit in dict.fromkeys(units)]
         if full:
             results.append(self._report_gpu_cleanup(self._kill_stray_gpu_procs()))
@@ -756,14 +760,14 @@ class Switchboard:
                 print(f"  TTS shutdown marker could not be saved: {exc}")
                 return 1
             results = [self._stop_unit(unit, quiet=True) for unit in restarters]
-            results.append(self._stop_unit("gsv-lite-tts.service", quiet=True))
+            results.append(self._stop_unit("starlight-ggml-tts.service", quiet=True))
             results.append(self._report_gpu_cleanup(self._kill_stray_gpu_procs(tts_only=True)))
             code = self._combine_outcomes(results)
             print("  Built-in TTS and its auto-restarters are stopped." if code == 0
                   else "  Built-in TTS shutdown is incomplete or unconfirmed.")
             return code
         if mode == "on":
-            code = self._start_service("gsv-lite-tts")
+            code = self._start_service("starlight-ggml-tts")
             if code:
                 return code
             healthy = False
@@ -793,7 +797,7 @@ class Switchboard:
             print("  Built-in TTS is healthy; guardians are armed." if code == 0
                   else "  Built-in TTS is healthy; guardian startup is incomplete.")
             return code
-        current = self._service_status("gsv-lite-tts")
+        current = self._service_status("starlight-ggml-tts")
         try:
             with open("/tmp/starlight_tts_mode") as stream:
                 saved = stream.read().strip()
@@ -804,7 +808,7 @@ class Switchboard:
             print(f"  {unit}: {'armed' if self._unit_active(unit) else 'inactive or unavailable'}")
         return 0 if current["exists"] == "YES" else 1
 
-    LOCAL_UNITS = ("gsv-lite-tts", "starlight-asr", "starlight-llm",
+    LOCAL_UNITS = ("starlight-ggml-tts", "starlight-asr", "starlight-llm",
                    "starlight-engine", "starlight-voice-loop")
 
     def power_on(self):
@@ -939,14 +943,14 @@ WantedBy=default.target
                 self._run(f"systemctl --user reset-failed {svc_name}")
                 print(f"    ✓ Reset failed state\n")
 
-        # 4. Check moonlight-tts is running
-        st = self._service_status("gsv-lite-tts")
+        # 4. Check starlight-ggml-tts is running
+        st = self._service_status("starlight-ggml-tts")
         if st["active"] not in ("active", "activating"):
-            print(f"  {self.COLOR_FAILED}✗ moonlight-tts: not running{self.COLOR_RESET}")
+            print(f"  {self.COLOR_FAILED}✗ starlight-ggml-tts: not running{self.COLOR_RESET}")
             print(f"    → Starting...")
-            self._run("systemctl --user restart gsv-lite-tts")
+            self._run("systemctl --user restart starlight-ggml-tts")
             time.sleep(2)
-            new_st = self._service_status("gsv-lite-tts")
+            new_st = self._service_status("starlight-ggml-tts")
             if new_st["active"] == "active":
                 print(f"    ✓ {self.COLOR_HEALTHY}moonlight-tts is now active{self.COLOR_RESET}\n")
             else:
@@ -1580,7 +1584,7 @@ WantedBy=default.target
         print(f"  Text: \"{text}\"")
 
         # 1. Quality mode (:9880)
-        print(f"\n  ── Quality Mode (:9880, GPT-SoVITS) ──")
+        print(f"\n  ── Quality Mode (:9880, Starlight GGML CUDA) ──")
         out_q, _, rc_q = self._run("curl -sf http://127.0.0.1:9880/health --max-time 3", timeout=5)
         if out_q:
             print(f"  {self.COLOR_HEALTHY}✓ Server up{self.COLOR_RESET}")
@@ -1651,7 +1655,7 @@ WantedBy=default.target
         # 3. Latency summary
         print(f"\n  ── Summary ──")
         if rc_q == 0 and rc_f == 0:
-            print(f"  Quality (GPT-SoVITS): see above")
+            print(f"  Quality (Starlight GGML): see above")
             print(f"  Fast (Kokoro):        see above")
             print(f"  {self.COLOR_HEALTHY}✓ Both modes functional{self.COLOR_RESET}")
         elif rc_q == 0:
@@ -1839,7 +1843,7 @@ WantedBy=default.target
         print(f"    ASR final fast-path: ~260ms  (GPU FP16, en fast-path)")
         print(f"    LLM TTFT:           ~300ms   (GPU Qwen2.5-3B local)")
         print(f"    TTS fixed reply:    ~30ms    (synth cache hit)")
-        print(f"    TTS novel reply:    ~700ms   (GPT-SoVITS stream)")
+        print(f"    TTS novel reply:    ~48ms    (Starlight GGML CUDA stream TTFA)")
         print(f"    ────────────────────────────────────")
         print(f"    Command (cached):   ~0.3s   ← 'open the file manager'")
         print(f"    Chat (novel):       ~1.0s")
@@ -1986,9 +1990,9 @@ def show_usage():
     health              Check TTS/ASR/LLM/pipeline health
     start [svc|all]     Start a specific service or all
     stop  [svc|all]     Stop a specific service or all
-    off   [--all]       POWER OFF: stop Moonlight + unload all models,
-                        free GPU/RAM so you can use Arch freely
-                        (pi-telegram stays up unless --all)
+    off   [--all]       POWER OFF: disarm auto-restarters, stop the full stack,
+                        unload all models and free GPU/RAM for Arch
+                        (--partial stops only local units; --all also stops pi-telegram)
     on                  POWER ON: restore the full stack in dep order
     restart [svc|all]   Restart a specific service or all
     restart-failed      Reset failed state for all failed services
@@ -2187,8 +2191,11 @@ def main(argv=None):
         svc = sys.argv[2] if len(sys.argv) > 2 else "all"
         return sb.restart(svc)
     elif cmd == "off":
-        # starlight off [--all] — stop Moonlight + unload all models, free GPU
-        return sb.power_off(full="--all" in sys.argv[2:])
+        # starlight off disarms auto-restarters and frees the machine by default;
+        # --partial keeps the old local-units-only behaviour.
+        flags = sys.argv[2:]
+        return sb.power_off(full="--partial" not in flags,
+                            stop_pi_telegram="--all" in flags)
     elif cmd == "on":
         # starlight on — restore the full stack
         return sb.power_on()

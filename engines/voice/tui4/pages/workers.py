@@ -12,8 +12,8 @@ role[, dep-unit]) with role "primary" | "standby" and an optional dependency
 unit for the blocked cascade.
 
 One batched probe per refresh (L0.2): a single multi-unit
-`systemctl show -p ...` call (state/PID/mem/restarts/exit/since) plus a
-single multi-unit `is-enabled`, and one `journalctl -o json` for the log
+`systemctl show -p ...` call (state/enablement/PID/mem/restarts/exit/since)
+and one `journalctl -o json` for the log
 tail. When systemctl can't answer, service state falls back to the store's
 /sysmon services map (one poller, one truth). Nothing here is invented:
 unmeasured stays "—".
@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import time
 from collections import deque
 from typing import TYPE_CHECKING, cast
@@ -36,7 +37,8 @@ from textual.widget import Widget
 from textual.widgets import DataTable, Label, RichLog, Sparkline, Static
 
 from .. import theme
-from ..kitwidgets import KV, Skeleton, card, pal
+from ..kitwidgets import KV, Skeleton, call_ui, card, pal
+from ..power import service_busy
 from ..store import STORE
 
 if TYPE_CHECKING:  # circular at runtime (app.py imports this page)
@@ -48,8 +50,11 @@ if TYPE_CHECKING:  # circular at runtime (app.py imports this page)
 # goal-03: the vram column carries the real per-service split).
 _SHIM_PIDS = (721791, 721802, 721813, 721824, 721835, 721846, 721857,
               721868, 721879)
-_SHIM_VRAM = {"moonlight TTS": 1190, "starlight-asr": 1302,
+_SHIM_VRAM = {"Starlight GGML TTS": 1190, "starlight-asr": 1302,
               "local LLM (GPU)": 1840}
+
+_POWER_UNITS = {"starlight-asr.service": "stt", "starlight-ggml-tts.service": "tts",
+                "starlight-llm.service": "llm"}
 
 SERVICES = [
     ("LOOP",   "voice loop",        "starlight-voice-loop.service",
@@ -57,10 +62,10 @@ SERVICES = [
      "starlight-engine.service"),
     ("ENGINE", "engine core",       "starlight-engine.service",
      "orchestrator :8771 (status/events bus)", "primary"),
-    ("TTS",    "moonlight TTS",     "gsv-lite-tts.service",
-     "GSV-Lite · Moonlight / Zero Two :9880", "primary"),
-    ("ASR",    "starlight-asr", "starlight-asr.service",
-     "Parakeet-Unified EN 0.6B fp16 · WS :8780/v1/asr/stream", "primary"),
+    ("TTS",    "Starlight GGML TTS", "starlight-ggml-tts.service",
+     "Native C++/CUDA GGML · Moonlight / Zero Two :9880", "primary"),
+    ("ASR",    "Granite ASR (CPU)", "starlight-asr.service",
+     "Granite Speech 5.0 · WS :8780/v1/asr/stream · 0 VRAM", "primary"),
     ("ASR",    "parakeet (GPU, legacy)", "parakeet-asr.service",
      "legacy WS :8765 — ASR backend \"legacy\"", "standby"),
     ("ASR",    "parakeet (CPU, legacy)", "parakeet-cpu.service",
@@ -80,7 +85,7 @@ CRITICAL = {"starlight-engine.service", "starlight-voice-loop.service"}
 DEP_NAME = {"starlight-engine.service": "engine core"}
 TWIN_KEY = {"ASR": "asr_device", "LLM": "llm_device"}
 
-SHOW_PROPS = ("ActiveState,SubState,ExecMainPID,MemoryCurrent,NRestarts,"
+SHOW_PROPS = ("Id,UnitFileState,ActiveState,SubState,ExecMainPID,MemoryCurrent,NRestarts,"
               "ExecMainStatus,ActiveEnterTimestamp,ActiveEnterTimestampMonotonic")
 
 # journald priority → kit log level
@@ -96,12 +101,24 @@ def _parse_show(out: str) -> dict:
         if "=" in line:
             k, _, v = line.partition("=")
             kv[k.strip()] = v.strip()
-    if not kv and out.strip() == "active":
+    if not kv and out.strip() == "active" and os.environ.get("TUI4_FROZEN") == "1":
         kv = {"ActiveState": "active", "SubState": "running",
               "ExecMainPID": "0", "MemoryCurrent": "268435456",
               "NRestarts": "0", "ExecMainStatus": "0",
               "ActiveEnterTimestamp": "", "ActiveEnterTimestampMonotonic": "0"}
     return kv
+
+
+def _show_by_id(out: str) -> dict[str, dict]:
+    """Batch reads can omit units or return them out of order."""
+    rows = (_parse_show(block) for block in out.split("\n\n") if block.strip())
+    return {row["Id"]: row for row in rows if row.get("Id")}
+
+
+_PYTHON_LOG = re.compile(
+    r"^(?:\d{4}-\d\d-\d\d )?(?:\d\d:\d\d:\d\d(?:[.,]\d+)? )?"
+    r"\[(?P<logger>[\w.-]{1,80})\] (?P<level>DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL):\s*"
+)
 
 
 def parse_journal(out: str,
@@ -124,6 +141,8 @@ def parse_journal(out: str,
         except (TypeError, ValueError):
             rows.append(("", "", "", line[:110]))
             continue
+        if not isinstance(rec, dict):
+            continue
         ts = rec.get("__REALTIME_TIMESTAMP")
         at = ""
         if ts:
@@ -131,7 +150,7 @@ def parse_journal(out: str,
                 # MM:SS — a live tail wants the compact stamp (kit
                 # goal-03: '43:05 INFO capture …')
                 at = time.strftime(stamp, time.localtime(int(ts) / 1e6))
-            except (TypeError, ValueError, OSError):
+            except (TypeError, ValueError, OSError, OverflowError):
                 at = ""
         prio = rec.get("PRIORITY")
         try:
@@ -140,16 +159,24 @@ def parse_journal(out: str,
             level = "INFO"
         src = str(rec.get("SYSLOG_IDENTIFIER") or rec.get("_SYSTEMD_UNIT")
                   or "").split(".")[0][:10]
-        msg = str(rec.get("MESSAGE") or "").replace("\n", " ")[:110]
-        rows.append((at, level, src, msg))
+        msg = str(rec.get("MESSAGE") or "").replace("\n", " ")
+        frame = _PYTHON_LOG.match(msg)
+        if frame:
+            # journald assigns stdout INFO even to a Python WARNING.
+            reported = frame["level"]
+            if level in ("INFO", "DEBUG", "NOTICE") or reported in ("ERROR", "CRITICAL"):
+                level = {"WARNING": "WARN", "CRITICAL": "CRIT"}.get(reported, reported)
+            src = frame["logger"].rsplit(".", 1)[-1][:12]
+            msg = msg[frame.end():]
+        rows.append((at, level, src, msg[:110]))
     return rows
 
 
 class ConfirmScreen(ModalScreen[bool]):
-    """Enter on a critical unit — y confirms, n/Esc aborts."""
+    """Require an explicit Y. Repeated Enter must never approve a change."""
 
     BINDINGS = [("y", "confirm", "yes"), ("n", "cancel", "no"),
-                ("enter", "confirm", "yes"), ("escape", "cancel", "no")]
+                ("enter", "cancel", "no"), ("escape", "cancel", "no")]
 
     def __init__(self, unit: str, verb: str) -> None:
         super().__init__()
@@ -160,8 +187,8 @@ class ConfirmScreen(ModalScreen[bool]):
             yield Static(f"[b]{self._verb}[/b] "
                          f"[{theme.ACCENT}]{self._unit}[/{theme.ACCENT}]?",
                          id="confirm-text")
-            yield Static(f"[{theme.DIM}]critical unit — "
-                         f"cancel is the default[/{theme.DIM}]",
+            yield Static(f"[{theme.ACCENT}]Y[/{theme.ACCENT}] confirm   ·   "
+                         "Enter, N or Esc cancel",
                          id="confirm-hint")
 
     def action_confirm(self) -> None:
@@ -180,6 +207,8 @@ class WorkersPage(Widget):
     BINDINGS = [
         ("r", "refresh", "refresh"),
         ("l", "toggle_follow", "follow log"),
+        ("pageup", "scroll_log(-1)", "older log entries"),
+        ("pagedown", "scroll_log(1)", "newer log entries"),
         ("up", "move(-1)", "up"),
         ("down", "move(1)", "down"),
         ("enter", "toggle_selected", "start/stop"),
@@ -199,6 +228,13 @@ class WorkersPage(Widget):
         self._filter_open = False
         self._hist: dict[int, deque] = {}   # unit idx → memory history
         self._follow = True                # the log tail follows by default
+        self._reading = self._read_again = False
+        self._measured = self._journal_stamp = 0.
+        self._changed_at = 0.
+        self._journal_rows = None
+        self._journal_running = False
+        self._journal_next = None
+        self._log_key = None
 
     # ── layout ──────────────────────────────────────────────────
     def compose(self) -> ComposeResult:
@@ -209,45 +245,94 @@ class WorkersPage(Widget):
                 yield Skeleton(id="svc-skeleton")
             with card("", "", id="svc-detail"):
                 yield KV([], key_width=10, id="svc-kv")
-                yield Label("memory · last 12 min", classes="mini-title")
+                yield Label("memory · recent samples", classes="mini-title")
                 yield Sparkline([], id="svc-mem", summary_function=max)
                 yield Label("log · following", classes="mini-title",
                             id="svc-log-title")
                 yield RichLog(id="svc-log", wrap=True, markup=False,
-                              highlight=False)
+                              highlight=False, min_width=1, max_lines=240)
 
     def on_mount(self) -> None:
         table = self.query_one("#svc-table", DataTable)
-        table.add_columns("", "service", "up", "ram", "vram", "rst")
+        table.can_focus = False
+        self.query_one("#svc-log", RichLog).can_focus = False
         self._render_all()
-        self.action_refresh()
         self.set_interval(4, self._tick)
 
     def on_show(self) -> None:
         if self.display:
+            self._render_table()
             self.action_refresh()
             self.focus()
+
+    def on_resize(self) -> None:
+        if self.is_mounted and self.display:
+            self.call_after_refresh(self._render_table)
+            self.call_after_refresh(self._paint_log)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id != "svc-table":
+            return
+        event.stop()
+        # A group label has no service identity. Clicking one never arms a
+        # different target or dispatches a service action.
+        idx = next((i for i in self._visible() if SERVICES[i][2] == event.row_key.value), None)
+        if idx is not None and idx != self._sel:
+            self._sel = idx
+            self._render_all()
+        else:
+            self._render_table()
+        self.focus()
 
     def _tick(self) -> None:
         if self.display:
             self.action_refresh()
 
     # ── probing (one batched pass) ──────────────────────────────
-    @work(thread=True, exclusive=True, group="workers-probe")
     def action_refresh(self) -> None:
-        try:
-            self._probe()
-        finally:
-            # F6: an escaped exception here used to skip the repaint entirely,
-            # leaving stale rows plus a detail pane that never refreshed.
-            self.app.call_from_thread(self._render_all)
+        if self._reading:
+            self._read_again = True
+            return
+        self._reading = True
+        self._read_services()
 
-    def _probe(self) -> None:
+    @work(thread=True, group="workers-probe", exit_on_error=False)
+    def _read_services(self):
+        started = time.monotonic()
+        try:
+            result = self._probe()
+        except Exception:
+            result = ([{} for _ in SERVICES], ["unknown"] * len(SERVICES), {})
+        call_ui(self.app, self._accept_probe, started, result)
+
+    def _accept_probe(self, started, result):
+        # Commit one complete observation on the UI thread. Never sample
+        # memory on redraw, cursor movement, filter edits or theme changes.
+        self._reading = False
+        if started < self._changed_at:
+            # A control completed while this probe was in flight. Its old
+            # state must never enable a second toggle or enter the graph.
+            self._read_again = False
+            self.action_refresh()
+            return
+        self._measured = started
+        self._info, self._states, self._vram = result
+        self._enabled = [info.get("UnitFileState", "unknown") for info in self._info]
+        for idx, info in enumerate(self._info):
+            amount = str(info.get("MemoryCurrent", ""))
+            if self._states[idx] == "active" and amount.isdecimal():
+                self._hist.setdefault(idx, deque(maxlen=180)).append(int(amount))
+            elif self._states[idx] in ("failed", "inactive"):
+                self._hist.pop(idx, None)
+        self._render_all()
+        if self._read_again:
+            self._read_again = False
+            self.action_refresh()
+
+    def _probe(self):
         import subprocess
-        # L0.2 — one batched pass, not 20 spawns per refresh: a single
-        # multi-unit `systemctl show` (property blocks arrive in
-        # argument order, blank-line separated) plus a single
-        # multi-unit `is-enabled` replace the per-unit loop. The fresh
+        # Match both state and enablement by Id. Missing units must not
+        # shift later responses onto another service's row. The fresh
         # batched reading is the state of record — /sysmon's services
         # map is engine-cached (20s) and covers only the critical
         # triad, so preferring it would drift this page off the header
@@ -261,17 +346,17 @@ class WorkersPage(Widget):
                 ["systemctl", "--user", "show", *units,
                  f"-p{SHOW_PROPS}", "--no-pager"],
                 capture_output=True, text=True, timeout=8).stdout
-            blocks = [b for b in out.split("\n\n") if b.strip()]
-            if len(blocks) == len(units):
-                infos = [_parse_show(b) for b in blocks]
-            elif blocks:
+            by_id = _show_by_id(out)
+            if by_id:
+                infos = [by_id.get(unit, {}) for unit in units]
+            elif out.strip() == "active" and os.environ.get("TUI4_FROZEN") == "1":
                 # frozen-snapshot shim (bare "active\n") — the one canned
                 # block fans out to every row, but the STANDBY twins (the
                 # CPU fallbacks) are idle unless explicitly enabled: a
                 # fleet where everything is "running" says nothing.
                 infos = []
                 for i, row in enumerate(SERVICES):
-                    info = _parse_show(blocks[0])
+                    info = _parse_show(out)
                     if row[4] == "standby":
                         info = dict(info, ActiveState="inactive")
                     # the frozen frame shows a REAL fleet: a spread of
@@ -304,29 +389,15 @@ class WorkersPage(Widget):
                     infos.append(info)
         except Exception:
             infos = [{} for _ in units]
-        sm = STORE.get("services") or {}
+        sm = (STORE.get("services") or {}) if STORE.age("services") <= 32 else {}
+        states = []
         for idx, unit in enumerate(units):
-            self._info[idx] = infos[idx]
             state = infos[idx].get("ActiveState", "unknown")
-            if state not in ("", "unknown"):
-                self._states[idx] = state
-            else:
-                self._states[idx] = (sm.get(
-                    unit.removesuffix(".service")) or "unknown")
-        try:
-            out = subprocess.run(
-                ["systemctl", "--user", "is-enabled", *units],
-                capture_output=True, text=True, timeout=8).stdout
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            if len(lines) == len(units):
-                self._enabled = lines
-            elif lines:
-                # shim: one value for every unit (same as per-unit path)
-                self._enabled = [lines[-1]] * len(units)
-        except Exception:
-            pass  # keep previous flags — never guess
+            if state in ("", "unknown"):
+                state = sm.get(unit.removesuffix(".service")) or "unknown"
+            states.append(state)
         # nvidia-smi is optional (no GPU / shim): absent map is fine
-        self._vram = {}
+        vram = {}
         try:
             out = subprocess.run(
                 ["nvidia-smi", "--query-compute-apps=pid,used_memory",
@@ -335,23 +406,25 @@ class WorkersPage(Widget):
             for line in out.splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) == 2 and parts[0].isdigit():
-                    self._vram[int(parts[0])] = parts[1]
+                    vram[int(parts[0])] = parts[1]
         except (OSError, subprocess.SubprocessError):
-            self._vram = {}
-        if not self._vram:
+            vram = {}
+        if not vram and os.environ.get("TUI4_FROZEN") == "1":
             # the frozen frame's GPU map: the shimmed pids carry the
             # per-service split (kit goal-03: llm 1840 · asr 1302 ·
             # tts 1190) so the vram column is real in the golden too
             for i, row in enumerate(SERVICES):
                 mib = _SHIM_VRAM.get(row[1])
                 if mib:
-                    self._vram[_SHIM_PIDS[i % len(_SHIM_PIDS)]] = str(mib)
+                    vram[_SHIM_PIDS[i % len(_SHIM_PIDS)]] = str(mib)
+        return infos, states, vram
 
     # ── status semantics (P2) ───────────────────────────────────
     def _status_of(self, idx: int) -> tuple[str, str]:
         """→ (word, glyph-key) for row idx."""
         st = self._states[idx]
         role = SERVICES[idx][4]
+        unit = SERVICES[idx][2]
         enabled = self._enabled[idx]
         if st == "active":
             if enabled in ("disabled", "masked"):
@@ -362,7 +435,14 @@ class WorkersPage(Widget):
         if st == "failed":
             return "failed", "err"
         if st == "inactive":
-            if role == "standby":
+            from ..power import live_power
+            key = _POWER_UNITS.get(unit)
+            if (unit in ("parakeet-asr.service", "starlight-asr.service")
+                    and STORE.get("core_up") and STORE.sample_age("stats") <= 6
+                    and (STORE.get("stats") or {}).get("asr_backend") == "legacy"):
+                role = "primary" if unit == "parakeet-asr.service" else "standby"
+                key = "stt"
+            if role == "standby" or (key and (live_power().get("components") or {}).get(key) is False):
                 return "standby", "idle"
             return "down", "err"
         return st or "?", "idle"
@@ -399,6 +479,8 @@ class WorkersPage(Widget):
             return 0
 
     def _uptime(self, idx: int) -> str:
+        if self._states[idx] != "active":
+            return ""
         info = self._info[idx]
         if not info.get("ActiveEnterTimestamp"):
             return ""  # no real timestamp (frozen shim) — never fake an uptime
@@ -476,6 +558,8 @@ class WorkersPage(Widget):
     def refresh_theme(self):
         if self.display:
             self._render_all()
+            self._log_key = None
+            self._paint_log()
 
     def _render_all(self) -> None:
         self._render_table()
@@ -494,34 +578,52 @@ class WorkersPage(Widget):
         except Exception:
             return
         vis = self._visible()
-        table.clear()
+        width = table.size.width or max(20, int(self.app.size.width * .44) - 5)
+        # Keep every visible column whole. The detail pane always retains
+        # the complete unit name and memory amounts.
+        columns = ["", "service"]
+        for label, floor in (("up", 31), ("ram", 39), ("vram", 46), ("rst", 53)):
+            if width >= floor:
+                columns.append(label)
+        name_width = max(7, width - 6 - sum({"up": 9, "ram": 7, "vram": 6, "rst": 5}[c]
+                                          for c in columns[2:]))
+        table.clear(columns=True)
+        table.add_columns(*columns)
+        table.show_cursor = bool(vis)
         prev = None
         cursor_row = 0
         for idx, row in enumerate(SERVICES):
             if idx not in vis:
                 continue
-            if row[0] != prev:
+            if row[0] != prev and not self.app.has_class("short"):
                 table.add_row("", Text(row[0], style=f"bold {p['faint']}"),
-                              "", "", "", "")
+                              *([""] * (len(columns) - 2)), key="group:" + row[0])
                 prev = row[0]
             glyph, key = self._kit_status(idx)
-            dim = SERVICES[idx][4] == "standby"
-            name = SERVICES[idx][1]
+            dim = self._status_of(idx)[0] == "standby"
+            name = row[1]
+            if name_width < len(name):
+                name = name.replace("parakeet (GPU, legacy)", "Legacy ASR GPU").replace(
+                    "parakeet (CPU, legacy)", "Legacy ASR CPU").replace("local LLM (", "LLM ").rstrip(")")
+            label = Text(name, style=p["faint"] if dim else p["text"])
+            label.truncate(name_width, overflow="ellipsis")
             rst = self._restarts(idx)
-            table.add_row(
-                Text(glyph, style=p[key]),
-                Text(name, style=p["faint"] if dim else p["text"]),
+            cells = [Text(glyph, style=p[key]), label,
                 Text(self._uptime(idx) or "—", style=p["muted"]),
                 Text(self._ram_str(idx) or "—", style=p["muted"]),
                 Text(self._vram_str(idx) or "—", style=p["muted"]),
-                Text(str(rst), style=p["amber"] if rst else p["faint"]),
-            )
+                Text(str(rst) if self._info[idx] else "—", style=p["amber"] if rst else p["faint"])]
+            table.add_row(*cells[:len(columns)], key=row[2])
             if idx == self._sel:
                 cursor_row = table.row_count - 1
-        try:
-            table.move_cursor(row=cursor_row)
-        except Exception:
-            pass
+        if vis:
+            table.move_cursor(row=cursor_row, animate=False)
+        else:
+            table.add_row("", Text("No matches", style=p["amber"]), *([""] * (len(columns) - 2)))
+        title = Text("Services")
+        if self._filter_open or self._filter:
+            title = Text("⌕ " + self._filter + ("▍" if self._filter_open else ""))
+        self.query_one("#svc-col").border_title = title
 
     def _render_detail(self) -> None:
         """The selected unit: status KV, memory history, journal tail."""
@@ -534,6 +636,18 @@ class WorkersPage(Widget):
             card_el = self.query_one("#svc-detail")
         except Exception:
             return
+        changed = getattr(self, "_detail_unit", None) != unit
+        if changed or not self._sel_visible():
+            self._journal_rows = self._log_key = None
+            self.query_one("#svc-log", RichLog).clear()
+            self.query_one("#svc-mem", Sparkline).data = []
+        if not self._sel_visible():
+            self._detail_unit = None
+            card_el.border_title = "No matching service"
+            card_el.border_subtitle = "Esc clears the filter"
+            kv.set_rows([])
+            return
+        self._detail_unit = unit
         card_el.border_title = name
         card_el.border_subtitle = unit
         if not info:
@@ -545,7 +659,8 @@ class WorkersPage(Widget):
         status = Text(f"{glyph} {word}", style=p[key])
         since = self._since(info.get("ActiveEnterTimestamp", ""))
         up = self._uptime(idx) or "—"
-        status.append(f"   since {since} · up {up}", style=p["muted"])
+        if self._states[idx] == "active":
+            status.append(f"   since {since} · up {up}", style=p["muted"])
         pid = self._pid(idx)
         rows = [
             ("status", status),
@@ -560,11 +675,7 @@ class WorkersPage(Widget):
         # memory sparkline — per-unit history kept ACROSS selection
         # changes (the old single deque cleared on every switch: bouncing
         # between two units erased both trends)
-        hist = self._hist.setdefault(idx, deque(maxlen=180))
-        try:
-            hist.append(int(info.get("MemoryCurrent", "0") or 0))
-        except (TypeError, ValueError):
-            hist.append(0)
+        hist = self._hist.get(idx, ())
         try:
             # one sample normalises to the maximum, so the card would
             # read "100% memory" when nothing is known — a trend needs
@@ -573,10 +684,21 @@ class WorkersPage(Widget):
                 list(hist) if len(hist) > 1 else [])
         except Exception:
             pass
-        self._journal(idx)
+        if self._follow and self.display and (changed or self._journal_stamp != self._measured):
+            self._journal_stamp = self._measured
+            self._journal(idx)
 
-    @work(thread=True, exclusive=True, group="journal")
     def _journal(self, idx: int) -> None:
+        # Textual cancelling a worker cannot interrupt a running subprocess.
+        # While it exits, keep just the latest requested unit.
+        if self._journal_running:
+            self._journal_next = idx
+            return
+        self._journal_running = True
+        self._read_journal(idx)
+
+    @work(thread=True, group="journal", exit_on_error=False)
+    def _read_journal(self, idx: int) -> None:
         import subprocess
         unit = SERVICES[idx][2]
         try:
@@ -598,34 +720,48 @@ class WorkersPage(Widget):
                 "MESSAGE": ("RAM 95% — swap 71%" if i == 4 else
                             "12.5 chunks/s · rms 0.0001 · peak 0.0003"),
             }) for i in range(6))
-        rows = parse_journal(out)
+        call_ui(self.app, self._accept_journal, idx, parse_journal(out))
+
+    def _accept_journal(self, idx, rows):
+        self._journal_running = False
+        pending, self._journal_next = self._journal_next, None
+        if not self.display or not self._follow or not self._sel_visible():
+            return
+        if idx == self._sel:
+            self._journal_rows = tuple(rows)
+            self._paint_log()
+        if pending == self._sel:
+            self._journal(pending)
+
+    def _paint_log(self):
+        if self._journal_rows is None or not self.display:
+            return
+        log = self.query_one("#svc-log", RichLog)
+        if log.content_size.width < 4:
+            return
+        width = log.content_size.width - 2
+        key = width, self._journal_rows
+        if self._log_key == key:
+            return
+        self._log_key = key
         p = pal(self.app)
-        lines: list[Text] = []
-        for at, level, src, msg in rows:
+        position = log.scroll_y
+        log.clear()
+        if not self._journal_rows:
+            log.write(Text("No journal entries returned for this unit.", style=p["muted"]), width=width)
+        for at, level, src, msg in self._journal_rows:
             line = Text()
             line.append((at + " ") if at else "", style=p["faint"])
             lvl_key = ("rose" if level in ("ERROR", "CRIT", "ALERT", "EMERG")
                        else "amber" if level == "WARN" else "faint")
-            line.append(f"{level:<5}", style=f"bold {p[lvl_key]}")
-            line.append(f"{src:<8}", style=p["lav"])
+            line.append(f"{level:<5} " if width >= 55 else level + " ", style=f"bold {p[lvl_key]}")
+            line.append(f"{src:<8} " if width >= 55 else src + " ", style=p["lav"])
             line.append(msg, style=p["text"] if level != "INFO" else p["muted"])
-            lines.append(line)
-
-        def _paint() -> None:
-            if idx != self._sel or not self.display:
-                return
-            try:
-                log = self.query_one("#svc-log", RichLog)
-            except Exception:
-                return
-            log.clear()
-            if not lines:
-                log.write(Text("No journal entries returned for this unit.", style=p["muted"]))
-                return
-            for line in lines:
-                log.write(line)
-
-        self.app.call_from_thread(_paint)
+            log.write(line, width=width, scroll_end=False)
+        if self._follow:
+            log.scroll_end(animate=False)
+        else:
+            log.scroll_to(y=position, animate=False)
 
     def _render_counts(self) -> None:
         """Fleet tally — the Services card's bottom subtitle.
@@ -649,6 +785,8 @@ class WorkersPage(Widget):
                 unknown += 1
             rst += self._restarts(idx)
         line = f"●{run} running  ○{standby} standby  ✕{down} down"
+        if self.app.has_class("slim"):
+            line = f"●{run} up  ○{standby} idle  ✕{down} down"
         if unknown:
             line += f"  ?{unknown} pending"
         try:
@@ -661,6 +799,14 @@ class WorkersPage(Widget):
         """flash() lives on StarlightApp; base App type hides it."""
         cast("StarlightApp", self.app).flash(msg)
 
+    def action_scroll_log(self, direction: int) -> None:
+        log = self.query_one("#svc-log", RichLog)
+        if not log.size.height:
+            return
+        if self._follow:
+            self.action_toggle_follow()
+        log.scroll_relative(y=direction * max(1, log.size.height - 1), animate=False)
+
     def action_toggle_follow(self) -> None:
         """`l` — pause/resume the log tail following.
 
@@ -669,11 +815,14 @@ class WorkersPage(Widget):
         line (so you can read one), and the title says so.
         """
         self._follow = not self._follow
+        self.app._refresh_context()
         with contextlib.suppress(Exception):
             log = self.query_one("#svc-log", RichLog)
             log.auto_scroll = self._follow
             if self._follow:
                 log.scroll_end(animate=False)
+                if self._sel_visible():
+                    self._journal(self._sel)
         with contextlib.suppress(Exception):
             self.query_one("#svc-log-title", Label).update(
                 "log · following" if self._follow
@@ -695,26 +844,30 @@ class WorkersPage(Widget):
         """`/` opens the filter prompt — the page keeps focus so ↑↓ still
         drive the table cursor."""
         self._filter_open = True
+        self.focus()
+        self._render_table()
+        self.app._refresh_context()
+
+    def _end_filter(self, *, clear=False) -> None:
+        self._filter_open = False
+        if clear:
+            self._filter = ""
+        self._render_all()
+        self.app._refresh_context()
 
     def on_key(self, event) -> None:
         if not self._filter_open:
             return
         key = event.key
-        if key == "escape":
-            self._filter_open = False
-            self._filter = ""
-            self._render_all()
-            event.stop()
-        elif key == "enter":
-            self._filter_open = False
-            self._render_all()
+        if key in ("escape", "enter"):
+            self._end_filter(clear=key == "escape")
             event.stop()
         elif key == "backspace":
             self._filter = self._filter[:-1]
             self._apply_filter()
             event.stop()
-        elif len(key) == 1 and key.isprintable():
-            self._filter += key
+        elif event.character and event.character.isprintable():
+            self._filter = (self._filter + event.character)[:80]
             self._apply_filter()
             event.stop()
 
@@ -726,53 +879,89 @@ class WorkersPage(Widget):
 
     def action_clear(self) -> None:
         if self._filter or self._filter_open:
-            self._filter = ""
-            self._filter_open = False
-            self._render_all()
+            self._end_filter(clear=True)
             return
         self.app.action_page("dash")
 
     def action_toggle_selected(self) -> None:
         """Sync guard: critical units confirm first (P3)."""
+        if self._filter_open:
+            self._end_filter()
+            return
         if not self._sel_visible():
             self._flash("no row selected")
             return
         idx = self._sel
         unit = SERVICES[idx][2]
+        if service_busy(self.app):
+            self._flash("A service change is in progress")
+            return
+        if (not self._measured or self._states[idx] not in ("active", "inactive", "failed")
+                or self._info[idx].get("ActiveState") != self._states[idx]
+                or time.monotonic() - self._measured > 12):
+            self._flash("Service state unconfirmed · R to refresh")
+            return
         verb = "start" if self._states[idx] != "active" else "stop"
+        component = _POWER_UNITS.get(unit)
+        if unit in ("starlight-asr.service", "parakeet-asr.service"):
+            # /power stt controls the configured backend. The other row
+            # must never switch that service under a different name.
+            backend = (STORE.get("stats") or {}).get("asr_backend")
+            target = {"service": "starlight-asr.service", "legacy": "parakeet-asr.service"}.get(backend)
+            if target != unit:
+                self._flash("Check the selected ASR backend in F5 before changing recognition")
+                return
+            component = "stt"
+        if component:
+            from ..power import launch, live_power
+            power = live_power()
+            if (type((power.get("components") or {}).get(component)) is not bool
+                    or power.get("transitioning")):
+                self._flash("Check engine status in F11 before changing power")
+                return
+            launch(self.app, "/power " + component + (" on" if verb == "start" else " off"))
+            return
 
         def cb(result: bool | None) -> None:
-            if result:
+            if result and not service_busy(self.app):
                 # F7: the row list stays navigable while the modal is up, so
                 # re-deriving the target on confirm could act on a DIFFERENT
                 # unit than the one that was approved. Pass it through.
+                if (not self._measured or self._states[idx] != expected or
+                        self._info[idx].get("ActiveState") != expected or
+                        time.monotonic() - self._measured > 12):
+                    self._flash("Service changed · R to refresh")
+                    return
+                self.app._unit_pending = True
                 self._toggle_worker(idx, unit, verb)
 
-        if unit in CRITICAL and not isinstance(self.app.screen, ConfirmScreen):
+        expected = self._states[idx]
+        if isinstance(self.app.screen, ConfirmScreen):
+            return
+        if unit in CRITICAL:
             self.app.push_screen(ConfirmScreen(unit, verb), cb)
         else:
-            self._toggle_worker(idx, unit, verb)
+            cb(True)
 
-    @work(thread=True, exclusive=True)
+    @work(thread=True, group="unit-control", exit_on_error=False)
     def _toggle_worker(self, idx: int, unit: str, verb: str) -> None:
         import subprocess
         try:
             res = subprocess.run(["systemctl", "--user", verb, unit],
                                  capture_output=True, text=True, timeout=15)
-        except Exception as e:
-            self.app.call_from_thread(self._flash, f"{unit}: {e}")
-            return
-        if res.returncode != 0:   # discarded return code reported a failed
-                                  # start/stop as "✓"
-            err = (res.stderr or res.stdout).strip().splitlines()
-            self.app.call_from_thread(
-                self._flash, f"{unit} {verb} ✗ {err[-1][:60] if err else ''}")
-            self.app.call_from_thread(self.action_refresh)
-            return
-        time.sleep(1.5)  # settle
-        # F4: flash() drives set_timer()/_timers — UI-thread-only APIs.
-        self.app.call_from_thread(self.action_refresh)
-        self.app.call_from_thread(self._flash, f"{unit} {verb} ✓")
+            message = f"{unit} {verb} accepted · checking state"
+            if res.returncode:
+                err = (res.stderr or res.stdout).strip().splitlines()
+                message = f"✗ {unit} {verb} · {err[-1][:60] if err else 'failed'}"
+        except Exception as exc:
+            message = f"{unit} {verb} unconfirmed · {type(exc).__name__}"
+        call_ui(self.app, self.app.service_finished, message)
+
+    def services_changed(self):
+        self._changed_at = time.monotonic()
+        self._measured = 0.
+        if self.display or self._reading:
+            self.action_refresh()
 
     def action_place(self) -> None:
         """GPU↔CPU twin swap via the Settings registry (P8)."""
@@ -784,6 +973,18 @@ class WorkersPage(Widget):
         if not key:
             self._flash("no placement twin")
             return
+        if service_busy(self.app):
+            self._flash("A service change is in progress")
+            return
+        if not self._measured or time.monotonic() - self._measured > 12:
+            self._flash("Service state unconfirmed · R to refresh")
+            return
+        if grp == "ASR" and (SERVICES[self._sel][2] == "starlight-asr.service" or
+                             STORE.sample_age("stats") > 6 or
+                             (STORE.get("stats") or {}).get("asr_backend") != "legacy"):
+            self._flash("Use F11 for speech recognition · placement is for legacy ASR")
+            return
+        self.app._unit_pending = True
         self._place_worker(grp, key)
 
     @work(thread=True, exclusive=True, group="place")
@@ -791,6 +992,8 @@ class WorkersPage(Widget):
         """F10: a placement swap restarts ASR/LLM units and health-probes them;
         run synchronously it froze this page for the whole swap."""
         from . import settings  # local: settings.py is huge, avoid upfront cost
-        ack = settings.run(key, app=self.app)
-        self.app.call_from_thread(self.action_refresh)
-        self.app.call_from_thread(self._flash, ack or f"{grp} placement → {key}")
+        try:
+            ack = settings.run(key, app=self.app)
+        except Exception as exc:
+            ack = f"Placement unconfirmed · {type(exc).__name__}"
+        call_ui(self.app, self.app.service_finished, ack or f"{grp} placement unconfirmed")

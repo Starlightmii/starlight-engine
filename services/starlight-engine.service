@@ -1,6 +1,6 @@
 [Unit]
 Description=Starlight Engine Core Orchestrator (:8771)
-After=network.target gsv-lite-tts.service starlight-asr.service starlight-llm.service
+After=network.target starlight-ggml-tts.service starlight-asr.service starlight-llm.service
 
 [Service]
 Type=simple

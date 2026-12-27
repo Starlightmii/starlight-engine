@@ -1,5 +1,4 @@
 """Doctor scheduling/painting contracts, without actual service probes."""
-from types import SimpleNamespace
 import time
 from .pages import doctor as D
 
@@ -46,7 +45,7 @@ def test_hidden_cadence_and_visible_immediate_refresh(monkeypatch):
     page.tick_refresh()
     assert starts==[130.,131.]
 
-def test_hidden_partial_does_not_overwrite_completed_cache_or_repaint(monkeypatch):
+def test_partial_only_paints_before_first_complete_sweep(monkeypatch):
     page=D.DoctorPage()
     monkeypatch.delenv("TUI4_FROZEN",raising=False)
     visibility=[False]
@@ -64,7 +63,27 @@ def test_hidden_partial_does_not_overwrite_completed_cache_or_repaint(monkeypatc
     page.on_show()
     assert paints==[3] and page._sweeping
     page._commit([row("engine")],partial=True)
-    assert paints==[3,1]
+    assert paints==[3] and len(page._rows)==3
+
+def test_first_progress_and_selection_survive_refresh_and_late_results(monkeypatch):
+    page = D.DoctorPage()
+    monkeypatch.setattr(page, "_visible", lambda: True)
+    monkeypatch.setattr(page, "_paint", lambda: None)
+    monkeypatch.setenv("TUI4_FROZEN", "1")
+    page._commit([row("one")], partial=True)
+    assert [r["name"] for r in page._rows] == ["one"]
+    page._commit_final([row("one"), row("two")], [], {})
+    page._cursor, page._navigated = 1, True
+    page._commit([row("fast")], partial=True)
+    assert page._rows[page._cursor]["name"] == "two"
+    page._commit_final([row("three"), row("two"), row("one")], [], {})
+    assert page._rows[page._cursor]["name"] == "two"
+    page.services_changed()
+    page._commit_final([row("outdated")], [], {})
+    assert page._rows[page._cursor]["name"] == "two"
+    page._last_sweep_at = page._changed_at + .1
+    page._commit_final([row("updated")], [], {})
+    assert page._rows[0]["name"] == "updated"
 
 def test_progressive_probe_publications_are_bounded(monkeypatch):
     # A burst of 14 fast probes should cause at most an initial and a final

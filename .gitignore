@@ -93,6 +93,11 @@ engines/tts/GPT_SoVITS/
 !/data/logs/
 !/data/cache/.gitkeep
 !/data/logs/.gitkeep
+# Phase 5 runtime artifacts (regenerated locally, never committed)
+/data/starlight_alarms.db
+/data/notifications_ring.jsonl
+/data/canvas_reports/
+/data/sfx/
 /tests/asr_fixtures/
 /docs/backups/
 /docs/listen-test/
@@ -108,3 +113,6 @@ engines/tts/GPT_SoVITS/
 *.part
 *.ranges
 *.saved-prefix
+
+# Local runtime symlink (host-specific)
+engines/voice/data

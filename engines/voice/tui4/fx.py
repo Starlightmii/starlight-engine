@@ -430,10 +430,11 @@ _CHECKS = {
     "fail": ("rose", "×", "Failed"),
     "skip": ("faint", "–", "Skipped"),
 }
-_NAMES = {"llama.cpp": "Local service", "local api": "Local model", "parakeet asr": "Speech recognition",
+_NAMES = {"llama.cpp": "Local service", "local api": "Local model", "parakeet asr": "Legacy speech",
+          "granite asr": "Granite speech", "starlight asr": "Speech recognition",
           "gsv_lite tts": "Voice synthesis", "vad": "Speech detection",
           "microphone": "Microphone", "wake words": "Wake words", "conversation": "Direct listening"}
-_SHORT = {"llama.cpp": "LLM", "local api": "LLM", "parakeet asr": "ASR", "gsv_lite tts": "TTS",
+_SHORT = {"llama.cpp": "LLM", "local api": "LLM", "parakeet asr": "ASR", "granite asr": "ASR", "starlight asr": "ASR", "gsv_lite tts": "TTS",
           "vad": "VAD", "microphone": "Mic", "wake words": "Wake", "conversation": "Direct"}
 
 
@@ -449,6 +450,8 @@ def _summary(rows, loop_up):
         return "cyan", "◌  Checking services"
     if "done" not in states:
         return "muted", "–  Checks skipped"
+    if any(row[0] == "microphone" and row[2] == "skip" for row in rows):
+        return "amber", "○  Voice loop online · mic paused"
     return "mint", "●  Voice loop online"
 
 
@@ -470,6 +473,8 @@ class StartupChecks(Widget):
             elif i:
                 grid.append(" "*(gap//2) + "│" + " "*(gap//2), style=p["line"])
             role, icon, caption = _CHECKS.get(state, ("muted", "?", "Unknown"))
+            if state == "skip" and name == "microphone":
+                caption, role = "Paused", "amber"
             if state == "run" and percent is not None:
                 caption = f"{percent:.0%}"
             label = (_NAMES if width >= 29 else _SHORT).get(name, name)

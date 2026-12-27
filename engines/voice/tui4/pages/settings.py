@@ -6,9 +6,8 @@ real (engine /config, systemd states, /tmp mode file); every action maps 1:1
 to v1's do_palette_action handlers.
 """
 # Textual 8.2.8's stubs type Widget.parent as a bare DOMNode and App without
-# this app's own methods, and vram_budget is a runtime sibling import (the
-# TUI's cwd IS engines/voice), so Pyright reports ~45 framework-typing
-# artifacts here — content_region / flash / action_page / vram_budget. They
+# this app's own methods, so Pyright reports framework-typing
+# artifacts here — content_region / flash / action_page. They
 # are verified by the runtime gates (smoke 67 + pty 8 + snapshots) instead.
 # pyright: reportAttributeAccessIssue=false, reportOptionalMemberAccess=false, reportMissingImports=false
 from __future__ import annotations
@@ -33,9 +32,9 @@ from textual.widgets.option_list import Option
 from rich.text import Text
 
 from .. import cadence, theme
-from ..store import STORE
+from ..store import STORE, alternate_route, service_port_state, service_ports
 from ..theme import offline_line
-from ..provider_settings import ProviderSettings, provider_values, valid_snapshot
+from ..provider_settings import ProviderSettings, provider_values, valid_snapshot as valid_snapshot
 from ...runtime_control import ControlError, post_config
 
 # P15 snapshot gate: goldens must not read live HTTP//tmp — actions()
@@ -359,6 +358,29 @@ def _svc(unit: str) -> bool:
     return _svc_state(unit) == "active"
 
 
+def _asr_service_engine() -> str:
+    """Engine name from the :8780 readiness payload ("granite"/"parakeet"), or "".
+
+    The managed starlight-asr unit is engine-agnostic at the systemd level;
+    only its readiness payload says which recognizer is actually serving.
+    Frozen/demo mode never probes the network.
+    """
+    if _FROZEN:
+        return ""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8780/health/ready", timeout=1) as x:  # noqa: S310
+            d = json.loads(x.read() or b"{}")
+        eng = str(d.get("engine") or "").strip().lower() if isinstance(d, dict) else ""
+        return eng if eng in ("granite", "parakeet") else ""
+    except Exception:
+        return ""
+
+
+def _asr_device_service_label() -> str:
+    eng = _asr_service_engine()
+    return "service" + (f" · {eng}" if eng else "") + " · " + ("up" if _svc("starlight-asr") else "off")
+
+
 def _asr_ep() -> dict:
     """Effective ASR registry (``~/.local/state/.../asr_endpoints.json``).
 
@@ -454,31 +476,27 @@ _LIVE: dict = {}  # action key → live /stats readout (refreshed with _CACHE)
 
 
 def _vram_str(s: dict) -> str | None:
-    """VRAM budget line: used/total · LLM base+KV · ASR · resident voices.
-    All from /stats (gpu + kv blocks) + vram_budget constants — zero extra
-    HTTP. Shows the governor's live math the user asked to see."""
-    if not s:
+    """Format the existing sample. The budget planner probes real services."""
+    gpu = s.get("gpu")
+    if not isinstance(gpu, dict):
         return None
-    try:
-        # engines/voice is the TUI's cwd (moonvoice), so this runtime
-        # sibling import only resolves when launched from there
-        import vram_budget as vb
-    except Exception:
+    used, total = gpu.get("vram_used_gb"), gpu.get("vram_total_gb")
+    if (type(used) not in (int, float) or type(total) not in (int, float)
+            or not 0 <= used <= total or not 0 < total < float("inf")
+            or STORE.gpu_age(s) > 6):
         return None
-    g = s.get("gpu") or {}
-    kv = s.get("kv") or {}
-    vu, vt = g.get("vram_used_gb"), g.get("vram_total_gb")
-    if vu is None:
-        return None
-    voices = _i(kv.get("voices") or 0, 0, 8)
-    b = vb.budget(voices)   # the governor's own math — show truth, not a copy
-    over = b['kv_mb'] < 0 or vu * 1024 > b['policy_mb']
-    col = theme.FAILED if over else theme.HEALTHY
-    seg = (f"[{col}]{vu:.1f}/{vt:.1f}G[/] · line {b['policy_mb']}M · "
-           f"llm {b['llm_base_mb']}M + tts {b['tts_mb']}M + "
-           f"asr {b['asr_mb']}M → kv {b['kv_mb']}M "
-           f"= ctx {_i(b['ctx_tokens'], 0, 10**7) // 1024}k · voices {voices}")
-    return seg
+    return f"{used:.1f}/{total:g} GiB"
+
+
+def current_readings() -> dict:
+    """A fresh copy of the shared store's readouts, with no service calls."""
+    stats = STORE.get("stats")
+    if isinstance(stats, dict) and STORE.get("core_up") is not False and STORE.sample_age("stats") <= 6:
+        try:
+            return _live_vals(stats)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            pass
+    return _live_vals({})
 
 
 def _live_vals(s: dict) -> dict:
@@ -490,10 +508,11 @@ def _live_vals(s: dict) -> dict:
     them). Empty stats (engine offline) → every readout '—'.
     """
     def port(n: str) -> str | None:
-        ports = s.get("ports")
-        if not ports:          # engine offline / stats degraded → '—'
-            return None
-        return "up" if ports.get(n) else "down"
+        target = int(n)
+        if alternate_route(s, target):
+            return "custom route"
+        return {"ok": "up", "warn": "still running", "standby": "standby",
+                "down": "down"}.get(service_port_state(s, target))
 
     def f2(x) -> str | None:
         try:
@@ -520,8 +539,7 @@ def _live_vals(s: dict) -> dict:
         "tts_endpoint": port("9880"),
         "tts_health": port("9880"),
         "llm_device": port("8081"),
-        "asr_device": port("8780" if s.get("asr_backend") == "service"
-                           else "8765"),
+        "asr_device": port(str(service_ports(s)[0])),
         "llm_mode": s.get("llm_mode"),          # live mode vs /tmp file
         "wake": f2(max(scores.values())) if scores else None,
         # the live wake SCORE per persona — what she heard you at, right
@@ -545,7 +563,7 @@ def _live_vals(s: dict) -> dict:
         # FireRed wake-gate backend (live literal from vad_telemetry) —
         # read-only row: the engine picks the backend at boot, not here.
         "vad_gate_backend": (d(s.get("vad_telemetry")).get("backend")
-                             or None),
+                             or (vad.get("source") if vad.get("loaded") else None)),
         # TTS backend readout for the live row.
         "tts_backend": port("9880"),
     }
@@ -593,7 +611,7 @@ def actions(force: bool = False,
         stats = STORE.get("stats") or {}
     except Exception:
         stats = {}
-    live = _live_vals(stats)   # {} / offline stats → all-'—' readouts
+    live = current_readings()
     # WAKE SWITCH v2 (2026-09-21): the switch reads the ENGINE's live
     # listen_all flag (POSTed to /stats echo), not a threshold heuristic.
     listen_all = bool(cfg.get("listen_all", False))
@@ -631,7 +649,7 @@ def actions(force: bool = False,
     from ...desktop.access import MODES, mode as desktop_access_mode
     rows = [
         ("ACCESS", "Approval mode", MODES[desktop_access_mode()], "edit", "desktop_access"),
-        ("VOICE", "VRAM budget", "—", "live", "vram"),
+        ("VOICE", "GPU memory", live["vram"], "live", "vram"),
         ("VOICE", "Speak · Moonlight",
          "on" if vs.get("moonlight", vs.get("qiqi", True)) else "off",
          "toggle", "voice_moonlight"),
@@ -713,7 +731,7 @@ def actions(force: bool = False,
          "on" if vad.get("enabled", True) else "off", "toggle", "vad_on"),
         # read-only live readout — run() no-ops on it (backend is
         # engine-boot-selected; see _live_vals vad_gate_backend)
-        ("VOICE", "VAD backend", str(live.get("vad_gate_backend", "—")),
+        ("VOICE", "VAD backend", str(vg.get("backend") or live.get("vad_gate_backend", "—")),
          "live", "vad_gate_backend"),
         # VAD TUNING (2026-10-16): the FireRed/omnivad speech threshold is
         # live-tunable on the running engine (no restart) — expose it.
@@ -810,7 +828,7 @@ def actions(force: bool = False,
         # it live. The gpu/cpu/off cycle manages the legacy parakeet units
         # only and stays on the row when the backend is "legacy".
         ("PIPELINE", "ASR device",
-         ("service · " + ("up" if _svc("starlight-asr") else "off")
+         (_asr_device_service_label()
           if str(asr.get("backend") or "service").lower() == "service"
           else _dev("parakeet-asr", "parakeet-cpu")),
          ("live" if str(asr.get("backend") or "service").lower() == "service"
@@ -1339,18 +1357,13 @@ def run(key: str, app=None) -> str:
                              stderr=subprocess.DEVNULL, start_new_session=True)
         return f"Local LLM {nxt.upper()} requested · completion unconfirmed; refresh service status"
     if key == "tts_voices":
-        # Terminal launcher only (no systemd): the operator runs the Lite engine
-        # from run_lite_tts.sh. --bg starts it detached; --stop frees the port.
-        script = (Path(__file__).resolve().parents[4]
-                  / "engines/tts/run_lite_tts.sh")
-        if not script.exists():
-            return f"✗ launcher missing: {script}"
         on = val != "on"
-        subprocess.Popen(["bash", str(script), "--bg" if on else "--stop"],
+        action = "start" if on else "stop"
+        subprocess.Popen(["systemctl", "--user", action, "starlight-ggml-tts.service"],
                          stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
-        return ("tts engine starting in bg (~10s) ✓" if on
-                else "tts engine stopping — port freed ✓")
+        return ("native GGML TTS starting (~3s) ✓" if on
+                else "native GGML TTS stopping — port freed ✓")
     # Pocket worker handler REMOVED (2026-10-17): pocket-tts retired from this
     # project. GSV-TTS-Lite is the only engine now.
     if key == "mic":
@@ -1531,6 +1544,8 @@ GROUP_OF = {
     # (moonlight, zero_two). 'mi' is Pocket-only and had no engine voice.
     "voice_moonlight": "VOICE", "voice_zero_two": "VOICE",
     "tts_dtype": "VOICE", "tts_stream": "VOICE",
+    "pace_moonlight": "VOICE", "pace_zero_two": "VOICE",
+    "emotion_moonlight": "VOICE", "emotion_zero_two": "VOICE",
     "tts_alive": "VOICE",
     "tts_preload": "VOICE", "tts_hush": "VOICE",
     # TTS ROUTING (2026-10-16): backend selection + editable API endpoint.
@@ -1571,11 +1586,12 @@ GROUP_LABEL = {
     "AUDIO": "Audio", "WAKE & VAD": "Wake & VAD", "ASR": "ASR",
     "VOICE": "Voice", "INTERFACE": "Interface", "BARGE-IN": "Barge-In",
     "ASSISTANT": "Assistant", "BRAIN": "Brain", "IDENTITY": "Identity",
-    "MEMORY": "Memory",
+    "MEMORY": "Memory", "LEGACY": "Legacy",
 }
 
 GROUP_ORDER = ["AUDIO", "WAKE & VAD", "ASR", "VOICE", "INTERFACE",
-               "BARGE-IN", "ASSISTANT", "BRAIN", "IDENTITY", "MEMORY", "ACCESS"]
+               "BARGE-IN", "ASSISTANT", "BRAIN", "IDENTITY", "MEMORY",
+               "ACCESS", "LEGACY"]
 GROUP_FLAVOUR = {
     "ACCESS": "Approval mode for host commands, files, apps and browser actions",
     "AUDIO": "what the mic hears, and what she hears of herself",
@@ -1589,6 +1605,7 @@ GROUP_FLAVOUR = {
     "BRAIN": "which model answers, where it runs, how much it may think",
     "IDENTITY": "recognising the voice in the room before she replies",
     "MEMORY": "what is resident on the GPU right now",
+    "LEGACY": "gated wake controls kept for reference while listen-all is on",
 }
 
 # P1 sliders: lo, hi, step (read from run()), plus a reference tick.
@@ -1644,10 +1661,22 @@ DOCS = {
                        "You want her available before a session starts.",
                        "A model load, plus one more resident model.",
                        "voice_moonlight · tts_preload"),
-    # 'mi' and 'emotion' REMOVED (2026-10-17): mi is Pocket-only (builtin
-    # "anna") and never had an engine voice — the hu_tao ckpt belongs to
-    # zero_two. CosyVoice is not the TTS backend here, so the emotion-tag row
-    # described a feature this stack does not run.
+    **{
+        f"pace_{who}": (
+            f"Default speaking pace for {label}. Choose conversational, measured, soft or brisk.",
+            "Adjust delivery for future speech without reloading the voice.",
+            "Takes effect in the running TTS service. Read-only when unavailable.",
+            f"emotion_{who} · voice_{who}",
+        ) for who, label in (("moonlight", "Moonlight"), ("zero_two", "Zero Two"))
+    },
+    **{
+        f"emotion_{who}": (
+            f"Default emotional tone for {label}. Auto lets the engine choose.",
+            "Choose a consistent tone or return to automatic expression.",
+            "Takes effect in the running TTS service. Read-only when unavailable.",
+            f"pace_{who} · voice_{who}",
+        ) for who, label in (("moonlight", "Moonlight"), ("zero_two", "Zero Two"))
+    },
     "tts_dtype": ("Precision the engine loaded with. READ-ONLY: dtype is "
                   "fixed when the model is loaded, so it cannot be toggled "
                   "live. Restart with LITE_TTS_HALF=0 for fp32.",

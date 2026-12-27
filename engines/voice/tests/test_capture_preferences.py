@@ -172,3 +172,26 @@ def test_soundcard_warmup_failure_releases_entered_recorder(monkeypatch):
     with pytest.raises(RuntimeError, match="warmup"):
         M._SoundcardStream(mic, 16000, 1)
     assert calls == ["enter", "exit"]
+
+
+@pytest.mark.parametrize("level,expected,warning", [
+    (0.0, "No usable input", True),
+    (0.00001, "No usable input", True),
+    (0.00034, "Quiet input", False),
+    (0.015, "mic health OK", False),
+])
+def test_capture_startup_distinguishes_quiet_from_zero_pcm(prefs, caplog, level, expected, warning):
+    import logging
+    import numpy as np
+    stream = SimpleNamespace(read=lambda n: (np.full(n, level, dtype=np.float32), False))
+    value = M.AudioCapture(chunk_ms=80)
+    value.stream = stream
+    value.native_rate = 16000
+    with caplog.at_level(logging.INFO, logger=M.logger.name):
+        for _ in range(75):
+            pcm, _ = value.read_chunk()
+    assert not np.any(pcm) if warning else np.any(pcm)
+    records = [r for r in caplog.records if expected in r.getMessage()]
+    assert len(records) == 1
+    assert (records[0].levelno == logging.WARNING) == warning
+    assert "APPEARS DEAD" not in caplog.text

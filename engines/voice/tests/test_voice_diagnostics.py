@@ -114,3 +114,30 @@ def test_batch_http_time_is_bounded_and_null_is_not_transcribed(monkeypatch):
     with pytest.raises(ValueError,match="no valid text"):
         voice_loop._transcribe_service_http("http://127.0.0.1:8780",np.zeros(3200,dtype=np.int16),16000)
     assert seen==[12]
+
+
+def test_batch_vocabulary_matches_service_json_and_limits(monkeypatch):
+    from email.parser import BytesParser
+    from email import policy
+    import io
+    import json
+    import numpy as np
+    import voice_loop
+
+    words = ['Zero Two', 'Moonlight', 'A "quote"', 'नमस्ते'] + [f'item{i}' for i in range(108)]
+    monkeypatch.setenv("ASR_VOCABULARY", "  , " + ("x" * 41) + ", " + ", ".join(words))
+
+    def send(request, timeout):
+        header = request.get_header("Content-type")
+        data = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {header}\r\n\r\n".encode() + request.data)
+        fields = {part.get_param("name", header="content-disposition"):
+                  part.get_payload(decode=True) for part in data.iter_parts()}
+        assert fields["file"].startswith(b"RIFF")
+        assert fields["model"] == b"parakeet-unified-en-0.6b"
+        assert json.loads(fields["x_vocabulary"]) == words[:100]
+        return io.BytesIO(b'{"text":"hello"}')
+
+    monkeypatch.setattr(voice_loop.urllib.request, "urlopen", send)
+    assert voice_loop._transcribe_service_http(
+        "http://127.0.0.1:8780", np.zeros(1600, dtype=np.int16), 16000) == "hello"

@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import threading
 import time
+import power_modes
 from dataclasses import dataclass, field
 
 logger = logging.getLogger("sysmon")
@@ -65,12 +66,12 @@ def active_tts_unit() -> str | None:
         from tts_endpoints import get_tts_config
         cfg = get_tts_config()
         target = urlsplit(cfg["base_url"])
-        managed = (cfg["backend"] == "gsv_lite" and target.scheme == "http"
+        managed = (cfg["backend"] in ("gsv_lite", "starlight_ggml", "ggml") and target.scheme == "http"
                    and target.hostname in ("localhost", "127.0.0.1", "::1")
                    and target.port == 9880 and target.path in ("", "/")
                    and target.username is None and target.password is None
                    and not target.query and not target.fragment)
-        return "gsv-lite-tts" if managed else None
+        return "starlight-ggml-tts" if managed else None
     except Exception:
         return None
 
@@ -91,9 +92,9 @@ def tts_mode_off() -> bool:
 def critical_services() -> list[str]:
     svcs = list(CRITICAL_SERVICES_BASE)
     asr = active_asr_unit()
-    if asr:
+    if asr and power_modes.enabled("stt"):
         svcs.append(asr)
-    if not tts_mode_off():
+    if power_modes.enabled("tts") and not tts_mode_off():
         tts = active_tts_unit()
         if tts:
             svcs.append(tts)

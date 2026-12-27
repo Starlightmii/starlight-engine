@@ -21,6 +21,7 @@ from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
@@ -147,18 +148,39 @@ class SettingRow(Horizontal):
         name = Text(spec["name"], style=f"bold {p['text']}")
         badge = spec.get("badge")
         if badge == "modified":
-            name.append("  ● modified", style=p["amber"])
+            name.append("  ●" if self.app.has_class("narrow-form") else "  ● modified",
+                        style=p["amber"])
         elif badge == "restart":
             name.append("  ↻ needs restart", style=p["pink"])
         self._label.update(name)
         self._desc.update(Text(spec.get("desc") or "", style=p["muted"]))
-        self._desc.display = bool(spec.get("desc"))
+        self._desc.set_class(not bool(spec.get("desc")), "empty")
         self._paint_value(p)
 
     def set_spec(self, spec: dict) -> bool:
         self.spec = spec
         self._paint()
         return True
+
+
+class SettingDetail(ModalScreen):
+    """Read the full setting value and its explanation at any window size."""
+
+    BINDINGS = [("escape,d,enter", "dismiss", "Close")]
+
+    def __init__(self, title, text):
+        super().__init__()
+        self._setting_title = title
+        self._detail = text.copy()
+
+    def compose(self):
+        with VerticalScroll(id="setting-detail", classes="card") as detail:
+            detail.border_title = self._setting_title
+            detail.border_subtitle = "Read only · ↑↓ scroll · Esc back"
+            yield Static(self._detail)
+
+    def on_mount(self):
+        self.query_one("#setting-detail").focus()
 
 
 class SettingsKitPage(Container):
@@ -198,6 +220,8 @@ class SettingsKitPage(Container):
         self._sel = 0
         self._filter = ""
         self._sel_key = self.DEFAULT_KEY
+        self._load_generation = 0
+        self._writing = False
 
     # ── layout ──────────────────────────────────────────────────
     def compose(self) -> ComposeResult:
@@ -226,6 +250,14 @@ class SettingsKitPage(Container):
         # you change a row elsewhere) — refresh them on arrival. The
         # update happens IN PLACE, so the form never blanks.
         self._reload()
+        self.call_after_refresh(self._scroll_selection)
+
+    def on_resize(self):
+        if self.is_mounted and self.display:
+            for row in self.query(SettingRow):
+                if row.spec.get("badge") == "modified":
+                    row._paint()
+            self.call_after_refresh(self._scroll_selection)
 
     def action_set_filter(self) -> None:
         """The filter field (the kit's "/ filter" key)."""
@@ -275,12 +307,14 @@ class SettingsKitPage(Container):
         if _settings._FROZEN or not self.display or not self._rows:
             return
         snapshot = STORE.get("providers")
+        readings = _settings.current_readings()
+        values = {key: readings[key] for key in ("vram", "vad_gate_backend")}
         if _settings.valid_snapshot(snapshot):
-            values = _settings.provider_row_values(snapshot)
+            values.update(_settings.provider_row_values(snapshot))
             if STORE.providers_status() != "live":
                 values["provider_effective_model"] = "Last confirmed (stale): " + values["provider_effective_model"]
                 values["provider_effective"] = STORE.providers_status().title()
-            self._apply_provider_values(values)
+        self._apply_provider_values(values)
 
     def _apply_provider_values(self, values: dict) -> None:
         if not self.is_mounted or not self._rows:
@@ -297,19 +331,28 @@ class SettingsKitPage(Container):
         run on the UI thread: a slow engine would freeze the whole app
         (the old page ran it in a worker for exactly this reason).
         """
-        self._reload_bg()
+        self._load_generation += 1
+        self._reload_bg(self._load_generation)
 
-    @work(thread=True, exclusive=True, group="settings")
-    def _reload_bg(self) -> None:
+    @work(thread=True, exclusive=True, group="settings-read")
+    def _reload_bg(self, generation) -> None:
         try:
             # the posed frame (the frozen golden) pins the host's readings
             rows = _settings.actions(force=True,
                                     overrides=STORE.get("settings") or None)
         except Exception:
             rows = []
-        call_ui(self.app, self._apply_rows, rows)
+        call_ui(self.app, self._accept_rows, generation, rows)
+
+    def _accept_rows(self, generation, rows):
+        if generation != self._load_generation or not self.is_mounted:
+            return
+        self._apply_rows(rows)
+        if not rows and self.display:
+            self.app.flash("Settings unavailable · R to retry")
 
     def _apply_rows(self, rows: list) -> None:
+        previous = (getattr(self, "_form_sig", None), self._sel_key)
         self._rows = rows
         direct = bool((STORE.get("stats") or {}).get("listen_all"))
         if direct and self._sel_key == self.DEFAULT_KEY and not getattr(self, "_live_default_set", False):
@@ -322,36 +365,33 @@ class SettingsKitPage(Container):
         self._select_key()
         self._render_nav()
         self._render_detail()
+        if previous != (getattr(self, "_form_sig", None), self._sel_key) and self.display:
+            self.call_after_refresh(self._scroll_selection)
 
     def _build_specs(self) -> None:
         self._specs = []
         groups = getattr(_settings, "GROUP_OF", {})
+        stats = STORE.get("stats") or {}
+        if STORE.get("core_up") is False or STORE.sample_age("stats") > 6:
+            stats = {}
+        live = _settings.current_readings()
         for i, (section, label, value, kind, key) in enumerate(self._rows):
             group = groups.get(key, section)
             if key == "ui_theme":
                 from ..cockpit_themes import LABELS
                 value = LABELS.get(self.app.theme, (self.app.theme, ""))[0]
-            if (STORE.get("stats") or {}).get("listen_all") and key in ("wake_moon","wake_zt","wake_sens","wake_words_ml","wake_words_zt","verify_on"):
+            if stats.get("listen_all") and key in ("wake_moon","wake_zt","wake_sens","wake_words_ml","wake_words_zt","verify_on"):
                 group = "LEGACY"
+            if key in ("vram", "vad_gate_backend"):
+                value = live.get(key, "—")
             self._specs.append({
                 "order": i,
                 "group": group, "name": label, "value": value,
                 "operation": kind, "kind": _kind_of(key, kind), "options": _options(key),
                 "unit": "", "key": key, "desc": _desc(key),
                 "badge": self._badge(key, value),
-                "live": self._live_value(key),
+                "live": "" if kind == "live" else live.get(_LIVE_KEY.get(key, key), ""),
             })
-
-    def _live_value(self, key: str) -> str:
-        """The live reading for a row, when the engine publishes one."""
-        try:
-            live = _settings._live_vals(STORE.get("stats") or {}) or {}
-        except Exception:
-            live = {}
-        # a threshold row's live reading is the SCORE she heard you at
-        # (the kit's "0.18 (you, now)"), not the threshold she loaded
-        val = live.get(_LIVE_KEY.get(key, key))
-        return f"{val}" if val not in (None, "") else ""
 
     def _badge(self, key: str, value: str) -> str | None:
         """`● modified` when the value differs from a KNOWN default."""
@@ -403,7 +443,6 @@ class SettingsKitPage(Container):
                 break
         if group is None:
             return
-        labels = getattr(_settings, "GROUP_LABEL", {})
         for i, g in enumerate(ordered):
             if g == group:
                 nav.highlighted = i
@@ -466,7 +505,7 @@ class SettingsKitPage(Container):
             # whole form left a window with no rows at all — the frame
             # flickered empty and a golden could catch it.
             rows = [c for c in form.children if isinstance(c, SettingRow)]
-            if len(rows) == len(visible) and all(
+            if visible and len(rows) == len(visible) and all(
                     row.set_spec(spec) for row, spec in zip(rows, visible)):
                 self._visible_specs = visible
                 return
@@ -567,7 +606,7 @@ class SettingsKitPage(Container):
 
     def action_set_refresh(self) -> None:
         self._reload()
-        self.app.flash("settings — refreshed")
+        self.app.flash("Refreshing settings…")
 
     def action_set_presets(self) -> None:
         self.app.push_screen(_settings.PresetScreen(self._rows), self._pick_preset)
@@ -608,6 +647,9 @@ class SettingsKitPage(Container):
 
     def action_set_detail(self) -> None:
         self._render_detail()
+        if getattr(self, "_visible_specs", None):
+            title = self._visible_specs[self._sel]["name"]
+            self.app.push_screen(SettingDetail(title, self.query_one("#help-body", Static).renderable))
 
     def action_set_apply(self) -> None:
         visible = getattr(self, "_visible_specs", [])
@@ -621,12 +663,24 @@ class SettingsKitPage(Container):
                 return
             self._apply_key(spec["key"])
 
-    @work(thread=True, exclusive=True, group="settings-write")
     def _apply_key(self, key: str) -> None:
+        self._start_edit(key)
+
+    def _start_edit(self, key, delta=None):
+        if self._writing:
+            self.app.flash("Still applying the previous setting")
+            return
+        self._writing = True
+        self._load_generation += 1
+        self._edit(key, delta)
+
+    @work(thread=True, group="settings-write")
+    def _edit(self, key, delta):
         try:
-            ack = _settings.run(key, app=self.app)
+            ack = (_settings.run(key, app=self.app) if delta is None
+                   else _settings.nudge(key, delta))
         except Exception as exc:
-            ack = f"✗ {exc}"
+            ack = f"✗ Unconfirmed change · {type(exc).__name__} · check the setting"
         call_ui(self.app, self._after_nudge, str(ack))
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
@@ -677,12 +731,11 @@ class SettingsKitPage(Container):
             return
         self._nudge_bg(key, delta)
 
-    @work(thread=True, exclusive=True, group="settings")
     def _nudge_bg(self, key: str, delta: int) -> None:
-        ack = _settings.nudge(key, delta)
-        call_ui(self.app, self._after_nudge, ack)
+        self._start_edit(key, delta)
 
     def _after_nudge(self, ack: str) -> None:
+        self._writing = False
         self.app.flash(ack)
         self._reload()
 
@@ -694,6 +747,8 @@ class SettingsKitPage(Container):
         i = max(0, min(len(visible) - 1, self._sel + delta))
         self._select_row(i)
         self._scroll_selection()
+        if self.app.has_class("compact"):
+            self.call_after_refresh(self._scroll_selection)
 
     def _select_row(self, index):
         self._sel = index

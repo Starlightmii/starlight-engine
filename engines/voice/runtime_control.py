@@ -114,10 +114,10 @@ def get_json(path, *, timeout=5.0, base_url=DEFAULT_BASE):
         timeout, write=False)
 
 
-def post_config(payload, *, timeout=5.0, base_url=DEFAULT_BASE):
-    """Fetch a fresh control nonce, issue exactly one config POST, return facts."""
-    if type(payload) is not dict or not payload:
-        raise ControlError("Config payload must be a nonempty object")
+def _post_local(path, payload, *, timeout, base_url):
+    """Same local-only, single-write authorization path for all owner controls."""
+    if type(payload) is not dict:
+        raise ControlError("Control payload must be an object")
     try:
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError):
@@ -138,10 +138,26 @@ def post_config(payload, *, timeout=5.0, base_url=DEFAULT_BASE):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ControlError("Control authorization timed out before the write")
-    req = urllib.request.Request(base + "/config", data=encoded, method="POST",
+    req = urllib.request.Request(base + path, data=encoded, method="POST",
         headers={"Content-Type": "application/json", "Accept": "application/json",
                  "X-Starlight-Control": token})
-    result = _request(opener, req, remaining, write=True)
+    return _request(opener, req, remaining, write=True)
+
+
+def post_power(path, payload, *, timeout=150.0, base_url=DEFAULT_BASE):
+    if path not in ("/power/mode", "/power/lock", "/power/unlock"):
+        raise ControlError("Unknown power control")
+    result = _post_local(path, payload, timeout=timeout, base_url=base_url)
+    if result.get("ok") is not True or result.get("error"):
+        raise ControlError("Power control incomplete. Check status.", response=result)
+    return result
+
+
+def post_config(payload, *, timeout=5.0, base_url=DEFAULT_BASE):
+    """Fetch a fresh control nonce, issue exactly one config POST, return facts."""
+    if type(payload) is not dict or not payload:
+        raise ControlError("Config payload must be a nonempty object")
+    result = _post_local("/config", payload, timeout=timeout, base_url=base_url)
     changed = result.get("changed")
     failed = (result.get("ok") is False or result.get("error")
               or result.get("status") in ("error", "failed", "partial", "uncertain")

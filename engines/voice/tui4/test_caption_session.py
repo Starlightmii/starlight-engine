@@ -1,5 +1,7 @@
 """F8 owns captions only while visible, and parks before a bench handoff."""
 import asyncio
+import json
+import queue
 import threading
 import time
 
@@ -7,8 +9,94 @@ from textual.app import App, ComposeResult
 
 from engines.voice.tui4.caption_session import CaptionSession
 from engines.voice.tui4.kitwidgets import SttCaption, SttFinals
+from engines.voice.tui4.pages import stt
 from engines.voice.tui4.pages.stt import SttPage
 from engines.voice.tui4.store import STORE
+
+
+def test_bench_final_is_timed_at_commit_and_clears_the_previous_partial():
+    """Run the ASR websocket loop without a server, device or audio player."""
+    class Peer:
+        def __init__(self):
+            self.events = asyncio.Queue()
+            self.commits = 0
+
+        async def recv(self):
+            return json.dumps(await self.events.get())
+
+        async def send(self, message):
+            if isinstance(message, bytes):
+                if not self.commits:
+                    await self.events.put({"type": "transcript.partial",
+                                           "committed": "first", "provisional": "word"})
+                return
+            event = json.loads(message)["type"]
+            if event == "session.start":
+                await self.events.put({"type": "session.created"})
+            if event == "input.commit":
+                self.commits += 1
+                timing = {"commit_to_final_ms": 38, "first_partial_ms": 156} if self.commits == 1 else {}
+                await self.events.put({"type": "transcript.final", "text": "the final", "timing": timing})
+
+    async def run():
+        state = stt._State()
+        state.hidden = False
+        state.quiet.extend([0] * 24)
+        audio = queue.Queue()
+        peer = Peer()
+        connection = stt.ASRClient(audio, state)
+        task = asyncio.create_task(connection._session(peer, True))
+        try:
+            for turn in (1, 2):
+                audio.put_nowait(b"\x00\x40" * 1600)
+                for _ in range(200):
+                    if state.n_finals == turn or task.done():
+                        break
+                    await asyncio.sleep(.02)
+                assert state.n_finals == peer.commits == turn
+                assert not state.committed and not state.provisional and not state.partial
+                if turn == 1:
+                    assert list(state.lat) == [156] and state.finals[-1][1] == 38
+                else:
+                    # With no partial at all, the end marker must still be sent.
+                    assert not state.lat and state.finals[-1][1] >= 0
+        finally:
+            state.hidden = True
+            state.generation += 1
+            await asyncio.wait_for(task, 1)
+        assert not state.connected and not state.utt_open
+    asyncio.run(run())
+
+
+def test_bench_custom_host_is_labelled_without_connection_details():
+    source = stt._resolve({"backend": "service",
+                           "service_ws": "wss://test:secret@asr.example:9443/v1/?token=private"})
+    assert source[2] == "service asr.example:9443"
+    for bad in (float("inf"), -1, None, "1", False):
+        assert stt._measured_ms(bad) == -1
+    assert stt._measured_ms(0) == 0
+
+
+def test_lost_acquire_reply_does_not_replay_or_start_bench_early(monkeypatch):
+    from engines.voice.tui4 import caption_session
+    monkeypatch.setattr(caption_session, "_UNCONFIRMED_TTL", .25)
+    sent, parked = threading.Event(), threading.Event()
+    calls = []
+
+    def no_reply(action, token):
+        calls.append(action)
+        sent.set()
+        raise TimeoutError
+
+    lease = CaptionSession(no_reply, retry_s=.01)
+    try:
+        lease.set_visible(True)
+        assert sent.wait(1)
+        lease.set_visible(False, parked=parked.set)
+        assert not parked.wait(.06)
+        assert parked.wait(1) and calls == ["acquire"]
+    finally:
+        lease.close()
 
 
 def test_caption_lease_then_park_releases_before_optional_bench_callback():

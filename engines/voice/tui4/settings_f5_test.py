@@ -347,6 +347,22 @@ def test_nudge_steps_a_number_in_both_directions(monkeypatch):
     assert "not a number" in S.nudge("mic", +1)
 
 
+def test_asr_device_label_names_the_service_engine(monkeypatch):
+    import io
+    import json as _json
+    monkeypatch.setattr(S, "_FROZEN", False)
+    monkeypatch.setattr(S, "_svc", lambda unit: True)
+    monkeypatch.setattr(
+        S.urllib.request, "urlopen",
+        lambda url, timeout=1: io.BytesIO(_json.dumps({"engine": "granite"}).encode()))
+    assert S._asr_device_service_label() == "service · granite · up"
+
+    def boom(url, timeout=1):
+        raise OSError("down")
+    monkeypatch.setattr(S.urllib.request, "urlopen", boom)
+    assert S._asr_device_service_label() == "service · up"
+
+
 def test_the_footer_promises_the_nudge():
     """The chip and the key have to agree — a hint for a dead key is a
     lie the footer tells on every page."""

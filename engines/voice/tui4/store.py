@@ -36,6 +36,7 @@ import time
 from collections import namedtuple
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from .engine import ENGINE, EngineOffline
 
@@ -68,6 +69,94 @@ FLOOR = {
 _POLLED = ("health", "providers", "stats", "perf", "sysmon", "timeline", "events")
 
 Metric = namedtuple("Metric", "value source t")
+
+
+def route_info(value: object) -> tuple[str, bool, int | None]:
+    """A display label and loopback check. Keep paths, queries and credentials private."""
+    try:
+        url = urlsplit(str(value or ""))
+        if url.scheme not in ("http", "https", "ws", "wss") or not url.hostname:
+            return "route unknown", False, None
+        host, port = url.hostname.lower(), url.port
+        label = f"[{host}]" if ":" in host else host
+        if port is not None:
+            label += f":{port}"
+        return label, host in ("localhost", "127.0.0.1", "::1"), port
+    except (TypeError, ValueError):
+        return "route unknown", False, None
+
+
+def speech_route(stats):
+    """The open stream keeps its original ASR route until it finishes."""
+    stream = stats.get("live_asr") or {}
+    if isinstance(stream, dict) and stream.get("active") is True:
+        backend = stream.get("active_stream_backend") or stats.get("asr_active_backend") or stream.get("backend")
+        endpoint = stream.get("endpoint") or stats.get("asr_active_endpoint")
+        if backend or endpoint:
+            return backend, endpoint
+    return stats.get("asr_backend"), stats.get("asr_endpoint")
+
+
+def service_ports(stats):
+    """Return the configured ASR and speech ports, including pre-selector payloads."""
+    ports = stats.get("ports")
+    keys = {str(key) for key in ports} if isinstance(ports, dict) else set()
+    backend, _ = speech_route(stats)
+    legacy = backend == "legacy" or (not backend and "8780" not in keys and "8765" in keys)
+    kokoro = (not stats.get("tts_backend") and "9880" not in keys and "9881" in keys)
+    return (8765 if legacy else 8780, 9881 if kokoro else 9880)
+
+
+def alternate_route(stats, port):
+    """Return the selected host if the default socket cannot describe this route."""
+    if port in (8765, 8780):
+        _, endpoint = speech_route(stats)
+    elif port in (9880, 9881):
+        endpoint = stats.get("tts_endpoint")
+    elif port in (8081, 20128):
+        activity = stats.get("activity")
+        provider = activity.get("provider") if isinstance(activity, dict) else None
+        if not isinstance(provider, dict):
+            return None
+        if port == 8081:
+            local = provider.get("local") or (provider if provider.get("provider") == "local" else {})
+            endpoint = local.get("base_url") if isinstance(local, dict) else None
+        else:
+            endpoint = provider.get("base_url") if provider.get("provider") == "cloud" else None
+    else:
+        return None
+    if not endpoint:
+        return None
+    label, loopback, actual_port = route_info(endpoint)
+    return None if loopback and actual_port == port else label
+
+
+def port_measurement(ports, port):
+    """None means the latest report has no usable measurement for this port."""
+    if isinstance(ports, dict):
+        value = ports.get(str(port), ports.get(int(port)))
+        if type(value) is bool:
+            return value
+    return None
+
+
+def service_port_state(stats, port):
+    """Interpret a single observed port the same way on F1 and F6."""
+    asr, tts = service_ports(stats)
+    power = stats.get("power") or {}
+    component = {asr: "stt", tts: "tts", 8081: "llm"}.get(port)
+    up = port_measurement(stats.get("ports"), port)
+    if up is None or (component and power.get("transitioning")):
+        return "unknown"
+    if component and (power.get("components") or {}).get(component) is False:
+        return "warn" if up else "standby"
+    if up:
+        return "ok"
+    if (alternate_route(stats, port)
+            or port in (8765, 8766, 8780, 9880, 9881, 9890) and not component
+            or port == 20128 and stats.get("llm_mode") == "local"):
+        return "standby"
+    return "down"
 
 
 class Store:
@@ -135,6 +224,18 @@ class Store:
         if not self.has("providers"):
             return "unavailable"
         return "stale" if self.sample_age("providers") > 6 else "live"
+
+    def live_llm_mode(self) -> str | None:
+        """Use the configured next-turn route, then a fresh coordinator observation."""
+        if self.providers_status() == "live":
+            mode = (self.get("providers") or {}).get("mode")
+            if mode in ("local", "both", "omni"):
+                return mode
+        if self.get("core_up") and self.sample_age("stats") <= 6:
+            mode = (self.get("stats") or {}).get("llm_mode")
+            if mode in ("local", "both", "omni"):
+                return mode
+        return None
 
     def text(self, key: str, fmt: str = "{:.0f}",
              unit: str = "", na: str = "n/a") -> str:
@@ -357,35 +458,36 @@ class Store:
         if not self._accept_payload("stats", s, "/stats"):
             return
         ports = s.get("ports")
-        if isinstance(ports, dict):
+        if not isinstance(ports, dict):
+            # A new snapshot without port observations supersedes old verdicts.
+            for name in ("asr_up", "orchestrator_up", "tts_up", "llm_up", "omni_up"):
+                self._set(name, None, "/stats ports unavailable")
+        else:
             # ports present => the engine measured them. Absent key => None
             # (n/a), NEVER False: "not measured" and "down" are different
             # claims and conflating them was the F8 body/header split.
             self._set("core_up", True, "/stats")     # corroborates /health
             # ASR backend decides which measured port owns the dot: :8780 =
             # starlight-asr service (default), :8765 = legacy parakeet.
-            backend = s.get("asr_backend") or "service"
-            asr_key = "8765" if backend == "legacy" else "8780"
-            if asr_key not in ports:
-                asr_key = "8780" if "8780" in ports else "8765"
-            self._set("asr_up", bool(ports.get(asr_key)),
+            asr_key, tts_key = service_ports(s)
+
+            def observed(key):
+                if alternate_route(s, int(key)):
+                    return None
+                return port_measurement(ports, key)
+
+            self._set("asr_up", observed(asr_key),
                       f"/stats ports[{asr_key}]")
-            self._set("orchestrator_up", bool(ports.get("8771")),
+            self._set("orchestrator_up", observed("8771"),
                       "/stats ports[8771]")
-            tts = ports.get("9880") or ports.get("9881")
-            self._set("tts_up", None if tts is None else bool(tts),
-                      "/stats ports[9880]")
+            self._set("tts_up", observed(tts_key), f"/stats ports[{tts_key}]")
             # LLM reachability, measured: :8081 = starlight-llm (local
             # fallback), :20128 = omniroute (cloud). The dash pipeline
             # chip resolves local/omni/both against these — v1 parity
             # (voice_tui.make_pipeline_flow probed both) without its
             # per-render subprocess/curl cost.
-            llm = ports.get("8081")
-            self._set("llm_up", None if llm is None else bool(llm),
-                      "/stats ports[8081]")
-            omni = ports.get("20128")
-            self._set("omni_up", None if omni is None else bool(omni),
-                      "/stats ports[20128]")
+            self._set("llm_up", observed("8081"), "/stats ports[8081]")
+            self._set("omni_up", observed("20128"), "/stats ports[20128]")
         detected=((s.get("activity") or {}).get("provider") or {}).get("local")
         if isinstance(detected,dict):
             state=detected.get("state")
@@ -455,6 +557,23 @@ class Store:
         self._set("vram_at_floor", at_floor, "/stats gpu+kv")
         self._set("worker_speaking", s.get("worker_speaking"), "/stats")
         self._set("persona", s.get("persona"), "/stats")
+        power = s.get("power") if isinstance(s.get("power"), dict) else {}
+        lock = power.get("wake_lock") if isinstance(power.get("wake_lock"), dict) else (
+            s.get("wake_lock") if isinstance(s.get("wake_lock"), dict) else {})
+        canvas = power.get("canvas") if isinstance(power.get("canvas"), dict) else (
+            s.get("canvas") if isinstance(s.get("canvas"), dict) else {})
+        self._set("active_persona", power.get("persona") or s.get("active_persona"), "/stats power")
+        self._set("power_mode", power.get("power_mode") or power.get("requested_mode")
+                  or s.get("power_mode"), "/stats power")
+        self._set("power_transitioning", power.get("transitioning"), "/stats power")
+        self._set("wake_locked", lock.get("locked"), "/stats power.wake_lock")
+        self._set("wake_listener", lock.get("listener"), "/stats power.wake_lock")
+        self._set("canvas", canvas or None, "/stats power.canvas")
+        self._set("canvas_visible", canvas.get("visible"), "/stats power.canvas")
+        self._set("canvas_mode", canvas.get("mode"), "/stats power.canvas")
+        self._set("canvas_dock", canvas.get("dock"), "/stats power.canvas")
+        self._set("autopilot", power.get("autopilot") or s.get("autopilot") or None,
+                  "/stats power.autopilot")
         self._set("tts_engine", s.get("tts_engine"), "/stats")
         self._set("llm_mode", s.get("llm_mode"), "/stats")
         self._set("last_wake_persona", s.get("last_wake_persona"), "/stats")

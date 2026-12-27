@@ -38,6 +38,15 @@ def test_asr_service_503_preserves_coarse_state_without_metrics(monkeypatch, bod
     assert doctor._url("/health/ready", 8780) is None
 
 
+def test_granite_ready_labels_name_the_engine(monkeypatch):
+    patch_service(monkeypatch, 200, {"state": "ready", "engine": "granite",
+                                     "device": "cpu", "loop_lag": {}, "streams": {}})
+    assert doctor._c_parakeet()[1] == "up · granite :8780"
+    assert "granite · lag" in doctor._c_asr_server()[1]
+    patch_service(monkeypatch, 200, {"state": "ready", "engine": "parakeet"})
+    assert doctor._c_parakeet()[1] == "up · parakeet :8780"
+
+
 def test_asr_port_open_with_no_readiness_is_not_reported_as_loading(monkeypatch):
     patch_service(monkeypatch, 404, {})
     assert doctor._c_asr_server()[:2] == ("warn", "listening · readiness unavailable")

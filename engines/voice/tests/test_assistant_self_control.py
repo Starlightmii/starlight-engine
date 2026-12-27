@@ -20,6 +20,56 @@ def isolated(tmp_path,monkeypatch):
 def test_exact_wake_and_sleep(text,expected):
     assert C.mode_request(text)[0]==expected
 
+@pytest.mark.parametrize("text,expected,persona",[
+    ("Zero Two wake up darling","wake","zero_two"),
+    ("Moonlight, wake up darling","wake","moonlight"),
+    ("wake up darling","wake",None),
+    ("good morning Moonlight","wake","moonlight"),
+    ("Good morning","wake",None),
+    ("morning","wake",None),
+    ("wake up moonly","wake","moonlight"),
+    ("moon lite wake up","wake","moonlight"),
+    ("wake up moon lite","wake","moonlight"),
+    ("wakey wakey","wake",None),
+    ("sleep","sleep",None),
+    ("sleep Moonlight","sleep","moonlight"),
+    ("good night Moonlight","sleep","moonlight"),
+    ("goodnight Moonlight","sleep","moonlight"),
+    ("good night","sleep",None),
+    ("keep quiet","sleep",None),
+    ("I said I should sleep","sleep",None),
+    ("Can you try to sleep","sleep",None),
+    ("I'm going to sleep","sleep",None),
+    ("stay silent","sleep",None),
+    ("stop sleeping","wake",None),
+])
+def test_repair_vocative_greeting_and_asr_variants(text,expected,persona):
+    assert C.mode_request(text)==(expected,persona)
+
+@pytest.mark.parametrize("text",[
+    '"wake up Moonlight"',"'wake up Moonlight'",'“wake up Moonlight”',
+    '"sleep"','I said "wake up"',"say 'go to sleep'",
+    "don't wake up Moonlight","I said don't wake up","wake me up",
+    "wake up the kids","she said wake up Moonlight",
+    "we should sleep","I'm not going to sleep","goodnight everyone",
+])
+def test_quoted_negated_and_unrelated_mentions_are_not_commands(text):
+    assert C.mode_request(text)==(None,None)
+    assert not C.is_control(text)
+
+def test_wake_greeting_only_controls_the_sleeping_state():
+    assert not C.sleeping()
+    assert C.mode_request("good morning Moonlight")==("wake","moonlight")
+    assert C.route("good morning Moonlight") is None
+    assert C.dispatch("good morning Moonlight","moonlight","starlight") is None
+    assert not C.is_control("good morning Moonlight")
+    assert C.is_control("wake up Moonlight")
+    assert C.dispatch("wake up Moonlight","moonlight","starlight").kind=="wake"
+    assert C.route("sleep").kind=="sleep"
+    assert C.is_control("good morning Moonlight")
+    r=C.route("good morning Moonlight")
+    assert r.kind=="wake" and r.persona=="moonlight" and not C.sleeping()
+
 def test_sleep_is_not_microphone_mute():
     r=C.route("mute yourself")
     assert r.kind=="sleep" and not r.speak
@@ -63,8 +113,8 @@ def test_corrupt_state_fails_closed():
     assert C.path().read_text()=="not json"
 
 def test_voice_loop_legacy_gate_before_model_and_archive(monkeypatch):
-    # In universal mode an awake sleep request uses a native LLM tool;
-    # this specifically tests the optional deterministic legacy router.
+    # Explicit self-control is deterministic in both modes; this test keeps
+    # coverage for the optional legacy router path.
     monkeypatch.setenv("STARLIGHT_AGENT_MODE", "legacy")
     called=[]
     monkeypatch.setattr(V,"tts_stop",lambda *,endpoint:called.append(("stop",endpoint)))

@@ -36,17 +36,16 @@ from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 
-from ..vram_budget import ASR_MB
 from .kitwidgets import (BootList, Orb, Wordmark, call_ui, key_hint, pal)
-from .pages.workers import _parse_show, parse_journal
+from .pages.workers import _show_by_id, parse_journal
 from .persona import PERSONA
-from .store import STORE
+from .store import STORE, alternate_route, service_ports
 
 _FROZEN = os.environ.get("TUI4_FROZEN") == "1"   # no timers in a golden
 
 UNITS = ("starlight-llm.service", "starlight-asr.service",
-         "gsv-lite-tts.service", "starlight-voice-loop.service")
-SHOW_PROPS = ("ActiveState,SubState,LoadState,ActiveEnterTimestamp,"
+         "starlight-ggml-tts.service", "starlight-voice-loop.service")
+SHOW_PROPS = ("Id,ActiveState,SubState,LoadState,ExecMainPID,ActiveEnterTimestamp,"
               "ActiveEnterTimestampMonotonic")
 
 # gsv_lite logs one six-step sequence per voice load. The steps are the
@@ -65,10 +64,6 @@ def _uptime(seconds: float) -> str:
     h, rem = divmod(up, 3600)
     m, s = divmod(rem, 60)
     return f"{h}h{m:02d}m" if h else (f"{m}m{s:02d}s" if m else f"{s}s")
-
-
-def _gb(mb: float) -> str:
-    return f"{mb / 1024:.1f} G"
 
 
 def _os_id() -> str:
@@ -157,18 +152,11 @@ def _json_records(out: str) -> list[dict]:
     return recs
 
 
-def _unit_infos() -> dict[str, dict]:
-    """One batched `systemctl show` for the four units (≈25 ms)."""
-    out = _run(["systemctl", "--user", "show", *UNITS,
+def _unit_infos(units=UNITS) -> dict[str, dict]:
+    """One systemd batch. A missing unit retains its own unknown state."""
+    out = _run(["systemctl", "--user", "show", *units,
                 f"-p{SHOW_PROPS}", "--no-pager"])
-    blocks = [b for b in out.split("\n\n") if b.strip()]
-    if len(blocks) == len(UNITS):
-        return {u: _parse_show(b) for u, b in zip(UNITS, blocks)}
-    if blocks:
-        # frozen-snapshot shim (a bare "active\n") — one canned block
-        # fans out to every unit rather than pretending nothing is up
-        return {u: _parse_show(blocks[0]) for u in UNITS}
-    return {}
+    return _show_by_id(out)
 
 
 def _state(info: dict) -> str:
@@ -217,9 +205,13 @@ def _local_check(stats, fallback):
     """A configured local server can run independently of our systemd unit."""
     activity = stats.get("activity")
     provider = activity.get("provider") if isinstance(activity, dict) else None
-    if not isinstance(provider, dict) or provider.get("provider") != "local":
+    if not isinstance(provider, dict):
         return fallback
-    if activity.get("stale") or STORE.age("stats") > 6 or STORE.get("core_up") is False:
+    if provider.get("provider") != "local":
+        provider = provider.get("local")
+        if not isinstance(provider, dict):
+            return fallback
+    if activity.get("stale") or STORE.sample_age("stats") > 6 or STORE.get("core_up") is False:
         return ("local api", "Awaiting fresh model status", "wait", "", None)
     state = provider.get("state")
     if state == "unavailable":
@@ -239,8 +231,14 @@ def boot_snapshot() -> tuple[list[tuple], str, bool]:
     units systemd can speak for, plus the three facts only the engine
     publishes (wake thresholds, the VAD backend, the capture device).
     """
-    stats = STORE.get("stats") or {}
-    infos = _unit_infos()
+    latest = STORE.get("stats") or {}
+    stats = latest if STORE.sample_age("stats") <= 6 and STORE.get("core_up") is not False else {}
+    asr_port, tts_port = service_ports(stats)
+    legacy = asr_port == 8765
+    asr_unit = "parakeet-asr.service" if legacy else UNITS[1]
+    infos = _unit_infos((UNITS[0], asr_unit, UNITS[2], UNITS[3]))
+    power = stats.get("power") or {}
+    components = power.get("components") or {}
     now = time.monotonic()
 
     def uptime_of(unit: str) -> str:
@@ -257,6 +255,9 @@ def boot_snapshot() -> tuple[list[tuple], str, bool]:
         """(name, detail, state, secs, prog) straight from systemd."""
         info = infos.get(unit) or {}
         state = _state(info)
+        key = {UNITS[0]: "llm", asr_unit: "stt", UNITS[2]: "tts"}.get(unit)
+        if key and components.get(key) is False and info.get("ActiveState") == "inactive":
+            return (name, "Off · F11 power", "skip", "", None)
         return (name, detail, state,
                 uptime_of(unit) if state == "done" else "", None)
 
@@ -284,7 +285,7 @@ def boot_snapshot() -> tuple[list[tuple], str, bool]:
         models = (stats.get("wake") or {}).get("models_loaded") or []
         wake_detail = " · ".join(str(m) for m in models) if models else (
             " · ".join(wake) if wake else "not measured")
-    asr_up = _state(infos.get(UNITS[1]) or {}) == "done"
+    asr_up = _state(infos.get(asr_unit) or {}) == "done"
     loop_up = _state(infos.get(UNITS[3]) or {}) == "done"
     # the gate is the TRANSCRIPT MATCH, which runs in the voice loop
     # (voice_loop.py Phase 1b) — so the row is armed when the loop is up
@@ -320,10 +321,18 @@ def boot_snapshot() -> tuple[list[tuple], str, bool]:
     # gsv_lite: a voice load in progress is a real "run" row with a real
     # fraction (the kit's own row shape: "loading …" + a % bar) and a
     # real elapsed time
-    tts_log = _run(["journalctl", "--user", "-u", UNITS[2], "-n", "300",
-                    "-o", "json", "--no-pager", "-q"], timeout=6)
+    tts_info = infos.get(UNITS[2]) or {}
+    pid = tts_info.get("ExecMainPID", "")
+    match = [f"_PID={pid}"] if pid.isdecimal() and int(pid) > 0 else []
+    tts_log = ""
+    tts_host = alternate_route(stats, tts_port)
+    if not tts_host and tts_info.get("ActiveState") in ("active", "activating"):
+        tts_log = _run(["journalctl", "--user", "-b", "-u", UNITS[2], *match, "-n", "300",
+                        "-o", "json", "--no-pager", "-q"], timeout=6)
     loading_voice, steps, started = _tts_load(_json_records(tts_log))
-    if loading_voice:
+    if tts_host:
+        tts_row = ("gsv_lite tts", "Custom route · " + tts_host, "skip", "", None)
+    elif loading_voice:
         # the kit's own wording for a load in flight ("loading sovits
         # weights · :9885") — ours adds the voice the server is loading
         tts_row = ("gsv_lite tts",
@@ -335,17 +344,26 @@ def boot_snapshot() -> tuple[list[tuple], str, bool]:
                            f"sovits {_voice()} · :9880")
 
     direct = stats.get("wake_scoring") == "off" or stats.get("listen_all")
+    mic_state = "done" if dev and cap.get("running", True) else "wait"
+    if stats.get("mic_muted") or stats.get("mic_user_muted"):
+        mic_detail, mic_state = "Paused · " + mic_detail, "skip"
+    llm_row = unit_row("llama.cpp", UNITS[0], "Local service · model not confirmed")
+    if alternate_route(stats, 8081) or llm_row[2] != "skip" or components.get("llm") is not False:
+        llm_row = _local_check(latest, llm_row)
+    asr_name = "parakeet asr" if legacy else "granite asr"
+    asr_row = unit_row(asr_name, asr_unit, "Legacy service · :8765" if legacy else "Granite CPU · :8780")
+    if host := alternate_route(stats, asr_port):
+        asr_row = (asr_name, "Custom route · " + host, "skip", "", None)
+        wake_state, wake_secs = "skip", ""
     rows = [
-        _local_check(stats, unit_row("llama.cpp", UNITS[0], "Local service · model not confirmed")),
-        unit_row("parakeet asr",
-                 UNITS[1],
-                 f"unified-0.6b fp16 · :8780 · {_gb(ASR_MB)}"),
-        (("conversation", "direct listening · no wake word", "done" if loop_up else "wait",
+        llm_row,
+        asr_row,
+        (("conversation", "Direct mode · no wake word", "done" if loop_up else "wait",
           uptime_of(UNITS[3]) if loop_up else "", None) if direct else
          ("wake words", wake_detail, wake_state, wake_secs, None)),
         tts_row,
         ("vad", vad_detail, "done" if backend else "wait", "", None),
-        ("microphone", mic_detail, "done" if dev and cap.get("running", True) else "wait", "", None),
+        ("microphone", mic_detail, mic_state, "", None),
     ]
     return rows, "up " + _uptime(now), loop_up
 
@@ -442,18 +460,27 @@ class BootScreen(Screen):
             self.set_interval(2.5, self.action_refresh)
 
     def action_refresh(self) -> None:
+        if getattr(self, "_reading", False):
+            return
+        self._reading = True
         self._load()
 
-    @work(thread=True, exclusive=True, group="boot")
+    @work(thread=True, group="boot")
     def _load(self) -> None:
-        rows, up, loop_up = boot_snapshot()
+        try:
+            rows, up, loop_up = boot_snapshot()
+        except Exception:
+            rows, up, loop_up = [], "check unavailable", False
         call_ui(self.app, self._apply, rows, up, loop_up)
 
     def _apply(self, rows, up, loop_up) -> None:
+        self._reading = False
         try:
             self.query_one("#boot-list", BootList).set_rows(rows, up)
+            ready = all(state == "done" for name, _, state, *_ in rows
+                        if name in ("microphone", "granite asr", "parakeet asr"))
             self.query_one("#boot-orb", Orb).state = (
-                "listening" if loop_up else "idle")
+                "listening" if loop_up and ready else "idle")
         except Exception:
             pass
 

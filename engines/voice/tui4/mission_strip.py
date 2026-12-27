@@ -1,6 +1,7 @@
 """Shared mission context for the Textual cockpit; never starts a second poller."""
 from __future__ import annotations
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal
@@ -15,7 +16,7 @@ DESTINATIONS = {
     "dash": ("01", "Voice session", "Conversation & performance"),
     "chat": ("02", "Conversation", "Talk to your assistant & follow tool results"),
     "workers": ("03", "Workers", "Manage running services & inspect logs"),
-    "miclab": ("04", "Microphone lab", "Input levels, wake words & voice calibration"),
+    "miclab": ("04", "Microphone lab", "Input levels, speech detection & calibration"),
     "settings": ("05", "Settings", "Configure the engine, voice & interface"),
     "doctor": ("06", "Diagnostics", "Check local services & troubleshoot"),
     "memory": ("07", "Memory", "Search local notes & conversation history"),
@@ -40,6 +41,16 @@ def mission_signal(core_up, activity, *, dashboard=False):
         return "muted", "○ ACTIVITY UNAVAILABLE", ""
     if activity.get("stale"):
         return "amber", "△ STALE TELEMETRY", ""
+    power = activity.get("power") or {}
+    lock = power.get("wake_lock") or {}
+    if lock.get("locked") or (activity.get("assistant") or {}).get("locked"):
+        note = "UI unlock only" if lock.get("listener") == "unavailable" else "Speech & actions paused"
+        return "amber", "☾ LOCKED", note + " · /unlock"
+    if power.get("transitioning") or lock.get("recovering"):
+        return "lav", "◌ SWITCHING", "Checking engine readiness"
+    if power.get("mode") == "partial":
+        detail = (power.get("errors") or ["Check /power"])[0]
+        return "amber", "△ POWER PARTIAL", detail
     pending = activity.get("pending_approvals")
     count = len(pending) if isinstance(pending, list) else 0
     if count:
@@ -54,6 +65,12 @@ def mission_signal(core_up, activity, *, dashboard=False):
                 return "lav", "◉ ENGINE BUSY", model
         label = " ".join(str(row.get("label") or "").split())[:72]
         return "lav", f"◉ {phase_label(row).upper()}", label
+    if power.get("requested_mode") in ("power_save", "balanced", "custom"):
+        label = power["requested_mode"].replace("_", " ").upper()
+        detail = ("Mic paused · F11 power" if activity.get("mic_muted") else
+                  "CPU wake · Starlight wake up" if lock.get("listener") == "cpu_kws" else
+                  "F11 power")
+        return "cyan", "◇ " + label, detail
     assistant = activity.get("assistant")
     if isinstance(assistant, dict) and assistant.get("sleeping"):
         return "lav", "☾ RESTING", ""
@@ -102,11 +119,17 @@ class MissionStrip(Horizontal):
         key, title, description = DESTINATIONS.get(self.destination, DESTINATIONS["dash"])
         palette = theme.shell_pal(app)
         small = app.has_class("compact")
-        show_detail = not small and app.size.width >= 118
+        width = max(1, app.size.width - 2)
+        show_detail = not small
         activity = view()
+        from .power import live_power
+        power = live_power()
+        if power:
+            activity = dict(activity or {}, power=power,
+                            mic_muted=(STORE.get("stats") or {}).get("mic_muted"))
         state = mission_signal(STORE.get("core_up"), activity,
                                dashboard=self.destination == "dash" and show_detail)
-        cache = (key, app.theme, small, show_detail, state)
+        cache = (key, app.theme, small, width, state)
         if cache == self._render_key:
             return
         self._render_key = cache
@@ -114,12 +137,16 @@ class MissionStrip(Horizontal):
         route.append(" " + key + " ", style="bold " + palette["bg"] + " on " + palette["brand"])
         route.append(" ╱ ", style=palette["faint"])
         route.append(title, style="bold " + palette["text"])
-        if show_detail:
-            route.append("   ·   " + description, style=palette["muted"])
         signal = Text(no_wrap=True, overflow="ellipsis")
         role, caption, detail = state
         signal.append(caption, style="bold " + palette[role])
         if detail and show_detail:
-            signal.append("  ·  " + detail, style=palette["text_muted"])
+            signal.append("  ·  " + " ".join(str(detail).split()), style=palette["text_muted"])
+        signal.truncate(max(1, width * 55 // 100), overflow="ellipsis")
+        extra = "   ·   " + description
+        available = max(1, width - signal.cell_len - 3)
+        if show_detail and route.cell_len + cell_len(extra) <= available:
+            route.append(extra, style=palette["muted"])
+        route.truncate(available, overflow="ellipsis")
         self.query_one("#mission-destination", Label).update(route)
         self.query_one("#mission-signal", Label).update(signal)

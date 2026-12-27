@@ -2,11 +2,11 @@ import pytest
 from brain import self_control as C,memory,prompt,tools,task_agent,output_format
 import local_inference as L
 
-@pytest.mark.parametrize("text",["I said mute yourself.","Moonlight mute yourslef","No I told you to mute yourself","I want you to go to sleep","Could you please mute your self?"])
+@pytest.mark.parametrize("text",["I said mute yourself.","Moonlight mute yourslef","No I told you to mute yourself","I want you to go to sleep","Could you please mute your self?","Keep quiet","I said I should sleep","Can you try to sleep"])
 def test_conversational_repair(text):
     assert C.mode_request(text)[0]=="sleep"
 
-@pytest.mark.parametrize("text",["I said don't wake up","What happens if I say wake up Moonlight","She said wake up Moonlight","Don't mute yourself","Do you know what mute yourself means?"])
+@pytest.mark.parametrize("text",["I said don't wake up","What happens if I say wake up Moonlight","She said wake up Moonlight","Don't mute yourself","Do you know what mute yourself means?","\"mute yourself\"","I heard someone say go to sleep"])
 def test_not_an_action(text):
     assert C.mode_request(text)[0] is None
 

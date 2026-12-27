@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import json as _json
+import math
 import os
 import re as _re
 import threading as _t
@@ -31,6 +32,7 @@ from textual.widgets import DataTable, Digits, Static
 from ..kitwidgets import (KV, LabPrompt, LevelMeter, Scope, Stepper,
                           ThresholdBars, call_ui, card, pal)
 from ..store import STORE
+from ..power import input_block
 
 if TYPE_CHECKING:
     from ..app import StarlightApp
@@ -49,7 +51,7 @@ def _f(x, d: float = 0.0) -> float:
         v = float(x)
     except (TypeError, ValueError):
         return d
-    return v if v == v else d  # NaN → default (v == v is False for NaN)
+    return v if math.isfinite(v) else d
 
 def _i(x, lo: int, hi: int) -> int:
     """Clamped int for index math (scope columns/glyphs)."""
@@ -170,8 +172,9 @@ class MicLabPage(Widget):
         self._env = deque(maxlen=64)          # rolling RMS envelope (P0)
         self._autotune = ""                   # last settled autotune (F4 mic row)
         self._rms_ema: float | None = None    # smoothed meter (research)
-        self._last_stats_t = 0.0
-        self._stats_cache: dict = {}
+        self._takes_key = None
+        self._next_takes = 0.
+        self._take_rows = []
         self.query_one("#takes", DataTable).add_columns(
             "", "take", "len", "gate", "word")
         self.set_interval(0.25, self._refresh)
@@ -248,11 +251,11 @@ class MicLabPage(Widget):
 
     # ── data readers (all read-only, engine untouched) ───────────────
     def _stats(self) -> dict:
-        now = _time.monotonic()
-        if now - self._last_stats_t > 0.2:      # 4Hz HTTP cap (was 0.25 render)
-            self._stats_cache = STORE.get("stats") or {}
-            self._last_stats_t = now
-        return self._stats_cache
+        # The shared store already owns polling. A stale level must not keep
+        # animating as if it described the microphone right now.
+        if STORE.get("core_up") is False or STORE.sample_age("stats") > 6:
+            return {}
+        return STORE.get("stats") or {}
 
     def _takes(self, word: str) -> list[dict]:
         """Latest scored takes for `word` — .score.json sidecars (P1)."""
@@ -278,15 +281,17 @@ class MicLabPage(Widget):
                     j = _json.load(sf)
             except (OSError, ValueError):
                 continue
+            if not isinstance(j, dict):
+                continue
             key = "moonlight_best" if word == "moonlight" else "zero_two_best"
             # len(".score.json") == 11, not 12 — the old slice ate the last
             # character of every take name (moonlight_002 → moonlight_00).
             out.append({"name": f.removesuffix(".score.json"),
-                        "dur": j.get("duration_s", 0.0),
-                        "gate": j.get("gate_max", 0.0),
-                        "score": j.get(key, 0.0),
-                        "ok": (j.get("gate_max", 0.0) > _GOOD_GATE
-                               and j.get(key, 0.0) > _GOOD_WORD)})
+                        "dur": _f(j.get("duration_s")),
+                        "gate": _f(j.get("gate_max")),
+                        "score": _f(j.get(key)),
+                        "ok": (_f(j.get("gate_max")) > _GOOD_GATE
+                               and _f(j.get(key)) > _GOOD_WORD)})
         return out
 
     def _train_lines(self) -> list[str]:
@@ -313,9 +318,14 @@ class MicLabPage(Widget):
             return
         lab = self.lab
         stats = self._stats()
+        self._blocked = input_block(stats) if stats else ("Signal unavailable", "F6 · Check the voice service")
         cap = stats.get("capture") or {}
         rms = _f(cap.get("rms", 0.0))
-        self._env.append(rms)
+        if self._blocked:
+            self._env.clear()
+            rms = 0.
+        else:
+            self._env.append(rms)
         # EMA for the readable meters (scope keeps the raw envelope): the
         # 4Hz scalar jitters ±, so the bar flickered between colors at
         # near-threshold levels — smoothed value steadies the reading
@@ -327,10 +337,8 @@ class MicLabPage(Widget):
         self._render_record(lab, stats, rms)
         self._render_takes(lab)
         self._render_models(lab, stats)
-        from ..voice_diagnostics import cached_payload
         timing = self.query_one("#mic-voice-diagnostics")
-        timing.display = os.environ.get("TUI4_FROZEN") != "1" or cached_payload() is not None
-        timing.refresh()
+        timing.refresh_reading()
 
     def _render_step(self, lab) -> None:
         """The kit stepper: autotune → record → train → verify."""
@@ -363,6 +371,10 @@ class MicLabPage(Widget):
             title = "Microphone · live"
         subtitle = (f"take {done} of {target} · esc cancel" if target
                     else "live input · d diagnose" if direct else "esc cancel")
+        blocked = self._blocked if mode == "menu" else None
+        if blocked:
+            title = "Microphone"
+            subtitle = "D · Diagnose"
         try:
             card_el = self.query_one("#lab-left")
             card_el.border_title = title
@@ -372,6 +384,7 @@ class MicLabPage(Widget):
             digits.display = bool(cd)
             prompt = self.query_one(LabPrompt)
             prompt.word = word
+            prompt.blocked = blocked
             prompt.direct_listen = bool(stats.get("listen_all") or stats.get("wake_scoring") == "off") and mode == "menu"
             prompt.refresh()
             scope = self.query_one("#lab-scope", Scope)
@@ -390,7 +403,10 @@ class MicLabPage(Widget):
             # the same microphone.
             peak = _f(cap.get("peak")) or (max(env) if env else 0.0)
             meter = self.query_one("#lab-meter", LevelMeter)
-            meter.set_level(min(rms, 1.0), min(peak, 1.0), on, off)
+            if blocked:
+                meter.set_level(0., 0., None, None, readout="Paused" if stats else "—")
+            else:
+                meter.set_level(min(rms, 1.0), min(peak, 1.0), on, off)
         except Exception:
             pass
 
@@ -402,21 +418,37 @@ class MicLabPage(Widget):
             card_el = self.query_one("#takes-card")
         except Exception:
             return
+        word = getattr(lab, "word", "moonlight")
+        now = _time.monotonic()
+        if word != getattr(self, "_takes_word", None) or now >= self._next_takes or self._payload():
+            self._take_rows = self._takes(word)
+            self._takes_word = word
+            self._next_takes = now + 1.
+        rows = self._take_rows
+        short = 0 < table.size.width < 39
+        # Preserve selection and scroll while only the hardware meter moves.
+        key = (self.app.theme, short, rows)
+        if self._takes_key == key and getattr(lab, "mode", "") != "tuning":
+            return
+        self._takes_key = key if getattr(lab, "mode", "") != "tuning" else None
+        cursor = table.cursor_row
         table.clear()
-        rows = self._takes(getattr(lab, "word", "moonlight"))
         for t in rows:
             ok = t["ok"]
+            name = t["name"].removeprefix(word + "_") if short else t["name"]
             table.add_row(
                 Text("✓" if ok else "✕",
                      style=p["mint"] if ok else p["rose"]),
-                Text(t["name"], style=p["text"] if ok else p["rose"]),
+                Text(name, style=p["text"] if ok else p["rose"]),
                 Text(f"{t['dur']:.1f}s", style=p["muted"]),
                 Text(f"{t['gate']:.2f}",
                      style=p["text"] if t["gate"] > _GOOD_GATE else p["rose"]),
                 Text(f"{t['score']:.2f}",
                      style=p["text"] if t["score"] > _GOOD_WORD else p["rose"]),
             )
-        tl = self._train_lines()
+        if rows:
+            table.move_cursor(row=min(cursor, len(rows)-1))
+        tl = self._train_lines() if getattr(lab, "mode", "") == "tuning" else []
         if getattr(lab, "mode", "") == "tuning" and tl:
             cur = None
             for ln in reversed(tl):
@@ -430,7 +462,7 @@ class MicLabPage(Widget):
             return
         if rows:
             pass_n = sum(1 for t in rows if t["ok"])
-            card_el.border_subtitle = (
+            card_el.border_subtitle = f"{pass_n}/{len(rows)} pass · {word}" if short else (
                 f"{pass_n}/{len(rows)} pass · targets gate "
                 f">{_GOOD_GATE:.2f} word >{_GOOD_WORD:.2f}")
         else:
@@ -451,7 +483,9 @@ class MicLabPage(Widget):
         try:
             self.query_one("#models-card").border_title = "Speech detection" if direct else "Wake models"
             self.query_one("#models-card").border_subtitle = "direct listening · no wake word" if direct else "live"
-            self.query_one(ThresholdBars).set_rows(rows)
+            if self._blocked:
+                self.query_one("#models-card").border_subtitle = self._blocked[0]
+            self.query_one(ThresholdBars).set_rows([] if self._blocked else rows)
         except Exception:
             pass
         cap = stats.get("capture") or {}
@@ -473,7 +507,12 @@ class MicLabPage(Widget):
                        ("VAD", "speech" if gate.get("is_speech") else "silence" if gate else "unmeasured"),
                        ("frame", f"{_f(gate.get('mean_frame_ms')):.2f} ms" if gate else "—"),
                        ("dataset", dataset)]
-            self.query_one("#models-kv", KV).set_rows(rows_kv if direct else [("dataset",dataset),("mic",f"{dev} · {autotune}")])
+            if self._blocked:
+                # The input device can keep running behind a paused assistant.
+                rows_kv = [("input", self._blocked[0]), ("device", f"{dev} · {cap_state}"),
+                           ("dataset", dataset)]
+            self.query_one("#models-kv", KV).set_rows(rows_kv if direct or self._blocked else
+                                                      [("dataset",dataset),("mic",f"{dev} · {autotune}")])
         except Exception:
             pass
 

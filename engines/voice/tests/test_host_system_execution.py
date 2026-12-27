@@ -768,7 +768,13 @@ def test_full_browser_schema_does_not_leak_into_public_catalog(monkeypatch, tmp_
                    for s in model.requests[0][1]}
         browser_schema = schemas["browser"]
         assert ("evaluate" in browser_schema["properties"]["action"]["enum"]) is (mode == "system")
-        assert set(browser_schema["properties"]) == {"action", "value"}
+        if mode == "system":
+            assert set(browser_schema["properties"]) == {"action", "value"}
+        else:
+            # The public catalog exposes the expanded interactive contract,
+            # but never the host-only evaluate verb or its value bound.
+            assert {"action", "value"} <= set(browser_schema["properties"])
+            assert "ref" in browser_schema["properties"]
         if mode == "system":
             assert browser_schema["properties"]["value"]["maxLength"] == 8000
             assert "browser" in schemas["open_web"]["required"]

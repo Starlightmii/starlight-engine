@@ -57,7 +57,7 @@ def post(url, payload=None, timeout=90, raw=False):
 
 def tts_pid():
     try:
-        out = subprocess.run(["pgrep", "-f", "engines/tts/lite_server.py"],
+        out = subprocess.run(["pgrep", "-f", "starlight_tts_ggml"],
                              capture_output=True, text=True).stdout.split()
         return out[0] if out else None
     except Exception:

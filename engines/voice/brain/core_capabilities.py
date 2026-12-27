@@ -18,7 +18,9 @@ EFFECTS={
     "edit_file":"isolated_write","terminal":"isolated_run","workspace_process":"isolated_process",
     "task_plan":"task_control","task_state":"inspect","host_command":"reviewed_host",
     "open_terminal":"reviewed_host","process":"reviewed_host","admin_command":"reviewed_host",
-    "background_reasoning":"analysis_job"
+    "background_reasoning":"analysis_job",
+    "os_control":"desktop","alarms":"desktop","system_care":"desktop",
+    "canvas":"desktop","screen_vision":"desktop","briefing":"desktop"
 }
 def target(context,args):
     for field in ("path","cwd","application","job_id","task_id","plan_id","approval_id","kind","value","action"):

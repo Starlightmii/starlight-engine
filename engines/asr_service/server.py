@@ -85,6 +85,15 @@ app = FastAPI(title="Starlight ASR", version="0.1.0", lifespan=lifespan)
 
 def _decoder_unavailable():
     state = ENGINE.health_state()
+    if state == "degraded":
+        # One in-process recovery attempt (NeMo: canary; Granite: asset
+        # check). Without this, degraded latches forever for CPU errors,
+        # whose only recover() call site was the CUDA-error path.
+        try:
+            ENGINE.recover()
+        except Exception:
+            pass
+        state = ENGINE.health_state()
     if state != "ready":
         return f"engine state: {state}"
     if not WORKER.alive:
@@ -136,6 +145,7 @@ def health_live():
     return {"status": "alive"}
 
 
+@app.get("/health")
 @app.get("/health/ready")
 def health_ready():
     body = _health_body()

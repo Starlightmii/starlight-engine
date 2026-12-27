@@ -1,50 +1,34 @@
-"""F8 Live STT — Textual port of engines/asr/live_stt_terminal.py.
+"""F8 reuses the voice loop's caption stream when its lease is confirmed.
 
-The realtime transcription terminal, native to the dashboard shell:
-  · status chip line — PAUSED/LINKING/HEARING/LISTENING, each a distinct
-    glyph+color, followed by the rolling partial (updates in place)
-  · viz band — rolling rms waveform (▁▂▃…█, 12s window) over a VAD
-    gate band (speech vs room tone, colored by the adaptive threshold)
-  · config strip — backend · 16k · chunk · mic device · gate · legend
-  · session stats: utts, words, w/min, p50/p95 partial latency
-    ("n/a (0 utts)" until samples exist — never 0ms), session clock
-  · finals scrollback in one RichLog: dim mm:ss timestamp column,
-    green text, per-utt latency + words chip, speaker-label tinting
-    when the ASR emits diarization tags, red lines for ws errors
-  · keys: P pause · C clear · B gpu↔cpu swap (legacy backend only,
-    F5's asr_device cycle, confirm-guarded) · X export bench log
-
-F8 uses a short engine-owned captions lease. It shows the existing live
-ASR partials/finals and does not send caption turns to the assistant. B
-parks that lease before opening the pre-existing independent mic bench.
-Leaving F8 or pressing P releases the caption lease.
+P pauses this view and returns speech to the assistant. B starts a separate
+recognition bench after the caption session and microphone handoff settle.
+Only X writes the displayed finals to an operator log.
 """
+
 from __future__ import annotations
 
 import contextlib
 
 import json
+import math
 import os
 import queue
-import re
 import subprocess
 import threading
 import time
-import urllib.request
 from collections import deque
 
 from typing import TYPE_CHECKING, cast
 
-from rich.text import Text
-
 from textual.app import ComposeResult
 from textual.widget import Widget
-from textual.widgets import RichLog
 
 from .. import theme
 from ..caption_session import CaptionSession
 from ..engine import ENGINE
-from ..store import STORE
+from ..exports import write_report
+from ..power import input_block
+from ..store import STORE, route_info, speech_route
 from ..kitwidgets import (Scope, SttCaption, SttChips, SttFinals, call_ui, card)
 from . import settings as _settings
 if TYPE_CHECKING:                      # app owns flash (cast gate)
@@ -53,23 +37,18 @@ if TYPE_CHECKING:                      # app owns flash (cast gate)
 WS_URI = "ws://127.0.0.1:8765/ws"
 ADMIN = "http://127.0.0.1:8766/health"
 
-# Configured backend (engine /config asr block: service :8780 | legacy :8765).
-# _LAST mirrors what the page is actually talking to, for labels when the
-# engine is offline mid-session (no HTTP in the 200ms paint tick).
-_LAST: dict = {"label": "legacy :8765", "ws": WS_URI}
-
-
 def _resolve(a: dict) -> tuple[str, str, str, bool]:
     """(ws_uri, admin_url, label, is_service) from an asr config block."""
     if a.get("backend") == "service":
         http = (a.get("service_http") or "http://127.0.0.1:8780").rstrip("/")
         ws = a.get("service_ws") or "ws://127.0.0.1:8780/v1/asr/stream"
-        out = (ws, f"{http}/health/ready", "service :8780", True)
+        admin, service = f"{http}/health/ready", True
     else:
         ws = a.get("legacy_ws") or WS_URI
-        out = (ws, ADMIN, "legacy :8765", False)
-    _LAST.update(label=out[2], ws=out[0])
-    return out
+        admin, service = ADMIN, False
+    host, loopback, port = route_info(ws)
+    label = f":{port}" if loopback and port else host
+    return ws, admin, ("service " if service else "legacy ") + label, service
 
 
 def _effective_asr() -> tuple[str, str, str, bool]:
@@ -101,17 +80,6 @@ CHUNK_BYTES = 3200
 ALSA_DEV = "pipewire"  # shares mic with capture_daemon (live_stt_terminal §ALSA)
 VU_HI = 28000.0
 
-# diarization tags any backend in this stack might emit — tint the whole
-# final line with the speaker's hue when one is present (none today)
-_SPEAKERS = (theme.FLUX, theme.PULSE, theme.HEALTHY, theme.WAITING)
-_SPK_RE = re.compile(r"^\s*\[?(?:speaker|spk)[\s_]*(\d+)\]?\s*:\s*", re.I)
-
-
-def _fmt_mmss(sec: float) -> str:
-    sec = int(sec)
-    return f"{sec // 60:02d}:{sec % 60:02d}"
-
-
 def _join(committed: str, provisional: str) -> str:
     """Service partial → display text (committed + trailing hypothesis)."""
     if not provisional:
@@ -119,6 +87,13 @@ def _join(committed: str, provisional: str) -> str:
     if not committed:
         return provisional
     return f"{committed} {provisional}"
+
+
+def _measured_ms(value) -> float:
+    """Zero is a real reading. A missing or invalid timing gets an em dash."""
+    if type(value) in (int, float) and 0 <= value < math.inf:
+        return float(value)
+    return -1.
 
 
 def _chunk_rms(pcm: bytes) -> float:
@@ -178,13 +153,17 @@ class _State:
         self.provisional = ""     # the tail still being heard
         self.rms = 0.0
         self.last_close_reason = ""   # why the ASR session actually ended
+        self.route = None
         self.connected = False
         self.paused = False
         self.hidden = True      # F8 not shown: mic + WS session parked
+        self.closed = threading.Event()
+        self.generation = 0
+        self.audio_lock = threading.Lock()
         self.utt_open = False   # energy detector has a turn open (before the
         # first partial lands the chip has no other "hearing" signal)
         self.t0 = time.monotonic()          # session clock origin
-        self.lat: deque = deque(maxlen=60)      # per-partial ms vs utt start
+        self.lat: deque = deque(maxlen=1)       # first partial of the current utterance
         self.finals: deque = deque(maxlen=60)   # (text, ms, wall) — UI drain
         self.errors: deque = deque(maxlen=12)   # strings — drained by UI
         self.quiet: deque = deque(maxlen=100)   # room-tone rms → adaptive
@@ -210,33 +189,36 @@ class MicCapture(threading.Thread):
         self.st = st
         self.proc: subprocess.Popen | None = None
 
+    def interrupt(self):
+        # A stalled driver may be blocking read(). Wake it immediately;
+        # the capture thread owns the final wait and pipe cleanup.
+        proc = self.proc
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+
     def run(self) -> None:
         cmd = ["arecord", "-D", ALSA_DEV, "-f", "S16_LE", "-r",
                str(SAMPLE_RATE), "-c", "1", "-t", "raw", "-q"]
         import numpy as np
-        while True:
-            if self.st.hidden:      # F8 hidden: release the mic device
-                if self.proc is not None:
-                    try:
-                        self.proc.kill()
-                    except Exception:
-                        pass
-                    self.proc = None
-                time.sleep(0.3)
+        while not self.st.closed.is_set():
+            generation = self.st.generation
+            if self.st.hidden or self.st.paused:
+                self.st.closed.wait(0.2)
                 continue
             try:
                 self.proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, bufsize=CHUNK_BYTES * 8,
                     preexec_fn=_die_with_parent)
-                while True:
+                while (generation == self.st.generation and not self.st.closed.is_set()
+                       and not self.st.hidden and not self.st.paused):
                     data = self.proc.stdout.read(CHUNK_BYTES) if self.proc.stdout else b""
+                    if (self.st.hidden or self.st.paused or self.st.closed.is_set()
+                            or generation != self.st.generation):
+                        break
                     if not data:
                         raise RuntimeError("arecord EOF")
-                    if self.st.hidden:
-                        break       # page left mid-read → park above
-                    if self.st.paused:
-                        continue
                     arr = np.frombuffer(data, dtype=np.int16)
                     if arr.size:
                         self.st.rms = float(
@@ -247,19 +229,29 @@ class MicCapture(threading.Thread):
                         # scales. Normalize at the door, once.
                         self.st.ring.append(
                             min(self.st.rms / VU_HI, 1.0))
-                    try:
-                        self.q.put_nowait(data)
-                    except queue.Full:
-                        pass
+                    with self.st.audio_lock:
+                        if generation != self.st.generation:
+                            break
+                        with contextlib.suppress(queue.Full):
+                            self.q.put_nowait(data)
             except Exception as e:
-                self.st.errors.append(f"capture: {e}")
-                self.st.n_errors += 1
+                if generation == self.st.generation and not self.st.hidden:
+                    self.st.errors.append(f"capture: {e}")
+                    self.st.n_errors += 1
+            finally:
                 if self.proc:
+                    with contextlib.suppress(OSError):
+                        self.proc.terminate()
                     try:
+                        self.proc.wait(timeout=.5)
+                    except subprocess.TimeoutExpired:
                         self.proc.kill()
-                    except Exception:
-                        pass
-                time.sleep(1.0)
+                        self.proc.wait()
+                    if self.proc.stdout:
+                        self.proc.stdout.close()
+                    self.proc = None
+            if not self.st.hidden and not self.st.paused:
+                self.st.closed.wait(1.0)
 
 class ASRClient(threading.Thread):
     """WS client loop — live_stt_terminal's ASRClient, state-dict variant."""
@@ -283,30 +275,39 @@ class ASRClient(threading.Thread):
         import asyncio as _aio
         import websockets
         backoff = 1.0
-        while True:
+        while not self.st.closed.is_set():
             if self.st.hidden or self.st.paused:  # no idle ASR lease while paused
                 await _aio.sleep(0.5)
                 continue
             connected_ok = False
+            generation = self.st.generation
+            t_conn = time.monotonic()
             try:
                 # CPU backend can take ~16s to emit the first partial of a
                 # long utterance (decode ~3x realtime); a tight 20s client
                 # ping timeout aborted the session right as text started
                 # flowing — the "CPU loads but never transcribes" bug.
-                ws_uri, _admin, _label, is_service = _effective_asr()
-                t_conn = time.monotonic()
+                ws_uri, _admin, label, is_service = _effective_asr()
+                if generation != self.st.generation or self.st.hidden or self.st.paused:
+                    continue
                 self._handshaked = False
                 async with websockets.connect(ws_uri, ping_interval=25,
                                               ping_timeout=90,
                                               max_queue=128) as ws:
+                    if generation != self.st.generation or self.st.hidden or self.st.paused:
+                        continue
                     connected_ok = True
+                    self.st.route = label
                     self.st.connected = not is_service
                     self.st.last_close_reason = ""
                     await self._session(ws, is_service)
             except Exception as e:
+                if generation != self.st.generation or self.st.hidden or self.st.paused:
+                    continue
                 self.st.connected = False
-                self.st.errors.append(f"ws: {e}")
-                self.st.n_errors += 1
+                if not self.st.last_close_reason:
+                    self.st.errors.append(f"Connection failed · {type(e).__name__}")
+                    self.st.n_errors += 1
                 await _aio.sleep(backoff)
                 if connected_ok and not self._handshaked:
                     # the server answered then rejected (busy: the voice
@@ -321,6 +322,7 @@ class ASRClient(threading.Thread):
     async def _session(self, ws, service: bool) -> None:
         import asyncio
 
+        generation = self.st.generation
         if service:  # starlight-asr contract: session.start MUST be first
             await ws.send(json.dumps({
                 "type": "session.start",
@@ -334,9 +336,14 @@ class ASRClient(threading.Thread):
             try:
                 while not stop.is_set():
                     msg = await ws.recv()
+                    if (generation != self.st.generation or self.st.hidden or
+                            self.st.paused or self.st.closed.is_set()):
+                        return
                     try:
                         data = json.loads(msg)
                     except Exception:
+                        continue
+                    if not isinstance(data, dict):
                         continue
                     if service:
                         mtype = data.get("type")
@@ -349,7 +356,9 @@ class ASRClient(threading.Thread):
                                 data.get("committed", ""),
                                 data.get("provisional", ""))))
                         elif mtype == "transcript.final":
-                            recv_q.put_nowait(("final", data.get("text", "")))
+                            timing = data.get("timing")
+                            recv_q.put_nowait(("final", data.get("text", ""),
+                                               timing if isinstance(timing, dict) else {}))
                         elif mtype == "session.closed":
                             # The server states WHY it closed here; without
                             # this the STT panel only ever showed a bare
@@ -368,8 +377,10 @@ class ASRClient(threading.Thread):
                             else:
                                 _why = f"server closed session: {_r}"
                             self.st.errors.append(f"session closed: {_why}")
+                            self.st.n_errors += 1
                             self.st.last_close_reason = _why
                             self.st.connected = False
+                            return
                         elif mtype == "error" and not data.get("retryable"):
                             # backlog/timeouts are transient by contract —
                             # only hard failures (not_ready, cuda_error…)
@@ -382,13 +393,15 @@ class ASRClient(threading.Thread):
                     elif "final" in data:
                         recv_q.put_nowait(("final", data["final"]))
             except Exception as e:
-                self.st.errors.append(f"ws recv: {e}")
-                self.st.n_errors += 1
+                if generation == self.st.generation and not self.st.hidden and not self.st.paused:
+                    self.st.last_close_reason = f"ASR disconnected · {type(e).__name__}"
+                    self.st.errors.append(self.st.last_close_reason)
+                    self.st.n_errors += 1
 
         rcv = asyncio.create_task(receiver())
         utt_t0: float | None = None
         last_voice_t = 0.0    # last chunk that cleared the quiet floor
-        awaiting_final = False  # end marker sent → next {final} belongs to us
+        commit_at = None
         end_msg = (json.dumps({"type": "input.commit"}) if service
                    else json.dumps({"type": "end"}))
         # Service only: idle room tone is NOT streamed (the server decodes
@@ -403,9 +416,10 @@ class ASRClient(threading.Thread):
             last_pcm_t = time.monotonic()   # last time audio entered the q
             while True:
                 # ── receive: drain every queued server event ────────────
-                while True:
+                while (generation == self.st.generation and not self.st.hidden
+                       and not self.st.paused and not self.st.closed.is_set()):
                     try:
-                        kind, text = recv_q.get_nowait()
+                        kind, text, *extra = recv_q.get_nowait()
                     except asyncio.QueueEmpty:
                         break
                     now = time.monotonic()
@@ -425,23 +439,34 @@ class ASRClient(threading.Thread):
                             self.st.committed = committed
                             self.st.provisional = provisional
                             self.st.partial = _join(committed, provisional)
-                            self.st.lat.append(min((now - utt_t0) * 1000, 2000))
-                    elif awaiting_final or utt_t0 is not None:
+                            if self.st.partial and not self.st.lat:
+                                self.st.lat.append((now - utt_t0) * 1000)
+                    elif commit_at is not None or utt_t0 is not None:
+                        # Service frames supply decoder timing. Legacy workers
+                        # may only offer an end-marker to reply interval.
+                        timing = extra[0] if extra else {}
+                        elapsed = _measured_ms(timing.get("commit_to_final_ms"))
+                        if elapsed < 0 and commit_at is not None:
+                            elapsed = _measured_ms((now - commit_at) * 1000)
+                        newer_turn = commit_at is not None and utt_t0 is not None
+                        commit_at = None
+                        first = _measured_ms(timing.get("first_partial_ms"))
+                        if first >= 0 and not newer_turn:
+                            self.st.lat.append(first)
                         if text:
                             self.st.utts += 1
                             self.st.words += len(text.split())
-                            self.st.finals.append((text, self.st.lat[-1]
-                                                   if self.st.lat else 0,
-                                                   time.strftime("%H:%M:%S")))
+                            self.st.finals.append((text, elapsed, time.strftime("%H:%M:%S")))
                             self.st.n_finals += 1
-                        awaiting_final = False
-                        self.st.partial = ""
-                        utt_t0 = None
+                        if not newer_turn:
+                            self.st.partial = self.st.committed = self.st.provisional = ""
+                            utt_t0 = None
                 # chip/viz read the turn truth directly: the first partial
                 # can lag onset by the whole server round trip, and "LISTENING"
                 # while audio is already streaming read as broken.
                 self.st.utt_open = utt_t0 is not None
-                if self.st.hidden or self.st.paused:
+                if (self.st.hidden or self.st.paused or self.st.closed.is_set()
+                        or generation != self.st.generation):
                     # page left or paused: close cleanly so the service frees its
                     # single stream slot; _main parks until shown again
                     if service:
@@ -454,6 +479,8 @@ class ASRClient(threading.Thread):
                     self.st.connected = False
                     self.st.utt_open = False
                     return
+                if rcv.done():
+                    raise ConnectionError("ASR receiver closed")
                 # ── send: pace to realtime, but never block on a SLOW ───
                 # server. CPU decode runs ~3x realtime; awaiting the send
                 # inline let the queue back up while recv starved (the
@@ -471,21 +498,11 @@ class ASRClient(threading.Thread):
                         # auto-segments). 1.2s of no queued audio = the
                         # speaker stopped; send end so finals land and the
                         # partial line resets (live dictation semantics).
-                        if (utt_t0 is not None
-                                and time.monotonic() - last_pcm_t > 1.2
-                                and self.st.partial):
-                            try:
-                                await asyncio.wait_for(
-                                    ws.send(end_msg), timeout=0.5)
-                                utt_t0 = None
-                                awaiting_final = True
-                                # Utterance is OVER — wipe the rolling
-                                # partial so it doesn't sit frozen above the
-                                # RMS bar; the final lands in the log box
-                                # below instead (2026-09-12 layout fix).
-                                self.st.partial = ""
-                            except Exception:
-                                pass
+                        if utt_t0 is not None and time.monotonic() - last_pcm_t > 1.2:
+                            commit_at = time.monotonic()
+                            await asyncio.wait_for(ws.send(end_msg), timeout=0.5)
+                            utt_t0 = None
+                            self.st.partial = self.st.committed = self.st.provisional = ""
                         if service and now - last_keepalive >= 60.0:
                             # PAUSED / MIC DEAD idle path: no chunk is even
                             # dequeued, so the keepalive further down never
@@ -529,6 +546,7 @@ class ASRClient(threading.Thread):
                         self.st.quiet.append(_rms)
                         if _rms >= _quiet_thr(self.st.quiet):
                             utt_t0 = time.monotonic()
+                            self.st.lat.clear()
                             last_voice_t = utt_t0
                             just_onset = True
                     elif _rms >= _quiet_thr(self.st.quiet,
@@ -537,14 +555,10 @@ class ASRClient(threading.Thread):
                         last_voice_t = time.monotonic()
                     if (utt_t0 is not None
                             and time.monotonic() - last_voice_t > 1.2):
-                        try:
-                            await asyncio.wait_for(ws.send(end_msg),
-                                                   timeout=0.5)
-                        except Exception:
-                            pass
+                        commit_at = time.monotonic()
+                        await asyncio.wait_for(ws.send(end_msg), timeout=0.5)
                         utt_t0 = None
-                        awaiting_final = True
-                        self.st.partial = ""
+                        self.st.partial = self.st.committed = self.st.provisional = ""
                         idle_ring.clear()
                     if service and utt_t0 is None:
                         # idle: cache for the onset pre-roll, drop from the
@@ -587,6 +601,8 @@ class ASRClient(threading.Thread):
             stop.set()
             rcv.cancel()
             self.st.utt_open = False    # no session → no open turn
+            self.st.connected = False
+            self.st.partial = self.st.committed = self.st.provisional = ""
             try:
                 await rcv
             except asyncio.CancelledError:
@@ -595,16 +611,11 @@ class ASRClient(threading.Thread):
                 pass
 
 
-def _pctl(vals, p: float) -> float:
-    s = sorted(vals)
-    return s[min(len(s) - 1, int(len(s) * p))] if s else 0.0
-
-
 class SttPage(Widget):
     can_focus = True
     """Live transcription session. Keys: P pause · C clear."""
 
-    BINDINGS = [("p", "pause", "Pause mic"),
+    BINDINGS = [("p", "pause", "Pause view"),
                 ("c", "clear", "Clear"),
                 ("y", "copy_final", "Copy"),
                 ("b", "bench", "Independent ASR bench"),
@@ -618,19 +629,20 @@ class SttPage(Widget):
         self._captions = CaptionSession(ENGINE.caption_session)
         self._bench_state = _State()
         self._bench = False
+        self._caption_wanted = False
+        self._bench_waiting = False
+        self._handoff = 0
+        self._capture = None
+        self._bench_since = 0.0
+        self._blocked = None
         self._seen_finals = set()
         self._cleared_through = 0.0
         self._audio_q: queue.Queue = queue.Queue(maxsize=128)
         self._started = False
-        # drain cursors track _State's monotonic n_finals/n_errors —
-        # len(deque) pins at maxlen after wrap (old bug: lines stopped)
-        self._shown_finals = 0
         self._shown_errors = 0
         self._base_finals = 0
         self._backend: str | None = None
         self._finals_only = False
-        self._loop_asr: bool | None = None
-        self._stop = threading.Event()
 
     def compose(self) -> ComposeResult:
         yield SttChips(id="stt-chips")
@@ -642,44 +654,8 @@ class SttPage(Widget):
 
     def on_mount(self) -> None:
         if os.environ.get("TUI4_FROZEN") == "1":
-            # golden frame: no threads, no timers, deterministic body
-            # the frozen frame carries the same bench numbers the kit
-            # ships (the doctor's canned verdicts do the same) — the
-            # golden then shows the chips and the finals list, not dashes
-            self.query_one("#stt-chips", SttChips).set_rows([
-                ("first partial", "1.14 s", "amber"),
-                ("last final", "44 ms", "mint"),
-                ("preset", "5.6 / 0.16 / 0.40", "text"),
-                ("finalizer", "flush", "text"),
-                ("utterance", "#12", "text"),
-            ])
-            self.query_one("#stt-caption", SttCaption).set_caption(
-                "Hey Starlight, start Moonlight with the Parakeet model and",
-                " check the")
-            # the kit's deterministic wave (a flat line says nothing):
-            # demo_data.D.wave(320, 9) EXACTLY — the envelope carries
-            # the second sine term (0.35 + 0.65·sin(i/n·π)), which is
-            # what makes the trace rise AND fall. Ours dropped that term,
-            # so the frozen frame showed a ramp with a plateau instead of
-            # the reference's wave.
-            import math as _math
-            import random as _rnd
-            _r = _rnd.Random(9)
-            _w = []
-            for _i in range(320):
-                _env = (max(0.0, _math.sin(_i / 320 * _math.pi * 3.2)) ** 1.5
-                        * (0.35 + 0.65 * _math.sin(_i / 320 * _math.pi)))
-                _w.append(_env * (0.55 + 0.45 * _r.random())
-                          * (1 if _i % 2 else -1))
-            self.query_one("#stt-scope", Scope).samples = _w
-            self.query_one("#stt-final-list", SttFinals).set_rows([
-                ("22:54:03", "Is llama.cpp running right now?", 41, "flush"),
-                ("22:53:48", "Turn the volume down a little.", 38, "flush"),
-                ("22:53:31", "Remind me to call my mother this evening.",
-                 52, "flush"),
-                ("22:53:12", "What's the weather like tomorrow morning?",
-                 44, "flush"),
-            ])
+            # Snapshot tests seed the same state the live session uses.
+            self._paint()
             return
         # 5Hz paint only while visible — hidden pages don't re-render
         self._timer = self.set_interval(0.2, self._paint)
@@ -695,82 +671,73 @@ class SttPage(Widget):
         self._cleared_through = time.time()
         self._seen_finals.clear()
         self._monitor.finals.clear()
+        self._monitor.ring.clear()
         self._monitor.partial = self._monitor.committed = self._monitor.provisional = ""
         self._monitor.lat.clear()
-        self._base_finals = self._shown_finals = self._monitor.n_finals
+        self._monitor.utts = self._monitor.words = 0
+        self._monitor.t0 = time.monotonic()
+        self._base_finals = self._monitor.n_finals
+        self._shown_errors = self._monitor.n_errors
+        self._bench_state.finals.clear()
+        self._bench_state.lat.clear()
+        self._bench_state.route = None
+        self._backend = None
         self._timer.resume()
-        self._captions.set_visible(not self._monitor.paused)
         self._paint()
 
     def on_hide(self) -> None:
         if os.environ.get("TUI4_FROZEN") == "1":
             return
-        self._captions.set_visible(False)
-        self._bench_state.hidden = True
+        self._set_captions(False)
+        self._park_bench()
         self._bench = False
         self._st = self._monitor
         self._timer.pause()
 
     def on_unmount(self) -> None:
         self._captions.close()
-        self._bench_state.hidden = True
-        self._stop.set()
+        self._park_bench()
+        self._bench_state.closed.set()
 
-    def _probe(self) -> None:
-        """Header health line: is ASR up, which device, is the loop feeding it?"""
+    def _set_captions(self, want):
+        # The 5 Hz paint loop must never wake the lease worker on each tick.
+        if self._caption_wanted != want:
+            self._caption_wanted = want
+            self._captions.set_visible(want)
 
-        def health() -> dict:
-            _ws, admin, label, _svc = _effective_asr()
-            try:
-                with urllib.request.urlopen(admin, timeout=2) as r:
-                    h = json.loads(r.read())
-                h["_label"] = label
-                return h
-            except Exception:
-                return {}
+    def _input_block(self):
+        if STORE.get("core_up") is False:
+            return "Offline", "F6 · Check the voice service"
+        stats = STORE.get("stats")
+        if not stats or STORE.sample_age("stats") > 6:
+            return "Waiting", "Waiting for fresh microphone status"
+        return input_block(stats, bench=self._bench)
 
-        def loop() -> None:
-            while not self._stop.is_set():
-                h = health()
-                stats = {}
+    def _park_bench(self):
+        self._handoff += 1
+        self._bench_waiting = False
+        s = self._bench_state
+        s.hidden = True
+        if self._capture is not None:
+            self._capture.interrupt()
+        s.connected = s.utt_open = False
+        s.committed = s.provisional = s.partial = ""
+        s.ring.clear()
+        # Audio captured before a pause must not be sent on the next visit.
+        with s.audio_lock:
+            s.generation += 1
+            while True:
                 try:
-                    with urllib.request.urlopen(
-                            "http://127.0.0.1:8760/stats", timeout=2) as r:
-                        stats = json.loads(r.read())
-                except Exception:
-                    pass
-                label = str(h.get("_label", ""))
-                if h.get("status") == "ok" or h.get("state") == "ready":
-                    if label.startswith("service"):
-                        dev = str(h.get("device") or "")
-                        self._backend = f"{label} {dev}" if dev else label
-                    else:
-                        self._backend = ("GPU parakeet" if "parakeet-unified-en"
-                                         in str(h.get("model", "")) else "CPU sherpa")
-                else:
-                    self._backend = None
-                self._loop_asr = (stats.get("live_asr") or {}).get("active")
-                time.sleep(2)
-        threading.Thread(target=loop, daemon=True).start()
+                    self._audio_q.get_nowait()
+                except queue.Empty:
+                    break
 
-    def _final_line(self, text: str, ms: float, at: str) -> Text:
-        """RichLog line: HH:MM:SS arrival wall clock · speaker tint · text ·
-        per-utt chip (latency + words) — the bench numbers ride the
-        utterance row itself. `at` is stamped at drain time, not render
-        time: while the page is hidden the paint tick is paused, so
-        strftime here would date every backfilled row to re-show. Full
-        text, no truncation — RichLog wraps and the export wants it all."""
-        line = Text(f"  {at} ", style=theme.DIM)
-        m = _SPK_RE.match(text)
-        if m:  # diarization tag present → tint the whole line
-            hue = _SPEAKERS[int(m.group(1)) % len(_SPEAKERS)]
-            line.append(m.group(0).rstrip() + " ", style=hue)
-            line.append(text[m.end():], style=hue)
-        else:
-            line.append(text, style=theme.HEALTHY)
-        words = len(text.split())
-        line.append(f"  +{ms:.0f}ms · {words}w", style=theme.DIM)
-        return line
+    def _source(self) -> str:
+        return (self._bench_state.route if self._bench else self._backend) or "—"
+
+    def _refresh_keys(self) -> None:
+        if self.is_mounted and hasattr(self.app, "_refresh_context"):
+            self.app._refresh_context()
 
     def _status_chip(self, s: _State) -> tuple[str, str, str]:
         """(glyph, style, label) for the partial-line state — paused/
@@ -797,16 +764,22 @@ class SttPage(Widget):
         stats = STORE.get("stats") or {}
         lasr = stats.get("live_asr") or {}
         cap = stats.get("capture") or {}
-        fresh = STORE.get("core_up") is not False and STORE.age("stats") < 8.0
+        fresh = STORE.get("core_up") is not False and STORE.sample_age("stats") <= 6
+        if not fresh or input_block(stats):
+            s.connected = s.utt_open = False
+            s.partial = s.committed = s.provisional = ""
+            s.ring.clear()
+            self._cleared_through = time.time()
+            return
         link_open = bool(lasr.get("active") or STORE.get("asr_up") is True)
-        s.connected = bool(fresh and link_open and not stats.get("mic_muted"))
-        s.last_close_reason = ("microphone paused or in use" if stats.get("mic_muted") else
-                               "voice engine or ASR unavailable" if not s.connected else "")
-        self._backend = str(lasr.get("backend") or stats.get("asr_backend") or "service") + " · voice loop"
+        s.connected = link_open
+        s.last_close_reason = "" if s.connected else "Voice recognition unavailable · F6 diagnostics"
+        backend, _ = speech_route(stats)
+        self._backend = str(backend or "ASR") + " · voice loop"
         s.utt_open = bool((stats.get("command_buffer") or {}).get("recording")
                           or (lasr.get("active") and lasr.get("partial_count")))
         caption = stats.get("stt_session")
-        if (not s.connected or stats.get("mic_muted")
+        if (not s.connected
                 or (isinstance(caption, dict) and self._captions.state == "active"
                     and not caption.get("caption_turn"))):
             s.utt_open = False
@@ -817,10 +790,11 @@ class SttPage(Widget):
                          "last_provisional" in lasr else partial)
         if cap.get("rms") is not None and s.connected:
             s.ring.append(float(cap["rms"]))
-        ms = lasr.get("first_partial_ms")
-        if s.utt_open and isinstance(ms,(int,float)) and ms > 0:
+        ms = _measured_ms(lasr.get("first_partial_ms"))
+        if s.utt_open:
             s.lat.clear()
-            s.lat.append(ms)
+            if ms >= 0:
+                s.lat.append(ms)
         # ASR results arrive before generation or audio playback finishes.
         # Merge cached rings; a nonempty long timeline may still predate
         # the freshest short /events poll. The key below deduplicates both.
@@ -835,7 +809,10 @@ class SttPage(Widget):
                 continue
             d = ev.get("data") or {}
             text = str(d.get("transcript") or "").strip()
-            ts = float(ev.get("timestamp") or 0)
+            stamp = ev.get("timestamp")
+            if not isinstance(stamp, (int, float)) or not 0 < stamp < 253402214400:
+                continue
+            ts = float(stamp)
             if not text or ts <= self._cleared_through:
                 continue
             k = (ts,text)
@@ -843,32 +820,35 @@ class SttPage(Widget):
                 continue
             self._seen_finals.add(k)
             ms = d.get("asr_ms")
-            s.finals.append((text, float(ms) if isinstance(ms,(int,float)) and ms >= 0 else -1,
+            s.finals.append((text, _measured_ms(ms),
                              time.strftime("%H:%M:%S",time.localtime(ts))))
             s.n_finals += 1
+            s.utts += 1
+            s.words += len(text.split())
 
     def _paint(self) -> None:
-        if not self._bench and os.environ.get("TUI4_FROZEN") != "1":
-            self._monitor_tick()
+        frozen = os.environ.get("TUI4_FROZEN") == "1"
+        power = None
+        if not frozen:
+            if not self.display:
+                return
+            power = self._input_block()
+            if power and self._bench:
+                self.action_bench()
+            if self._bench:
+                self._check_hold()
+            else:
+                self._set_captions(not power and not self._monitor.paused)
+                self._monitor_tick()
+            self._blocked = power
         s = self._st
-        # drain new log lines (threads never touch widgets directly).
-        # cursors are clamped to the deque window first: while hidden the
-        # timer is paused, and >maxlen arrivals would push idx negative.
-        try:
-            log = self.query_one("#stt-log", RichLog)
-        except Exception:
-            log = None
-        self._shown_errors = max(self._shown_errors,
-                                 s.n_errors - len(s.errors))
-        self._shown_finals = max(self._shown_finals,
-                                 s.n_finals - len(s.finals))
-        while self._shown_errors < s.n_errors:
-            idx = self._shown_errors - (s.n_errors - len(s.errors))
-            e = s.errors[idx]
-            self._shown_errors += 1
-            if log is not None:
-                log.write(Text(f"  ⚠ {e}", style=theme.FAILED))
-            cast("StarlightApp", self.app).flash(f"asr: {e}")
+        # A paused or retired worker cannot repaint a later session.
+        # Copy the short error ring before indexing across producer updates.
+        if s.n_errors > self._shown_errors:
+            total, errors = s.n_errors, list(s.errors)
+            for error in errors[-(total - self._shown_errors):]:
+                self.app.flash(f"ASR · {error}")
+            self._shown_errors = total
         finals = list(s.finals)
         try:
             self.query_one("#stt-final-list", SttFinals).set_rows(
@@ -880,15 +860,21 @@ class SttPage(Widget):
         # scalars, not PCM — an honest envelope, not a fake waveform)
         try:
             scope = self.query_one("#stt-scope", Scope)
-            scope.samples = list(s.ring)[-160:]
+            scope.display = not (power or s.paused)
+            scope.samples = list(s.ring)[-160:] if scope.display else []
             scope.refresh()
         except Exception:
             pass
         # caption: the committed prefix (never changes) + the tail still
         # being heard (italic) + the caret — ONE utterance, two tones
         try:
-            self.query_one("#stt-caption", SttCaption).set_caption(
-                s.committed or "", s.provisional or "")
+            caption = self.query_one("#stt-caption", SttCaption)
+            caption.hint = (power[1] if power else
+                            "Paused · P to resume the bench" if s.paused and self._bench else
+                            "View paused · P to resume · F1 M to mute the mic" if s.paused else
+                            "Waiting for the microphone handoff" if self._bench_waiting else
+                            s.last_close_reason if not s.connected else "")
+            caption.set_caption(s.committed or "", s.provisional or "")
         except Exception:
             pass
         # chips: the bench numbers, measured — "—" when nothing landed
@@ -898,7 +884,7 @@ class SttPage(Widget):
              f"{lat[0] / 1000:.2f} s" if lat else "—", "amber"),
             ("last final",
              f"{finals[-1][1]:.0f} ms" if finals and finals[-1][1] >= 0 else "—", "mint"),
-            ("source", str(self._backend or "—"), "text"),
+            ("source", self._source(), "text"),
             ("mode", "bench" if self._bench else "shared", "text"),
             ("utterance", f"#{max(0, s.n_finals - self._base_finals)}", "text"),
         ]
@@ -907,25 +893,38 @@ class SttPage(Widget):
             chips.rows = rows
             chips.live = bool(s.connected and not s.paused)
             glyph, _, label = self._status_chip(s)
-            chips.status = (f"{glyph} {label}", "amber" if s.paused or not s.connected else "cyan")
+            if power:
+                label = power[0].upper()
+                chips.live = False
+            elif self._bench_waiting:
+                label = "HANDOFF"
+                chips.live = False
+            chips.status = ((f"○ {label}", "amber") if power or self._bench_waiting else
+                            (f"{glyph} {label}", "amber" if s.paused or not s.connected else "cyan"))
             self.query_one("#stt-live").border_title = label.title()
             caption_state = self._captions.state
-            if s.paused:
-                detail = "P resume · no captions while paused"
-            elif not self._bench and caption_state in ("linking", "unavailable"):
-                detail = ("Opening captions…" if caption_state == "linking"
-                          else "Caption session unavailable · showing normal voice turns")
-            elif not self._bench and caption_state=="active" and ((STORE.get("stats") or {}).get("stt_session") or {}).get("waiting"):
+            session = (STORE.get("stats") or {}).get("stt_session") or {}
+            confirmed = (caption_state == "active" and session.get("active") is True
+                         and not session.get("waiting"))
+            if power:
+                detail = "Caption view inactive"
+            elif s.paused:
+                detail = "Bench stopped" if self._bench else "Voice assistant may still hear you"
+            elif not self._bench and caption_state == "active" and session.get("waiting"):
                 detail = "Captions ready for the next turn · current reply finishing"
+            elif not self._bench and not confirmed:
+                detail = ("Caption session unavailable · retrying" if caption_state == "unavailable"
+                          else "Checking caption session…")
             elif not s.connected and s.last_close_reason:
                 detail = s.last_close_reason[:60]
             else:
                 detail = "P pause · B independent bench · Y copy"
             self.query_one("#stt-live").border_subtitle = detail
             self.query_one("#stt-finals").border_subtitle = (
+                "Session history" if power or s.paused else
                 "bench · not sent to LLM" if self._bench else
-                "live captions · not sent to LLM" if caption_state == "active" else
-                "normal voice turns · caption lease inactive")
+                "live captions · not sent to LLM" if confirmed else
+                "Unconfirmed · speech may reach the assistant")
             chips.refresh()
         except Exception:
             pass
@@ -933,78 +932,91 @@ class SttPage(Widget):
     def action_bench(self) -> None:
         if os.environ.get("TUI4_FROZEN") == "1":
             return
+        power = self._input_block()
+        if power and not self._bench:
+            self.app.flash(power[1])
+            return
         self._bench = not self._bench
         self._st = self._bench_state if self._bench else self._monitor
-        self._base_finals = 0
+        self._base_finals = self._st.n_finals - len(self._st.finals)
         self._shown_errors = self._st.n_errors
-        self._shown_finals = self._st.n_finals
         if self._bench:
-            # Wait for explicit release (or TTL) before acquiring the
-            # existing bench mic lease, even after rapid F8/B navigation.
-            self._captions.set_visible(False, parked=lambda: call_ui(self.app, self._start_bench))
+            self._bench_state.paused = False
+            self._request_bench()
             self.app.flash("parking captions for independent ASR bench")
         else:
-            self._bench_state.hidden = True
-            self.app._panel_mic("stt", bench=False)
-            self._captions.set_visible(not self._monitor.paused)
-            self.app.flash("engine live captions")
+            self._park_bench()
+            if getattr(self.app, "_mic_panel", "") == "stt":
+                self.app._panel_mic("stt", bench=False)
+            self._cleared_through = time.time()
+            self.app.flash(power[1] if power else "Returning to shared captions")
+        self._refresh_keys()
 
-    def _start_bench(self) -> None:
-        if not self.display or not self._bench:
+    def _request_bench(self):
+        # Pause/resume must obey exactly the same caption handoff as B.
+        self._caption_wanted = False
+        self._handoff += 1
+        handoff = self._handoff
+        self._captions.set_visible(False, parked=lambda: call_ui(self.app, self._start_bench, handoff))
+
+    def _start_bench(self, handoff) -> None:
+        if (handoff != self._handoff or not self.display or not self._bench
+                or self._bench_state.paused or self._bench_state.closed.is_set()):
             return
+        if self._input_block():
+            self.action_bench()
+            return
+        self._bench_since = time.monotonic()
+        self._bench_waiting = True
+        self.app._panel_mic("stt", bench=True)
+
+    def _check_hold(self) -> None:
+        """Never open a second capture before a fresh, confirmed mic handoff."""
+        if self._bench_state.paused or (self._bench_state.hidden and not self._bench_waiting):
+            return
+        live = STORE.current_capture(after=self._bench_since)
+        if (not live or live.get("mic_muted") is not True or input_block(live, bench=True)
+                or live.get("mic_lease_owner", live.get("mic_muted_owner")) != "tui4:stt"
+                or (live.get("stt_session") or {}).get("active")):
+            if self._bench_waiting and time.monotonic() - self._bench_since < 6:
+                return
+            self.action_bench()
+            self.app.flash("Bench stopped · microphone handoff unconfirmed")
+            return
+        if not self._bench_waiting:
+            return
+        self._bench_waiting = False
         self._bench_state.hidden = False
-        self.app._panel_mic("stt", bench=not self._bench_state.paused)
         if not self._started:
             self._started = True
-            MicCapture(self._audio_q, self._bench_state).start()
+            self._capture = MicCapture(self._audio_q, self._bench_state)
+            self._capture.start()
             ASRClient(self._audio_q, self._bench_state).start()
 
     def action_pause(self) -> None:
         self._st.paused = not self._st.paused
         if os.environ.get("TUI4_FROZEN") != "1":
             if self._bench:
-                if not self._bench_state.hidden:
-                    self.app._panel_mic("stt", bench=not self._st.paused)
+                if self._st.paused:
+                    self._park_bench()
+                    if getattr(self.app, "_mic_panel", "") == "stt":
+                        self.app._panel_mic("stt", bench=False)
+                else:
+                    self._request_bench()
             else:
                 self._cleared_through = time.time()
                 self._st.partial = self._st.committed = self._st.provisional = ""
-                self._captions.set_visible(not self._st.paused)
-        cast("StarlightApp", self.app).flash(
-            f"STT {'bench' if self._bench else 'captions'} {'paused' if self._st.paused else 'live'}")
-
-    def action_ab(self) -> None:
-        """P5: gpu↔cpu bench swap — F5's asr_device cycle is THE
-        service-control path (systemctl --user stop/start of the two
-        mutually-exclusive parakeet units); no new endpoint invented.
-        Confirm-guarded: first press arms, second within 10s swaps —
-        a model load is 90s of downtime, not a toggle to trip over.
-        Legacy backend only: the service backend has no cpu variant."""
-        app = cast("StarlightApp", self.app)
-        if (self._backend or "").startswith("service"):
-            app.flash("service backend — gpu/cpu swap is legacy-only; "
-                      "F5 ▸ ASR backend switches backends")
-            return
-        now = time.monotonic()
-        if getattr(self, "_arm_t", 0.0) and now - self._arm_t < 10.0:
-            self._arm_t = 0.0
-            ack = _settings.run("asr_device")
-            app.flash(f"asr swap: {ack}")
-        else:
-            self._arm_t = now
-            app.flash("press B again within 10s to swap "
-                      "parakeet gpu↔cpu (model reload ~90s)")
+            self._paint()
+        self._refresh_keys()
+        block = self._input_block() if not self._st.paused else None
+        self.app.flash(block[1] if block else
+                       f"STT {'bench' if self._bench else 'captions'} {'paused' if self._st.paused else 'resuming'}")
 
     def action_finals_only(self) -> None:
-        """`f` — finals only: the scope and the caption step aside so the
-        list of what the LLM received has the screen (kit F8).
-
-        The action existed from the start; the BINDING did not — the
-        footer promised "f finals only" and the key did nothing.
-        """
+        """Toggle the caption and waveform above the session history."""
         self._finals_only = not self._finals_only
-        for wid in ("#stt-live",):
-            with contextlib.suppress(Exception):
-                self.query_one(wid).display = not self._finals_only
+        self.query_one("#stt-live").display = not self._finals_only
+        self._refresh_keys()
         self.app.flash("finals only" if self._finals_only else "live view")
 
     def action_copy_final(self) -> None:
@@ -1017,22 +1029,22 @@ class SttPage(Widget):
         cast("StarlightApp", self.app).flash("final copied")
 
     def action_export(self) -> None:
-        """P7: append the session's finals to the bench log — same
-        convention as the doctor report (~/.local/state/starlight/tui)."""
-        app = cast("StarlightApp", self.app)
-        path = os.path.expanduser(
-            "~/.local/state/starlight/tui/stt-bench.log")
+        """Append the visible session, preserving unavailable timings."""
+        finals = list(self._st.finals)
+        if not finals:
+            self.app.flash("No transcripts to export")
+            return
+        mode = "bench" if self._bench else "shared"
+        source = " ".join(self._source().split())
+        lines = [f"# session {time.strftime('%F %T')} mode={mode} backend={source} utts={len(finals)}"]
+        for text, ms, at in finals:
+            elapsed = f"{ms:.0f}ms" if ms >= 0 else "—"
+            lines.append(f"{at}  {elapsed}  {len(text.split())}w  {' '.join(text.split())}")
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(f"# session {time.strftime('%F %T')} "
-                        f"backend={self._backend} utts={self._st.utts}\n")
-                for text, ms, at in self._st.finals:
-                    f.write(f"{at}  +{ms:.0f}ms  "
-                            f"{len(text.split())}w  {text}\n")
-            app.flash(f"bench log → {path}")
-        except OSError as e:
-            app.flash(f"export failed: {e}")
+            path = write_report("stt-bench.log", "\n".join(lines) + "\n", append=True)
+            self.app.flash(f"Exported {len(finals)} · {path}")
+        except OSError as exc:
+            self.app.flash(f"Export failed · {exc}")
 
     def action_clear(self) -> None:
         s = self._st
@@ -1047,6 +1059,5 @@ class SttPage(Widget):
         s.errors.clear()
         s.ring.clear()
         self._base_finals = s.n_finals
-        self._shown_finals = s.n_finals    # cursors = totals (deque may wrap)
         self._shown_errors = s.n_errors
         self._paint()

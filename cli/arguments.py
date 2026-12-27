@@ -26,7 +26,8 @@ def validate(cmd, args, services):
     elif cmd in ("enable", "disable"):
         _require(len(args) == 1 and args[0] in services, cmd + " <known-service>")
     elif cmd == "off":
-        _require(not args or args == ["--all"], "off [--all]")
+        _require(not args or len(args) == 1 and args[0] in ("--all", "--partial"),
+                 "off [--partial|--all]")
     elif cmd == "tts":
         _require(not args or len(args) == 1 and args[0] in ("on", "off", "status"), "tts [on|off|status]")
     elif cmd == "logs":

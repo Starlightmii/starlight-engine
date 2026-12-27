@@ -126,3 +126,117 @@ def clear(path=None,persona=None):
         for k in list(_CACHE):
             if (path is None or k[0]==str(path)) and (persona is None or k[1]==persona):
                 _CACHE.pop(k,None)
+
+
+def routed_schemas(text, schemas, *, last_tool=None):
+    """Select at most four already-authorized capabilities for a 4B turn.
+
+    Rank ordinary tools without constructing arguments. Exact self controls
+    already recognized by the owner interface can use a smaller projection
+    of the authorized assistant schema. Never widen a repair round.
+    """
+    import voice_controls
+    by_name = {spec["function"]["name"]: spec for spec in schemas}
+    control = voice_controls.parse(text)
+    if control:
+        schema = by_name.get("assistant")
+        if not schema:
+            return []
+        fn = schema["function"]
+        params = fn.get("parameters", {})
+        props = params.get("properties", {})
+        action = control["action"]
+        allowed = props.get("action", {}).get("enum", ())
+        if (action not in allowed or not control.keys() <= props.keys()
+                or not set(params.get("required", ())) <= control.keys()):
+            return []
+        # Keep caller values out of the schema, including private lock phrases.
+        # Never overwrite the shared catalog or remove an existing constraint.
+        subset = {key: props[key] for key in control}
+        subset["action"] = dict(subset["action"], enum=[action])
+        compact = dict(params, properties=subset, required=list(subset))
+        description = ("Pause speech and actions until the exact phrase after 'until I say'."
+                       if action == "wake_lock" else "Apply the requested assistant control.")
+        return [dict(schema, function=dict(fn, description=description, parameters=compact))]
+    if len(schemas) <= 4:
+        return schemas
+    ordered = []
+
+    def favor(*names):
+        for name in names:
+            if name in by_name and name not in ordered:
+                ordered.append(name)
+
+    words = set(re.findall(r"\w+", text.casefold()))
+    if words & {"approval", "approved", "sudo", "admin"}:
+        favor("admin_command")
+    if words & {"plan", "checkpoint", "resume", "task"}:
+        favor("task_plan", "task_state")
+    if words & {"background", "analysis"}:
+        favor("background_reasoning")
+    if words & {"assistant", "persona", "jarvis", "yourself", "delivery", "pace", "emotion", "quiet", "mute"}:
+        favor("assistant")
+    if words & {"recall", "remember", "earlier", "previously", "history", "remembered", "last", "memory", "notes"}:
+        favor("memory")
+    if words & {"calculate", "sum", "multiply"} or re.search(r"\d\s*[-+*/%]\s*\d", text):
+        favor("calculator", "terminal")
+    low_text = text.casefold()
+    # Explicit Phase 1-4 domain requests win over generic status/time hints so
+    # the expected capability is always in the first bounded slot.
+    if ((words & {"system", "deep"} and words & {"scan", "care", "clean", "cleanup", "health"})
+            or re.search(r"\b(?:clean(?:ing)?(?:\s+up)?|clear)\s+(?:the\s+)?(?:temp|temporary|cache|logs?|files?)\b", low_text)
+            or "free up space" in low_text or "disk cleanup" in low_text
+            or words & {"journalctl", "paccache"}):
+        favor("system_care")
+    if (words & {"briefing", "brief", "headlines", "headline", "news", "goals", "goal",
+                 "rss", "feeds", "daily", "weekly"}
+            or "brief me" in low_text or "morning briefing" in low_text):
+        favor("briefing")
+    if (words & {"canvas", "overlay", "markdown", "preview", "visual", "visualize",
+                 "visualise", "svg", "html", "image", "picture", "chart",
+                 "graph", "diagram", "report", "dashboard", "document", "render"}
+            or re.search(r"\b(?:starlight\s+)?canvas\b", text, re.I)
+            or re.search(r"\b(?:show|display|render|preview|reopen|push|put|bring|send|open)\b"
+                         r"[^.!?\n]{0,100}\b(?:markdown|html|svg|image|picture|screenshot|chart|"
+                         r"graph|diagram|report|document|dashboard|visual|preview)\b", text, re.I)):
+        favor("canvas")
+    if (words & {"screen", "screenshot", "ocr", "vision", "window", "desktop", "workspace",
+                 "workspaces", "clients", "active"}
+            or "looking at" in low_text or "on my screen" in low_text):
+        favor("screen_vision", "observe_desktop")
+    if (words & {"browser", "broswer", "website", "page", "tab", "tabs", "internet", "web",
+                 "online", "url", "link", "search", "research", "chrome", "cart", "shop",
+                 "snapshot", "click", "fill", "dropdown", "aria", "dom", "ref", "refs"}
+            or re.search(r"\w\.[a-z]{2,6}\b", text, re.I)
+            or re.search(r"(?:^|\s)e\d+\b", text, re.I)):
+        favor("browser", "open_web")
+    if words & {"date", "time", "today"}:
+        favor("get_time")
+    if (words & {"vram", "cpu", "ram", "gpu", "storage", "disk", "health"}):
+        favor("system_status","host_diagnostic","terminal")
+    if (words & {"volume", "mute", "unmute", "brightness", "wallpaper", "wifi",
+                 "bluetooth", "notifications", "notification", "chime"}
+            or "wi-fi" in low_text):
+        favor("os_control")
+    if words & {"alarm", "alarms", "snooze"}:
+        favor("alarms")
+    if words & {"play", "pause", "music", "song", "youtube", "video", "playlist"}:
+        favor("media" if words & {"stop","pause","resume","skip"} else "play_media", "browser", "open_web")
+    if words & {"write", "create", "build", "script", "program", "generate", "code", "fix", "edit", "modify", "make"}:
+        if words & {"fix", "edit", "modify", "existing", "update"}:
+            favor("read_file", "edit_file")
+        favor("write_file", "terminal")
+        if words & {"interactive", "clock", "gui", "window", "app", "game", "run"}:
+            favor("process", "open_terminal")
+        favor("read_file", "edit_file")
+    if words & {"file","files","list","folder","directory","read","find"}:
+        favor("list_files", "read_file")
+    if words & {"open", "launch", "close", "stop", "terminal", "running", "process", "start"}:
+        favor("close_app" if words & {"close","stop"} else "launch_app",
+              "open_terminal", "process", "terminal")
+    if last_tool in ("write_file","edit_file","terminal","process"):
+        favor("terminal", "process", "read_file", "open_terminal")
+    if last_tool in ("open_web","browser"):
+        favor("browser", "open_web")
+    favor("terminal", "browser", "read_file", "write_file", *by_name)
+    return [by_name[name] for name in ordered[:4]]

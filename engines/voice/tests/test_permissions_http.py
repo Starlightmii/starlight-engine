@@ -276,3 +276,56 @@ def test_control_preflight_only_allows_local_origin_and_known_headers(api):
         status, _, _ = api.request("OPTIONS", "/approvals/decision",
                                    headers={**headers, **override})
         assert status == 403
+
+
+def test_power_loopback_nonce_lock_and_manual_recovery(api, monkeypatch):
+    import wake_lock
+    import power_modes
+    gate = wake_lock.controller()
+    def offline(*a):
+        raise ImportError()
+    monkeypatch.setattr(gate, "factory", offline)
+    monkeypatch.setattr(power_modes, "status", lambda: {"ok": True, "mode": "balanced"})
+    token={"X-Starlight-Control": api.token()}
+    status, headers, data = api.request("GET", "/power/status")
+    assert status == 200 and data["mode"] == "balanced" and headers["Cache-Control"] == "no-store"
+    assert not data["wake_lock"]["locked"]
+    assert api.request("GET", "/power/status", headers={"Origin":"https://example.invalid"})[0] == 403
+    for route, body in (("lock",{"phrase":"north star"}), ("unlock",{}), ("mode",{"mode":"boost"})):
+        assert api.request("POST", "/power/"+route, body=body)[0] == 403
+        assert api.request("POST", "/power/"+route, body=body,
+                           headers={**token,"Origin":"https://example.invalid"})[0] == 403
+    assert api.request("POST", "/power/lock", body={"phrase":""}, headers=token)[0] == 400
+    result = api.request("POST","/power/lock",body={"phrase":"north star"},headers=token)
+    assert result[0] == 200 and result[-1]["locked"]
+    assert "north star" not in json.dumps(result)
+    assert api.request("POST", "/power/mode", body={"mode":"boost"}, headers=token)[0] == 423
+    assert api.request("POST", "/chat", body={"text":"north star"})[0] == 423
+    assert api.request("POST", "/wake/test", body={})[0] == 423
+    for route in ("/canvas/window", "/canvas/render", "/canvas/history/open", "/mic", "/mic/record"):
+        assert api.request("POST", route, body={}, headers=token)[0] == 423
+    for action in ("acquire", "renew"):
+        assert api.request("POST", "/stt/session", body={"action": action, "owner": "tui4:stt"})[0] == 423
+    assert api.request("POST", "/stt/session", body={"action": "release", "owner": "tui4:stt"})[0] == 409
+    assert "north star" not in json.dumps(api.request("GET", "/power/status"))
+    assert api.request("POST", "/power/unlock", body={"restore":"false"}, headers=token)[0] == 400
+    status, _, data = api.request("POST", "/power/unlock", body={}, headers=token)
+    assert status == 200 and data["changed"] and not data["locked"]
+    assert api.request("POST","/power/unlock",body={},headers=token)[2]["changed"] is False
+
+
+def test_power_action_receipts_are_not_optimistic(api, monkeypatch):
+    import power_modes
+    from desktop import os_control
+    called=[]
+    def partial(component, value):
+        called.append((component,value))
+        return {"ok":False,"mode":"partial","errors":["stop failed"]}
+    monkeypatch.setattr(power_modes,"set_component",partial)
+    monkeypatch.setattr(os_control, "play_sound", lambda *a: pytest.fail("no success earcon"))
+    token={"X-Starlight-Control":api.token()}
+    for payload in ({"mode":"abc"}, {"mode":"boost","junk":True}, {"component":"stt","enabled":0}):
+        assert api.request("POST", "/power/mode", body=payload, headers=token)[0] == 400
+    status, _, data=api.request("POST","/power/mode",body={"component":"stt","enabled":False},headers=token)
+    assert status == 503 and not data["ok"] and "stop failed" in data["message"]
+    assert called == [("stt",False)]

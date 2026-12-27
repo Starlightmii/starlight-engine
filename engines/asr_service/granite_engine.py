@@ -38,6 +38,19 @@ def _write_pcm16_wav(pcm_f32: np.ndarray, sample_rate: int = 16000) -> str:
     return path
 
 
+def _as_float32(pcm) -> np.ndarray:
+    """Normalize PCM to float32 [-1, 1].
+
+    The WS decoder feeds int16 frames (the NeMo engine normalizes them
+    internally); casting int16 straight to float32 would hand the CLI
+    audio amplified ~32768x and clipped to a square wave.
+    """
+    arr = np.asarray(pcm)
+    if arr.dtype == np.int16:
+        return arr.astype(np.float32) / 32768.0
+    return arr.astype(np.float32, copy=False)
+
+
 def _parse_transcribe_stdout(stdout: str) -> str:
     """Extract transcribed text from transcribe-cli output."""
     text = ""
@@ -62,6 +75,13 @@ class GraniteStreamState:
     t_last_step: float | None = None
     steps: int = 0
     cancelled: bool = False
+
+    @property
+    def utt_id(self) -> str:
+        # asr_service.server._Utterance reads st.utt_id (the NeMo StreamState
+        # name); GraniteStreamState stores it as utterance_id. Alias here so
+        # the WS streaming session works unchanged with either engine.
+        return self.utterance_id
 
     @property
     def audio_end_ms(self) -> float:
@@ -177,16 +197,25 @@ class GraniteEngine:
 
     def recover(self) -> bool:
         try:
-            self.degraded = False
-            self.last_error = None
-            return self._bin.is_file() and self._model.is_file()
+            ok = self._bin.is_file() and os.access(self._bin, os.X_OK) and self._model.is_file()
+            if ok:
+                self.degraded = False
+                self.last_error = None
+                if self.status == "ready":
+                    return True
+                self.status = "ready"
+                return True
+            self.status = "error"
+            self.last_error = "Granite assets missing at recovery"
+            return False
         except Exception:
             return False
 
     def transcribe(self, pcm_f32: np.ndarray, record: bool = True) -> tuple[str, dict]:
+        pcm_f32 = _as_float32(pcm_f32)
         if pcm_f32.ndim > 1:
             pcm_f32 = pcm_f32.mean(axis=-1)
-        pcm_f32 = np.asarray(pcm_f32, dtype=np.float32)
+        pcm_f32 = np.ascontiguousarray(pcm_f32, dtype=np.float32)
         with self._lock:
             text, ms = self._run_cli(pcm_f32, timeout_s=self.cfg.file_request_timeout_s)
         audio_s = pcm_f32.size / float(self.cfg.sample_rate)
@@ -203,7 +232,7 @@ class GraniteEngine:
     def step(self, st: GraniteStreamState, pcm_f32: np.ndarray) -> dict:
         if st.cancelled:
             return {"ran": False, "text": st.last_text}
-        arr = np.asarray(pcm_f32, dtype=np.float32).reshape(-1)
+        arr = _as_float32(pcm_f32).reshape(-1)
         if arr.size == 0:
             return {"ran": False, "text": st.last_text}
         now = time.monotonic()

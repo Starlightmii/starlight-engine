@@ -15,6 +15,7 @@ then drifts (real voice states ≠ frozen config).
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack, contextmanager
 
 import pytest
 
@@ -32,22 +33,34 @@ def _isolated_store():
     process. Restoring `_m` wholesale after each test keeps file order
     from mattering, the same way the MonkeyPatch fixture does.
     """
-    from engines.voice.tui4.store import STORE
+    from engines.voice.tui4.store import STORE as canonical
+    from .store import STORE as local
 
+    # Pytest may collect the relative tests as voice.tui4. The two import
+    # paths then have independent globals in the same Python process.
+    with ExitStack() as stack:
+        stack.enter_context(_saved_store(canonical))
+        if canonical is not local:
+            stack.enter_context(_saved_store(local))
+        yield
+
+
+@contextmanager
+def _saved_store(STORE):
     with STORE._lock:
         saved = dict(STORE._m)
         saved_next = dict(STORE._next)
         saved_hits = dict(STORE.hits)
         saved_gen = STORE._gen
-    yield
-    with STORE._lock:
-        STORE._m.clear()
-        STORE._m.update(saved)
-        # `_next` must travel with `_m`: ensure() reads the throttle first,
-        # so restoring the values alone would make the next page read
-        # `get(key)` from an EMPTY store (the F7 vault tile read "—").
-        STORE._next.clear()
-        STORE._next.update(saved_next)
-        STORE.hits.clear()
-        STORE.hits.update(saved_hits)
-        STORE._gen = saved_gen
+    try:
+        yield
+    finally:
+        with STORE._lock:
+            STORE._m.clear()
+            STORE._m.update(saved)
+            # Restore the refresh throttle with the cache it governs.
+            STORE._next.clear()
+            STORE._next.update(saved_next)
+            STORE.hits.clear()
+            STORE.hits.update(saved_hits)
+            STORE._gen = saved_gen

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import re
 import threading
 import time
+import wake_lock
 from turn_taking import QuietInterruptGate, NativeInterruptGate
 
 MAX_PENDING=24
@@ -204,7 +205,9 @@ class SpeechTurn:
     def __init__(self,send,cancelled,emit=lambda *args:None,*,max_chars=MAX_CHARS,max_pending=MAX_PENDING,clock=time.monotonic,preserve_first=False,progress_idle=None,send_behavior=None):
         self._send=send
         self._send_behavior=send_behavior
-        self._cancelled=cancelled
+        generation=wake_lock.controller().generation
+        self._cancelled=lambda: (wake_lock.speech_blocked() or
+                                 wake_lock.controller().generation!=generation or cancelled())
         self._emit=emit
         self._clock=clock
         self._max_chars=max_chars

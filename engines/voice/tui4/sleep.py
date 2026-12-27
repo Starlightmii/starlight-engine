@@ -13,6 +13,7 @@ Any key wakes the screen; ctrl+alt+q ends the quiet hours.
 """
 from __future__ import annotations
 
+import contextlib
 import time
 
 from textual.app import ComposeResult
@@ -82,7 +83,7 @@ class SleepScreen(Screen):
         with Vertical(id="sleep-stack"):
             yield StateOrb("idle", 0.1, 0.0, id="sleep-orb")
             with Center(id="sleep-clock-row"):
-                yield Digits(time.strftime("%H:%M"), id="sleep-clock")
+                yield Digits(self._clock(), id="sleep-clock")
             yield SleepInfo(now_h=(time.localtime().tm_hour
                                    + time.localtime().tm_min / 60),
                             quiet=_quiet_hours(), alarm=_alarm(),
@@ -94,9 +95,26 @@ class SleepScreen(Screen):
         # wakes" would pop it on the same press. The first key is
         # swallowed; after that any key wakes.
         self._armed = False
+        self._clock_timer = None
+
+    @staticmethod
+    def _clock() -> str:
+        return time.strftime("%H:%M")
 
     def on_mount(self) -> None:
         self.set_timer(0.15, self._arm)
+        self._clock_timer = self.set_interval(15.0, self._tick_clock)
+
+    def on_unmount(self) -> None:
+        with contextlib.suppress(Exception):
+            self._clock_timer.stop()
+
+    def _tick_clock(self) -> None:
+        value = self._clock()
+        with contextlib.suppress(Exception):
+            clock = self.query_one("#sleep-clock", Digits)
+            if clock.renderable != value:
+                clock.update(value)
 
     def _arm(self) -> None:
         self._armed = True
@@ -112,9 +130,14 @@ class SleepScreen(Screen):
         event.stop()
 
     def action_wake_up(self) -> None:
-        """End the quiet hours — the app's mute + the screen closed."""
-        try:
-            self.app.action_mute()
-        except Exception:
-            pass
-        self.app.pop_screen()
+        """End quiet hours: restore outbound voice and close the screen."""
+        app = self.app
+        if getattr(app, "_muted", False):
+            setter = getattr(app, "set_outbound_muted", None)
+            if callable(setter):
+                setter(False, announce=False)
+            else:
+                app._muted = False
+            with contextlib.suppress(Exception):
+                app.flash("quiet hours ended · voice on")
+        app.pop_screen()

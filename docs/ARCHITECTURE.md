@@ -8,7 +8,7 @@ Starlight Engine separates audio capture, inference, task execution, speech sche
 |---|---|---|
 | Voice coordinator | 127.0.0.1:8760 | VAD, capture, turn ownership, conversation, agent, speech scheduling |
 | Parakeet ASR | 127.0.0.1:8780 | Streaming speech recognition and readiness |
-| GSV-TTS-Lite | 127.0.0.1:9880 | Voice generation, ordered playback, cancellation |
+| Starlight GGML TTS | 127.0.0.1:9880 | Native C++20/CUDA voice generation, ordered playback, cancellation |
 | llama.cpp | 127.0.0.1:8081 | Configured local model and native tool calls |
 | Core engine | 127.0.0.1:8771 | Local events, state and optional frontend bridge |
 

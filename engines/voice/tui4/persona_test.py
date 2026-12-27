@@ -238,8 +238,8 @@ def test_tiles_show_measured_data_not_the_kits_demo():
             assert any("verbosity" in ln and "0.19" in ln
                        for ln in rows.values()), rows
             # the voice identity + residency
-            assert "GSV-TTS-Lite · qiqi_tts · resident" in text
-            assert "GSV-TTS-Lite · mi_tts · idle" in text
+            assert "Starlight GGML · qiqi_tts · resident" in text
+            assert "Starlight GGML · mi_tts · idle" in text
             # the engine's words, not a threshold map
             assert "answers to" in text
             assert "moonlight · moon lite" in text

@@ -5,6 +5,10 @@ import threading
 import time
 from collections.abc import Callable
 
+# Matches the voice service's caption_session.CaptionSession default. An
+# acquire may have reached the service even when no reply reached the UI.
+_UNCONFIRMED_TTL = 8.0
+
 
 class CaptionSession:
     def __init__(self, request: Callable, *, retry_s: float = 0.7):
@@ -49,12 +53,20 @@ class CaptionSession:
 
     def _run(self) -> None:
         token = None
-        due = expires = 0.0
+        due = expires = uncertain_until = 0.0
         while True:
             callbacks = []
             with self._condition:
                 want, closed = self._want, self._closed
                 now = time.monotonic()
+                if not token and now < uncertain_until:
+                    if closed:
+                        return
+                    # We have no token with which to release this possible
+                    # lease. Don't replay acquire or hand off early.
+                    self._state = "unavailable" if want else "parking"
+                    self._condition.wait(timeout=uncertain_until - now)
+                    continue
                 if token and now >= expires:
                     token = None
                 if not want and not token:
@@ -102,6 +114,8 @@ class CaptionSession:
             except Exception:
                 now = time.monotonic()
                 due = now + self._retry
+                if action == "acquire" and not token:
+                    uncertain_until = now + _UNCONFIRMED_TTL
                 with self._condition:
                     self._state = "unavailable" if self._want else "parking"
                     # Unsure release? Wait for expiry, never start the bench

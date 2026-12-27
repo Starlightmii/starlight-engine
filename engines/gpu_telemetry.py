@@ -128,8 +128,11 @@ def _category(pid):
             parts = stream.read(4096).lower().split(b"\0")
     except OSError:
         return "other"
-    if parts[0].rsplit(b"/",1)[-1] == b"llama-server":
+    exe = parts[0].rsplit(b"/",1)[-1]
+    if exe == b"llama-server":
         return "llm"
+    if exe == b"starlight_tts_ggml":
+        return "tts"
     if b"python" in parts[0]:
         if any(s.endswith((b"/lite_server.py",b"/gsv_server.py")) for s in parts[:5]):
             return "tts"

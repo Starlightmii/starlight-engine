@@ -40,7 +40,7 @@ SAFE={
     ("whoami",): ("whoami",),
     ("hostname",): ("hostname",),
 }
-UNITS={"starlight-engine","starlight-voice-loop","starlight-asr","starlight-llm","gsv-lite-tts","starlight-diagnostics.timer"}
+UNITS={"starlight-engine","starlight-voice-loop","starlight-asr","starlight-llm","starlight-ggml-tts","starlight-diagnostics.timer"}
 ID_RE=re.compile(r"^[0-9a-f]{12}$")
 
 def state_dir():
@@ -157,7 +157,7 @@ HOST_READS={
     "voice":("systemctl","--user","is-active","starlight-voice-loop"),
     "asr":("systemctl","--user","is-active","starlight-asr"),
     "llm":("systemctl","--user","is-active","starlight-llm"),
-    "tts":("systemctl","--user","is-active","gsv-lite-tts"),
+    "tts":("systemctl","--user","is-active","starlight-ggml-tts"),
 }
 
 

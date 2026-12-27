@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Starlight Canvas thin native Wayland/Hyprland shell.
+# Uses the system Python (PyGObject + GTK4 + WebKitGTK 6.0 + gtk4-layer-shell)
+# and talks to the loopback Starlight voice service on 127.0.0.1:8760.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+PYTHON_BIN="${STARLIGHT_CANVAS_PYTHON:-/usr/bin/python3}"
+export PYTHONPATH="$ROOT/engines/voice${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PYTHON_BIN" -m canvas.window "$@"

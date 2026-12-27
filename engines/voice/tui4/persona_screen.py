@@ -346,7 +346,7 @@ class PersonaScreen(ModalScreen):
         resident = ("resident" if key in loaded else "idle"
                     if "voices_loaded" in self._health else "")
         voice_line = " · ".join(
-            x for x in ("GSV-TTS-Lite", voice_bit, resident) if x)
+            x for x in ("Starlight GGML", voice_bit, resident) if x)
         wake = [w for w in (self._wakes.get(key) or []) if w]
         return {
             "label": info.label if info else key.upper(),

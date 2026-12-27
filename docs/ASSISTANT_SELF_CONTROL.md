@@ -2,14 +2,20 @@
 
 The live path is VAD -> streaming ASR -> final-transcript control gate ->
 local LLM and scoped tools -> TTS. Speech sleep is NOT hardware mic mute.
-An explicit mute/sleep command stops queued voice playback and puts both
-personas into a persistent shared sleep state. VAD/ASR stay available for
-the exact wake command. Other final speech is discarded before normal
-conversation history, model inference and desktop tools. Wake requests can
-name Moonlight or Zero Two, including "wake up Moonlight", "Moonlight wake
-up", and "unmute yourself". Negated and explanatory phrases do not wake it.
-Typing a wake request also works. A hard UI microphone mute or disabled
-VAD prevents spoken wake; use the UI or type the wake request.
+An explicit mute/sleep command ("mute yourself", "sleep", "go to sleep",
+"keep quiet", "good night", and similar full transcript phrases) stops
+queued voice playback and puts both personas into a persistent shared
+sleep state. Explicit commands are deterministic in voice and typed chat
+before inference, memory, tools or conversation history, in both awake and
+asleep states. VAD/ASR stay available for wake commands. Other final
+speech while asleep is discarded. Wake requests can name Moonlight or Zero
+Two, including "wake up Moonlight", "Moonlight wake up", "Zero Two wake up
+darling", "unmute yourself", and wake greetings such as "good morning".
+While awake, a greeting like "good morning" remains ordinary conversation.
+ASR spelling variants of both persona names are accepted. Negated, quoted,
+explanatory and unrelated mentions do not act as commands. Typing a wake
+or sleep request also works. A hard UI microphone mute or disabled VAD
+prevents spoken wake; use the UI or type the wake request.
 
 Notes: "save a note that ...", "remember that ...", "show my notes".
 Temporary working memory: "remember for now ...", "remember for 15 minutes

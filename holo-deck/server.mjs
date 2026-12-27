@@ -18,6 +18,7 @@ const PORT = Number(process.env.HOLO_PORT || 5174);
 const PROXY = httpProxy.createProxyServer({ ws: false });
 const ROUTES = {
   "/engine": { target: "http://127.0.0.1:8771", strip: true },
+  "/voice": { target: "http://127.0.0.1:8760", strip: true },
   "/asr": { target: "http://127.0.0.1:8766", strip: true },
   "/tts": { target: "http://127.0.0.1:9880", strip: true },
   "/fast": { target: "http://127.0.0.1:9890", strip: true },

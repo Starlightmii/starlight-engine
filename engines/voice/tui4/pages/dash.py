@@ -22,7 +22,7 @@ from ..engine import ENGINE
 from .. import gpu_split
 from ..core import BrailleCore
 from ..lightfield import NAMES, Reading
-from ..store import STORE
+from ..store import STORE, alternate_route, port_measurement, service_port_state, service_ports
 from .. import theme
 from .. import widgets
 from ..kitwidgets import (KV, CommandInput, LevelMeter, OrbCaption,
@@ -294,7 +294,21 @@ class Exchange(Widget):
             return len(rows) + int(stacked)
 
         if not (partial or you or reply):
-            out.append("○  " + status, style=p["muted"])
+            welcome = Text("○  " + status, style=p["text"])
+            welcome.truncate(width, overflow="ellipsis")
+            out.append("\n" * max(0, (height - 3) // 2))
+            out.append_text(welcome)
+            if height >= 3:
+                out.append("\n\n" if height >= 4 else "\n")
+                hints = Text()
+                for key, action in (("/", "Type"), ("F2", "Chat"), ("F9", "Activity"), ("F11", "Power")):
+                    if hints.cell_len + len(key) + len(action) + (5 if hints else 3) > width:
+                        break
+                    if hints:
+                        hints.append("  ")
+                    hints.append(" " + key + " ", style="bold " + p["cyan"] + " on " + p["panel"])
+                    hints.append(" " + action, style=p["muted"])
+                out.append_text(hints)
             return out
         if voice and partial:
             message("You · live", partial, "cyan", height, True)
@@ -503,7 +517,7 @@ def _port_dot(ports: dict, p, loop_up: bool | None = None) -> bool:
     which the store already polls — pass loop_up for that one port."""
     if p == 8760 and loop_up is not None:
         return bool(loop_up)
-    return bool(ports.get(p, ports.get(str(p), False)))
+    return port_measurement(ports, p) is True
 
 
 # services rail names (kit §3: healthy services are quiet — names only;
@@ -616,9 +630,11 @@ class DashPage(Widget):
                 tc.border_title = "◷  Turn latency"
                 tc.border_subtitle = "end to end"
                 yield TurnWaterfall([], id="turn-waterfall")
-        from ..voice_diagnostics import DashboardVoiceAlerts
+        from ..voice_diagnostics import DashboardVoiceAlerts, cached_payload
         alert_strip = DashboardVoiceAlerts(id="voice-notification-panel")
-        alert_strip.display = self._anim_ok()
+        # Frozen fixtures with seeded diagnostics still show the strip; an
+        # empty frozen frame hides it so the golden stays compact.
+        alert_strip.display = self._anim_ok() or cached_payload() is not None
         yield alert_strip
         with Horizontal(id="signal-band"):
             yield PipelineStrip(-1, id="pipeline")
@@ -851,23 +867,43 @@ class DashPage(Widget):
             # the LLM keep serving; the old line read like the machine died).
             why = STORE.why or "no answer"
             t.append("voice loop :8760 offline", style=f"bold {p['rose']}")
-            t.append(f" ({why}) · F6 doctor restarts", style=p["muted"])
+            t.append(f" ({why}) · F6 diagnostics", style=p["muted"])
         else:
-            ports = stats.get("ports") or {}
-            loop_up = bool(STORE.get("health"))
-            required_ports = tuple(port for port in RAIL_PORTS
-                                   if port != 20128 or stats.get("llm_mode") != "local")
-            ups = {port: _port_dot(ports, port, loop_up)
-                   for port in required_ports}
-            n_up = sum(1 for v in ups.values() if v)
+            power = stats.get("power") or {}
+            if power.get("transitioning"):
+                t.append("◌ Switching engines · F11", style=p["cyan"])
+                return t
+            asr, speech = service_ports(stats)
+            measured = {}
+            off = 0
+            for default in RAIL_PORTS:
+                if default == 20128 and stats.get("llm_mode") == "local":
+                    continue
+                port = {8780: asr, 9880: speech}.get(default, default)
+                if alternate_route(stats, port):
+                    continue
+                if port == 8760:
+                    observed = {True: "ok", False: "down"}.get(STORE.get("core_up"), "unknown")
+                else:
+                    observed = service_port_state(stats, port)
+                if observed == "standby":
+                    off += 1
+                    continue
+                measured[port] = observed
+            n_up = sum(value == "ok" for value in measured.values())
             label = "local" if stats.get("llm_mode") == "local" else "services"
-            t.append(f"{label} {n_up}/{len(required_ports)}  ",
-                     style=f"bold {p['muted']}")
-            for port in sorted(required_ports, key=ups.get):
-                if ups[port] and self.app.size.width < 132:
+            t.append(f"{label} {n_up}/{len(measured)}  ", style=f"bold {p['muted']}")
+            if off:
+                t.append(f"○ {off} off  ", style=p["muted"])
+            for port in sorted(measured, key=lambda k: ("down", "warn", "unknown", "ok").index(measured[k])):
+                if measured[port] == "ok" and self.app.size.width < 132:
                     continue
                 name = _SERVICE_NAMES.get(port, f":{port}")
-                if ups[port]:
+                if measured[port] == "unknown":
+                    t.append(f"○ {name} unknown  ", style=p["amber"])
+                elif measured[port] == "warn":
+                    t.append(f"▲ {name} still up  ", style=p["amber"])
+                elif measured[port] == "ok":
                     t.append("● ", style=theme.blend(p["mint"], p["bg"], 0.7))
                     t.append(f"{name}  ", style=p["faint"])
                 else:
@@ -896,19 +932,16 @@ class DashPage(Widget):
         n = STORE.get("turn_count")
         n_s = str(int(n)) if isinstance(n, (int, float)) else "—"
         perf = [t for t in (STORE.get("turns") or []) if isinstance(t, dict)]
-        e2e = [t["total_ms"] for t in perf if isinstance(t.get("total_ms"), (int,float)) and t["total_ms"] > 0] or [v for v in self._e2e_hist if isinstance(v,(int,float)) and v > 0]
+        e2e = widgets.turn_totals(perf) or self._e2e_hist
         med, p95 = widgets.pct(e2e, 0.5), widgets.pct(e2e, 0.95)
-        worst = max(e2e) if e2e else None
-        ttft = [(t.get("stage_ms") or {}).get("llm_ttft_ms") for t in perf]
-        ttft = [v for v in ttft if isinstance(v,(int,float)) and v > 0] or [v for v in self._ttft_hist if isinstance(v,(int,float)) and v > 0]
+        stages = [t["stage_ms"] for t in perf if isinstance(t.get("stage_ms"), dict)]
+        ttft = [s["llm_ttft_ms"] for s in stages if widgets.valid_ms(s.get("llm_ttft_ms"))] or self._ttft_hist
         tmed = widgets.pct(ttft, 0.5)
-        asr = [(t.get("stage_ms") or {}).get("asr_ms") for t in perf]
-        asr = [v for v in asr if isinstance(v,(int,float)) and v > 0] or [v for v in self._asr_hist if isinstance(v,(int,float)) and v > 0]
+        asr = [s["asr_ms"] for s in stages if widgets.valid_ms(s.get("asr_ms"))] or self._asr_hist
         amed, ap95 = widgets.pct(asr, 0.5), widgets.pct(asr, 0.95)
 
         mv, mu = _num_ms(med)
         pv, pu = _num_ms(p95)
-        wv, wu = _num_ms(worst)
         med_sub = "" if med is None else (
             f"p95 {pv} {pu}".replace("  ", " "))
         av, au = _num_ms(amed)
@@ -1157,23 +1190,24 @@ class DashPage(Widget):
         partial = ""
         status = "Waiting for speech"
         if stats is None:
-            status = "Voice loop offline · F6 diagnostics" if offline else "Connecting…"
+            status = ("Voice loop offline · F6 diagnostics" if offline else
+                      "Voice signal lost · F6 diagnostics" if stale else "Connecting…")
         else:
+            from ..power import input_block
+            blocked = input_block(stats)
             live = stats.get("live_asr") or {}
             capturing = (hearing or live.get("active")
                          or (stats.get("command_buffer") or {}).get("recording"))
-            if (capturing and not stats.get("mic_muted")
-                    and stats.get("voice_loop_enabled") is not False
-                    and (stats.get("capture") or {}).get("running") is not False):
+            if blocked:
+                status = blocked[0] + (" · F11 to unlock" if blocked[0] == "Locked" else " · text available")
+            elif capturing:
                 partial = live.get("last_partial") or ""
                 status = "Listening…" if hearing else "Transcribing…"
-            elif stats.get("mic_muted"):
-                status = "Mic paused · press / to type"
             elif you_txt:
                 status = "No reply yet"
             # Speech detection can overlap work. Keep live words visible,
             # but don't replace the task status with a generic VAD message.
-            if task:
+            if task and (not blocked or blocked[0] != "Locked"):
                 status = ("Waiting for the tool result…" if task.get("phase") == "tool"
                           else "Preparing a reply…")
         for exchange in self.query(Exchange):
@@ -1251,7 +1285,12 @@ class DashPage(Widget):
         waiting = (av or {}).get("pending_approvals") or []
         recording = cb.get("recording")
         phase, metric, hint = "", "", ""
-        if playing:
+        from ..power import voice_state
+        power_state = voice_state(stats)
+        if power_state and (not playing or power_state[0] in ("Locked", "Switching")):
+            phase, hint = power_state
+            orb_key = "listening" if phase == "CPU wake" else "idle"
+        elif playing:
             orb_key, phase = "speaking", "Speaking"
             metric = f"{max(0., now-playing_since):.1f} s"
             voice = str(stats.get("worker_speaking") or persona).replace("_", " ").title()
@@ -1357,7 +1396,8 @@ class DashPage(Widget):
                 or _turn_rows(evs, limit, total=STORE.get("turn_count")))
         with suppress(Exception):
             strip = self.query_one("#pipeline", PipelineStrip)
-            strip.direct_listen = stats.get("wake_scoring") in ("off","sleep gate")
+            strip.direct_listen = bool(stats.get("listen_all") or
+                                       stats.get("wake_scoring") in ("off", "sleep gate"))
             if playing:
                 strip.active = 6
             elif sleeping.get("sleeping"):
@@ -1376,7 +1416,7 @@ class DashPage(Widget):
         data=activity_view.view()
         if data and not data.get("stale") and data.get("assistant",{}).get("sleeping"):
             return "sleeping · say or type Moonlight wake up"
-        return ("Text replies only · /mute to restore voice"
+        return ("Voice muted · text replies only · /mute to restore voice"
                 if getattr(self.app, "_muted", False) else
                 "Enter to send" if self.query_one("#speak-input").has_focus else
                 "Press / to type a message or task")
@@ -1403,31 +1443,24 @@ class DashPage(Widget):
         if event.input.id != "speak-input":
             return
         composer = self.query_one(Composer)
-        if composer.pending:
-            self.app.flash("Sending the previous message · draft kept")
+        text = composer.take_submission(event)
+        if text is None:
             return
-        text = event.value.strip()
-        if not text:
-            event.input.focus()
+        if text == "/persona" or text.startswith("/persona "):
+            from ..power import persona_command
+            request = persona_command(text)
+            if request:
+                composer.send(ENGINE, request, speak=not getattr(self.app, "_muted", False))
+            else:
+                self.app.flash("Session style · /persona jarvis, cat, cat off, mi, default · F2 for voice settings")
             return
-        event.input.value = ""
         if text == "/viz":  # same toggle as `v` — cava spectrum on/off
             self._set_viz(not self._viz, ack=True)
             return
         if text == "/mute":  # docstring promise: /mute toggles outbound audio
-            # the flag lives on the APP: the page re-composes (the shell
-            # re-creates the pages), and a per-page flag would be lost —
-            # the placeholder would silently fall back to "type to talk"
-            self.app._muted = not self.app._muted
-            state = ("muted — outbound TTS silenced" if self.app._muted
-                     else "voice on")
-            self.app.flash(state)
-            # placeholder carries the state too — visible right where you type
-            event.input.placeholder = self._speak_placeholder()
-            # repaint the rail NOW — the cadence tick would lag the chip up
-            # to one full poll interval (race caught by polish 4b). While
-            # the engine is offline, keep the offline line — a fabricated
-            # rail of dead ports would be a lie dressed as telemetry.
-            self._update_rail(STORE.get("stats"))
+            # The flag lives on the APP: pages may be re-composed, and the
+            # chat/dash views must agree on whether outbound TTS is muted.
+            self.app.set_outbound_muted(not getattr(self.app, "_muted", False))
+            # placeholder + rail are updated by the app helper immediately.
             return
-        composer.send(ENGINE, text, speak=not self.app._muted)
+        composer.send(ENGINE, text, speak=not getattr(self.app, "_muted", False))
