@@ -1,0 +1,101 @@
+// Auto-generated from GPT-SoVITS v2ProPlus Symbols.py (732 symbols)
+#pragma once
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+
+namespace gsv2 {
+inline const std::unordered_map<std::string, int32_t> &symbol_to_id() {
+    static const std::unordered_map<std::string, int32_t> m = {
+        {"!", 0},
+        {",", 1},
+        {"-", 2},
+        {".", 3},
+        {"?", 4},
+        {"AA0", 6},
+        {"AA1", 7},
+        {"AA2", 8},
+        {"AE0", 9},
+        {"AE1", 10},
+        {"AE2", 11},
+        {"AH0", 12},
+        {"AH1", 13},
+        {"AH2", 14},
+        {"AO0", 15},
+        {"AO1", 16},
+        {"AO2", 17},
+        {"AW0", 18},
+        {"AW1", 19},
+        {"AW2", 20},
+        {"AY0", 21},
+        {"AY1", 22},
+        {"AY2", 23},
+        {"B", 24},
+        {"CH", 25},
+        {"D", 26},
+        {"DH", 27},
+        {"EH0", 34},
+        {"EH1", 35},
+        {"EH2", 36},
+        {"ER", 37},
+        {"ER0", 38},
+        {"ER1", 39},
+        {"ER2", 40},
+        {"EY0", 41},
+        {"EY1", 42},
+        {"EY2", 43},
+        {"F", 49},
+        {"G", 50},
+        {"HH", 51},
+        {"IH", 53},
+        {"IH0", 54},
+        {"IH1", 55},
+        {"IH2", 56},
+        {"IY0", 57},
+        {"IY1", 58},
+        {"IY2", 59},
+        {"JH", 60},
+        {"K", 61},
+        {"L", 62},
+        {"M", 63},
+        {"N", 64},
+        {"NG", 65},
+        {"OW0", 67},
+        {"OW1", 68},
+        {"OW2", 69},
+        {"OY0", 70},
+        {"OY1", 71},
+        {"OY2", 72},
+        {"P", 73},
+        {"R", 74},
+        {"S", 75},
+        {"SH", 76},
+        {"SP", 77},
+        {"SP2", 78},
+        {"SP3", 79},
+        {"T", 80},
+        {"TH", 81},
+        {"UH0", 83},
+        {"UH1", 84},
+        {"UH2", 85},
+        {"UNK", 86},
+        {"UW0", 87},
+        {"UW1", 88},
+        {"UW2", 89},
+        {"V", 90},
+        {"W", 91},
+        {"Y", 92},
+        {"Z", 93},
+        {"ZH", 94},
+        {"_", 95},
+        {"…", 321},
+    };
+    return m;
+}
+constexpr int32_t SYM_UNK = 86;
+constexpr int32_t SYM_SP  = 77;
+constexpr int32_t SYM_DOT = 3;
+constexpr int32_t SYM_COMMA = 1;
+constexpr int32_t SYM_EXCL = 0;
+constexpr int32_t SYM_QMARK = 4;
+} // namespace gsv2

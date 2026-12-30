@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# 🛡️ moonlight-shield — anti-kill wrapper for 'kill' and 'pkill' commands.
+# Intercepts these commands and refuses to kill the GSV-Lite TTS engine process.
+# Installed as a shell function / wrapper in ~/.local/bin.
+#
+# RULES:
+# 1. NEVER allow killing lite_server.py / gsv-tts-lite PIDs.
+# 2. NEVER allow killing systemd-managed starlight-ggml-tts.service.
+# 3. Don't allow `pkill -f "moonlight"` or `killall moonlight*`.
+# 4. Log every blocked attempt to ~/.hermes/moonlight-tts/logs/kill_attempts.log
+#
+# This is a soft-layer shield — agents can technically use raw syscalls, so we
+# also rely on systemd Restart=always (auto-respawn).
+
+set -uo pipefail
+
+LOG_FILE="$HOME/.hermes/moonlight-tts/logs/kill_attempts.log"
+mkdir -p "$(dirname "$LOG_FILE")"
+
+# Moonlight-hostile patterns — refuse if any matches
+PROTECTED_PATTERNS=(
+  "starlight_tts_ggml"
+  "starlight-ggml-tts"
+  "lite_server"
+  "gsv-tts-lite"
+  "gsv_lite"
+  "moonlight-tts"
+  "moonlight_tts"
+  "moonlight_say"
+)
+
+log_block() {
+  local cmd="$1"; local matched="$2"
+  local ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  local caller_user="${USER}"
+  local caller_ppid="$PPID"
+  local caller_cmd="$(cat /proc/$PPID/cmdline 2>/dev/null | tr '\0' ' ')"
+  echo "[$ts] ❌ BLOCKED cmd='$cmd' reason='protecting $matched' user=$caller_user ppid=$caller_ppid cmd_of_ppid='$caller_cmd'" >> "$LOG_FILE"
+}
+
+check_args() {
+  # Look at all args, check for protected patterns
+  local args_str="$*"
+  for pat in "${PROTECTED_PATTERNS[@]}"; do
+    if echo "$args_str" | grep -qiE "$pat"; then
+      log_block "kill $args_str" "$pat"
+      echo "☠ ERROR: moonlight-shield blocking kill of protected process '$pat'" >&2
+      echo "  If you genuinely need to restart Moonlight, use:" >&2
+      echo "    systemctl --user restart starlight-ggml-tts.service" >&2
+      echo "  Or for maintenance (with password):" >&2
+      echo "    moonlight-unlock unlock --password starlight" >&2
+      echo "    systemctl --user stop starlight-ggml-tts.service" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Decide whether to intercept
+PROG="${0##*/}"
+case "$PROG" in
+  kill|pkill|killall)
+    if check_args "$@"; then
+      # Pass through to real binary
+      exec /usr/bin/$PROG "$@"
+    else
+      exit 1
+    fi
+    ;;
+  *)
+    # Used as a shell function: check args, return 0 if blocked
+    if ! check_args "$@"; then
+      return 1
+    fi
+    ;;
+esac
